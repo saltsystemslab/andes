@@ -210,5 +210,5 @@ Developed at the Salt Systems Lab.
 
 Built on top of:
 - CUDA Dynamic Parallelism
-- Gallatin GPU memory allocator
+- [Gallatin GPU memory allocator](https://github.com/saltsystemslab/gallatin)
 - Cooperative Groups API

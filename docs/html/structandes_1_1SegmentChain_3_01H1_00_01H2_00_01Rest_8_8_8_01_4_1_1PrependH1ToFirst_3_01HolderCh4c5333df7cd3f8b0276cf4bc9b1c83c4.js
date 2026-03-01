@@ -1,0 +1,4 @@
+var structandes_1_1SegmentChain_3_01H1_00_01H2_00_01Rest_8_8_8_01_4_1_1PrependH1ToFirst_3_01HolderCh4c5333df7cd3f8b0276cf4bc9b1c83c4 =
+[
+    [ "type", "structandes_1_1SegmentChain_3_01H1_00_01H2_00_01Rest_8_8_8_01_4_1_1PrependH1ToFirst_3_01HolderCh4c5333df7cd3f8b0276cf4bc9b1c83c4.html#a267f64df1eec0e64b3119dab19fa67cb", null ]
+];

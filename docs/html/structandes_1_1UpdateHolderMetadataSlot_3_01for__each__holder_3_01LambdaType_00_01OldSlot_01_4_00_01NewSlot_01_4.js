@@ -1,0 +1,4 @@
+var structandes_1_1UpdateHolderMetadataSlot_3_01for__each__holder_3_01LambdaType_00_01OldSlot_01_4_00_01NewSlot_01_4 =
+[
+    [ "type", "structandes_1_1UpdateHolderMetadataSlot_3_01for__each__holder_3_01LambdaType_00_01OldSlot_01_4_00_01NewSlot_01_4.html#abf598d2727de66cf055d5fb85b9cb329", null ]
+];

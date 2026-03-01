@@ -1,0 +1,4 @@
+var structandes_1_1UpdateHolderMetadataSlot_3_01lambda__holder_3_01LambdaType_00_01op_00_01can__fusec9027632abd8f17357729d60bfff92b4 =
+[
+    [ "type", "structandes_1_1UpdateHolderMetadataSlot_3_01lambda__holder_3_01LambdaType_00_01op_00_01can__fusec9027632abd8f17357729d60bfff92b4.html#a3bd992e90bb8d8cc945c5bc9a6e6669a", null ]
+];

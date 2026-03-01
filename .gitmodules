@@ -1,0 +1,3 @@
+[submodule "gpu_error"]
+	path = gpu_error
+	url = https://github.com/saltsystemslab/gpu_error.git

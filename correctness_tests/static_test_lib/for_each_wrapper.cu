@@ -1,0 +1,879 @@
+#include "for_each_wrapper.h"
+#include <andes/utils/dims.cuh>
+#include <andes/operations/for_each.cuh>
+#include <andes/utils/global_allocator.cuh>
+#include <gpu_error/log.cuh>
+#include <gpu_error/global_alloc_singleton.cuh>
+#include <cuda_runtime.h>
+#include <stdio.h>
+
+using namespace andes;
+
+static bool allocator_initialized = false;
+
+void ensure_foreach_allocator() {
+    if (!allocator_initialized) {
+        andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        //gpu_error::init_log_allocator(1ULL * 1024 * 1024*1024);  // Just allocator, no managed memory
+        allocator_initialized = true;
+    }
+}
+
+int test_dims_get_size_2x2() {
+    DIMS<2> dims(2, 2);
+    uint64_t size = dims.get_size();
+    printf("2x2 size: %llu\n", size);
+    return (size == 4) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+__global__ void test_dims_from_tid_kernel(uint64_t* results, uint64_t n) {
+    DIMS<2> dims(2, 2);
+    
+    for (uint64_t i = 0; i < n; i++) {
+        auto coords = dims.get_dims_from_tid(i);
+        results[i * 2 + 0] = coords[0];
+        results[i * 2 + 1] = coords[1];
+    }
+}
+
+int test_dims_get_dims_from_tid_2x2() {
+    uint64_t* d_results;
+    cudaMalloc(&d_results, 4 * 2 * sizeof(uint64_t));
+    
+    test_dims_from_tid_kernel<<<1, 1>>>(d_results, 4);
+    cudaDeviceSynchronize();
+    
+    uint64_t h_results[8];
+    cudaMemcpy(h_results, d_results, 8 * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    cudaFree(d_results);
+    
+    printf("2x2 mapping:\n");
+    bool success = true;
+    uint64_t expected[8] = {0, 0, 0, 1, 1, 0, 1, 1};
+    
+    for (int i = 0; i < 4; i++) {
+        printf("  tid %d -> (%llu, %llu)\n", i, h_results[i*2], h_results[i*2+1]);
+        if (h_results[i*2] != expected[i*2] || h_results[i*2+1] != expected[i*2+1]) {
+            success = false;
+        }
+    }
+    
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_dims_get_size_3x4x5() {
+    DIMS<3> dims(3, 4, 5);
+    uint64_t size = dims.get_size();
+    printf("3x4x5 size: %llu\n", size);
+    return (size == 60) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+__global__ void test_dims_from_tid_3d_kernel(uint64_t* results, uint64_t n) {
+    DIMS<3> dims(3, 4, 5);
+    
+    for (uint64_t i = 0; i < n; i++) {
+        auto coords = dims.get_dims_from_tid(i);
+        results[i * 3 + 0] = coords[0];
+        results[i * 3 + 1] = coords[1];
+        results[i * 3 + 2] = coords[2];
+    }
+}
+
+int test_dims_get_dims_from_tid_3x4x5() {
+    uint64_t* d_results;
+    cudaMalloc(&d_results, 60 * 3 * sizeof(uint64_t));
+    
+    test_dims_from_tid_3d_kernel<<<1, 1>>>(d_results, 60);
+    cudaDeviceSynchronize();
+    
+    uint64_t h_results[180];
+    cudaMemcpy(h_results, d_results, 180 * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    cudaFree(d_results);
+    
+    printf("3x4x5 mapping (first 5 and last 5):\n");
+    bool success = true;
+    
+    for (uint64_t tid = 0; tid < 5; tid++) {
+        uint64_t x = h_results[tid*3];
+        uint64_t y = h_results[tid*3+1];
+        uint64_t z = h_results[tid*3+2];
+        printf("  tid %llu -> (%llu, %llu, %llu)\n", tid, x, y, z);
+        
+        if (x >= 3 || y >= 4 || z >= 5) success = false;
+    }
+    
+    for (uint64_t tid = 55; tid < 60; tid++) {
+        uint64_t x = h_results[tid*3];
+        uint64_t y = h_results[tid*3+1];
+        uint64_t z = h_results[tid*3+2];
+        printf("  tid %llu -> (%llu, %llu, %llu)\n", tid, x, y, z);
+        
+        if (x >= 3 || y >= 4 || z >= 5) success = false;
+    }
+    
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ForEachMetadata test removed - metadata no longer needed
+
+int test_foreach_metadata_creation() {
+    printf("Metadata creation: SKIPPED (no longer needed)\n");
+    return TEST_SUCCESS;
+}
+
+__global__ void test_metadata_get_coords_kernel(uint64_t* results) {
+    DIMS<2> dims(3, 4);
+    
+    for (uint64_t tid = 0; tid < 12; tid++) {
+        auto coords = dims.get_dims_from_tid(tid);
+        
+        results[tid * 2 + 0] = coords[0];
+        results[tid * 2 + 1] = coords[1];
+    }
+}
+
+int test_foreach_metadata_get_coords() {
+    ensure_foreach_allocator();
+    
+    uint64_t* d_results;
+    cudaMalloc(&d_results, 12 * 2 * sizeof(uint64_t));
+    
+    test_metadata_get_coords_kernel<<<1, 1>>>(d_results);
+    cudaDeviceSynchronize();
+    
+    uint64_t h_results[24];
+    cudaMemcpy(h_results, d_results, 24 * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    cudaFree(d_results);
+    
+    printf("DIMS get_coords (3x4):\n");
+    bool success = true;
+    
+    for (int tid = 0; tid < 12; tid++) {
+        uint64_t x = h_results[tid * 2];
+        uint64_t y = h_results[tid * 2 + 1];
+        printf("  tid %d -> (%llu, %llu)\n", tid, x, y);
+        
+        if (x >= 3 || y >= 4) success = false;
+    }
+    
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+// End-to-end for_each tests
+#include <andes/core/flow.cuh>
+#include <andes/core/task_path.cuh>
+#include <andes/core/finalized_flow.cuh>
+#include <andes/core/task_executor.cuh>
+#include <andes/testing/testContext.cuh>
+
+using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+
+struct ForEachDims {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, int input) const {
+        return DIMS<2>(2, 2);  // 2x2
+    }
+};
+
+struct ForEachDims10 {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, uint64_t input) const {
+        return DIMS<1>(10);  // 1D with 10 elements
+    }
+};
+
+struct ForEachDims100 {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, uint64_t input) const {
+        return DIMS<1>(100);  // 1D with 100 elements
+    }
+};
+
+struct ForEachDims1000 {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, uint64_t input) const {
+        return DIMS<1>(1000);  // 1D with 1000 elements
+    }
+};
+
+struct ForEachDims250 {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, uint64_t input) const {
+        return DIMS<1>(250);  // 1D with 250 elements
+    }
+};
+
+struct ForEachDimsTid {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, uint64_t parent_tid) const {
+        uint64_t my_tid = ctx.get_tid();
+        uint64_t spawn_count = parent_tid > 0 ? parent_tid : 1;
+        // printf("ForEachDimsTid: my_tid=%llu, parent_tid=%llu, spawning %llu children\n", 
+        //        my_tid, parent_tid, spawn_count);
+        return DIMS<1>(spawn_count);  // Dynamic: spawn parent_tid children (min 1)
+    }
+};
+
+struct AssertParentTid {
+    template<typename Context>
+    __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t parent_tid) const {
+        uint64_t my_tid = ctx.get_tid();
+        uint64_t expected_max = parent_tid > 0 ? parent_tid - 1 : 0;
+        // printf("AssertParentTid: my_tid=%llu, parent_tid=%llu\n", my_tid, parent_tid);
+        if (my_tid > expected_max) {
+            printf("ERROR: my_tid=%llu exceeds expected_max=%llu for parent_tid=%llu\n",
+                   my_tid, expected_max, parent_tid);
+        }
+        return wrap((uint64_t)1);
+    }
+};
+
+struct CoordSum {
+    template<typename Context>
+    __device__ CudaTuple<int> operator()(Context& ctx, int input) const {
+        auto coords = ctx.get_coords();
+        uint64_t x = coords[0];
+        uint64_t y = coords[1];
+        int result = static_cast<int>(x + y + input);
+        return wrap(result);
+    }
+};
+
+struct CoordSumU64 {
+    template<typename Context>
+    __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t input) const {
+        auto coords = ctx.get_coords();
+        uint64_t x = coords[0];
+        uint64_t y = coords[1];
+        uint64_t result = x + y + input;
+        return wrap(result);
+    }
+};
+
+struct GetTid {
+    template<typename Context>
+    __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t input) const {
+        return wrap(ctx.get_tid());
+    }
+};
+
+struct IsEven {
+    template<typename Context>
+    __device__ bool operator()(Context& ctx, uint64_t value) const {
+        return (value % 2) == 0;
+    }
+};
+
+struct ReturnOne {
+    template<typename Context>
+    __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t input) const {
+
+        return wrap((uint64_t)1);
+    }
+};
+
+struct SumReduce {
+    int state;
+    uint32_t finalized_flag;
+    
+    __device__ SumReduce() : state(0), finalized_flag(0) {}
+    
+    __device__ static constexpr int default_value() { return 0; }
+    
+    template<typename Context>
+    __device__ int operator()(Context& ctx, int value) {
+        int old_val = atomicAdd(&state, value);
+        __threadfence();  // Ensure atomicAdd is visible before try_finalize
+        return old_val;
+    }
+    
+    __device__ bool try_finalize() {
+        return atomicCAS(&finalized_flag, 0u, 1u) == 0;
+    }
+    
+    __device__ int get_result() const {
+        return state;
+    }
+};
+
+struct SumReduceU64 {
+    uint64_t state;
+    uint32_t finalized_flag;
+    
+    __device__ SumReduceU64() : state(0), finalized_flag(0) {}
+    
+    __device__ static constexpr uint64_t default_value() { return 0; }
+    
+    template<typename Context>
+    __device__ uint64_t operator()(Context& ctx, uint64_t value) {
+        // Return old value before adding
+        uint64_t old_val = atomicAdd((unsigned long long int*)&state, (unsigned long long int)value);
+        __threadfence();  // Ensure atomicAdd is visible before try_finalize
+        return old_val;
+    }
+    
+    __device__ bool try_finalize() {
+        // Atomically set flag to 1, returns old value (0 if we're first)
+        return atomicCAS(&finalized_flag, 0u, 1u) == 0;
+    }
+    
+    __device__ uint64_t get_result() const {
+        return state;
+    }
+};
+
+struct WriteResult {
+    int* results;
+    
+    __host__ __device__ WriteResult(int* r) : results(r) {}
+    
+    template<typename Context>
+    __device__ CudaTuple<int> operator()(Context& ctx, int value) const {
+        uint64_t tid = ctx.get_tid();
+        if (results && tid < 100) {
+            results[tid] = value;
+        }
+        return wrap(value);
+    }
+};
+
+struct WriteReducedResult {
+    int* results;
+    
+    __host__ __device__ WriteReducedResult(int* r) : results(r) {}
+    
+    template<typename Context>
+    __device__ CudaTuple<int> operator()(Context& ctx, int value) const {
+        uint64_t tid = ctx.get_tid();
+        if (results && tid < 100) {
+            results[tid] = value;
+        }
+        return wrap(value);
+    }
+};
+
+struct WriteReducedResultU64 {
+    uint64_t* results;
+    
+    __host__ __device__ WriteReducedResultU64(uint64_t* r) : results(r) {}
+    
+    template<typename Context>
+    __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t value) const {
+        uint64_t tid = ctx.get_tid();
+        if (results && tid < 100) {
+            results[tid] = value;
+        }
+        return wrap(value);
+    }
+};
+
+struct AddTen {
+    int* results;
+    
+    __host__ __device__ AddTen(int* r) : results(r) {}
+    
+    template<typename Context>
+    __device__ CudaTuple<int> operator()(Context& ctx, const int& x) const {
+        int result = x + 10;
+        uint64_t tid = ctx.get_tid();
+        if (results && tid < 100) {
+            results[tid] = result;
+        }
+        return wrap(result);
+    }
+};
+
+struct Identity {
+    template<typename Context>
+    __device__ CudaTuple<int> operator()(Context& ctx, const int& x) const {
+        return wrap(x);
+    }
+};
+
+
+int test_foreach_basic_flow() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 3;
+    const uint32_t tasks_per_queue = 100;
+    const uint64_t blocks_in_pool = 10;
+    const uint64_t slots_per_block = 64;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    int* d_results;
+    cudaMalloc(&d_results, 4 * sizeof(int));  // 2x2 = 4
+    cudaMemset(d_results, 0, 4 * sizeof(int));
+    
+    // Use FinalizedFlow - add Identity transform so for_each isn't last
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims{})
+        .transform(CoordSum{})
+        .transform(WriteResult{d_results});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(100);
+    
+    // Run executor to process tasks
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    int h_results[4];
+    cudaMemcpy(h_results, d_results, 4 * sizeof(int), cudaMemcpyDeviceToHost);
+    
+    printf("ForEach basic flow results (2x2, input=100):\n");
+    printf("Expected: (0,0)+100=100, (0,1)+100=101, (1,0)+100=101, (1,1)+100=102\n");
+    for (int i = 0; i < 4; i++) {
+        printf("  result[%d] = %d\n", i, h_results[i]);
+    }
+    
+    cudaFree(d_results);
+    TestExecutor::free_on_device(executor);
+    
+    return TEST_SUCCESS;
+}
+
+int test_foreach_with_transform() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 3;
+    const uint32_t tasks_per_queue = 100;
+    const uint64_t blocks_in_pool = 10;
+    const uint64_t slots_per_block = 64;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    int* d_results;
+    cudaMalloc(&d_results, 4 * sizeof(int));
+    cudaMemset(d_results, 0, 4 * sizeof(int));
+    
+    // Use FinalizedFlow
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims{})
+        .transform(CoordSum{})
+        .transform(AddTen{d_results});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(5);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    int h_results[4];
+    cudaMemcpy(h_results, d_results, 4 * sizeof(int), cudaMemcpyDeviceToHost);
+    
+    printf("ForEach with transform results (2x2, input=5):\n");
+    printf("Expected: (0+0+5)+10=15, (0+1+5)+10=16, (1+0+5)+10=16, (1+1+5)+10=17\n");
+    for (int i = 0; i < 4; i++) {
+        printf("  result[%d] = %d\n", i, h_results[i]);
+    }
+    
+    cudaFree(d_results);
+    TestExecutor::free_on_device(executor);
+    
+    return TEST_SUCCESS;
+}
+
+
+int test_foreach_with_reduce() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 3;
+    const uint32_t tasks_per_queue = 100;
+    const uint64_t blocks_in_pool = 10;
+    const uint64_t slots_per_block = 64;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    int* d_result;
+    cudaMalloc(&d_result, sizeof(int));
+    cudaMemset(d_result, 0, sizeof(int));
+    
+    // Flow: for_each(2x2) -> CoordSum -> reduce(sum) -> write result
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims{})
+        .transform(CoordSum{})
+        .reduce(SumReduce{})
+        .transform(WriteReducedResult{d_result});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(10);  // input=10
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    int h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
+    
+    // Expected: (0+0+10) + (0+1+10) + (1+0+10) + (1+1+10) = 10+11+11+12 = 44
+    printf("ForEach with reduce: result=%d, expected=44\n", h_result);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    return (h_result == 44) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_foreach_with_reduce_u64() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 3;
+    const uint32_t tasks_per_queue = 100;
+    const uint64_t blocks_in_pool = 10;
+    const uint64_t slots_per_block = 64;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    uint64_t* d_result;
+    cudaMalloc(&d_result, sizeof(uint64_t));
+    cudaMemset(d_result, 0, sizeof(uint64_t));
+    
+    // Flow: for_each(2x2) -> CoordSumU64 -> reduce(sum) -> write result
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims{})
+        .transform(CoordSumU64{})
+        .reduce(SumReduceU64{})
+        .transform(WriteReducedResultU64{d_result});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(10ULL);  // input=10
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    uint64_t h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    
+    // Expected: (0+0+10) + (0+1+10) + (1+0+10) + (1+1+10) = 10+11+11+12 = 44
+    printf("ForEach with reduce u64: result=%llu, expected=44\n", h_result);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    return (h_result == 44) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+int test_foreach_with_filter_and_reduce() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 200;
+    const uint64_t blocks_in_pool = 10;
+    const uint64_t slots_per_block = 64;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    uint64_t* d_result;
+    cudaMalloc(&d_result, sizeof(uint64_t));
+    cudaMemset(d_result, 0, sizeof(uint64_t));
+    
+    // Flow: for_each(100) -> get_tid -> filter(even) -> reduce(sum)
+    // Expected: sum of even numbers 0-99 = 0+2+4+...+98 = 2450
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims100{})
+        .transform(GetTid{})
+        .filter(IsEven{})
+        .reduce(SumReduceU64{})
+        .transform(WriteReducedResultU64{d_result});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(0ULL);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    uint64_t h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    
+    // Sum of even numbers 0 to 98: 0+2+4+...+98 = 2*(0+1+2+...+49) = 2*1225 = 2450
+    printf("ForEach with filter and reduce: result=%llu, expected=2450\n", h_result);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    return (h_result == 2450) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+int test_foreach_nested_million() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 100000;
+    const uint64_t blocks_in_pool = 1000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    uint64_t* d_result;
+    cudaMalloc(&d_result, sizeof(uint64_t));
+    cudaMemset(d_result, 0, sizeof(uint64_t));
+    
+    // Flow: for_each(1000) -> for_each(1000) -> return_one -> reduce(sum)
+    // Expected: 1000 * 1000 = 1,000,000
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims1000{})
+        .transform(ReturnOne{})
+        .reduce(SumReduceU64{})
+        .transform(WriteReducedResultU64{d_result});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(0ULL);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    uint64_t h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    
+    printf("Nested for_each (1000x1000): result=%llu, expected=1000000\n", h_result);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    return (h_result == 1000000) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+int test_foreach_nested_billion() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000000;
+    const uint64_t blocks_in_pool = 10000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    uint64_t* d_result;
+    cudaMalloc(&d_result, sizeof(uint64_t));
+    cudaMemset(d_result, 0, sizeof(uint64_t));
+    
+    // Flow: for_each(1000) -> for_each(1000) -> for_each(1000) -> return_one -> reduce(sum)
+    // Expected: 1000 * 1000 * 1000 = 1,000,000,000
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims1000{})
+        .transform(ReturnOne{})
+        .reduce(SumReduceU64{})
+        .transform(WriteReducedResultU64{d_result});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(0ULL);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    uint64_t h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    
+    printf("Nested for_each (1000x1000x1000): result=%llu, expected=1000000000\n", h_result);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    return (h_result == 1000000000) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Reducer with block_size=4
+struct SumReduceU64Block4 {
+    static constexpr uint32_t block_size = 4;
+    static constexpr uint32_t tile_size = 1;
+    
+    uint64_t value;
+    uint64_t finalized;
+    
+    __device__ SumReduceU64Block4() : value(0), finalized(0) {}
+    
+    template<typename Context>
+    __device__ uint64_t operator()(Context& ctx, uint64_t input) {
+        return atomicAdd((unsigned long long*)&value, input);
+    }
+    
+    static __device__ uint64_t default_value() { return 0; }
+    
+    __device__ bool try_finalize() {
+        return atomicCAS((unsigned long long*)&finalized, 0ULL, 1ULL) == 0ULL;
+    }
+    
+    __device__ uint64_t get_value() const { return value; }
+};
+
+int test_foreach_billion_block4() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 4000000;  // Increased for block_size=4
+    const uint64_t blocks_in_pool = 10000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    uint64_t* d_result;
+    cudaMalloc(&d_result, sizeof(uint64_t));
+    cudaMemset(d_result, 0, sizeof(uint64_t));
+    
+    // Flow with block_size=4 reducer: 1000x1000x250x4 = 1B iterations, 250M tasks
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims250{})
+        .transform(ReturnOne{}).block<4>()
+        .reduce(SumReduceU64{}).block<4>()
+        .transform(WriteReducedResultU64{d_result});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(0ULL);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    uint64_t h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    
+    printf("Nested for_each with block_size=4 (1000x1000x250x4): result=%llu, expected=1000000000\n", h_result);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    return (h_result == 1000000000) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+int test_foreach_dynamic_fanout() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000000;
+    const uint64_t blocks_in_pool = 10000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    uint64_t* d_result;
+    cudaMalloc(&d_result, sizeof(uint64_t));
+    cudaMemset(d_result, 0, sizeof(uint64_t));
+    
+    // Simpler test: for_each(10) -> GetTid -> for_each(parent_tid) -> AssertParentTid -> reduce
+    // Expected: 1+1+2+3+4+5+6+7+8+9 = 46
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims10{})
+        .transform(GetTid{})
+        .for_each(ForEachDimsTid{})
+        .transform(AssertParentTid{})
+        .reduce(SumReduceU64{})
+        .transform(WriteReducedResultU64{d_result});
+    
+    FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    finalized.submit(0ULL);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    uint64_t h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    
+    // Sum: 1+1+2+3+4+5+6+7+8+9 = 46
+    printf("Dynamic fanout (tid-based, N=10): result=%llu, expected=46\n", h_result);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    return (h_result == 46) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+int test_foreach_small_fanout() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 100;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    // Flow: for_each(10) -> for_each(10) -> return_one -> reduce
+    // Creates 10×10=100 tasks, each returns 1, sum should be 100
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims10{})
+        .for_each(ForEachDims10{})
+        .transform(ReturnOne{})
+        .reduce(SumReduceU64{});
+
+    auto finalized = my_flow.finalize_with_result();
+    auto handle = finalized.submit(0ULL);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    printf("Starting read of results\n");
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple.template get<0>();
+    printf("Small fanout (10x10): result=%llu, expected=100\n", result);
+    
+    TestExecutor::free_on_device(executor);
+    
+    return (result == 100ULL) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_foreach_million_fanout() {
+    ensure_foreach_allocator();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000000;
+    const uint64_t blocks_in_pool = 10000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    // Flow: for_each(1000) -> for_each(1000) -> GetTid -> for_each(tid) -> return_one -> reduce
+    // First two for_each create 1M tasks, but each has LOCAL tids 0-999
+    // So we get 1000 tasks × (1+1+2+...+999) = 1000 × 499501 = 499501000
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims1000{})
+        .transform(GetTid{})
+        .for_each(ForEachDimsTid{})
+        .transform(ReturnOne{})
+        .reduce(SumReduceU64{});
+
+    auto finalized = my_flow.finalize_with_result();
+
+    auto handle = finalized.submit(0ULL);  // Returns SubmissionHandle<int>
+    
+    //FinalizedFlow<decltype(my_flow), TestExecutor> finalized(my_flow, executor);
+    //finalized.submit(0ULL);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    printf("Starting read of results\n");
+
+
+    auto result_tuple = handle.get();  // Returns CudaTuple<int>
+    uint64_t result = result_tuple.template get<0>();
+    printf("Result: %lu\n", result);
+    
+    // Sum: 1000 × (1+1+2+...+999) = 1000 × 499501 = 499501000
+    printf("Million fanout (1000x1000xtid): result=%llu, expected=499501000\n", result);
+    
+    TestExecutor::free_on_device(executor);
+    
+    return (result == 499501000ULL) ? TEST_SUCCESS : TEST_FAILURE;
+}

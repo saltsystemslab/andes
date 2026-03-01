@@ -1,0 +1,168 @@
+cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
+
+project(andes VERSION 1.0 LANGUAGES CXX CUDA)
+
+
+
+###################################################################################################
+# - build type ------------------------------------------------------------------------------------
+
+# Set a default build type if none was specified
+set(DEFAULT_BUILD_TYPE "Release")
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  message(STATUS "Setting build type to '${DEFAULT_BUILD_TYPE}' since none specified.")
+  set(CMAKE_BUILD_TYPE "${DEFAULT_BUILD_TYPE}" CACHE STRING "Choose the type of build." FORCE)
+  # Set the possible values of build type for cmake-gui
+  set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Debug" "Release" "MinSizeRel" "RelWithDebInfo")
+endif()
+
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+
+  message("CMAKE in debug mode. Appending CUDA Debug flags.")
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -G -g")
+
+endif()
+
+set(GPU_ARCHS "")
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EvalGpuArchs.cmake)
+  evaluate_gpu_archs(GPU_ARCHS)
+
+#set(CUDA_TOOLKIT_ROOT_DIR /usr/local/cuda-12.1)
+
+find_package(CUDAToolkit 11.8 REQUIRED)
+set(CMAKE_CUDA_RUNTIME_LIBRARY SHARED)
+
+set(CPM_SOURCE_CACHE ${CMAKE_CURRENT_SOURCE_DIR}/cache)
+
+#package manager
+include(cmake/CPM.cmake)
+
+## Package Target
+
+add_library(andes INTERFACE)
+
+
+target_include_directories(andes INTERFACE
+                           "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+                           $<INSTALL_INTERFACE:include>)
+
+# Also create gpu_ann as an alias for backward compatibility
+add_library(gpu_ann INTERFACE)
+target_include_directories(gpu_ann INTERFACE
+                           "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+                           $<INSTALL_INTERFACE:include>)
+
+
+
+CPMAddPackage(
+  NAME gallatin
+  GITHUB_REPOSITORY saltsystemslab/gallatin
+  GIT_TAG origin/inlined_commands
+)
+
+CPMAddPackage (
+  NAME argparse
+  GITHUB_REPOSITORY p-ranav/argparse
+  GIT_TAG origin/master
+)
+
+add_subdirectory(gpu_error)
+
+#macro for configuring executable
+# depends on GPU_ERROR
+include(cmake/ConfigureExecutable.cmake)
+
+set(ANN_TESTS_BINARY_DIR "${CMAKE_BINARY_DIR}/tests")
+
+target_link_libraries(andes INTERFACE ssl crypto)
+target_link_libraries(andes INTERFACE gpu_error)
+target_link_libraries(andes INTERFACE gallatin)
+target_link_libraries(andes INTERFACE argparse)
+target_link_libraries(andes INTERFACE cudadevrt)
+
+# Backward compatibility
+target_link_libraries(gpu_ann INTERFACE ssl crypto)
+target_link_libraries(gpu_ann INTERFACE gpu_error)
+target_link_libraries(gpu_ann INTERFACE gallatin)
+target_link_libraries(gpu_ann INTERFACE argparse)
+target_link_libraries(gpu_ann INTERFACE cudadevrt)
+
+
+option(LINFO "Add lineInfo for NSight Compute profiling" OFF)
+
+if (LINFO)
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
+endif(LINFO)
+
+option(PTXAS_VERBOSE "Enable verbose PTX assembly output" OFF)
+
+if (PTXAS_VERBOSE)
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xptxas=-v")
+endif(PTXAS_VERBOSE)
+
+option(ANDES_DEBUG "Enable andes assertions" OFF)
+if(ANDES_DEBUG)
+    add_compile_definitions(ANDES_DEBUG)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_COMPILER $ENV{CC})
+set(CMAKE_CXX_COMPILER $ENV{CXX})
+#disable for dcpt
+#set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --time timing.txt -res-usage --expt-relaxed-constexpr")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}") 
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -rdc=true -lcudadevrt -lcudart --extended-lambda")
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set_target_properties(andes PROPERTIES CMAKE_CUDA_RUNTIME_LIBRARY Static)
+set_target_properties(andes PROPERTIES CUDA_SEPARABLE_COMPILATION ON )
+
+option(ANDES_CORRECTNESS "Configure CMake to build correctness tests for components" ON)
+
+
+if (ANDES_CORRECTNESS)
+  
+  add_subdirectory(correctness_tests)
+
+endif(ANDES_CORRECTNESS)
+
+# Add demos
+option(ANDES_DEMOS "Build andes parallel demos" ON)
+
+if (ANDES_DEMOS)
+  add_subdirectory(demos)
+endif(ANDES_DEMOS)
+
+# Add examples
+option(ANDES_EXAMPLES "Build andes examples" ON)
+
+if (ANDES_EXAMPLES)
+  add_subdirectory(examples)
+endif(ANDES_EXAMPLES)
+
+# Add Doxygen documentation
+option(BUILD_DOCS "Build documentation using Doxygen" OFF)
+
+if (BUILD_DOCS)
+  find_package(Doxygen)
+  if (DOXYGEN_FOUND)
+    set(DOXYGEN_IN ${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile)
+    set(DOXYGEN_OUT ${CMAKE_CURRENT_BINARY_DIR}/Doxyfile)
+    
+    configure_file(${DOXYGEN_IN} ${DOXYGEN_OUT} @ONLY)
+    message("Doxygen build started")
+    
+    add_custom_target(docs
+      COMMAND ${DOXYGEN_EXECUTABLE} ${DOXYGEN_OUT}
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      COMMENT "Generating API documentation with Doxygen"
+      VERBATIM)
+  else (DOXYGEN_FOUND)
+    message("Doxygen not found. Documentation will not be built.")
+  endif (DOXYGEN_FOUND)
+endif(BUILD_DOCS)
+
+

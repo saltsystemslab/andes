@@ -1,0 +1,26 @@
+var searchData=
+[
+  ['helper_0',['Helper',['../structandes_1_1ComputeTaskNDims_1_1Helper.html',1,'andes::ComputeTaskNDims']]],
+  ['helper_3c_20idx_2c_20std_3a_3aenable_5fif_5ft_3c_28idx_20_3e_200_29_3e_20_3e_1',['Helper&lt; Idx, std::enable_if_t&lt;(Idx &gt; 0)&gt; &gt;',['../structandes_1_1ComputeTaskNDims_1_1Helper_3_01Idx_00_01std_1_1enable__if__t_3_07Idx_01_4_010_08_4_01_4.html',1,'andes::ComputeTaskNDims']]],
+  ['holder_5fat_2',['holder_at',['../structandes_1_1HolderChain.html#a82ff7a6a0021a957ca752715bd552bf2',1,'andes::HolderChain']]],
+  ['holder_5fchain_3',['holder_chain',['../structandes_1_1FlowTask.html#a73b361173c541495eee30fd71145a75a',1,'andes::FlowTask']]],
+  ['holder_5fchain_2ecuh_4',['holder_chain.cuh',['../holder__chain_8cuh.html',1,'']]],
+  ['holder_5fchain_5ftype_5',['holder_chain_type',['../classflow.html#abf346535a8fcaefe27d767fdc2f7b091',1,'flow']]],
+  ['holder_5fqueue_6',['holder_queue',['../classandes_1_1Executor.html#afb30c12a60bab64a1e18a2f507892598',1,'andes::Executor']]],
+  ['holder_5fqueue_2ecuh_7',['holder_queue.cuh',['../holder__queue_8cuh.html',1,'']]],
+  ['holder_5ftuple_5ftype_8',['holder_tuple_type',['../classflow.html#a4f5c1789b1f3885c21cfad5ee0bbc7d0',1,'flow']]],
+  ['holder_5ftype_9',['holder_type',['../structandes_1_1ComputeHolderOutput_3_01lambda__holder_3_01Lambda_00_01operator__type_1_1AGGREGATe651a5f89d4e92049545a8b58c12288f.html#a72f96874a5005e35c98b684498ebd682',1,'andes::ComputeHolderOutput&lt; lambda_holder&lt; Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize &gt;, Context, Args... &gt;']]],
+  ['holderchain_10',['HolderChain',['../structandes_1_1HolderChain.html',1,'andes::HolderChain&lt; Holders &gt;'],['../structandes_1_1HolderChain.html#a6be7fb01b69074d46b2798140eaa0ef5',1,'andes::HolderChain::HolderChain()']]],
+  ['holderchain_3c_20h1_2e_2e_2e_2c_20h2_2e_2e_2e_20_3e_11',['HolderChain&lt; H1..., H2... &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_20holder_2c_20holders_2e_2e_2e_20_3e_12',['HolderChain&lt; Holder, Holders... &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_20holderchain_3c_20h_20_3e_20_3e_13',['HolderChain&lt; HolderChain&lt; H &gt; &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_20holderchain_3c_20h1_20_3e_2c_20segments_2e_2e_2e_20_3e_14',['HolderChain&lt; HolderChain&lt; H1 &gt;, Segments... &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_20holderchain_3c_20h1_2c_20segholders_2e_2e_2e_20_3e_2c_20restsegs_2e_2e_2e_20_3e_15',['HolderChain&lt; HolderChain&lt; H1, SegHolders... &gt;, RestSegs... &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_20holders_2e_2e_2e_20_3e_16',['HolderChain&lt; Holders... &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_20holders_2e_2e_2e_2c_20holder_20_3e_17',['HolderChain&lt; Holders..., Holder &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_20std_3a_3aconditional_5ft_3c_20is_3d_3dsizeof_2e_2e_2e_28holders_29_20_2d_201_2c_20typename_20updateholdermetadataslot_3c_20std_3a_3atuple_5felement_5ft_3c_20is_2c_20std_3a_3atuple_3c_20holders_2e_2e_2e_20_3e_20_3e_2c_20slotindex_20_3e_3a_3atype_2c_20std_3a_3atuple_5felement_5ft_3c_20is_2c_20std_3a_3atuple_3c_20holders_2e_2e_2e_20_3e_20_3e_20_3e_2e_2e_2e_20_3e_18',['HolderChain&lt; std::conditional_t&lt; Is==sizeof...(Holders) - 1, typename UpdateHolderMetadataSlot&lt; std::tuple_element_t&lt; Is, std::tuple&lt; Holders... &gt; &gt;, SlotIndex &gt;::type, std::tuple_element_t&lt; Is, std::tuple&lt; Holders... &gt; &gt; &gt;... &gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderchain_3c_3e_19',['HolderChain&lt;&gt;',['../structandes_1_1HolderChain.html',1,'andes']]],
+  ['holderqueue_20',['HolderQueue',['../classandes_1_1HolderQueue.html',1,'andes']]],
+  ['holderqueuetype_21',['HolderQueueType',['../classandes_1_1Executor.html#ae48a1eea8c2a2213f3658bb1dd2bf592',1,'andes::Executor']]],
+  ['holders_22',['holders',['../structandes_1_1HolderChain.html#aeffac4115747bc45314f361e2ef0b5c6',1,'andes::HolderChain']]]
+];

@@ -1,0 +1,196 @@
+#!/bin/bash
+
+# Script to build and run all tests with optional compute-sanitizer
+# Usage: ./run_tests.sh [--sanitizer]
+
+set -e
+
+# Parse arguments
+USE_SANITIZER=false
+if [[ "$1" == "--sanitizer" ]]; then
+    USE_SANITIZER=true
+fi
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+# Get script directory
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+BUILD_DIR="${SCRIPT_DIR}/build"
+RESULTS_FILE="${SCRIPT_DIR}/test_results_$(date +%Y%m%d_%H%M%S).txt"
+
+echo "========================================" | tee "$RESULTS_FILE"
+echo "Andes Test Suite" | tee -a "$RESULTS_FILE"
+echo "$(date)" | tee -a "$RESULTS_FILE"
+if [ "$USE_SANITIZER" = true ]; then
+    echo "Running with compute-sanitizer" | tee -a "$RESULTS_FILE"
+else
+    echo "Running without sanitizer" | tee -a "$RESULTS_FILE"
+fi
+echo "========================================" | tee -a "$RESULTS_FILE"
+echo "" | tee -a "$RESULTS_FILE"
+
+# Create build directory
+mkdir -p "$BUILD_DIR"
+cd "$BUILD_DIR"
+
+# Build all tests
+echo -e "${YELLOW}Building tests...${NC}"
+# cmake .. > /dev/null 2>&1
+
+# Build only the test targets
+TEST_TARGETS=(
+    "flow_chain_tests"
+    "task_executor_tests"
+    "task_queue_tests"
+    "for_each_tests"
+    "holder_queue_tests"
+    "metadata_injection_tests"
+    "smem_allocator_tests"
+    "block_tile_tests"
+    "concurrent_vector_tests"
+    "aggregate_tests"
+    "subflow_tests"
+    "while_loop_tests"
+    "reducer_tests"
+)
+
+for target in "${TEST_TARGETS[@]}"; do
+    echo "Building $target..." | tee -a "$RESULTS_FILE"
+    if ! make -j$(nproc) "$target" 2>&1 | tee -a "$RESULTS_FILE"; then
+        echo -e "${RED}Build failed for $target!${NC}" | tee -a "$RESULTS_FILE"
+        exit 1
+    fi
+done
+
+echo -e "${GREEN}All tests built successfully${NC}" | tee -a "$RESULTS_FILE"
+echo "" | tee -a "$RESULTS_FILE"
+
+# List of test executables (same as build targets)
+TESTS=("${TEST_TARGETS[@]}")
+
+# Run each test
+PASSED=0
+FAILED=0
+TOTAL=0
+FAILED_TESTS=()
+TOTAL_SANITIZER_ERRORS=0
+TOTAL_TEST_METHODS=0
+PASSED_TEST_METHODS=0
+FAILED_TEST_METHODS=0
+
+for test in "${TESTS[@]}"; do
+    if [ -f "correctness_tests/$test" ]; then
+        TOTAL=$((TOTAL + 1))
+        echo "========================================" | tee -a "$RESULTS_FILE"
+        echo "Running: $test" | tee -a "$RESULTS_FILE"
+        echo "========================================" | tee -a "$RESULTS_FILE"
+        
+        TEST_OUTPUT=$(mktemp)
+        
+        if [ "$USE_SANITIZER" = true ]; then
+            # Run with compute-sanitizer and capture output
+            if compute-sanitizer --tool memcheck "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"; then
+                TEST_PASSED=true
+            else
+                TEST_PASSED=false
+            fi
+            
+            # Count sanitizer errors
+            SANITIZER_ERRORS=$(grep -c "========= ERROR SUMMARY:" "$TEST_OUTPUT" 2>/dev/null || echo "0")
+            SANITIZER_ERRORS=$(echo "$SANITIZER_ERRORS" | tr -d '[:space:]')
+            if [ "$SANITIZER_ERRORS" -gt 0 ]; then
+                ERROR_COUNT=$(grep "========= ERROR SUMMARY:" "$TEST_OUTPUT" | grep -oP '\d+(?= error)' 2>/dev/null || echo "0")
+                ERROR_COUNT=$(echo "$ERROR_COUNT" | tr -d '[:space:]')
+                TOTAL_SANITIZER_ERRORS=$((TOTAL_SANITIZER_ERRORS + ERROR_COUNT))
+                echo "  Sanitizer errors: $ERROR_COUNT" | tee -a "$RESULTS_FILE"
+            fi
+        else
+            # Run without sanitizer
+            if "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"; then
+                TEST_PASSED=true
+            else
+                TEST_PASSED=false
+            fi
+        fi
+        
+        # Check for test failures in output
+        FAILED_COUNT=$(grep -c "\[  FAILED  \]" "$TEST_OUTPUT" 2>/dev/null || echo "0")
+        PASSED_COUNT=$(grep -c "\[       OK \]" "$TEST_OUTPUT" 2>/dev/null || echo "0")
+        # Strip whitespace and ensure numeric
+        FAILED_COUNT=$(echo "$FAILED_COUNT" | tr -d '[:space:]')
+        PASSED_COUNT=$(echo "$PASSED_COUNT" | tr -d '[:space:]')
+        TEST_COUNT=$((FAILED_COUNT + PASSED_COUNT))
+        
+        # Accumulate totals
+        TOTAL_TEST_METHODS=$((TOTAL_TEST_METHODS + TEST_COUNT))
+        PASSED_TEST_METHODS=$((PASSED_TEST_METHODS + PASSED_COUNT))
+        FAILED_TEST_METHODS=$((FAILED_TEST_METHODS + FAILED_COUNT))
+        
+        if [ "$TEST_PASSED" = true ]; then
+            echo -e "${GREEN}✓ $test PASSED${NC} ($TEST_COUNT tests)" | tee -a "$RESULTS_FILE"
+            PASSED=$((PASSED + 1))
+        else
+            echo -e "${RED}✗ $test FAILED${NC} ($FAILED_COUNT failed, $PASSED_COUNT passed)" | tee -a "$RESULTS_FILE"
+            FAILED=$((FAILED + 1))
+            FAILED_TESTS+=("$test")
+            
+            # Extract failed test names
+            echo "  Failed tests:" | tee -a "$RESULTS_FILE"
+            grep "\[  FAILED  \]" "$TEST_OUTPUT" | sed 's/^/    /' | tee -a "$RESULTS_FILE"
+        fi
+        
+        rm -f "$TEST_OUTPUT"
+        echo "" | tee -a "$RESULTS_FILE"
+    else
+        echo -e "${YELLOW}Warning: $test not found${NC}" | tee -a "$RESULTS_FILE"
+    fi
+done
+
+# Summary
+echo "========================================" | tee -a "$RESULTS_FILE"
+echo "Test Summary" | tee -a "$RESULTS_FILE"
+echo "========================================" | tee -a "$RESULTS_FILE"
+echo "Test Suites:" | tee -a "$RESULTS_FILE"
+echo "  Total:  $TOTAL" | tee -a "$RESULTS_FILE"
+echo -e "  ${GREEN}Passed: $PASSED${NC}" | tee -a "$RESULTS_FILE"
+if [ $FAILED -gt 0 ]; then
+    echo -e "  ${RED}Failed: $FAILED${NC}" | tee -a "$RESULTS_FILE"
+else
+    echo "  Failed: $FAILED" | tee -a "$RESULTS_FILE"
+fi
+echo "" | tee -a "$RESULTS_FILE"
+echo "Test Methods:" | tee -a "$RESULTS_FILE"
+echo "  Total:  $TOTAL_TEST_METHODS" | tee -a "$RESULTS_FILE"
+echo -e "  ${GREEN}Passed: $PASSED_TEST_METHODS${NC}" | tee -a "$RESULTS_FILE"
+if [ $FAILED_TEST_METHODS -gt 0 ]; then
+    echo -e "  ${RED}Failed: $FAILED_TEST_METHODS${NC}" | tee -a "$RESULTS_FILE"
+else
+    echo "  Failed: $FAILED_TEST_METHODS" | tee -a "$RESULTS_FILE"
+fi
+
+if [ $FAILED -gt 0 ]; then
+    echo "" | tee -a "$RESULTS_FILE"
+    echo "Failed test suites:" | tee -a "$RESULTS_FILE"
+    for failed_test in "${FAILED_TESTS[@]}"; do
+        echo "  - $failed_test" | tee -a "$RESULTS_FILE"
+    done
+fi
+
+if [ "$USE_SANITIZER" = true ] && [ $TOTAL_SANITIZER_ERRORS -gt 0 ]; then
+    echo "" | tee -a "$RESULTS_FILE"
+    echo -e "${RED}Total compute-sanitizer errors: $TOTAL_SANITIZER_ERRORS${NC}" | tee -a "$RESULTS_FILE"
+fi
+
+echo "" | tee -a "$RESULTS_FILE"
+echo "Results saved to: $RESULTS_FILE" | tee -a "$RESULTS_FILE"
+
+# Exit with failure if any tests failed
+if [ $FAILED -gt 0 ]; then
+    exit 1
+fi
+
+exit 0

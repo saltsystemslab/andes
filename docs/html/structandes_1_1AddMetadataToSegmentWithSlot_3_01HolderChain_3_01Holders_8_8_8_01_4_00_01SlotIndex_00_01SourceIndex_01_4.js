@@ -1,0 +1,5 @@
+var structandes_1_1AddMetadataToSegmentWithSlot_3_01HolderChain_3_01Holders_8_8_8_01_4_00_01SlotIndex_00_01SourceIndex_01_4 =
+[
+    [ "type", "structandes_1_1AddMetadataToSegmentWithSlot_3_01HolderChain_3_01Holders_8_8_8_01_4_00_01SlotIndex_00_01SourceIndex_01_4.html#ad5d18800673e5d4fce1a222086a3b60e", null ],
+    [ "next_slot", "structandes_1_1AddMetadataToSegmentWithSlot_3_01HolderChain_3_01Holders_8_8_8_01_4_00_01SlotIndex_00_01SourceIndex_01_4.html#a606fea7e4e53bad8bb8787a5467568e3", null ]
+];

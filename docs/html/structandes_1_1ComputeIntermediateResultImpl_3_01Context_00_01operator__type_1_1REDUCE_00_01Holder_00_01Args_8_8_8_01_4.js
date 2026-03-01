@@ -1,0 +1,4 @@
+var structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1REDUCE_00_01Holder_00_01Args_8_8_8_01_4 =
+[
+    [ "type", "structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1REDUCE_00_01Holder_00_01Args_8_8_8_01_4.html#a64dea9f9be7351911fa7c29afbd26910", null ]
+];

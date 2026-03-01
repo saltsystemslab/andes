@@ -1,0 +1,49 @@
+site_name: Andes
+site_description: The first library for arbitrary GPU parallelism with dynamic task graphs
+site_author: Salt Systems Lab
+repo_url: https://github.com/SaltSystemsLab/andes
+repo_name: SaltSystemsLab/andes
+
+theme:
+  name: cinder
+  custom_dir: docs/overrides
+
+markdown_extensions:
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - admonition
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Getting Started:
+    - Installation: getting-started/installation.md
+    - Quick Start: getting-started/quickstart.md
+  - Core Concepts:
+    - Flow System: concepts/flow-system.md
+    - Task Execution: concepts/task-execution.md
+    - Futures: concepts/futures.md
+    - Debugging: concepts/debugging.md
+  - API Reference:
+    - Overview: api/overview.md
+    - Flow Operators: api/operators.md
+    - Full API (Doxygen): doxygen/html/index.html
+  - Examples:
+    - Basic Flows: examples/basic.md
+    - Advanced Patterns: examples/advanced.md
+  - Contributing: contributing.md
+
+# Hook to copy Doxygen output
+hooks:
+  - docs/hooks.py

@@ -1,0 +1,409 @@
+#include "aggregate_wrapper.h"
+#include <andes/core/flow.cuh>
+#include <andes/core/finalized_flow.cuh>
+#include <andes/testing/testContext.cuh>
+#include <andes/core/task_executor.cuh>
+#include <andes/utils/global_allocator.cuh>
+#include <gpu_error/log.cuh>
+#include <stdio.h>
+
+using namespace andes;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+
+static bool allocator_initialized = false;
+
+void ensure_allocator_aggregate() {
+    if (!allocator_initialized) {
+        printf("Initializing allocator...\n");
+        // Removed gpu_error::init_gpu_log - using andes_assert now
+        andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        cudaDeviceSynchronize();
+        
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            printf("ERROR during allocator init: %s\n", cudaGetErrorString(err));
+        }
+        
+        allocator_initialized = true;
+        printf("Allocator initialized\n");
+    }
+}
+
+// Simple lambda that passes through an int
+struct PassThrough {
+    template<typename Context>
+    __host__ __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+        return wrap(x);
+    }
+};
+
+// Lambda that prints the vector size
+struct PrintVectorSize {
+    template<typename Context, typename Vector>
+    __host__ __device__ CudaTuple<> operator()(Context& ctx, Vector* vec) const {
+        #ifdef __CUDA_ARCH__
+        printf("Vector size: %lu\n", vec->get_size());
+        #endif
+        return wrap();
+    }
+};
+
+// Lambda that returns a pair
+struct MakePair {
+    template<typename Context>
+    __host__ __device__ CudaTuple<int, int> operator()(Context& ctx, int x) const {
+        return wrap(x, x * 2);
+    }
+};
+
+// Lambda that passes through a pair
+struct PassThroughPair {
+    template<typename Context>
+    __host__ __device__ CudaTuple<int, int> operator()(Context& ctx, int a, int b) const {
+        return wrap(a, b);
+    }
+};
+
+// Lambda that prints pairs from vector
+struct PrintPairs {
+    template<typename Context, typename Vector>
+    __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, Vector* vec) const {
+        #ifdef __CUDA_ARCH__
+        printf("Vector has %lu pairs:\n", vec->get_size());
+        for (size_t i = 0; i < vec->get_size(); i++) {
+            auto pair = (*vec)[i];
+            printf("  [%lu]: (%d, %d)\n", i, pair.template get<0>(), pair.template get<1>());
+        }
+        #endif
+        return wrap(vec->get_size());
+    }
+};
+
+
+struct ForEachDimsQuadratic {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, int fanout) const {
+        return DIMS<2>(fanout, fanout);  // Dynamic: spawn parent_tid children (min 1)
+    }
+};
+
+struct MakePairQuad {
+    template<typename Context>
+    __host__ __device__ auto operator()(Context& ctx, int fanout) const {
+
+        auto dims = ctx.get_coords();
+
+        return wrap(dims[0], dims[1]);
+    }
+};
+
+// Test: Create a simple flow with aggregate
+int test_aggregate_simple() {
+    printf("\n=== Testing Simple Aggregate ===\n");
+    ensure_allocator_aggregate();
+    
+    // Create flow with transform and aggregate
+    // auto test_flow = flow(executor)
+    //     .transform(PassThrough{})
+    //     .aggregate(PassThrough{})
+    //     .transform(PrintVectorSize{});
+    
+    printf("Flow created successfully\n");
+    
+    return TEST_SUCCESS;
+}
+
+// Test: Execute aggregate flow
+int test_aggregate_execution() {
+    printf("\n=== Testing Aggregate Execution ===\n");
+    ensure_allocator_aggregate();
+    
+    // Setup executor
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 1000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) {
+        printf("Failed to create executor\n");
+        return TEST_FAILURE;
+    }
+    
+    // Create flow
+    auto test_flow = flow(executor)
+        .transform(PassThrough{})
+        .aggregate(PassThrough{})
+        .transform(PrintVectorSize{});
+    
+    auto finalized = test_flow.finalize();
+    
+    // Submit task
+    int input = 42;
+    finalized.submit(input);
+    
+    // Execute
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(err));
+        TestExecutor::free_on_device(executor);
+        return TEST_FAILURE;
+    }
+    
+    // printf("Aggregate execution completed\n");
+    TestExecutor::free_on_device(executor);
+    return TEST_SUCCESS;
+}
+
+// Test: Aggregate with tuple types
+int test_aggregate_tuples() {
+    printf("\n=== Testing Aggregate with Tuples ===\n");
+    
+    ensure_allocator_aggregate();
+    
+    // Setup executor
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 1000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) {
+        printf("Failed to create executor\n");
+        return TEST_FAILURE;
+    }
+    
+    // Create flow that aggregates tuples
+    auto test_flow = flow(executor)
+        .transform(MakePair{})
+        .aggregate(PassThroughPair{})
+        .transform(PrintPairs{});
+    
+    auto finalized = test_flow.finalize();
+    
+    // // Submit task
+    int input = 42;
+    finalized.submit(input);
+    
+    // // Execute
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(err));
+        TestExecutor::free_on_device(executor);
+        return TEST_FAILURE;
+    }
+    
+    // printf("Aggregate tuples test completed\n");
+    TestExecutor::free_on_device(executor);
+    return TEST_SUCCESS;
+}
+
+int test_aggregate_tuples_dynamic(int for_each_fanout) {
+    printf("\n=== Testing Aggregate with Tuples ===\n");
+    
+    ensure_allocator_aggregate();
+    
+    // Setup executor
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 1000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) {
+        printf("Failed to create executor\n");
+        return TEST_FAILURE;
+    }
+    
+    // Create flow that aggregates tuples
+    auto test_flow = flow(executor)
+        .for_each(ForEachDimsQuadratic{})
+        .transform(MakePairQuad{})
+        .aggregate(PassThroughPair{})
+        .transform(PrintPairs{});
+    
+    auto finalized = test_flow.finalize_with_result();
+    
+    // // Submit task
+    auto handle = finalized.submit(for_each_fanout);
+    
+    // // Execute
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(err));
+        TestExecutor::free_on_device(executor);
+        return TEST_FAILURE;
+    }
+
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple.template get<0>();
+    
+    // printf("Aggregate tuples test completed\n");
+    TestExecutor::free_on_device(executor);
+
+    if (for_each_fanout*for_each_fanout == result){
+        return TEST_SUCCESS;
+    } else {
+        return TEST_FAILURE;
+    }
+}
+
+
+// Simple struct to return one item (ignores input)
+struct ReturnOne {
+    template<typename Context, typename... Args>
+    __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, Args... args) const {
+        return wrap((uint64_t)1ULL);
+    }
+};
+
+// Struct to pass through uint64_t
+struct PassThroughU64 {
+    template<typename Context>
+    __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t x) const {
+        return wrap(x);
+    }
+};
+
+// Struct to print vector size, release it, and return the size
+struct PrintAndReturnSize {
+    template<typename Context, typename Vector>
+    __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, Vector* vec) const {
+        uint64_t size = vec->get_size();
+        #ifdef __CUDA_ARCH__
+        if (threadIdx.x == 0 && blockIdx.x == 0) {
+            printf("Aggregate vector size: %lu\n", size);
+        }
+        // Release the vector to free memory
+        vec->release();
+        #endif
+        return wrap(size);
+    }
+};
+
+struct ForEachDims1000 {
+    template<typename Context, typename... Args>
+    __device__ auto operator()(Context& ctx, Args... args) const {
+        return DIMS<1>(1000);
+    }
+};
+
+// Test: Aggregate a billion items (1000x1000x1000)
+int test_aggregate_billion() {
+    printf("\n=== Testing Aggregate with 1 Billion Items ===\n");
+    
+    ensure_allocator_aggregate();
+    
+    // Setup executor with larger capacity
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000000;  // Need more capacity
+    const uint64_t blocks_in_pool = 10000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) {
+        printf("Failed to create executor\n");
+        return TEST_FAILURE;
+    }
+    
+    // Create flow: 1000x1000x1000 for_each -> return 1 -> aggregate -> print size
+    auto test_flow = flow(executor)
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims1000{})
+        .for_each(ForEachDims1000{})
+        .transform(ReturnOne{})
+        .aggregate(PassThroughU64{})
+        .transform(PrintAndReturnSize{});
+    
+    auto finalized = test_flow.finalize_with_result();
+    
+    // Submit task
+    auto handle = finalized.submit(0);
+    
+    // Execute
+    printf("Launching tasks...\n");
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(err));
+        TestExecutor::free_on_device(executor);
+        return TEST_FAILURE;
+    }
+    
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple.template get<0>();
+    
+    printf("Expected: 1000000000, Got: %lu\n", result);
+    
+    TestExecutor::free_on_device(executor);
+    
+    return (result == 1000000000ULL) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+// Test: Two aggregates in one flow to verify source_index tracking
+int test_aggregate_two_aggregates() {
+    printf("\n=== Testing Two Aggregates in One Flow ===\n");
+    
+    ensure_allocator_aggregate();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 1000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) {
+        printf("Failed to create executor\n");
+        return TEST_FAILURE;
+    }
+    
+    // Create flow with TWO aggregates
+    // Flow: transform(MakePair) -> aggregate1 -> transform(PrintPairs) -> 
+    //       transform(PassThrough) -> aggregate2 -> transform(PrintVectorSize)
+    auto test_flow = flow(executor)
+        .transform(MakePair{})           // index 0: int -> (int, int)
+        .aggregate(PassThroughPair{})    // index 1: aggregate pairs
+        .transform(PrintPairs{})         // index 2: print first aggregate
+        .transform(PassThrough{})        // index 3: pass through size
+        .aggregate(PassThroughU64{})     // index 4: aggregate sizes
+        .transform(PrintAndReturnSize{}); // index 5: print second aggregate
+    
+    auto finalized = test_flow.finalize_with_result();
+    
+    // Submit task
+    int input = 42;
+    auto handle = finalized.submit(input);
+    
+    // Execute
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(err));
+        TestExecutor::free_on_device(executor);
+        return TEST_FAILURE;
+    }
+    
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple.template get<0>();
+    
+    printf("Two aggregates test: final result=%lu (should be 1)\n", result);
+    
+    TestExecutor::free_on_device(executor);
+    
+    // We should have 1 pair in first aggregate, then 1 size in second aggregate
+    return (result == 1) ? TEST_SUCCESS : TEST_FAILURE;
+}

@@ -1,0 +1,19 @@
+#ifndef REDUCER_WRAPPER_H
+#define REDUCER_WRAPPER_H
+
+#include <cstdint>
+
+// Test result codes
+constexpr int TEST_SUCCESS = 0;
+constexpr int TEST_FAILURE = 1;
+
+// Test functions
+int test_simple_sum_reducer();
+int test_min_reducer_int();
+int test_max_reducer_int();
+int test_sum_reducer_uint32();
+int test_sum_reducer_uint64();
+int test_min_reducer_uint32();
+int test_max_reducer_uint64();
+
+#endif // REDUCER_WRAPPER_H

@@ -1,0 +1,181 @@
+# Flow System
+
+The Andes flow system enables functional programming patterns on the GPU with automatic task fusion and asynchronous execution.
+
+## Core Concepts
+
+### Flows
+
+A **flow** is a chain of operations that process data on the GPU. Flows are built using a fluent API:
+
+```cpp
+auto my_flow = flow(executor)
+    .transform(AddOne{})
+    .filter(IsEven{})
+    .transform(MultiplyTwo{});
+```
+
+Flows are:
+
+- **Immutable**: Each operation returns a new flow
+- **Type-safe**: Compile-time type checking
+- **Zero-overhead**: All building happens at compile time
+
+### Operations
+
+Operations are functors that process data. They must:
+
+- Accept a `Context&` as the first parameter
+- Be marked `__device__`
+- Be `const`
+- Return `CudaTuple` (for multi-arguement functions)
+
+```cpp
+struct MyOperation {
+    template<typename Context>
+    __device__ int operator()(Context& ctx, int x) const {
+        return x * 2;
+    }
+};
+
+
+struct MultiArgOperation {
+    template<typename Context>
+    __device__ CudaTuple<int,int> operator()(Context& ctx, int x, int y, int z) const {
+        return wrap(x, y+z);
+    }
+};
+
+
+struct VariadicOperation {
+    template<typename Context, typename... Args>
+    __device__ CudaTuple<uint64_t, Args...> operator()(Context& ctx, Args... my_args) const {
+        return wrap((uint64_t)1, my_args...);
+    }
+};
+
+```
+
+### Task Fusion
+
+Adjacent fusable operations are automatically combined into single GPU kernels. Tasks fuse until they reach a non-fusable task, which creates a boundary:
+
+**Fusable operations:**
+
+- `transform()`
+- `filter()`
+
+**Non-fusable operations** (create task boundaries):
+
+- `reduce()`
+- `for_each()`
+- `aggregate()`
+- `subflow()`
+- `while_loop()`
+
+Example:
+```cpp
+auto flow1 = flow(executor)
+    .transform(Op1{})   // \
+    .transform(Op2{})   //  } Fused group 1
+    .filter(Op3{})      // /
+    .reduce(Reducer{})  // Task boundary (part of group 1)
+    .transform(Op4{});  // Fused group 2
+```
+
+This creates 2 GPU tasks: `fused group 1` (up to and including reduce) and `fused group 2`.
+
+### Execution Model
+
+Flows execute asynchronously:
+
+1. **Build**: Create flow chain (compile-time)
+2. **Finalize**: Prepare for execution
+3. **Submit**: Enqueue task with input data
+4. **Execute**: Launch GPU kernels
+5. **Retrieve**: Get results via futures
+
+```cpp
+auto finalized = my_flow.finalize_with_result();
+auto handle = finalized.submit(input);
+executor->launch_tasks();
+cudaDeviceSynchronize();  // Wait for GPU execution to complete
+auto result = handle.get();  // Retrieve result
+```
+
+**Important**: Call `cudaDeviceSynchronize()` before `handle.get()` to ensure GPU execution completes. The future will assert if accessed before the task finishes.
+executor->launch_tasks();
+auto result = handle.get();
+```
+
+### Context
+
+Each operation receives a `Context` object providing access to execution state:
+
+**Thread identification:**
+- `get_tid()` - Thread ID within for_each
+- `get_coords()` - Multi-dimensional coordinates (for 2D/3D for_each)
+- `get_max_coords()` - Maximum dimensions
+
+**Parallelism control:**
+- `get_block_id()` - Block ID (0 to block_size-1)
+- `get_tile_id()` - Tile ID (0 to tile_size-1)
+- `get_block_team()` - Cooperative groups block team
+- `get_tile_team()` - Cooperative groups tile team
+
+```cpp
+struct UseContext {
+    template<typename Context>
+    __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+        int tid = ctx.get_tid();
+        auto coords = ctx.get_coords();
+        return wrap(x + tid);
+    }
+};
+```
+
+## Data Flow
+
+### CudaTuple
+
+All data flows through `CudaTuple`, which:
+
+- Stores multiple values
+- Automatically unwraps for operation inputs
+- Must be created with `wrap()` for operation outputs
+
+```cpp
+// Single value
+auto single = wrap(42);  // CudaTuple<int>
+
+// Multiple values
+auto multi = wrap(1, 2.0f, 3);  // CudaTuple<int, float, int>
+
+// Accessing values
+int first = multi.template get<0>();   // 1
+float second = multi.template get<1>(); // 2.0f
+```
+
+### Automatic Unwrapping
+
+Operations receive unwrapped arguments:
+
+```cpp
+struct AddPair {
+    template<typename Context>
+    __device__ CudaTuple<int> operator()(Context& ctx, int a, int b) const {
+        // Receives two ints, not CudaTuple<int, int>
+        return wrap(a + b);
+    }
+};
+
+auto result = flow(executor)
+    .transform(MakePair{})  // Returns CudaTuple<int, int>
+    .transform(AddPair{});  // Receives int, int (unwrapped)
+```
+
+## Next Steps
+
+- Learn about [Task Execution](task-execution.md)
+- Understand [Futures](futures.md)
+- See [Flow Operators](../api/operators.md)

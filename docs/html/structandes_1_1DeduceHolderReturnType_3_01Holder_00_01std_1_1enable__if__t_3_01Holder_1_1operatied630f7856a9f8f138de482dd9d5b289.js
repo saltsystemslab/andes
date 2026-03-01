@@ -1,0 +1,4 @@
+var structandes_1_1DeduceHolderReturnType_3_01Holder_00_01std_1_1enable__if__t_3_01Holder_1_1operatied630f7856a9f8f138de482dd9d5b289 =
+[
+    [ "type", "structandes_1_1DeduceHolderReturnType_3_01Holder_00_01std_1_1enable__if__t_3_01Holder_1_1operatied630f7856a9f8f138de482dd9d5b289.html#a4714230016faf69d7d23a8fe3afadc00", null ]
+];

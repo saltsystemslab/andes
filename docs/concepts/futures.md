@@ -1,0 +1,178 @@
+# Futures
+
+Futures enable asynchronous task execution and result retrieval in Andes.
+
+## DeviceFuture
+
+A `DeviceFuture` represents a value that will be available in the future:
+
+```cpp
+template<typename... ResultTypes>
+struct DeviceFuture {
+    CudaTuple<ResultTypes...> result;
+    bool ready;
+    bool flow_managed;
+};
+```
+
+## Getting Results
+
+### finalize_with_result()
+
+Use `finalize_with_result()` to get a handle for retrieving results:
+
+```cpp
+auto finalized = my_flow.finalize_with_result();
+auto handle = finalized.submit(input);
+executor->launch_tasks();
+
+// Get result (blocks until ready)
+auto result_tuple = handle.get();
+int value = result_tuple.template get<0>();
+```
+
+### finalize()
+
+Use `finalize()` when you don't need the result:
+
+```cpp
+auto finalized = my_flow.finalize();
+finalized.submit(input);
+executor->launch_tasks();
+// No result retrieval
+```
+
+## Subflow Futures
+
+Subflows return `DeviceFuture` pointers that are automatically unwrapped:
+
+```cpp
+auto sub = flow(executor)
+    .transform(MultiplyTwo{});
+
+auto main = flow(executor)
+    .subflow(sub)           // Returns DeviceFuture<int>*
+    .transform(AddOne{});   // Receives int (unwrapped)
+```
+
+The system automatically:
+1. Creates a `DeviceFuture` for the subflow result
+2. Defers the next operation until the future is ready
+3. Unwraps the future before passing to the next operation
+
+## Nested Futures
+
+Futures can be nested (e.g., while loops with subflows):
+
+```cpp
+auto inner = flow(executor)
+    .while_loop(Condition{}, Body{});  // Returns DeviceFuture
+
+auto outer = flow(executor)
+    .subflow(inner)         // Returns DeviceFuture<DeviceFuture<...>*>*
+    .transform(Process{});  // Receives fully unwrapped values
+```
+
+The `unwrap_all()` method recursively unwraps nested futures:
+
+```cpp
+// In ArgPack
+auto unwrapped = args.unwrap_all();  // Recursively unwraps all futures
+```
+
+## Future Lifecycle
+
+### Creation
+
+Futures are created automatically for:
+- Subflows
+- While loop bodies
+- Operations that need result retrieval
+
+### Waiting
+
+Operations automatically wait for futures to be ready:
+
+```cpp
+auto sub = flow(executor).transform(SlowOp{});
+
+auto main = flow(executor)
+    .subflow(sub)
+    .transform(FastOp{});  // Waits for sub to complete
+```
+
+### Cleanup
+
+Futures are automatically freed when:
+- `flow_managed = true`: Freed by the flow system
+- `flow_managed = false`: Managed by user code
+
+## Synchronization
+
+### Device Synchronization
+
+Wait for all GPU work to complete:
+
+```cpp
+executor->launch_tasks();
+cudaDeviceSynchronize();  // Wait for all kernels
+```
+
+### Future Readiness
+
+Check if a future is ready:
+
+```cpp
+DeviceFuture<int>* future = ...;
+if (future->is_ready()) {
+    int value = future->result.template get<0>();
+}
+```
+
+## Deferred Execution
+
+Tasks can be deferred until futures are ready:
+
+```cpp
+// In task execution
+ctx.executor->defer(continuation_task);  // Executes when dependencies ready
+```
+
+The executor manages deferred tasks and launches them when their futures are ready.
+
+## Best Practices
+
+1. **Use finalize_with_result() only when needed**: Adds overhead for result retrieval
+2. **Let the system manage futures**: Don't manually create/free futures
+3. **Avoid polling**: Use deferred execution instead of checking `is_ready()`
+4. **Minimize host-device transfers**: Keep data on device when possible
+
+## Example: Complex Future Chain
+
+```cpp
+// Subflow that returns a value
+auto sub1 = flow(executor)
+    .transform(ProcessData{});
+
+// Another subflow
+auto sub2 = flow(executor)
+    .transform(MoreProcessing{});
+
+// Main flow chains subflows
+auto main = flow(executor)
+    .subflow(sub1)          // Future 1
+    .subflow(sub2)          // Future 2 (waits for Future 1)
+    .transform(Combine{});  // Waits for Future 2
+
+auto finalized = main.finalize_with_result();
+auto handle = finalized.submit(input);
+executor->launch_tasks();
+
+auto result = handle.get();  // Waits for entire chain
+```
+
+## Next Steps
+
+- See [Flow Operators](../api/operators.md) for operations that use futures
+- Explore [Advanced Patterns](../examples/advanced.md) for complex future usage
+- Check the [Full API Reference](../doxygen/html/index.html) for implementation details

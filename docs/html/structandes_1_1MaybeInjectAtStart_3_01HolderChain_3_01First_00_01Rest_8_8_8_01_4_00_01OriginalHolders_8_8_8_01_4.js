@@ -1,0 +1,4 @@
+var structandes_1_1MaybeInjectAtStart_3_01HolderChain_3_01First_00_01Rest_8_8_8_01_4_00_01OriginalHolders_8_8_8_01_4 =
+[
+    [ "type", "structandes_1_1MaybeInjectAtStart_3_01HolderChain_3_01First_00_01Rest_8_8_8_01_4_00_01OriginalHolders_8_8_8_01_4.html#a859658d102c8c2b9d4d3a2062f0cf571", null ]
+];

@@ -1,0 +1,5 @@
+var structandes_1_1AddMetadataToSegmentsWithSlots_3_01HolderChain_3_4_00_01CurrentSlot_00_01CurrentSourceIndex_01_4 =
+[
+    [ "type", "structandes_1_1AddMetadataToSegmentsWithSlots_3_01HolderChain_3_4_00_01CurrentSlot_00_01CurrentSourceIndex_01_4.html#ae13f2c6fcfefdc9f3528fcc061611b9d", null ],
+    [ "total_slots", "structandes_1_1AddMetadataToSegmentsWithSlots_3_01HolderChain_3_4_00_01CurrentSlot_00_01CurrentSourceIndex_01_4.html#a0465ae2b9e57116aec329601c62ded2e", null ]
+];

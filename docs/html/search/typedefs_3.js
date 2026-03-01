@@ -1,0 +1,5 @@
+var searchData=
+[
+  ['element_5ftype_0',['element_type',['../structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1AGGREGATE_00_01Holder_00_01Args_8_8_8_01_4.html#a4f8175b05c157dc5b2ea8b0c28b84ecc',1,'andes::ComputeIntermediateResultImpl&lt; Context, operator_type::AGGREGATE, Holder, Args... &gt;::element_type'],['../structandes_1_1ComputeHolderOutput_3_01lambda__holder_3_01Lambda_00_01operator__type_1_1AGGREGATe651a5f89d4e92049545a8b58c12288f.html#a86ab1e9c40da7f876d0df409e22851a7',1,'andes::ComputeHolderOutput&lt; lambda_holder&lt; Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize &gt;, Context, Args... &gt;::element_type']]],
+  ['executor_5ftype_1',['executor_type',['../classandes_1_1FinalizedFlowWithResult.html#a2cac41257c91092cb9fc3e64e3500020',1,'andes::FinalizedFlowWithResult::executor_type'],['../classandes_1_1FinalizedFlow.html#afa79b49c8db85ef749bba6ac34dd6193',1,'andes::FinalizedFlow::executor_type'],['../classflow.html#a80f80bb966bef46ff37f11323c230285',1,'flow::executor_type'],['../classandes_1_1TaskPath.html#aed2d0790db20fbf83dac3236b9ae1baf',1,'andes::TaskPath::executor_type']]]
+];

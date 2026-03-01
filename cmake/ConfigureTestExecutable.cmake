@@ -1,0 +1,16 @@
+function(ConfigureTestExecutable EXE_NAME EXE_SRC EXE_DEST)
+    add_executable(${EXE_NAME} "${EXE_SRC}")
+    set_target_properties(${EXE_NAME} PROPERTIES
+                                          CUDA_ARCHITECTURES ${GTEST_GPU_ARCHS}
+                                          CUDA_SEPARABLE_COMPILATION ON
+                                          CUDA_RESOLVE_DEVICE_SYMBOLS ON
+                                          RUNTIME_OUTPUT_DIRECTORY "${EXE_DEST}")
+    target_include_directories(${EXE_NAME} PRIVATE
+                                             "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(${EXE_NAME} PRIVATE static_test_lib)
+    target_link_libraries(${EXE_NAME} PRIVATE gtest_main cudadevrt)
+
+    set_target_properties(${EXE_NAME} PROPERTIES
+    LINKER_LANGUAGE CUDA)
+
+endfunction(ConfigureTestExecutable)

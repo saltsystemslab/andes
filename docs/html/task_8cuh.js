@@ -1,0 +1,28 @@
+var task_8cuh =
+[
+    [ "andes::FindOperationIndex&lt; Op, HolderChain, StartIdx, NumHolders &gt;", "structandes_1_1FindOperationIndex.html", "structandes_1_1FindOperationIndex" ],
+    [ "andes::TupleToDeviceFuture&lt; CudaTuple&lt; Ts... &gt; &gt;", "structandes_1_1TupleToDeviceFuture_3_01CudaTuple_3_01Ts_8_8_8_01_4_01_4.html", "structandes_1_1TupleToDeviceFuture_3_01CudaTuple_3_01Ts_8_8_8_01_4_01_4" ],
+    [ "andes::is_device_future_ptr&lt; T &gt;", "structandes_1_1is__device__future__ptr.html", null ],
+    [ "andes::is_device_future_ptr&lt; DeviceFuture&lt; ResultTypes... &gt; * &gt;", "structandes_1_1is__device__future__ptr_3_01DeviceFuture_3_01ResultTypes_8_8_8_01_4_01_5_01_4.html", null ],
+    [ "andes::TaskMetadata&lt; MetadataType &gt;", "structandes_1_1TaskMetadata.html", "structandes_1_1TaskMetadata" ],
+    [ "andes::TaskMetadata&lt; void &gt;", "structandes_1_1TaskMetadata_3_01void_01_4.html", "structandes_1_1TaskMetadata_3_01void_01_4" ],
+    [ "andes::GetNumMetadataSlots&lt; T &gt;", "structandes_1_1GetNumMetadataSlots.html", "structandes_1_1GetNumMetadataSlots" ],
+    [ "andes::GetFlowTypePairs&lt; TaskPathType, InitialArgsTuple, IsVoid &gt;", "structandes_1_1GetFlowTypePairs.html", "structandes_1_1GetFlowTypePairs" ],
+    [ "andes::GetFlowTypePairs&lt; TaskPathType, InitialArgsTuple, true &gt;", "structandes_1_1GetFlowTypePairs_3_01TaskPathType_00_01InitialArgsTuple_00_01true_01_4.html", "structandes_1_1GetFlowTypePairs_3_01TaskPathType_00_01InitialArgsTuple_00_01true_01_4" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;", "structandes_1_1FlowTask.html", "structandes_1_1FlowTask" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::UnwrapIfFuture&lt; T &gt;", "structandes_1_1FlowTask_1_1UnwrapIfFuture.html", "structandes_1_1FlowTask_1_1UnwrapIfFuture" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::UnwrapIfFuture&lt; DeviceFuture&lt; Ts... &gt; * &gt;", "structandes_1_1FlowTask_1_1UnwrapIfFuture_3_01DeviceFuture_3_01Ts_8_8_8_01_4_01_5_01_4.html", "structandes_1_1FlowTask_1_1UnwrapIfFuture_3_01DeviceFuture_3_01Ts_8_8_8_01_4_01_5_01_4" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::UnwrapTupleTypes&lt; CudaTuple&lt; Ts... &gt; &gt;", "structandes_1_1FlowTask_1_1UnwrapTupleTypes_3_01CudaTuple_3_01Ts_8_8_8_01_4_01_4.html", "structandes_1_1FlowTask_1_1UnwrapTupleTypes_3_01CudaTuple_3_01Ts_8_8_8_01_4_01_4" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::ExtractArgsForSubflow&lt; CudaTuple&lt; ArgTypes... &gt; &gt;", "structandes_1_1FlowTask_1_1ExtractArgsForSubflow_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4.html", "structandes_1_1FlowTask_1_1ExtractArgsForSubflow_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::ExtractArgsForWhileBody&lt; CudaTuple&lt; ArgTypes... &gt; &gt;", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4.html", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::ExtractArgsForWhileBody&lt; CudaTuple&lt; ArgTypes... &gt; &gt;::Unwrap&lt; T &gt;", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4_1_1Unwrap.html", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4_1_1Unwrap" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::ExtractArgsForWhileBody&lt; CudaTuple&lt; ArgTypes... &gt; &gt;::Unwrap&lt; DeviceFuture&lt; T &gt; * &gt;", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4_1_7d5016d763950ad3055b10c9e18dd1dc.html", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4_1_7d5016d763950ad3055b10c9e18dd1dc" ],
+    [ "andes::FlowTask&lt; TaskPathType, TaskIndex, HolderChainType, N_DIMS, BlockSize, TileSize, InitialArgsTuple, Args &gt;::ExtractArgsForWhileBody&lt; CudaTuple&lt; ArgTypes... &gt; &gt;::Unwrap&lt; DeviceFuture&lt; Ts... &gt; * &gt;", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4_1_72553eedeab1860424066c421e49a603.html", "structandes_1_1FlowTask_1_1ExtractArgsForWhileBody_3_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4_1_72553eedeab1860424066c421e49a603" ],
+    [ "andes_TASK_CUH", "task_8cuh.html#af9dd5b6475962000f752c0896fc2f657", null ],
+    [ "andes::FindAggregateIndex", "namespaceandes.html#adc5930d4242b1c687f03485b64d08ecf", null ],
+    [ "andes::FindReduceIndex", "namespaceandes.html#a57d413914fd77177a3560a7b42cb62ce", null ],
+    [ "andes::construct_flow_task_kernel", "namespaceandes.html#a81f15d1d265e44769a9604e5d7c2b315", null ],
+    [ "andes::extract_n_dims", "namespaceandes.html#afca5b573b62a9562b7922c103e37bd1c", null ],
+    [ "andes::extract_n_dims< DIMS< N > >", "namespaceandes.html#a7e36e53edfe5b3468d1bf55b3e016b4f", null ],
+    [ "andes::get_num_metadata_slots", "namespaceandes.html#a93f3c5beabfd7408c70da49c0da684a6", null ]
+];

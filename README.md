@@ -20,37 +20,24 @@ Traditional GPU programming forces you to think in fixed kernel launches. Andes 
 
 ## Quick Example
 
+Compute the sum of 100 million numbers in 4 lines of code:
+
 ```cpp
 #include <andes/core/flow.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 
-// Define operations
-struct AddOne {
-    template<typename Context>
-    __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
-        return wrap(x + 1);
-    }
-};
+// Spawn 100M parallel tasks and sum their IDs
+auto skynet = flow(executor)
+    .for_each([]__device__(auto& ctx, int) { return DIMS<1>(100'000'000); })
+    .transform([]__device__(auto& ctx, int) { return wrap(ctx.get_tid()); })
+    .reduce(ReducerWrapper<SumReducer>{});
 
-struct SumReducer {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicAdd(acc, value);
-    }
-    __device__ static int get_default() { return 0; }
-};
-
-// Build flow
-auto my_flow = flow(executor)
-    .transform(AddOne{})           // x + 1
-    .for_each(GenerateRange{})     // Spawn N parallel tasks
-    .reduce(ReducerWrapper<SumReducer>{}); // Sum results
-
-// Execute
-auto finalized = my_flow.finalize_with_result();
-auto handle = finalized.submit(42);
+auto result = skynet.finalize_with_result().submit(0);
 executor->launch_tasks();
-auto result = handle.get();
+// Result: 4,999,999,950,000,000 (sum of 0 to 99,999,999)
 ```
+
+**100 million tasks spawned dynamically on GPU, reduced to a single value - all without host synchronization.**
 
 ## Features
 

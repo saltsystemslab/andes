@@ -144,29 +144,6 @@ andes/
 └── demos/                 # Performance demonstrations
 ```
 
-## Simplified Reducer API
-
-Andes provides a streamlined API for common reduction patterns:
-
-```cpp
-#include <andes/operations/reducer_wrapper.cuh>
-
-// User defines only the essentials
-struct MinReducer {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicMin(acc, value);
-    }
-    __device__ static int get_default() { return INT_MAX; }
-};
-
-// Wrapper handles boilerplate automatically
-auto flow1 = flow(executor)
-    .for_each(GenerateRange{})
-    .reduce(ReducerWrapper<MinReducer>{});
-```
-
-No need to manually implement `get_result()`, `try_finalize()`, or `default_value()`.
-
 ## Performance
 
 Andes achieves high performance through:

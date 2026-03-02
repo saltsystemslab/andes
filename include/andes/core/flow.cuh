@@ -1749,13 +1749,16 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
                    NextType::block_size, NextType::tile_size,
                    (int)SizesMatch<CurrentType, NextType>::value);
             
-            if constexpr (CanFuse<CurrentType, NextType>::value) {
+            if constexpr (NextType::operation == operator_type::WHILE_CONDITION) {
+                // while_condition must never be fused - stop here
+                ANDES_DEBUG_PRINT("  -> Stopping fusion before while_condition\n");
+                return new_group;
+            } else if constexpr (CanFuse<CurrentType, NextType>::value) {
                 // Both fusable with matching sizes, continue collecting
                 return collect_fusable_impl<StartIndex, CurrentIndex + 1>(chain, new_group);
             } else if constexpr (!NextType::fusable && 
-                                 NextType::operation != operator_type::WHILE_CONDITION &&
                                  SizesMatch<CurrentType, NextType>::value) {
-                // Next is non-fusable but sizes match, include it as terminator (but not while_condition)
+                // Next is non-fusable but sizes match, include it as terminator
                 ANDES_DEBUG_PRINT("  -> Including non-fusable as terminator (sizes match)\n");
                 auto final_group = tuple_cat(new_group, make_tuple(next_holder));
                 return final_group;

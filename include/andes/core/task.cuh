@@ -28,6 +28,10 @@
 
 namespace andes {
 
+// Forward declaration from finalized_flow.cuh
+template<typename T> 
+struct ExtractCudaTupleTypes;
+
 /**
  * @brief Find index of operation type in holder chain
  * 
@@ -607,7 +611,10 @@ public:
                 // Use unwrapped type here too - resolve_args will unwrap the future at runtime
                 using ConditionArgsTuple = typename SimpleUnwrapTuple<CudaTuple<FutureType>>::type;
                 auto condition_args = make_arg_pack(subflow_future);
-                auto* condition_task = task_path_ptr->template createNextTask<TaskIndex - 1, ConditionArgsTuple>(
+                // CRITICAL: Use InitialArgsTuple (the flow's original submit args), not ConditionArgsTuple
+                // ConditionArgsTuple is just the runtime args (the future), but InitialArgsTuple is needed
+                // for type determination of the entire flow
+                auto* condition_task = task_path_ptr->template createNextTask<TaskIndex - 1, InitialArgsTuple>(
                     condition_args,  // ArgPack with future - resolve_args will unwrap
                     ctx.current_task->reducer_ptr,  // Pass reducer to condition re-check
                     this->future_ptr,

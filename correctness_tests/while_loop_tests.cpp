@@ -31,3 +31,7 @@ TEST_F(WhileLoopTest, NestedLoop) {
 TEST_F(WhileLoopTest, WithSubflow) {
     EXPECT_EQ(test_while_loop_with_subflow(), 1);
 }
+
+TEST_F(WhileLoopTest, TransformBefore) {
+    EXPECT_EQ(test_while_loop_transform_before(), 1);
+}

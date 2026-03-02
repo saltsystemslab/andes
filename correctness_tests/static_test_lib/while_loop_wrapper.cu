@@ -412,3 +412,62 @@ int test_while_loop_with_subflow() {
     printf("While loop with subflow: expected 5, got %d\n", h_result);
     return (h_result == 5) ? 1 : 0;
 }
+
+// Transform that takes int and returns (int, int)
+struct MakePair {
+    template<typename Ctx>
+    __device__ CudaTuple<int, int> operator()(Ctx& ctx, int x) const {
+        return wrap(x, 0);
+    }
+};
+
+// Decrement first value
+struct DecrementFirst {
+    template<typename Ctx>
+    __device__ CudaTuple<int, int> operator()(Ctx& ctx, int x, int y) const {
+        return wrap(x - 1, y + 1);
+    }
+};
+
+// Test: Transform before while loop that changes argument types
+// This tests the fusion fix - transform changes (int) -> (int, int)
+// and while_condition must not be fused with the transform
+int test_while_loop_transform_before() {
+    ensure_allocator_while_loop();
+    
+    const uint32_t n_queues = 3;
+    const uint32_t tasks_per_queue = 100;
+    const uint64_t blocks_in_pool = 10;
+    const uint64_t slots_per_block = 64;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return 0;
+    
+    int* d_result;
+    cudaMalloc(&d_result, 2 * sizeof(int));
+    
+    auto loop_body = flow(executor).transform(DecrementFirst{});
+    
+    // Transform changes args from (int) to (int, int)
+    // while_loop condition expects (int, int)
+    auto main_flow = flow(executor)
+        .transform(MakePair{})
+        .while_loop(FirstGreaterThanZero{}, loop_body)
+        .transform(StorePair{d_result, d_result + 1});
+    
+    auto finalized = main_flow.finalize();
+    finalized.submit(5);
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    int h_a, h_b;
+    cudaMemcpy(&h_a, d_result, sizeof(int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_b, d_result + 1, sizeof(int), cudaMemcpyDeviceToHost);
+    
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+    
+    printf("While loop transform before: expected (0, 5), got (%d, %d)\n", h_a, h_b);
+    return (h_a == 0 && h_b == 5) ? 1 : 0;
+}

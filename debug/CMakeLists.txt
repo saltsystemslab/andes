@@ -5,3 +5,4 @@ message("Adding andes debug tests")
 include(../cmake/ConfigureExecutable.cmake)
 
 ConfigureExecutableAndes(nested_subflow_debug nested_subflow_debug.cu "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(while_loop_fusion_test while_loop_fusion_test.cu "${CMAKE_CURRENT_BINARY_DIR}")

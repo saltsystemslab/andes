@@ -13,7 +13,7 @@ using TestExecutor = Executor<GpuTaskBase*, TestContext>;
 struct GenerateRange {
     template<typename Ctx>
     __device__ DIMS<1> operator()(Ctx& ctx, int start) const {
-        return DIMS<1>(1);  // Generate 1 item
+        return DIMS<1>(10);  // Back to 10 items
     }
 };
 
@@ -26,6 +26,7 @@ struct GetTid {
 
 struct SumReducer {
     int sum = 0;
+    int finalized = 0;
     
     template<typename Context>
     __device__ int operator()(Context& ctx, int value) {
@@ -39,7 +40,8 @@ struct SumReducer {
     __device__ static constexpr int default_value() { return 0; }
     
     __device__ bool try_finalize() {
-        return true;
+        unsigned int old = atomicCAS((unsigned int*)&finalized, 0, 1);
+        return (old == 0);
     }
 };
 

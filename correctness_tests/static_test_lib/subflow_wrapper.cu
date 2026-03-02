@@ -86,7 +86,7 @@ struct SumReducer {
 struct GenerateRange {
     template<typename Ctx>
     __device__ DIMS<1> operator()(Ctx& ctx, int start) const {
-        return DIMS<1>(1);  // Generate 2 items for debugging
+        return DIMS<1>(10);  // Generate 2 items for debugging
     }
 };
 

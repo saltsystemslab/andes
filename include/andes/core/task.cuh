@@ -288,8 +288,6 @@ public:
     }
     
     __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
-        printf("Task %p run() called: reducer_ptr=%p, parent_reducer_ptr=%p\n", 
-               this, this->reducer_ptr, this->parent_reducer_ptr);
         
         //printf("FlowTask::run() START: round=%u, tid=%llu, block_id=%u\n", round, tid, block_id);
         if constexpr (std::is_same_v<std::remove_reference_t<TaskPathType>, void>) {
@@ -310,8 +308,6 @@ public:
             if (ctx.filter_passed) {
                 // If this is the last task and we have a future, write results to it
                 if constexpr (TaskIndex + 1 >= TaskPathType::task_count) {
-                    printf("Last task in chain: TaskIndex=%lu, task_count=%lu, future_ptr=%p, parent_reducer_ptr=%p\n",
-                           TaskIndex, TaskPathType::task_count, this->future_ptr, this->parent_reducer_ptr);
                     if (this->future_ptr != nullptr) {
                         // Handle both ArgPack and CudaTuple results
                         if constexpr (is_arg_pack_v<decltype(results)>) {
@@ -331,9 +327,7 @@ public:
                     
                     // Task completed - decrement parent's pending defers
                     if (this->parent_reducer_ptr != nullptr) {
-                        uint32_t old_count = atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
-                        printf("Task %p completed: decremented parent pending_defers from %u to %u (parent_reducer=%p)\n",
-                               this, old_count, old_count - 1, this->parent_reducer_ptr);
+                        atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
                     }
                 }
                 
@@ -360,13 +354,8 @@ public:
         if (this->reducer_ptr != nullptr) {
             uint32_t pending = this->reducer_ptr->pending_defers;
             if (pending != 0) {
-                printf("Task %p ready check: reducer_ptr=%p, pending_defers=%u (not ready)\n", 
-                       this, this->reducer_ptr, pending);
                 return false;  // Still have pending deferred children
             }
-            printf("Task %p ready check: reducer_ptr=%p, pending_defers=0 (ready!)\n", this, this->reducer_ptr);
-        } else {
-            printf("Task %p ready check: reducer_ptr=nil (ready - no defer check)\n", this);
         }
         
         // Check if all input arguments (futures) are ready
@@ -505,6 +494,11 @@ public:
 
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
                 
+                // If current task has a reducer, increment pending_defers for this subflow
+                if (ctx.current_task->reducer_ptr != nullptr) {
+                    atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                }
+                
                 // Defer the subflow task
                 ctx.executor->submit(subflow_task, ctx.round);
                 
@@ -520,14 +514,6 @@ public:
                     );
 
                     andes_assert(continuation_task != nullptr, "Bad continuation task allocation\n");
-                    
-                    // If this task has a reducer, pass it as parent to continuation
-                    if (ctx.current_task->reducer_ptr != nullptr) {
-                        atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
-                        printf("SUBFLOW defer: incremented pending_defers from %u to %u (reducer=%p, continuation_task=%p)\n", 
-                               ctx.current_task->reducer_ptr->pending_defers - 1, ctx.current_task->reducer_ptr->pending_defers, 
-                               ctx.current_task->reducer_ptr, continuation_task);
-                    }
                     
                     ctx.executor->defer(continuation_task);
 
@@ -556,7 +542,8 @@ public:
                         auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 2, InitialArgsTuple>(
                             current_args,
                             this->reducer_ptr,
-                            this->future_ptr
+                            this->future_ptr,
+                            this->parent_reducer_ptr
                         );
                         andes_assert(skip_task != nullptr, "Bad skip task allocation\n");
                         ctx.executor->submit(skip_task, ctx.round);
@@ -631,9 +618,6 @@ public:
                 // If this task has a reducer, increment pending_defers
                 if (ctx.current_task->reducer_ptr != nullptr) {
                     atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
-                    printf("WHILE_BODY defer: incremented pending_defers from %u to %u (reducer=%p)\n", 
-                           ctx.current_task->reducer_ptr->pending_defers - 1, ctx.current_task->reducer_ptr->pending_defers,
-                           ctx.current_task->reducer_ptr);
                 }
                 
                 ctx.executor->defer(condition_task);
@@ -656,8 +640,6 @@ public:
                 auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                     current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->parent_reducer_ptr);
                 next_task->n_threads_in_task = total_size;
-                printf("FOR_EACH: created next_task=%p, parent_reducer_ptr=%p\n", 
-                       next_task, next_task->parent_reducer_ptr);
 
                 //printf("FOR_EACH: tid=%llu submitting task\n", ctx.my_tid);
                 
@@ -677,7 +659,6 @@ public:
                 return current_args;
             }
             else if constexpr (holder.operation == operator_type::BUILD_METADATA) {
-                printf("BUILD_METADATA: tid=%llu, meta_type=%d\n", ctx.my_tid, (int)holder.meta_type);
                 // BUILD_METADATA: allocate reducer/vector for upcoming REDUCE/AGGREGATE operation
                 if constexpr (holder.meta_type == metadata_type::REDUCE) {
                     // Find the REDUCE holder in the FULL flow (before fusion)
@@ -773,7 +754,8 @@ public:
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             current_args,
                             this->reducer_ptr,
-                            this->future_ptr
+                            this->future_ptr,
+                            this->parent_reducer_ptr
                         );
                         andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
                         ctx.executor->defer(next_task);
@@ -808,7 +790,8 @@ public:
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         make_arg_pack(vec),
                         this->reducer_ptr,
-                        this->future_ptr
+                        this->future_ptr,
+                        this->parent_reducer_ptr
                     );
                     andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
                     ctx.executor->defer(next_task);

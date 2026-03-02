@@ -406,15 +406,7 @@ public:
         return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, nullptr, nullptr);
     }
     
-    // Overload with reducer and future parameters
-    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future) {
-        constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
-        auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, nullptr);
-    }
-    
-    // Overload with reducer, future, and parent_reducer parameters
+    // Overload with reducer, future, and parent_reducer parameters (MANDATORY - no 3-arg version)
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
     __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, ReducerMetadataBase* parent_reducer) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;

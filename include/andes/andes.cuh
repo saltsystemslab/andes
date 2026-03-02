@@ -11,7 +11,7 @@
 // Utilities
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/tuple.cuh>
-#include <andes/utils/assertions.cuh>
+#include <andes/utils/andes_assert.cuh>
 
 // Operations
 #include <andes/operations/reducer_wrapper.cuh>

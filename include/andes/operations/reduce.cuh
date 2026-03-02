@@ -9,6 +9,8 @@
 #ifndef ANDES_REDUCE_CUH
 #define ANDES_REDUCE_CUH
 
+#include <andes/utils/concurrent_vector.cuh>
+
 namespace andes {
 
 /**
@@ -17,6 +19,7 @@ namespace andes {
  * Enables polymorphic storage of different reducer types.
  */
 struct ReducerMetadataBase {
+    uint32_t pending_defers = 0;  ///< Count of deferred tasks that must complete before finalization
     virtual ~ReducerMetadataBase() = default;
 };
 
@@ -37,6 +40,20 @@ struct ReducerMetadata : ReducerMetadataBase {
      * @param r Reducer instance to store
      */
     __device__ ReducerMetadata(ReducerType r) : reducer(r) {}
+};
+
+/**
+ * @brief Aggregate vector metadata storage
+ * 
+ * Wraps ConcurrentVector with base class for pending defer tracking.
+ * 
+ * @tparam T Element type of the vector
+ */
+template<typename T>
+struct AggregateMetadata : ReducerMetadataBase {
+    ConcurrentVector<T>* vector;  ///< The concurrent vector instance
+    
+    __device__ AggregateMetadata(ConcurrentVector<T>* v) : vector(v) {}
 };
 
 } // namespace andes

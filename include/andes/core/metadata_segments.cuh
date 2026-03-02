@@ -1,0 +1,539 @@
+/**
+ * @file metadata_segments.cuh
+ * @brief Segmentation of holder chains for metadata management
+ * 
+ * Splits holder chains into segments at REDUCE and AGGREGATE boundaries.
+ * Each segment can have its own metadata management strategy.
+ */
+
+#ifndef ANDES_METADATA_SEGMENTS_CUH
+#define ANDES_METADATA_SEGMENTS_CUH
+
+#include <andes/core/flow.cuh>
+#include <andes/core/task.cuh>
+#include <andes/utils/tuple.cuh>
+
+namespace andes {
+
+/**
+ * @brief Split a holder chain into segments at metadata boundaries
+ * 
+ * Segments are created at REDUCE and AGGREGATE operations. This enables
+ * efficient metadata management by grouping operations that share metadata.
+ * 
+ * Examples:
+ * - T->FE->R->T->FE->R becomes [[T,FE,R], [T,FE,R]]
+ * - T->FE->R->R becomes [[T,FE,R,R]]
+ * - T->FE becomes [[T,FE]]
+ * 
+ * @tparam Holders Operation holder types to segment
+ */
+template<typename... Holders>
+struct SegmentChain;
+
+/**
+ * @brief Base case: empty chain has no segments
+ */
+template<>
+struct SegmentChain<> {
+    using type = HolderChain<>;  ///< No segments
+    static constexpr size_t count = 0;  ///< Zero segments
+};
+
+/**
+ * @brief Single holder forms one segment
+ * 
+ * @tparam H Holder type
+ */
+template<typename H>
+struct SegmentChain<H> {
+    using type = HolderChain<HolderChain<H>>;  ///< One segment with one holder
+    static constexpr size_t count = 1;  ///< One segment
+};
+
+/**
+ * @brief Multiple holders - accumulate until REDUCE/AGGREGATE boundary
+ * 
+ * @tparam H1 First holder
+ * @tparam H2 Second holder
+ * @tparam Rest Remaining holders
+ */
+template<typename H1, typename H2, typename... Rest>
+struct SegmentChain<H1, H2, Rest...> {
+private:
+    /// Check if H1 ends a segment (is REDUCE or AGGREGATE)
+    static constexpr bool h1_needs_meta = 
+        H1::operation == operator_type::REDUCE || 
+        H1::operation == operator_type::AGGREGATE;
+    
+    using rest_segments = typename SegmentChain<H2, Rest...>::type;
+    
+    /// Prepend H1 as its own segment if it ends a segment
+    template<typename RestSegs>
+    struct PrependH1Segment;
+    
+    template<typename... Segments>
+    struct PrependH1Segment<HolderChain<Segments...>> {
+        using type = HolderChain<HolderChain<H1>, Segments...>;
+    };
+    
+    /// Add H1 to first segment if it doesn't end a segment
+    template<typename RestSegs>
+    struct PrependH1ToFirst;
+    
+    template<typename FirstSeg, typename... RestSegs>
+    struct PrependH1ToFirst<HolderChain<FirstSeg, RestSegs...>> {
+        template<typename Seg>
+        struct PrependToSeg;
+        
+        template<typename... SegHolders>
+        struct PrependToSeg<HolderChain<SegHolders...>> {
+            using type = HolderChain<HolderChain<H1, SegHolders...>, RestSegs...>;
+        };
+        
+        using type = typename PrependToSeg<FirstSeg>::type;
+    };
+    
+public:
+    using type = std::conditional_t<
+        h1_needs_meta,
+        typename PrependH1Segment<rest_segments>::type,
+        typename PrependH1ToFirst<rest_segments>::type
+    >;
+    
+    static constexpr size_t count = h1_needs_meta ? 
+        1 + SegmentChain<H2, Rest...>::count : 
+        SegmentChain<H2, Rest...>::count;
+};
+
+// Helper to get segment count
+template<typename HC>
+struct GetSegmentCount;
+
+template<typename... Holders>
+struct GetSegmentCount<HolderChain<Holders...>> {
+    static constexpr size_t value = SegmentChain<Holders...>::count;
+};
+
+// Helper to flatten segments back into a single holder chain (optimized)
+template<typename Segments>
+struct FlattenSegments;
+
+template<>
+struct FlattenSegments<HolderChain<>> {
+    using type = HolderChain<>;
+};
+
+// Single segment
+template<typename... Holders>
+struct FlattenSegments<HolderChain<HolderChain<Holders...>>> {
+    using type = HolderChain<Holders...>;
+};
+
+// Multiple segments - use binary recursion for O(log n) depth
+template<typename Seg1, typename Seg2, typename... RestSegs>
+struct FlattenSegments<HolderChain<Seg1, Seg2, RestSegs...>> {
+private:
+    // Flatten first two segments
+    template<typename S1, typename S2>
+    struct MergeTwo;
+    
+    template<typename... H1, typename... H2>
+    struct MergeTwo<HolderChain<H1...>, HolderChain<H2...>> {
+        using type = HolderChain<H1..., H2...>;
+    };
+    
+    using merged = typename MergeTwo<Seg1, Seg2>::type;
+    
+public:
+    // Recurse with merged segment
+    using type = typename FlattenSegments<HolderChain<merged, RestSegs...>>::type;
+};
+
+// Forward declaration
+template<typename Seg>
+struct PrintHolders;
+
+// Helper to print segments
+template<typename Segments>
+struct PrintSegments;
+
+template<>
+struct PrintSegments<HolderChain<>> {
+    static void print() {
+        printf("  (no segments)\n");
+    }
+};
+
+template<typename... Segments>
+struct PrintSegments<HolderChain<Segments...>> {
+    static void print() {
+        size_t seg_idx = 0;
+        ((print_segment<Segments>(seg_idx++), ...));
+    }
+    
+private:
+    template<typename Segment>
+    static void print_segment(size_t idx) {
+        printf("  Segment %lu:\n", idx);
+        PrintHolders<Segment>::print();
+    }
+};
+
+template<typename Seg>
+struct PrintHolders;
+
+template<typename... Holders>
+struct PrintHolders<HolderChain<Holders...>> {
+    static void print() {
+        size_t holder_idx = 0;
+        ((printf("    [%lu]: %s\n", holder_idx++, operator_type_to_string(Holders::operation)), ...));
+    }
+};
+
+// Helper to check if a segment ends with REDUCE or AGGREGATE
+template<typename Segment>
+struct SegmentNeedsMetadata;
+
+template<typename... Holders>
+struct SegmentNeedsMetadata<HolderChain<Holders...>> {
+private:
+    // Get the last holder in the segment
+    template<typename... Hs>
+    struct GetLast;
+    
+    template<typename H>
+    struct GetLast<H> {
+        using type = H;
+    };
+    
+    template<typename H, typename... Rest>
+    struct GetLast<H, Rest...> {
+        using type = typename GetLast<Rest...>::type;
+    };
+    
+    using LastHolder = typename GetLast<Holders...>::type;
+    
+    // Helper to extract lambda type only if holder has one
+    template<typename H, bool HasLambda>
+    struct ExtractLambdaType {
+        using type = void;
+    };
+    
+    template<typename H>
+    struct ExtractLambdaType<H, true> {
+        using type = std::decay_t<decltype(H::lambda)>;
+    };
+    
+public:
+    // If last holder is EXTRACT_REDUCER_RESULT, no metadata needed (already added)
+    static constexpr bool value = 
+        LastHolder::operation != operator_type::EXTRACT_REDUCER_RESULT &&
+        (LastHolder::operation == operator_type::REDUCE ||
+         LastHolder::operation == operator_type::AGGREGATE);
+    
+    static constexpr metadata_type meta_type = 
+        LastHolder::operation == operator_type::REDUCE ? 
+        metadata_type::REDUCE : metadata_type::AGGREGATE;
+    
+    // Extract the reducer/aggregator type from the last holder (only if it has lambda)
+    using reducer_type = typename ExtractLambdaType<LastHolder, value>::type;
+};
+
+// Helper to prepend a holder to a chain
+template<typename Holder, typename Chain>
+struct PrependToChain;
+
+template<typename Holder, typename... Holders>
+struct PrependToChain<Holder, HolderChain<Holders...>> {
+    using type = HolderChain<Holder, Holders...>;
+};
+
+// Helper to append a holder to a chain
+template<typename Chain, typename Holder>
+struct AppendToChain;
+
+template<typename... Holders, typename Holder>
+struct AppendToChain<HolderChain<Holders...>, Holder> {
+    using type = HolderChain<Holders..., Holder>;
+};
+
+// Helper to update a holder's metadata_slot
+template<typename Holder, size_t SlotIndex>
+struct UpdateHolderMetadataSlot {
+    using type = Holder;  // Default: no change
+};
+
+// Specialization for for_each_holder
+template<typename LambdaType, size_t OldSlot, size_t NewSlot>
+struct UpdateHolderMetadataSlot<for_each_holder<LambdaType, OldSlot>, NewSlot> {
+    using type = for_each_holder<LambdaType, NewSlot>;
+};
+
+// Specialization for lambda_holder (REDUCE, AGGREGATE)
+template<typename LambdaType, operator_type op, bool can_fuse, size_t OldSlot, size_t NewSlot>
+struct UpdateHolderMetadataSlot<lambda_holder<LambdaType, op, can_fuse, OldSlot>, NewSlot> {
+    using type = lambda_holder<LambdaType, op, can_fuse, NewSlot>;
+};
+
+// Add BUILD_METADATA to segments that need it, with slot indices and source index
+template<typename Segment, size_t SlotIndex, size_t SourceIndex>
+struct AddMetadataToSegmentWithSlot;
+
+template<typename... Holders, size_t SlotIndex, size_t SourceIndex>
+struct AddMetadataToSegmentWithSlot<HolderChain<Holders...>, SlotIndex, SourceIndex> {
+private:
+    using SegmentInfo = SegmentNeedsMetadata<HolderChain<Holders...>>;
+    
+    // Helper to update holders - returns type not instance
+    template<typename Seq>
+    struct UpdateHoldersHelper;
+    
+    template<size_t... Is>
+    struct UpdateHoldersHelper<std::index_sequence<Is...>> {
+        using type = HolderChain<
+            std::conditional_t<
+                Is == sizeof...(Holders) - 1,  // Is this the last holder?
+                typename UpdateHolderMetadataSlot<
+                    std::tuple_element_t<Is, std::tuple<Holders...>>,
+                    SlotIndex
+                >::type,
+                std::tuple_element_t<Is, std::tuple<Holders...>>  // Keep unchanged
+            >...
+        >;
+    };
+    
+    using UpdatedHolders = typename UpdateHoldersHelper<std::make_index_sequence<sizeof...(Holders)>>::type;
+    
+public:
+    using type = std::conditional_t<
+        SegmentInfo::value,
+        // For REDUCE: prepend BUILD_METADATA and append EXTRACT_REDUCER_RESULT
+        std::conditional_t<
+            SegmentInfo::meta_type == metadata_type::REDUCE,
+            typename AppendToChain<
+                typename PrependToChain<
+                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type>,
+                    UpdatedHolders
+                >::type,
+                extract_reducer_result_holder<typename SegmentInfo::reducer_type>
+            >::type,
+            // For AGGREGATE: prepend BUILD_METADATA and append passthrough
+            std::conditional_t<
+                SegmentInfo::meta_type == metadata_type::AGGREGATE,
+                typename AppendToChain<
+                    typename PrependToChain<
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void>,
+                        UpdatedHolders
+                    >::type,
+                    aggregate_passthrough_holder<>
+                >::type,
+                // For other metadata types: just prepend BUILD_METADATA
+                typename PrependToChain<
+                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type>,
+                    UpdatedHolders
+                >::type
+            >
+        >,
+        HolderChain<Holders...>
+    >;
+    static constexpr size_t next_slot = SlotIndex + (SegmentInfo::value ? 1 : 0);
+};
+
+// Transform all segments to add BUILD_METADATA where needed with slot tracking and source indices
+template<typename Segments, size_t CurrentSlot = 0, size_t CurrentSourceIndex = 0>
+struct AddMetadataToSegmentsWithSlots;
+
+template<size_t CurrentSlot, size_t CurrentSourceIndex>
+struct AddMetadataToSegmentsWithSlots<HolderChain<>, CurrentSlot, CurrentSourceIndex> {
+    using type = HolderChain<>;
+    static constexpr size_t total_slots = CurrentSlot;
+};
+
+template<typename FirstSeg, typename... RestSegs, size_t CurrentSlot, size_t CurrentSourceIndex>
+struct AddMetadataToSegmentsWithSlots<HolderChain<FirstSeg, RestSegs...>, CurrentSlot, CurrentSourceIndex> {
+private:
+    // The source index for this segment is the index of its last holder (REDUCE/AGGREGATE) in the original flow
+    static constexpr size_t segment_size = FirstSeg::num_holders;
+    static constexpr size_t source_index_for_segment = CurrentSourceIndex + segment_size - 1;
+    
+    using first_with_slot = AddMetadataToSegmentWithSlot<FirstSeg, CurrentSlot, source_index_for_segment>;
+    using rest_with_slots = AddMetadataToSegmentsWithSlots<HolderChain<RestSegs...>, first_with_slot::next_slot, CurrentSourceIndex + segment_size>;
+    
+    // Helper to concatenate two HolderChains
+    template<typename HC1, typename HC2>
+    struct ConcatChains;
+    
+    template<typename... H1, typename... H2>
+    struct ConcatChains<HolderChain<H1...>, HolderChain<H2...>> {
+        using type = HolderChain<H1..., H2...>;
+    };
+    
+public:
+    using type = typename ConcatChains<typename first_with_slot::type, typename rest_with_slots::type>::type;
+    static constexpr size_t total_slots = rest_with_slots::total_slots;
+};
+
+
+// Apply metadata injection to CudaTuple (used by flows)
+template<typename Tuple>
+struct ApplyMetadataInjectionToTuple;
+
+template<typename... Holders>
+struct ApplyMetadataInjectionToTuple<CudaTuple<Holders...>> {
+private:
+    using Segments = typename SegmentChain<Holders...>::type;
+    using InjectedChain = typename AddMetadataToSegmentsWithSlots<Segments>::type;
+    
+    // Count FOR_EACH operations (they need metadata slots too)
+    static constexpr size_t count_for_each = ((Holders::operation == operator_type::FOR_EACH ? 1 : 0) + ...);
+    
+    // Transform subflow_holder<flow> -> subflow_holder_with_taskpath<TaskPath*>
+    template<typename Holder>
+    struct TransformSubflowHolder {
+        using type = Holder;  // Default: no change
+    };
+    
+    template<typename SubFlowType>
+    struct TransformSubflowHolder<subflow_holder<SubFlowType>> {
+        // Finalize the subflow and get its TaskPath type
+        using SubFlowExecutor = typename SubFlowType::executor_type;
+        using FinalizedSubflow = FinalizedFlowWithResult<SubFlowType, SubFlowExecutor>;
+        using SubflowTaskPath = typename FinalizedSubflow::task_path_type;
+        using type = subflow_holder_with_taskpath<SubflowTaskPath>;
+    };
+    
+    template<typename SubFlowType>
+    struct TransformSubflowHolder<while_body_holder<SubFlowType>> {
+        // Finalize the subflow and get its TaskPath type (same as subflow)
+        using SubFlowExecutor = typename SubFlowType::executor_type;
+        using FinalizedSubflow = FinalizedFlowWithResult<SubFlowType, SubFlowExecutor>;
+        using SubflowTaskPath = typename FinalizedSubflow::task_path_type;
+        using type = while_body_holder_with_taskpath<SubflowTaskPath>;
+    };
+    
+    // Apply transformation to HolderChain
+    template<typename HC>
+    struct TransformAndExtract;
+    
+    template<typename... InjectedHolders>
+    struct TransformAndExtract<HolderChain<InjectedHolders...>> {
+        using type = CudaTuple<typename TransformSubflowHolder<InjectedHolders>::type...>;
+    };
+    
+public:
+    using type = typename TransformAndExtract<InjectedChain>::type;
+    // Total slots = BUILD_METADATA slots + FOR_EACH slots + 1 for user metadata (futures)
+    static constexpr size_t num_metadata_slots = AddMetadataToSegmentsWithSlots<Segments>::total_slots + count_for_each + 1;
+};
+
+// Helper to get type at index
+template<size_t Idx, typename... Ts>
+struct TypeAt;
+
+template<size_t Idx, typename T, typename... Rest>
+struct TypeAt<Idx, T, Rest...> {
+    using type = typename TypeAt<Idx - 1, Rest...>::type;
+};
+
+template<typename T, typename... Rest>
+struct TypeAt<0, T, Rest...> {
+    using type = T;
+};
+
+// Helper to construct injected tuple from original holders
+template<typename OrigTuple, typename InjectedTuple>
+struct ConstructInjectedTuple;
+
+template<typename... OrigHolders, typename... InjectedHolders>
+struct ConstructInjectedTuple<CudaTuple<OrigHolders...>, CudaTuple<InjectedHolders...>> {
+    __host__ static CudaTuple<InjectedHolders...> construct(const CudaTuple<OrigHolders...>& orig) {
+        return construct_impl(orig, std::make_index_sequence<sizeof...(InjectedHolders)>{});
+    }
+    
+private:
+    template<size_t... Is>
+    __host__ static CudaTuple<InjectedHolders...> construct_impl(
+        const CudaTuple<OrigHolders...>& orig,
+        std::index_sequence<Is...>)
+    {
+        return CudaTuple<InjectedHolders...>{get_holder<Is>(orig)...};
+    }
+    
+    template<size_t InjIdx>
+    __host__ static auto get_holder(const CudaTuple<OrigHolders...>& orig) {
+        using InjHolder = typename TypeAt<InjIdx, InjectedHolders...>::type;
+        
+        // If it's BUILD_METADATA or EXTRACT_REDUCER_RESULT, create a new one
+        if constexpr (InjHolder::operation == operator_type::BUILD_METADATA) {
+            return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::EXTRACT_REDUCER_RESULT) {
+            return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::SUBFLOW) {
+            // SUBFLOW: finalize subflow and create device TaskPath
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& holder_data = orig.template get<orig_idx>();
+            
+            // holder_data.subflow is a flow<ExecutorType, ...>
+            // Finalize it and get device TaskPath
+            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
+            using SubFlowType = typename HolderType::SubFlowType_t;
+            using SubFlowExecutor = typename SubFlowType::executor_type;
+            
+            auto finalized = FinalizedFlow<SubFlowType, SubFlowExecutor>(holder_data.subflow, holder_data.subflow.get_executor());
+            auto* device_taskpath = finalized.get_device_ptr();
+            
+            return InjHolder{device_taskpath};
+        } else if constexpr (InjHolder::operation == operator_type::WHILE_CONDITION) {
+            // WHILE_CONDITION: just copy the condition functor
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& holder_data = orig.template get<orig_idx>();
+            return InjHolder{holder_data.condition};
+        } else if constexpr (InjHolder::operation == operator_type::WHILE_BODY) {
+            // WHILE_BODY: finalize subflow and create device TaskPath (same as SUBFLOW)
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& holder_data = orig.template get<orig_idx>();
+            
+            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
+            using SubFlowType = typename HolderType::SubFlowType_t;
+            using SubFlowExecutor = typename SubFlowType::executor_type;
+            
+            auto finalized = FinalizedFlow<SubFlowType, SubFlowExecutor>(holder_data.subflow, holder_data.subflow.get_executor());
+            auto* device_taskpath = finalized.get_device_ptr();
+            
+            return InjHolder{device_taskpath};
+        } else if constexpr (InjHolder::operation == operator_type::AGGREGATE_PASSTHROUGH) {
+            // Aggregate passthrough is injected, not from original
+            return InjHolder{};
+        } else {
+            // Otherwise, copy lambda from original holder and construct new holder type
+            // Count how many non-injected holders come before this position
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            // Get the lambda from the original holder
+            auto lambda = orig.template get<orig_idx>().lambda;
+            // Construct the injected holder type with the lambda
+            return InjHolder{lambda};
+        }
+    }
+    
+    // Count non-injected holders before position InjIdx
+    template<size_t InjIdx>
+    static constexpr size_t count_non_injected_before() {
+        if constexpr (InjIdx == 0) {
+            return 0;
+        } else {
+            return count_impl<InjIdx>(std::make_index_sequence<InjIdx>{});
+        }
+    }
+    
+    template<size_t InjIdx, size_t... Is>
+    static constexpr size_t count_impl(std::index_sequence<Is...>) {
+        return (((TypeAt<Is, InjectedHolders...>::type::operation != operator_type::BUILD_METADATA &&
+                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_REDUCER_RESULT &&
+                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::AGGREGATE_PASSTHROUGH) ? 1 : 0) + ...);
+    }
+};
+
+} // namespace andes
+
+#endif // ANDES_METADATA_SEGMENTS_CUH

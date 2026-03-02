@@ -1,0 +1,524 @@
+/**
+ * @file task_path.cuh
+ * @brief Task execution paths and context for flow operations
+ * 
+ * Provides TaskPath which manages execution context, coordinates, and
+ * cooperative groups for flow operations. Handles thread mapping and
+ * metadata access during execution.
+ */
+
+#ifndef andes_TASK_PATH_CUH
+#include <andes/utils/andes_assert.cuh>
+#define andes_TASK_PATH_CUH
+
+#include <andes/core/task_path_base.cuh>
+#include <andes/core/flow.cuh>
+#include <andes/core/task.cuh>
+#include <andes/core/metadata_segments.cuh>
+#include <andes/utils/tuple.cuh>
+#include <andes/utils/global_allocator.cuh>
+#include <andes/utils/dims.cuh>
+#include <cooperative_groups.h>
+#include <andes/utils/dims.cuh>
+
+/// Debug print macro
+#ifdef ANDES_DEBUG
+#define ANDES_DEBUG_PRINT(...) printf(__VA_ARGS__)
+#else
+#define ANDES_DEBUG_PRINT(...) ((void)0)
+#endif
+
+namespace andes {
+
+/**
+ * @brief Extract dimension count from FOR_EACH holder
+ * 
+ * @tparam Holder Holder type to extract from
+ */
+template<typename Holder>
+struct GetForEachNDims {
+    static constexpr uint32_t value = 1;  ///< Default dimension count
+};
+
+template<typename LambdaType, size_t MetadataSlot>
+struct GetForEachNDims<for_each_holder<LambdaType, MetadataSlot>> {
+    static constexpr uint32_t value = 2;  ///< TODO: extract from lambda return type
+};
+
+/**
+ * @brief Compute dimension count for task based on previous segment
+ * 
+ * @tparam FusedGroupsType Fused operation groups
+ * @tparam TaskIndex Index of current task
+ */
+template<typename FusedGroupsType, size_t TaskIndex>
+struct ComputeTaskNDims {
+    template<size_t Idx, typename = void>
+    struct Helper {
+        static constexpr uint32_t value = 1;
+    };
+    
+    template<size_t Idx>
+    struct Helper<Idx, std::enable_if_t<(Idx > 0)>> {
+        template<typename T> struct ExtractTypes;
+        template<typename... Ts>
+        struct ExtractTypes<CudaTuple<Ts...>> {
+            using tuple_type = std::tuple<Ts...>;
+        };
+        
+        using FusedTuple = typename ExtractTypes<FusedGroupsType>::tuple_type;
+        using PrevGroup = typename std::tuple_element<Idx - 1, FusedTuple>::type;
+        
+        using PrevTuple = typename ExtractTypes<PrevGroup>::tuple_type;
+        static constexpr size_t last_idx = PrevGroup::size() - 1;
+        using LastHolder = typename std::tuple_element<last_idx, PrevTuple>::type;
+        
+        static constexpr uint32_t value = 
+            (LastHolder::operation == operator_type::FOR_EACH) 
+            ? GetForEachNDims<LastHolder>::value 
+            : 1;
+    };
+    
+    static constexpr uint32_t value = Helper<TaskIndex>::value;
+};
+
+// Helper kernel to allocate and construct TaskPath using global allocator
+template<typename TaskPathType, typename InjectedChainType>
+__global__ void allocate_and_construct_taskpath_kernel(TaskPathType** out_ptr, InjectedChainType injected) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        void* mem = andes::global_malloc(sizeof(TaskPathType));
+        if (mem != nullptr) {
+            *out_ptr = new(mem) TaskPathType(injected);
+        } else {
+            *out_ptr = nullptr;
+        }
+    }
+}
+
+template<typename FlowType, typename ExecutorType>
+class TaskPath : public TaskPathBase {
+public:
+    using flow_type = FlowType;  // Expose for type computation
+    using executor_type = ExecutorType;
+    using flow_chain_type = decltype(std::declval<FlowType>().to_chain());
+    using injected_chain_type = typename ApplyMetadataInjectionToTuple<flow_chain_type>::type;
+    using fused_groups_type = decltype(fusion(std::declval<injected_chain_type>()));
+    static constexpr size_t task_count = fused_groups_type::size();
+    static constexpr size_t num_metadata_slots = ApplyMetadataInjectionToTuple<flow_chain_type>::num_metadata_slots;
+    
+    // Store the original flow's holder chain type for type computation
+    using original_holder_chain_type = typename FlowType::holder_chain_type;
+    
+    // Template to store initial input types - will be set when first task is created
+    template<typename InitialArgsTuple>
+    struct WithInitialArgs {
+        // Ensure InitialArgsTuple is a CudaTuple
+        template<typename T> struct is_cuda_tuple_check : std::false_type {};
+        template<typename... Ts> struct is_cuda_tuple_check<CudaTuple<Ts...>> : std::true_type {};
+        
+        static_assert(is_cuda_tuple_check<InitialArgsTuple>::value,
+                     "InitialArgsTuple must be a CudaTuple<...>, not a raw type or reference");
+        
+        using flow_type_pairs = typename DetermineOriginalArguments<original_holder_chain_type, DummyContext, 0, InitialArgsTuple>::type;
+    };
+
+private:
+    fused_groups_type fused_groups;
+    size_t current_group = 0;
+    ExecutorType* executor_ptr;
+    uint32_t round;
+    
+public:
+    // Accessor for fused groups
+    __device__ auto& get_fused_groups() { return fused_groups; }
+    
+
+    // Host constructor - constructs injected tuple
+    __host__ TaskPath(FlowType flow, ExecutorType* exec = nullptr, uint32_t r = 0) 
+        : fused_groups(fusion(ConstructInjectedTuple<flow_chain_type, injected_chain_type>::construct(flow.to_chain()))),
+          current_group(0), executor_ptr(exec), round(r) {}
+    
+    // Device constructor - takes pre-constructed (possibly transformed) injected tuple
+    template<typename InjectedTupleType>
+    __device__ TaskPath(InjectedTupleType injected, ExecutorType* exec = nullptr, uint32_t r = 0)
+        : fused_groups(fusion(injected)),
+          current_group(0), executor_ptr(exec), round(r) {
+        // #ifdef __CUDA_ARCH__
+        // printf("TaskPath created on device\n");
+        
+        // // Debug: print original chain BEFORE injection
+        // auto original_chain = flow.to_chain();
+        // printf("  Original chain has %lu holders BEFORE injection\n", original_chain.size());
+        // print_chain_holders(original_chain, std::make_index_sequence<decltype(original_chain)::size()>{});
+        
+        // // Print injected chain (reconstruct it for debugging)
+        // auto injected_chain = ConstructInjectedTuple<flow_chain_type, injected_chain_type>::construct(original_chain);
+        // printf("  Injected chain has %lu holders AFTER injection\n", injected_chain.size());
+        // print_chain_holders(injected_chain, std::make_index_sequence<decltype(injected_chain)::size()>{});
+        
+        // ANDES_DEBUG_PRINT("  After fusion: %lu fused groups\n", fused_groups.size());
+        // #endif
+    }
+    
+private:
+    template<typename ChainType, size_t... Is>
+    __device__ void print_chain_holders(const ChainType& chain, std::index_sequence<Is...>) {
+        ((printf("    Holder[%lu]: operation=%s, fusable=%d\n", 
+                 Is, 
+                 operator_type_to_string(chain.template get<Is>().operation),
+                 (int)chain.template get<Is>().fusable)), ...);
+    }
+    
+public:
+    
+    __device__ void set_executor(ExecutorType* exec, uint32_t r) {
+        executor_ptr = exec;
+        round = r;
+    }
+    
+    // Context for FlowTask execution
+    template<typename FlowTaskType>
+    struct TaskPathContext {
+        TaskPath* task_path;
+        ExecutorType* executor;
+        uint32_t round;
+        FlowTaskType* current_task;
+        uint64_t my_tid;  // Thread-local tid for for_each
+        uint32_t block_id;  // Block ID within task (0 to block_size-1)
+        uint32_t tile_id;   // Tile ID within block (0 to tile_size-1)
+        bool filter_passed;  // Thread-local filter state
+        
+        __device__ void set_metadata_slot(size_t slot, void* ptr) {
+            current_task->metadata_slots[slot] = ptr;
+        }
+        
+        __device__ void* get_metadata_slot(size_t slot) const {
+            return current_task->metadata_slots[slot];
+        }
+        
+        // Convenience accessor for user metadata (futures, etc)
+        __device__ void* metadata() const {
+            void* ptr = current_task->future_ptr;
+            ANDES_DEBUG_PRINT("metadata() returning future_ptr=%p from task %p\n", ptr, current_task);
+            return ptr;
+        }
+        
+        template<typename... Args>
+        __device__ void submit_next_task(ArgPack<Args...> results) {
+            // Only block_id=0 should spawn the next task
+            if (block_id != 0) return;
+            
+            auto* next = current_task->getNextTask(results);
+            if (next != nullptr) {
+                if constexpr (!std::is_same_v<ExecutorType, void>) {
+                    executor->submit(next, round);
+                } else {
+                    // DEBUG ONLY: No executor - directly run next task for testing
+                    printf("DEBUG ONLY: Running next task directly (no executor)\n");
+                    next->run(round, 0);
+                    andes::global_free(next);
+                }
+            }
+        }
+        
+        // Helper methods for for_each
+        __host__ __device__ auto get_coords() const {
+            if constexpr (std::is_void_v<FlowTaskType>) {
+                // Type deduction placeholder - return DIMS<1> (DIMS<0> not allowed in device code)
+                return DIMS<1>{0};
+            } else {
+                return current_task->dims.get_dims_from_tid(my_tid);
+            }
+        }
+
+        __host__ __device__ auto get_max_coords() const {
+            if constexpr (std::is_void_v<FlowTaskType>) {
+                // Type deduction placeholder
+                return DIMS<1>{0};
+            } else {
+                return current_task->dims;
+            }
+        }
+        
+        __device__ uint64_t get_tid() const {
+            return my_tid;
+        }
+        
+        __device__ uint32_t get_block_id() const {
+            return block_id;
+        }
+        
+        __device__ uint32_t get_tile_id() const {
+            return tile_id;
+        }
+        
+        // Get block team - threads within the same block_size group
+        __device__ auto get_block_team() const {
+            if constexpr (std::is_void_v<FlowTaskType>) {
+                return cooperative_groups::this_thread();
+            } else {
+                constexpr uint32_t block_size = FlowTaskType::block_size;
+                return cooperative_groups::tiled_partition<block_size>(cooperative_groups::this_thread_block());
+            }
+        }
+        
+        // Get tile team - threads within the same tile_size group, partitioned from block team
+        __device__ auto get_tile_team() const {
+            if constexpr (std::is_void_v<FlowTaskType>) {
+                return cooperative_groups::this_thread();
+            } else {
+                constexpr uint32_t tile_size = FlowTaskType::tile_size;
+                auto block_team = get_block_team();
+                return cooperative_groups::tiled_partition<tile_size>(block_team);
+            }
+        }
+        
+        template<typename T>
+        __device__ T* get_backing_array(size_t index) const {
+            // TODO: backing arrays need a different solution without metadata
+            // For now, return nullptr
+            return nullptr;
+        }
+    };
+    
+    template<typename FlowTaskType>
+    __device__ auto make_context(FlowTaskType* task, uint32_t round, uint64_t tid, uint32_t block_id = 0, uint32_t tile_id = 0) {
+        // Use the tid passed from executor (already gated and calculated correctly)
+        return TaskPathContext<FlowTaskType>{this, executor_ptr, round, task, tid, block_id, tile_id, true};
+    }
+    
+private:
+    // Step 4: Type-level transformation for subflow holders
+    template<typename Holder>
+    struct TransformHolderType {
+        using type = Holder;  // Default: no change
+    };
+    
+    template<typename SubFlowType>
+    struct TransformHolderType<subflow_holder<SubFlowType>> {
+        using SubFlowExecutor = typename SubFlowType::executor_type;
+        using SubFlowTaskPath = TaskPath<SubFlowType, SubFlowExecutor>;
+        using type = subflow_holder_with_taskpath<SubFlowTaskPath>;
+    };
+    
+    // Transform CudaTuple of holders
+    template<typename HolderTuple>
+    struct TransformHolderTuple;
+    
+    template<typename... Holders>
+    struct TransformHolderTuple<CudaTuple<Holders...>> {
+        using type = CudaTuple<typename TransformHolderType<Holders>::type...>;
+    };
+    
+    // Step 4: Transform subflow holders to contain TaskPath pointers
+    template<typename InjectedTuple>
+    __host__ static auto transform_subflow_holders(InjectedTuple injected) {
+        constexpr size_t tuple_size = InjectedTuple::size();
+        return transform_subflow_holders_impl(injected, std::make_index_sequence<tuple_size>{});
+    }
+    
+    template<typename InjectedTuple, size_t... Is>
+    __host__ static auto transform_subflow_holders_impl(InjectedTuple injected, std::index_sequence<Is...>) {
+        return CudaTuple{transform_holder<Is>(injected)...};
+    }
+    
+    template<size_t I, typename InjectedTuple>
+    __host__ static auto transform_holder(InjectedTuple& injected) {
+        auto& holder = injected.template get<I>();
+        
+        // Check if this is a subflow_holder (not already transformed)
+        if constexpr (holder.operation == operator_type::SUBFLOW) {
+            // Check if holder has 'subflow' member (original) or 'device_taskpath' (already transformed)
+            if constexpr (requires { holder.subflow; }) {
+                // Original subflow_holder - transform it
+                auto finalized = holder.subflow.finalize_with_result();
+                auto* taskpath_ptr = finalized.create_device_taskpath();
+                using TaskPathType = std::remove_pointer_t<decltype(taskpath_ptr)>;
+                return subflow_holder_with_taskpath<TaskPathType>{taskpath_ptr};
+            } else {
+                // Already transformed - keep as is
+                return holder;
+            }
+        } else {
+            // Keep other holders unchanged
+            return holder;
+        }
+    }
+    
+public:
+    
+    // Static method to construct TaskPath on device with proper vtable
+    // Returns TaskPath with transformed holder types (subflows become TaskPath pointers)
+    __host__ static auto copy_to_device(FlowType flow_obj) {
+        // Construct injected tuple on host (now includes transformed subflow holders)
+        auto injected = ConstructInjectedTuple<flow_chain_type, injected_chain_type>::construct(flow_obj.to_chain());
+        
+        // Allocate device memory for the output pointer
+        TaskPath** d_out_ptr;
+        cudaMalloc(&d_out_ptr, sizeof(TaskPath*));
+        
+        // Allocate and construct in a single kernel using global allocator
+        allocate_and_construct_taskpath_kernel<TaskPath, injected_chain_type><<<1, 1>>>(d_out_ptr, injected);
+        cudaDeviceSynchronize();
+        
+        // Copy the result back to host
+        TaskPath* d_task_path = nullptr;
+        cudaMemcpy(&d_task_path, d_out_ptr, sizeof(TaskPath*), cudaMemcpyDeviceToHost);
+        
+        // Free the temporary pointer storage
+        cudaFree(d_out_ptr);
+        
+        if (d_task_path == nullptr) {
+            printf("ERROR: Failed to allocate TaskPath on device\n");
+        }
+        
+        return d_task_path;
+    }
+    
+    // Helper to convert transformed tuple to flow type with ExecutorType
+    template<typename TransformedTuple>
+    struct ConvertTransformedTupleToFlow;
+    
+    template<typename... TransformedHolders>
+    struct ConvertTransformedTupleToFlow<CudaTuple<TransformedHolders...>> {
+        using type = flow<ExecutorType, TransformedHolders...>;
+    };
+    
+    // Implement virtual methods from TaskPathBase
+    __device__ bool isFinished() const override {
+        return current_group >= fused_groups.size();
+    }
+    
+    // Type-safe sequential task creation
+    // Uses compile-time computed N_DIMS based on previous segment
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args) {
+        constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
+        auto dims = make_default_dims<N_DIMS>();
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, nullptr, nullptr, nullptr);
+    }
+    
+    // Overload with reducer parameter
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer) {
+        constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
+        auto dims = make_default_dims<N_DIMS>();
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, nullptr, nullptr);
+    }
+    
+    // Overload with reducer and future parameters
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future) {
+        constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
+        auto dims = make_default_dims<N_DIMS>();
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, nullptr);
+    }
+    
+    // Overload with reducer, future, and parent_reducer parameters
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, ReducerMetadataBase* parent_reducer) {
+        constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
+        auto dims = make_default_dims<N_DIMS>();
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, parent_reducer);
+    }
+    
+private:
+    // Helper to create DIMS with all dimensions = 1
+    template<uint32_t N_DIMS>
+    __device__ static DIMS<N_DIMS> make_default_dims() {
+        return make_default_dims_impl<N_DIMS>(std::make_index_sequence<N_DIMS>{});
+    }
+    
+    template<uint32_t N_DIMS, size_t... Is>
+    __device__ static DIMS<N_DIMS> make_default_dims_impl(std::index_sequence<Is...>) {
+        return DIMS<N_DIMS>(((void)Is, 1)...);  // Each dimension = 1, (void)Is suppresses warning
+    }
+    
+public:
+    
+    // Generic: create task with N_DIMS dimensions (N_DIMS deduced from dims argument)
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, ReducerMetadataBase* parent_reducer) {
+        static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
+        
+        auto current_fused_group = fused_groups.template get<Index>();
+        auto holder_chain = HolderChain(current_fused_group);
+        
+        // Extract block_size and tile_size from first holder
+        constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
+        constexpr uint32_t TileSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::tile_size;
+        
+        using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, TileSize, InitialArgsTuple, OutputArgs...>;
+        
+        andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
+
+        void* mem = andes::global_malloc(sizeof(task_type));
+
+        andes_assert(mem != nullptr, "Bad allocation\n");
+        auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
+        
+        // Pass reducer, future, and parent_reducer to child task
+        task->reducer_ptr = reducer;
+        task->future_ptr = future;
+        task->parent_reducer_ptr = parent_reducer;
+        
+        return task;
+    }
+
+    // Non-virtual template method for getting next task with specific index and arguments
+    template<size_t GroupIndex, uint32_t N_DIMS = 1, typename... Args>
+    __device__ GpuTaskBase* getNextTask(ArgPack<Args...> input_args, DIMS<N_DIMS> dims = DIMS<1>(1)) {
+        static_assert(GroupIndex < fused_groups.size(), "Group index out of bounds");
+        
+        auto current_fused_group = fused_groups.template get<GroupIndex>();
+        auto holder_chain = HolderChain(current_fused_group);
+        
+        // Extract block_size and tile_size from first holder
+        constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
+        constexpr uint32_t TileSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::tile_size;
+        
+        // InitialArgsTuple is CudaTuple<Args...>, Args... are the actual task input types
+        using task_type = FlowTask<TaskPath, GroupIndex, decltype(holder_chain), N_DIMS, BlockSize, TileSize, CudaTuple<Args...>, Args...>;
+        
+        andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
+
+        void* mem = andes::global_malloc(sizeof(task_type));
+
+        andes_assert(mem != nullptr, "Bad allocation\n");
+        auto* task = new(mem) task_type(holder_chain, input_args, this, dims, dims.get_size());
+        
+        // Initialize to nullptr (this is for standalone usage without futures/reducers)
+        task->reducer_ptr = nullptr;
+        task->future_ptr = nullptr;
+        
+        return task;
+    }
+
+    __host__ __device__ constexpr size_t size() const {
+        return fused_groups_type::size();
+    }
+    
+    __device__ void destroy() override {
+        // Cleanup if needed
+    }
+    
+    __host__ __device__ auto get_fused_groups() const {
+        return fused_groups;
+    }
+    
+    template<size_t GroupIndex>
+    __host__ __device__ auto get_group() const {
+        return fused_groups.template get<GroupIndex>();
+    }
+};
+
+// Factory function to create TaskPath from flow
+// ExecutorType defaults to void* for tests that don't use executor
+template<typename FlowType, typename ExecutorType = void>
+__host__ auto make_task_path(FlowType flow) {
+    return TaskPath<FlowType, ExecutorType>(flow);
+}
+
+} // namespace andes
+
+#endif // andes_TASK_PATH_CUH

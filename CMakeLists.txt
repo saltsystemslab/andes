@@ -129,6 +129,13 @@ if (ANDES_CORRECTNESS)
 
 endif(ANDES_CORRECTNESS)
 
+# Add debug tests
+option(ANDES_DEBUG_TESTS "Build andes debug tests" ON)
+
+if (ANDES_DEBUG_TESTS)
+  add_subdirectory(debug)
+endif(ANDES_DEBUG_TESTS)
+
 # Add demos
 option(ANDES_DEMOS "Build andes parallel demos" ON)
 

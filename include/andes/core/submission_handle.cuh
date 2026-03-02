@@ -1,0 +1,242 @@
+/**
+ * @file submission_handle.cuh
+ * @brief Handle for submitted flow executions with result retrieval
+ * 
+ * Provides handles for managing submitted flows and retrieving their results.
+ * Supports both host-side and device-side futures for asynchronous coordination.
+ */
+
+#ifndef ANDES_SUBMISSION_HANDLE_CUH
+#define ANDES_SUBMISSION_HANDLE_CUH
+
+#include <memory>
+#include <optional>
+#include <cuda_runtime.h>
+#include <andes/utils/tuple.cuh>
+#include <vector>
+
+namespace andes {
+
+// Forward declarations
+class SubmissionHandleBase;
+
+/**
+ * @brief Singleton manager for active submission handles
+ * 
+ * Manages the lifetime of submission handles to prevent premature cleanup.
+ * Handles are automatically cleared when no longer needed.
+ */
+class ActiveHandleManager {
+    std::vector<std::shared_ptr<SubmissionHandleBase>> handles;
+    
+    ActiveHandleManager() = default;
+    
+public:
+    /**
+     * @brief Get the singleton instance
+     * 
+     * @return Reference to the manager instance
+     */
+    static ActiveHandleManager& instance() {
+        static ActiveHandleManager mgr;
+        return mgr;
+    }
+    
+    /**
+     * @brief Add a handle to be managed
+     * 
+     * @param handle Shared pointer to submission handle
+     */
+    void add(std::shared_ptr<SubmissionHandleBase> handle) {
+        handles.push_back(handle);
+    }
+    
+    /**
+     * @brief Clear all managed handles
+     */
+    void clear() {
+        handles.clear();
+    }
+};
+
+/**
+ * @brief Base class for submission handles to allow polymorphic storage
+ */
+class SubmissionHandleBase {
+public:
+    virtual ~SubmissionHandleBase() = default;
+};
+
+// Forward declaration
+template<typename... ResultTypes>
+class SubmissionHandle;
+
+/**
+ * @brief Type trait to detect SubmissionHandle types
+ * 
+ * @tparam T Type to check
+ */
+template<typename T>
+struct is_submission_handle : std::false_type {};
+
+template<typename... ResultTypes>
+struct is_submission_handle<SubmissionHandle<ResultTypes...>> : std::true_type {};
+
+/**
+ * @brief Convert argument to device-compatible form
+ * 
+ * Converts SubmissionHandles to DeviceFuture pointers, passes other types through.
+ * 
+ * @tparam T Argument type
+ * @param arg Argument to convert
+ * @return Device-compatible value
+ */
+template<typename T>
+__host__ auto convert_arg_to_device(T&& arg) {
+    if constexpr (is_submission_handle<std::decay_t<T>>::value) {
+        return arg.get_device_future();
+    } else {
+        // Return by value to avoid reference types in ArgPack
+        return std::decay_t<T>(std::forward<T>(arg));
+    }
+}
+
+/**
+ * @brief Device-side future for storing asynchronous results
+ * 
+ * Stores results on the GPU with readiness tracking. Can be automatically
+ * managed by the flow system or manually controlled.
+ * 
+ * @tparam ResultTypes Types of result values
+ */
+template<typename... ResultTypes>
+struct DeviceFuture {
+    CudaTuple<ResultTypes...> result;  ///< Stored result values
+    bool ready = false;                ///< Whether result is available
+    bool flow_managed = false;         ///< True if flow system manages lifetime
+    
+    /**
+     * @brief Set the result value
+     * 
+     * @param res Result tuple to store
+     */
+    __device__ void set(const CudaTuple<ResultTypes...>& res) {
+        //printf("DeviceFuture::set() called at %p\n", this);
+        result = res;
+        //__threadfence_system();  // Ensure result is visible before setting ready
+        ready = true;
+        //printf("DeviceFuture::set() complete, ready=%d\n", ready);
+    }
+    
+    /**
+     * @brief Check if result is ready
+     * 
+     * @return true if result is available, false otherwise
+     */
+    __device__ bool is_ready() const {
+        return ready;
+    }
+};
+
+// Host-side handle for accessing results
+template<typename... ResultTypes>
+class SubmissionHandle : public SubmissionHandleBase {
+    std::shared_ptr<DeviceFuture<ResultTypes...>> device_future;
+    mutable std::optional<CudaTuple<ResultTypes...>> cached_result;
+    
+public:
+    SubmissionHandle() {
+        //printf("Allocating DeviceFuture, sizeof = %lu\n", (unsigned long)sizeof(DeviceFuture<ResultTypes...>));
+        DeviceFuture<ResultTypes...>* d_ptr;
+        cudaMalloc(&d_ptr, sizeof(DeviceFuture<ResultTypes...>));
+        cudaMemset(d_ptr, 0, sizeof(DeviceFuture<ResultTypes...>));
+        
+        device_future = std::shared_ptr<DeviceFuture<ResultTypes...>>(
+            d_ptr,
+            [](DeviceFuture<ResultTypes...>* ptr) { cudaFree(ptr); }
+        );
+    }
+    
+    DeviceFuture<ResultTypes...>* get_device_future() const {
+        return device_future.get();
+    }
+    
+    // Get the shared_ptr to keep device future alive
+    std::shared_ptr<DeviceFuture<ResultTypes...>> get_device_future_shared() const {
+        return device_future;
+    }
+    
+    // Non-blocking get - returns empty optional if not ready
+    std::optional<CudaTuple<ResultTypes...>> try_get() const {
+        if (cached_result) {
+            return cached_result;
+        }
+        
+        // Check if ready without waiting
+        bool ready = false;
+        cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
+        
+        if (!ready) {
+            return std::nullopt;
+        }
+        
+        // Copy result
+        CudaTuple<ResultTypes...> result(ResultTypes{}...);
+        cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
+        cached_result = result;
+        return cached_result;
+    }
+    
+    // Blocking get - waits for result
+    const CudaTuple<ResultTypes...>& get() const {
+        if (!cached_result) {
+            // Check if ready after synchronization
+            bool ready = false;
+            cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
+            
+            if (!ready) {
+                fprintf(stderr, "ERROR: Future %p not ready after executor completion!\n", device_future.get());
+                fprintf(stderr, "This indicates the task never executed or didn't write to its future.\n");
+                throw std::runtime_error("Future not ready - task did not complete");
+            }
+            
+            // Copy result - initialize with default values first
+            CudaTuple<ResultTypes...> result(ResultTypes{}...);
+            cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
+            cached_result = result;
+        }
+        return *cached_result;
+    }
+    
+    // Non-blocking check
+    bool is_ready() const {
+        if (cached_result) return true;
+        
+        bool ready;
+        cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
+        return ready;
+    }
+};
+
+// Operation that writes result to future from task metadata
+template<typename... ResultTypes>
+struct FinishFuture {
+    template<typename Context>
+    __device__ CudaTuple<> operator()(Context& ctx, const ResultTypes&... results) const {
+        printf("FinishFuture called with %lu result(s)\n", sizeof...(ResultTypes));
+        // Get future pointer from task metadata (last slot)
+        auto* future = static_cast<DeviceFuture<ResultTypes...>*>(ctx.metadata());
+        printf("Future pointer from metadata: %p\n", future);
+        if (future != nullptr) {
+            future->set(CudaTuple<ResultTypes...>(results...));
+            printf("Future set successfully\n");
+        } else {
+            printf("WARNING: Future pointer is null!\n");
+        }
+        return CudaTuple<>();
+    }
+};
+
+} // namespace andes
+
+#endif // ANDES_SUBMISSION_HANDLE_CUH

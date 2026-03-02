@@ -1,0 +1,1793 @@
+/**
+ * @file flow.cuh
+ * @brief Core flow building and chaining functionality for GPU-accelerated functional programming
+ * 
+ * This file contains the main Flow class and related types for building GPU-accelerated
+ * functional programming flows with automatic task fusion and asynchronous execution.
+ * 
+ * @section flow_overview Flow System Overview
+ * 
+ * The andes flow system enables functional programming patterns on GPU with:
+ * - **Automatic Task Fusion**: Multiple operations fused into single GPU kernels
+ * - **Type-Safe Chaining**: Compile-time type checking of operation compatibility
+ * - **Asynchronous Execution**: Non-blocking GPU task execution with futures
+ * - **Zero-Overhead Abstraction**: All flow building happens at compile time
+ * 
+ * @section flow_operators Flow Operators
+ * 
+ * @subsection op_transform transform()
+ * 
+ * **Purpose**: Apply a function to transform each input value.
+ * 
+ * **Signature**:
+ * ```cpp
+ * template<typename Func>
+ * auto transform(Func func)
+ * ```
+ * 
+ * **Behavior**:
+ * - Applies `func` to each input value
+ * - Automatically unwraps CudaTuple arguments
+ * - Must return CudaTuple (use wrap() helper)
+ * - Can produce single or multiple output values
+ * - Fusable with adjacent operations
+ * 
+ * **Example**:
+ * ```cpp
+ * // Simple transformation
+ * struct AddOne {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+ *         return wrap(x + 1);
+ *     }
+ * };
+ * 
+ * auto flow1 = flow(executor).transform(AddOne{});
+ * 
+ * // Multi-value output
+ * struct SplitValue {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int, float> operator()(Context& ctx, int x) const {
+ *         return wrap(x, x * 2.0f);
+ *     }
+ * };
+ * 
+ * auto flow2 = flow(executor).transform(SplitValue{});
+ * 
+ * // Chained transformations (automatically fused)
+ * struct MultiplyTwo {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+ *         return wrap(x * 2);
+ *     }
+ * };
+ * 
+ * auto flow3 = flow(executor)
+ *     .transform(AddOne{})
+ *     .transform(MultiplyTwo{});
+ * ```
+ * 
+ * **Parallel Execution**:
+ * ```cpp
+ * // Execute with block size of 256 threads
+ * auto flow4 = flow(executor)
+ *     .transform(op(AddOne{}).block<256>());
+ * 
+ * // Or use .block() after the operation
+ * auto flow5 = flow(executor)
+ *     .transform(AddOne{})
+ *     .block<256>();
+ * ```
+ * 
+ * @subsection op_filter filter()
+ * 
+ * **Purpose**: Conditionally pass values through based on a predicate.
+ * 
+ * **Signature**:
+ * ```cpp
+ * template<typename Func>
+ * auto filter(Func predicate)
+ * ```
+ * 
+ * **Behavior**:
+ * - Evaluates `predicate` for each input
+ * - If true, passes value to next operation
+ * - If false, terminates flow for that value
+ * - Fusable with adjacent operations
+ * 
+ * **Example**:
+ * ```cpp
+ * // Keep only even numbers
+ * struct IsEven {
+ *     template<typename Context>
+ *     __device__ bool operator()(Context& ctx, int x) const {
+ *         return x % 2 == 0;
+ *     }
+ * };
+ * 
+ * auto flow1 = flow(executor)
+ *     .transform(AddOne{})
+ *     .filter(IsEven{})
+ *     .transform(MultiplyTwo{});
+ * 
+ * // Range check
+ * struct InRange {
+ *     template<typename Context>
+ *     __device__ bool operator()(Context& ctx, int x) const {
+ *         return x > 0 && x < 100;
+ *     }
+ * };
+ * 
+ * auto flow2 = flow(executor).filter(InRange{});
+ * ```
+ * 
+ * @subsection op_reduce reduce()
+ * 
+ * **Purpose**: Parallel reduction to combine multiple values into one.
+ * 
+ * **Signature**:
+ * ```cpp
+ * template<typename ReducerType>
+ * auto reduce(ReducerType reducer)
+ * ```
+ * 
+ * **Behavior**:
+ * - Applies reducer to combine all values in parallel
+ * - Uses atomic operations for thread-safe aggregation
+ * - Automatically extracts final result
+ * - Not fusable (creates task boundary)
+ * 
+ * **Example**:
+ * ```cpp
+ * // Sum reducer
+ * struct SumReducer : ReducerBase<SumReducer, int> {
+ *     __device__ void aggregate(int* acc, int value) {
+ *         atomicAdd(acc, value);
+ *     }
+ *     __device__ int get_result() const { return accumulator; }
+ *     __device__ static int default_value() { return 0; }
+ * };
+ * 
+ * // Use in flow
+ * auto flow1 = flow()
+ *     .transform([](auto& ctx, int x) { return x * 2; })
+ *     .reduce(SumReducer{});  // Sums all transformed values
+ * 
+ * // With parallel blocks
+ * auto flow2 = flow()
+ *     .transform([](auto& ctx, int x) { return x * 2; })
+ *     .reduce(op(SumReducer{}).block<256>());
+ * ```
+ * 
+ * @subsection op_for_each for_each()
+ * 
+ * **Purpose**: Spawn multiple parallel tasks based on dimensions returned by functor.
+ * 
+ * **Signature**:
+ * ```cpp
+ * template<typename Func>
+ * auto for_each(Func func)
+ * ```
+ * 
+ * **Behavior**:
+ * - Functor returns DIMS<N>(...) specifying iteration dimensions
+ * - Spawns parallel tasks for each coordinate in the dimensions
+ * - Subsequent operations receive coordinates via `ctx.get_coords()`
+ * - Not fusable (creates task boundary)
+ * 
+ * **Example**:
+ * ```cpp
+ * // Spawn 2x2 grid of tasks
+ * struct Spawn2x2 {
+ *     template<typename Context>
+ *     __device__ auto operator()(Context& ctx, int input) const {
+ *         return DIMS<2>(2, 2);  // 2D: 2 rows × 2 columns
+ *     }
+ * };
+ * 
+ * // Process each coordinate
+ * struct ProcessCoord {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int input) const {
+ *         auto coords = ctx.get_coords();
+ *         uint64_t x = coords[0];
+ *         uint64_t y = coords[1];
+ *         return wrap(static_cast<int>(x + y + input));
+ *     }
+ * };
+ * 
+ * auto flow1 = flow()
+ *     .for_each(Spawn2x2{})
+ *     .transform(ProcessCoord{});
+ * 
+ * // Dynamic dimensions based on input
+ * struct SpawnN {
+ *     template<typename Context>
+ *     __device__ auto operator()(Context& ctx, uint64_t n) const {
+ *         return DIMS<1>(n);  // 1D: spawn n tasks
+ *     }
+ * };
+ * ```
+ * 
+ * @subsection op_aggregate aggregate()
+ * 
+ * **Purpose**: Collect multiple values into a ConcurrentVector (created automatically).
+ * 
+ * **Signature**:
+ * ```cpp
+ * template<typename Func>
+ * auto aggregate(Func aggregator)
+ * ```
+ * 
+ * **Behavior**:
+ * - Creates ConcurrentVector automatically
+ * - Passes vector pointer to next operation
+ * - Thread-safe insertion
+ * - Not fusable (creates task boundary)
+ * 
+ * **Example**:
+ * ```cpp
+ * struct PassThrough {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+ *         return wrap(x);
+ *     }
+ * };
+ * 
+ * struct PrintVectorSize {
+ *     template<typename Context, typename Vector>
+ *     __device__ CudaTuple<> operator()(Context& ctx, Vector* vec) const {
+ *         printf("Vector size: %lu\n", vec->get_size());
+ *         return wrap();
+ *     }
+ * };
+ * 
+ * auto my_flow = flow(executor)
+ *     .transform(PassThrough{})
+ *     .aggregate(PassThrough{})  // Collects into auto-created vector
+ *     .transform(PrintVectorSize{});  // Receives vector pointer
+ * ```
+ * 
+ * @subsection op_subflow subflow()
+ * 
+ * **Purpose**: Execute another flow asynchronously as a nested operation.
+ * 
+ * **Signature**:
+ * ```cpp
+ * template<typename SubFlowType>
+ * auto subflow(SubFlowType sub_flow)
+ * ```
+ * 
+ * **Behavior**:
+ * - Launches sub_flow as separate asynchronous task
+ * - Returns DeviceFuture pointer for result
+ * - Enables parallel decomposition
+ * - Not fusable (creates task boundary)
+ * 
+ * **Example**:
+ * ```cpp
+ * // Define subflow
+ * auto sub = flow(executor)
+ *     .transform(AddOne{})
+ *     .transform(MultiplyByTwo{});
+ * 
+ * // Use in parent flow
+ * struct CaptureResult {
+ *     int* result_ptr;
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+ *         *result_ptr = x;
+ *         return wrap(x);
+ *     }
+ * };
+ * 
+ * auto parent = flow(executor)
+ *     .subflow(sub)  // Returns future
+ *     .transform(CaptureResult{d_result});
+ * 
+ * auto finalized = parent.finalize();
+ * finalized.submit(5);  // Input: 5 -> (5+1)*2 = 12
+ * ```
+ * ```
+ * 
+ * @subsection op_while_loop while_loop()
+ * 
+ * **Purpose**: Repeat a subflow while a condition is true.
+ * 
+ * **Signature**:
+ * ```cpp
+ * template<typename CondFunc, typename SubFlowType>
+ * auto while_loop(CondFunc condition, SubFlowType body)
+ * ```
+ * 
+ * **Behavior**:
+ * - Evaluates `condition` before each iteration
+ * - Executes `body` if condition is true
+ * - Repeats until condition is false
+ * - Not fusable (creates task boundary)
+ * 
+ * **Example**:
+ * ```cpp
+ * // Condition functor
+ * struct LessThan100 {
+ *     template<typename Context>
+ *     __device__ bool operator()(Context& ctx, int x) const {
+ *         return x < 100;
+ *     }
+ * };
+ * 
+ * // Loop body
+ * auto body = flow()
+ *     .transform([](auto& ctx, int x) { return wrap(x * 2); });
+ * 
+ * // While loop
+ * auto flow1 = flow()
+ *     .transform([](auto& ctx, int x) { return wrap(x + 1); })
+ *     .while_loop(LessThan100{}, body);
+ * ```
+ * 
+ * @section flow_modifiers Flow Modifiers
+ * 
+ * @subsection mod_block block<N>()
+ * 
+ * **Purpose**: Set the block size (threads per block) for the last operation.
+ * 
+ * **Example**:
+ * ```cpp
+ * auto flow1 = flow()
+ *     .transform([](auto& ctx, int x) { return wrap(x + 1); })
+ *     .block<256>();  // Execute with 256 threads per block
+ * ```
+ * 
+ * @subsection mod_tile tile<N>()
+ * 
+ * **Purpose**: Set tile size for cooperative group operations within blocks.
+ * 
+ * Tile size determines the size of thread tiles for cooperative operations.
+ * Use `ctx.get_tile_team()` to access the tile team for reductions and other
+ * collective operations within the tile.
+ * 
+ * **Example**:
+ * ```cpp
+ * struct TileMax {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int value) const {
+ *         auto team = ctx.get_tile_team();  // Get tile team
+ *         int max_val = cooperative_groups::reduce(team, value, 
+ *                                          cooperative_groups::greater<int>());
+ *         return wrap(max_val);
+ *     }
+ * };
+ * 
+ * auto flow1 = flow()
+ *     .transform(TileMax{})
+ *     .block<256>()
+ *     .tile<32>();  // 32 threads per tile for cooperative operations
+ * ```
+ * 
+ * @section flow_execution Flow Execution
+ * 
+ * @subsection exec_finalize finalize()
+ * 
+ * **Purpose**: Prepare flow for execution without result retrieval.
+ * 
+ * **Example**:
+ * ```cpp
+ * auto my_flow = flow(executor)
+ *     .transform(AddOne{})
+ *     .transform(MultiplyTwo{});
+ * 
+ * auto finalized = my_flow.finalize();
+ * finalized.submit(42);
+ * executor->launch_tasks();
+ * ```
+ * 
+ * @subsection exec_finalize_result finalize_with_result()
+ * 
+ * **Purpose**: Prepare flow for execution with result retrieval.
+ * 
+ * **Example**:
+ * ```cpp
+ * auto my_flow = flow(executor)
+ *     .transform(AddOne{})
+ *     .transform(MultiplyTwo{});
+ * 
+ * auto finalized = my_flow.finalize_with_result();
+ * auto handle = finalized.submit(42);
+ * executor->launch_tasks();
+ * 
+ * // Get result as CudaTuple
+ * auto result_tuple = handle.get();  // Returns CudaTuple<int>
+ * int result = result_tuple.template get<0>();  // Extract: (42+1)*2 = 86
+ * ```
+ * 
+ * @section flow_fusion Task Fusion
+ * 
+ * The flow system automatically fuses adjacent fusable operations into single GPU kernels:
+ * 
+ * ```cpp
+ * // These three operations are fused into one kernel
+ * auto fused = flow(executor)
+ *     .transform(AddOne{})
+ *     .filter(IsEven{})
+ *     .transform(MultiplyTwo{});
+ * ```
+ * 
+ * **Fusion Rules**:
+ * - transform() and filter() are fusable
+ * - reduce(), for_each(), aggregate(), subflow(), while_loop() are not fusable
+ * - Operations must have matching block and tile sizes to fuse
+ * 
+ * @section flow_best_practices Best Practices
+ * 
+ * 1. **Maximize Fusion**: Chain transform/filter operations for better performance
+ * 2. **Use Parallel Blocks**: Set appropriate block counts for large datasets
+ * 3. **Minimize Subflows**: Each subflow creates overhead; use when needed for parallelism
+ * 4. **Stateless Functors**: All functors must be stateless (no captures) for GPU execution
+ * 5. **Type Safety**: Let the compiler catch type mismatches at compile time
+ */
+
+#ifndef andes_FLOW_CUH
+#define andes_FLOW_CUH
+
+// #include <andes/core/future.cuh>
+// #include <andes/core/fusion.cuh>
+// #include <andes/core/operation_list.cuh>
+// #include <andes/utils/function_traits.cuh>
+// #include <andes/utils/tuple.cuh>
+#include <andes/utils/arg_pack.cuh>
+#include <andes/utils/tuple.cuh>
+#include <andes/operations/reduce.cuh>
+#include <andes/core/holder_chain.cuh>
+
+/// Debug print macro - enabled when ANDES_DEBUG is defined
+#ifdef ANDES_DEBUG
+#define ANDES_DEBUG_PRINT(...) printf(__VA_ARGS__)
+#else
+#define ANDES_DEBUG_PRINT(...) ((void)0)
+#endif
+
+// Forward declarations
+namespace andes {
+    template<typename... ResultTypes>
+    struct FinishFuture;
+    
+    template<typename FlowType, typename ExecutorType>
+    class FinalizedFlow;
+    
+    template<typename FlowType, typename ExecutorType>
+    class FinalizedFlowWithResult;
+}
+
+namespace andes {
+
+/**
+ * @brief Types of operations supported in flow chains
+ * 
+ * Each operation type has different execution semantics and fusion capabilities.
+ */
+enum class operator_type {
+  TRANSFORM,                    ///< Element-wise transformation operation
+  FILTER,                       ///< Conditional filtering operation
+  REDUCE,                       ///< Parallel reduction operation
+  FOR_EACH,                     ///< Parallel iteration operation
+  AGGREGATE,                    ///< Aggregation operation
+  RECURSE,                      ///< Recursive operation
+  BUILD_METADATA,               ///< Injected operation to build metadata before parallel ops
+  EXTRACT_REDUCER_RESULT,       ///< Injected operation to extract result from reducer
+  SUBFLOW,                      ///< Execute a subflow asynchronously with future
+  CLEANUP_FUTURE,               ///< Injected operation to free future after continuation
+  WHILE_CONDITION,              ///< Check condition for while loop
+  WHILE_BODY,                   ///< Execute body of while loop (subflow)
+  AGGREGATE_PASSTHROUGH         ///< Injected operation to pass aggregate vector to continuation
+};
+
+/**
+ * @brief Convert operator_type enum to string representation
+ * 
+ * @param op The operator type to convert
+ * @return String name of the operator type
+ */
+__host__ __device__ inline const char* operator_type_to_string(operator_type op) {
+    switch(op) {
+        case operator_type::TRANSFORM: return "TRANSFORM";
+        case operator_type::FILTER: return "FILTER";
+        case operator_type::REDUCE: return "REDUCE";
+        case operator_type::FOR_EACH: return "FOR_EACH";
+        case operator_type::AGGREGATE: return "AGGREGATE";
+        case operator_type::RECURSE: return "RECURSE";
+        case operator_type::BUILD_METADATA: return "BUILD_METADATA";
+        case operator_type::EXTRACT_REDUCER_RESULT: return "EXTRACT_REDUCER_RESULT";
+        case operator_type::SUBFLOW: return "SUBFLOW";
+        case operator_type::CLEANUP_FUTURE: return "CLEANUP_FUTURE";
+        case operator_type::WHILE_CONDITION: return "WHILE_CONDITION";
+        case operator_type::WHILE_BODY: return "WHILE_BODY";
+        case operator_type::AGGREGATE_PASSTHROUGH: return "AGGREGATE_PASSTHROUGH";
+        default: return "UNKNOWN";
+    }
+}
+
+/**
+ * @brief Metadata builder types for different parallel operations
+ * 
+ * Used to identify what metadata needs to be built before execution.
+ */
+enum class metadata_type {
+  REDUCE,      ///< Metadata for reduction operations
+  AGGREGATE,   ///< Metadata for aggregation operations
+  FOR_EACH     ///< Metadata for parallel iteration
+};
+
+/**
+ * @brief Convert stateless lambda to function pointer for template storage
+ * 
+ * @tparam F Lambda or functor type
+ * @param f The function to convert
+ * @return Function pointer
+ * 
+ * @note The function must be stateless (no captures) to be stored in template parameters
+ */
+template<typename F>
+constexpr auto to_function_pointer(F f) {
+    static_assert(std::is_convertible_v<F, decltype(+f)>, 
+                 "Function must be stateless (no captures) to be stored in template");
+    return +f; // Convert stateless lambda to function pointer
+}
+
+/**
+ * @brief Holder for stateless function operations in flow chains
+ * 
+ * Stores function as compile-time template parameter for zero runtime overhead.
+ * All function holders are completely stateless and have zero size.
+ * 
+ * @tparam func Compile-time function pointer
+ * @tparam op Operation type (TRANSFORM, FILTER, etc.)
+ * @tparam can_fuse Whether this operation can be fused with adjacent operations
+ */
+template<auto func, const operator_type op, const bool can_fuse>
+struct function_holder {
+    using function_type = decltype(func);
+    static constexpr operator_type operation = op;
+    static constexpr bool fusable = can_fuse;
+    static constexpr auto function = func;
+    
+    // No data members - completely stateless!
+    
+    /**
+     * @brief Call the stored function with provided arguments
+     * 
+     * @tparam Args Argument types
+     * @param args Arguments to forward to the function
+     * @return Result of function call
+     */
+    template<typename... Args>
+    __host__ __device__ constexpr static auto call(Args&&... args) {
+        return func(std::forward<Args>(args)...);
+    }
+    
+    /// Zero-size type constructor
+    constexpr function_holder() = default;
+};
+
+/**
+ * @brief Metadata builder holder injected before operations that need metadata
+ * 
+ * This holder is automatically injected into flow chains before operations like
+ * REDUCE, AGGREGATE, and FOR_EACH that require metadata allocation.
+ * 
+ * @tparam MetaType Type of metadata to build
+ * @tparam SlotIndex Compile-time slot in the metadata array
+ * @tparam SourceIndex Index in original flow
+ * @tparam ReducerType Type of reducer (for REDUCE operations)
+ * @tparam BlockSize Block size for parallel operations
+ * @tparam TileSize Tile size for parallel operations
+ */
+template<metadata_type MetaType, size_t SlotIndex, size_t SourceIndex, typename ReducerType = void, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct metadata_builder_holder {
+    static constexpr operator_type operation = operator_type::BUILD_METADATA;
+    static constexpr bool fusable = true;
+    static constexpr metadata_type meta_type = MetaType;
+    static constexpr size_t slot_index = SlotIndex;
+    static constexpr size_t source_index = SourceIndex;  // Index in original flow
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    /**
+     * @brief Operator called during flow execution
+     * 
+     * @tparam Context Execution context type
+     * @tparam Args Argument types
+     * @param ctx Execution context
+     * @param args Arguments (unused, metadata allocation handled in task.cuh)
+     * 
+     * @note Metadata allocation is handled in task.cuh BUILD_METADATA operation
+     */
+    template<typename Context, typename... Args>
+    __device__ void operator()(Context& ctx, Args&&... args) const {
+        // Metadata allocation is now handled in task.cuh BUILD_METADATA operation
+        // This holder just marks where metadata should be built
+    }
+    
+    constexpr metadata_builder_holder() = default;
+};
+
+/**
+ * @brief Extract reducer result holder injected after REDUCE operations
+ * 
+ * Automatically extracts the final result from a reducer after parallel reduction completes.
+ * 
+ * @tparam ReducerType Type of the reducer
+ * @tparam BlockSize Block size used in reduction
+ * @tparam TileSize Tile size used in reduction
+ */
+template<typename ReducerType, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct extract_reducer_result_holder {
+    static constexpr operator_type operation = operator_type::EXTRACT_REDUCER_RESULT;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    /// Helper to deduce result type from reducer
+    template<typename T, typename = void>
+    struct result_type_helper {
+        using type = CudaTuple<int>;  // Fallback
+    };
+    
+    template<typename T>
+    struct result_type_helper<T, std::void_t<decltype(std::declval<T>().get_result())>> {
+        using type = CudaTuple<decltype(std::declval<T>().get_result())>;
+    };
+    
+    using result_type = typename result_type_helper<ReducerType>::type;
+    
+    /**
+     * @brief Extract result from reducer metadata
+     * 
+     * @tparam Context Execution context type
+     * @param ctx Execution context containing reducer metadata
+     * @return Wrapped result value
+     */
+    template<typename Context>
+    __device__ auto operator()(Context& ctx) const {
+        auto* meta = static_cast<ReducerMetadata<ReducerType>*>(ctx.current_task->reducer_ptr);
+        return wrap(meta->reducer.get_result());
+    }
+    
+    constexpr extract_reducer_result_holder() = default;
+};
+
+// Passthrough holder for aggregate continuation
+template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct aggregate_passthrough_holder {
+    static constexpr operator_type operation = operator_type::AGGREGATE_PASSTHROUGH;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    template<typename VectorPtr>
+    using result_type = CudaTuple<VectorPtr>;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    template<typename Context, typename VectorPtr>
+    __device__ auto operator()(Context& ctx, VectorPtr vec) const {
+        return wrap(vec);
+    }
+    
+    constexpr aggregate_passthrough_holder() = default;
+};
+
+// Holder for cleaning up futures after continuation reads from them
+template<typename FutureType>
+struct cleanup_future_holder {
+    static constexpr operator_type operation = operator_type::CLEANUP_FUTURE;
+    static constexpr bool fusable = true;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
+    
+    FutureType* future_ptr;
+    
+    __host__ __device__ cleanup_future_holder(FutureType* ptr) : future_ptr(ptr) {}
+    
+    template<typename Context, typename... Args>
+    __device__ auto operator()(Context& ctx, Args&&... args) const {
+        // Free the future
+        andes::global_free(future_ptr);
+        // Forward arguments unchanged
+        return make_arg_pack(std::forward<Args>(args)...);
+    }
+};
+
+// Evaluator class for executing CudaTuple of lambda holders
+template<typename... Holders>
+class evaluator {
+private:
+    CudaTuple<Holders...> holders;
+    bool passed_filter=true;
+    
+public:
+    __host__ __device__ evaluator(CudaTuple<Holders...> h) : holders(h) {}
+    
+    // Execute the chain of operations
+    template<typename ContextType, typename... Args>
+    __host__ __device__ auto execute(ContextType& ctx, Args... args) {
+        return execute_chain<0>(ctx, args...);
+    }
+
+    __host__ __device__ bool execution_succeeded(){
+        return passed_filter;
+    }
+    
+private:
+    // Helper to unwrap CudaTuple and call execute_chain with its elements
+    template<size_t Index, typename ContextType, typename... Ts, size_t... Is>
+    __host__ __device__ auto execute_chain_unwrapped(ContextType& ctx, const CudaTuple<Ts...>& tuple, std::index_sequence<Is...>) {
+        return execute_chain<Index>(ctx, tuple.template get<Is>()...);
+    }
+
+    // Recursive chain execution
+    template<size_t Index, typename ContextType, typename... Args>
+    __host__ __device__ auto execute_chain(ContextType& ctx, Args... args) {
+        if constexpr (Index >= sizeof...(Holders)) {
+            // End of chain - return final result
+            return make_tuple(args...); // Return CudaTuple of arguments
+
+        } else {
+            auto& current_holder = holders.template get<Index>();
+            
+            // Execute current operation based on its type
+            if constexpr (current_holder.operation == operator_type::TRANSFORM) {
+                auto result = current_holder.apply(ctx, args...);
+                // Unwrap the result tuple and pass elements to next operation
+                return execute_chain_unwrapped<Index + 1>(ctx, result, std::make_index_sequence<result.size()>{});
+            }
+            else if constexpr (current_holder.operation == operator_type::FILTER) {
+                passed_filter = static_cast<bool>(current_holder.apply(ctx, args...));
+                if (!passed_filter) {
+                    // Filter failed - return early with empty/default result
+                    using result_type = decltype(execute_chain<sizeof...(Holders)>(ctx, args...));
+                    return result_type::make_empty();
+                }
+                return execute_chain<Index + 1>(ctx, args...);
+            }
+            else if constexpr (current_holder.operation == operator_type::REDUCE) {
+                // For reduce, first arg is accumulator, rest are data
+                return make_tuple(args...);
+                // auto result = current_holder.apply(ctx, args...);
+                // return execute_chain<Index + 1>(ctx, result);
+            }
+            else if constexpr (current_holder.operation == operator_type::FOR_EACH) {
+
+                return make_tuple(args...);
+                // current_holder.apply(ctx, args...); // Side effects only
+                // return execute_chain<Index + 1>(ctx, args...);
+            }
+            else if constexpr (current_holder.operation == operator_type::AGGREGATE) {
+                return make_tuple(args...);
+                // auto result = current_holder.apply(ctx, args...);
+                // return execute_chain<Index + 1>(ctx, result);
+            }
+        }
+    }
+};
+
+// Helper function to create evaluator from flow chain
+template<typename... Holders>
+__host__ __device__ auto make_evaluator(CudaTuple<Holders...> chain) {
+    return evaluator<Holders...>(chain);
+}
+
+// Simple context type for flow operations
+template<typename DataType>
+struct FlowContext {
+    DataType* data;
+    size_t size;
+    size_t thread_id;
+    
+    __host__ __device__ FlowContext(DataType* d, size_t s, size_t tid = 0) 
+        : data(d), size(s), thread_id(tid) {}
+    
+    __host__ __device__ DataType& operator[](size_t idx) {
+        return data[idx];
+    }
+    
+    __host__ __device__ const DataType& operator[](size_t idx) const {
+        return data[idx];
+    }
+};
+
+// Generic wrapper that gives any callable linkage with specific argument types
+template<auto Callable, typename... Args>
+__host__ __device__ constexpr auto typed_wrapper_fn(Args... args) {
+    return Callable(args...);
+}
+
+// Constexpr helpers for fusion checks
+template<typename H1, typename H2>
+constexpr bool can_fuse() {
+    return H1::fusable && H2::fusable && 
+           H1::block_size == H2::block_size &&
+           H1::tile_size == H2::tile_size;
+}
+
+template<typename H1, typename H2>
+constexpr bool sizes_match() {
+    return H1::block_size == H2::block_size &&
+           H1::tile_size == H2::tile_size;
+}
+
+// Legacy type-based wrappers for compatibility
+template<typename H1, typename H2>
+struct CanFuse {
+    static constexpr bool value = can_fuse<H1, H2>();
+};
+
+template<typename H1, typename H2>
+struct SizesMatch {
+    static constexpr bool value = sizes_match<H1, H2>();
+};
+
+// Builder that holds the operation and allows setting block/tile
+template<typename F, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct op_builder {
+    F func;
+    
+    __host__ __device__ op_builder(F f) : func(f) {}
+    
+    template<uint32_t NewBlockSize>
+    __host__ __device__ auto block() const {
+        return op_builder<F, NewBlockSize, TileSize>(func);
+    }
+    
+    template<uint32_t NewTileSize>
+    __host__ __device__ auto tile() const {
+        return op_builder<F, BlockSize, NewTileSize>(func);
+    }
+};
+
+// Helper to create builder
+template<typename F>
+__host__ __device__ auto op(F func) {
+    return op_builder<F>(func);
+}
+
+// Lambda holder that defers function pointer creation until argument types are known
+// Lambda holder that stores lambda instance for device compatibility
+template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct lambda_holder {
+    static constexpr operator_type operation = op;
+    static constexpr bool fusable = can_fuse;
+    static constexpr size_t metadata_slot = MetadataSlot;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    using lambda_type = LambdaType;  // Expose lambda type for type checking
+    
+    LambdaType lambda;  // Store the lambda instance
+    
+    // Helper to check if lambda is callable with context (SFINAE-friendly)
+    template<typename Ctx, typename... Args>
+    struct is_callable_with_context_impl {
+    private:
+        template<typename L, typename C, typename... A>
+        static auto test(int) -> decltype(std::declval<L>()(std::declval<C&>(), std::declval<A>()...), std::true_type{});
+        
+        template<typename, typename, typename...>
+        static std::false_type test(...);
+        
+    public:
+        static constexpr bool value = decltype(test<LambdaType, Ctx, Args...>(0))::value;
+    };
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = is_callable_with_context_impl<Ctx, Args...>::value;
+    
+    // Use decltype to deduce return type with better error message
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = typename std::conditional<
+        is_callable_with_context<Ctx, Args...>,
+        decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<Args>()...)),
+        void  // Placeholder - will trigger static_assert below
+    >::type;
+    
+    // Static assert with helpful error message
+    template<typename Ctx, typename... Args>
+    static constexpr void check_callable() {
+        static_assert(is_callable_with_context<Ctx, Args...>,
+            "\n\n"
+            "================================================================================\n"
+            "ERROR: Lambda/functor is not callable with the given signature.\n"
+            "--------------------------------------------------------------------------------\n"
+            "Your functor must accept a Context& as the FIRST parameter, followed by args.\n"
+            "\n"
+            "Example:\n"
+            "  struct MyFunctor {\n"
+            "    template<typename Context>\n"
+            "    __device__ ReturnType operator()(Context& ctx, ArgType1 arg1, ...) const {\n"
+            "      // your code here\n"
+            "    }\n"
+            "  };\n"
+            "\n"
+            "Common mistakes:\n"
+            "  - Missing Context& parameter as first argument\n"
+            "  - Wrong number or types of arguments\n"
+            "  - Missing __device__ qualifier\n"
+            "  - Missing const qualifier on operator()\n"
+            "================================================================================\n"
+        );
+    }
+    
+    __host__ __device__ lambda_holder(LambdaType lam) : lambda(lam) {}
+    
+    __host__ __device__ void debug_print_addresses() const {
+        #ifdef __CUDA_ARCH__
+        printf("Device lambda_holder: this=%p, lambda=%p, sizeof(lambda)=%lu, block_size=%u, tile_size=%u\n", 
+               (void*)this, (void*)&lambda, sizeof(lambda), block_size, tile_size);
+        #else
+        printf("Host lambda_holder: this=%p, lambda=%p, sizeof(lambda)=%lu\n", 
+               (void*)this, (void*)&lambda, sizeof(lambda));
+        #endif
+    }
+    
+    // Apply using stored lambda instance
+    template<typename ContextType, typename... Args>
+    __host__ __device__ auto apply(ContextType& ctx, Args&&... args) const {
+        auto result = lambda(ctx, std::forward<Args>(args)...);
+        
+        // Auto-wrap for TRANSFORM operations if result is not already a CudaTuple
+        if constexpr (op == operator_type::TRANSFORM) {
+            if constexpr (is_cuda_tuple_v<decltype(result)>) {
+                return result;
+            } else {
+                return wrap(result);
+            }
+        } else {
+            return result;
+        }
+    }
+    
+    // Apply without context (backward compatibility)
+    template<typename... Args>
+    __host__ __device__ auto apply(Args&&... args) const {
+        auto result = lambda(std::forward<Args>(args)...);
+        
+        // Auto-wrap for TRANSFORM operations if result is not already a CudaTuple
+        if constexpr (op == operator_type::TRANSFORM) {
+            if constexpr (is_cuda_tuple_v<decltype(result)>) {
+                return result;
+            } else {
+                return wrap(result);
+            }
+        } else {
+            return result;
+        }
+    }
+};
+
+// Specialized holder for for_each - functor provides dims via get_dims()
+template<typename LambdaType, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct for_each_holder {
+    static constexpr operator_type operation = operator_type::FOR_EACH;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = MetadataSlot;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    LambdaType lambda;
+    
+    __host__ __device__ for_each_holder(LambdaType lam) : lambda(lam) {}
+    
+    __device__ auto get_dims() const {
+        return lambda.get_dims();
+    }
+    
+    template<typename ContextType, typename... Args>
+    __host__ __device__ auto apply(ContextType& ctx, Args&&... args) const {
+        return lambda(ctx, std::forward<Args>(args)...);
+    }
+};
+
+// Passthrough transform for subflow continuation
+struct PassthroughTransform {
+    template<typename Context, typename... Args>
+    __device__ CudaTuple<Args...> operator()(Context& ctx, Args... args) const {
+        return wrap(args...);
+    }
+};
+
+// Holder for subflow - executes a subflow asynchronously
+template<typename SubFlowType>
+struct subflow_holder {
+    static constexpr operator_type operation = operator_type::SUBFLOW;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
+    
+    using SubFlowType_t = SubFlowType;  // Expose for type computation
+    
+    SubFlowType subflow;
+    
+    __host__ __device__ subflow_holder(SubFlowType f) : subflow(f) {}
+};
+
+// Holder for device execution - stores TaskPath pointer
+template<typename TaskPathType>
+struct subflow_holder_with_taskpath {
+    static constexpr operator_type operation = operator_type::SUBFLOW;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
+    
+    using TaskPathType_t = TaskPathType;
+    // Extract SubFlowType from TaskPath<FlowType, ExecutorType>
+    using SubFlowType_t = typename TaskPathType::flow_type;
+    
+    TaskPathType* device_taskpath;
+    
+    __host__ __device__ subflow_holder_with_taskpath(TaskPathType* tp) : device_taskpath(tp) {}
+};
+
+// Holder for while loop condition check
+template<typename ConditionFunctor>
+struct while_condition_holder {
+    static constexpr operator_type operation = operator_type::WHILE_CONDITION;
+    static constexpr bool fusable = false;  // Must be its own task
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
+    
+    ConditionFunctor condition;
+    
+    __host__ __device__ while_condition_holder(ConditionFunctor c) : condition(c) {}
+};
+
+// Holder for while loop body (subflow)
+template<typename SubFlowType>
+struct while_body_holder {
+    static constexpr operator_type operation = operator_type::WHILE_BODY;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
+    
+    using SubFlowType_t = SubFlowType;
+    
+    SubFlowType subflow;
+    
+    __host__ __device__ while_body_holder(SubFlowType f) : subflow(f) {}
+};
+
+// Device-side holder for while body
+template<typename TaskPathType>
+struct while_body_holder_with_taskpath {
+    static constexpr operator_type operation = operator_type::WHILE_BODY;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
+    
+    using TaskPathType_t = TaskPathType;
+    using SubFlowType_t = typename TaskPathType::flow_type;
+    
+    TaskPathType* device_taskpath;
+    
+    __host__ __device__ while_body_holder_with_taskpath(TaskPathType* tp) : device_taskpath(tp) {}
+};
+
+// Helper to slice a tuple from Start to End (exclusive)
+template<size_t Start, size_t End, typename... Ts, size_t... Is>
+__host__ __device__ auto tuple_slice_impl(const CudaTuple<Ts...>& t, std::index_sequence<Is...>) {
+    return make_tuple(t.template get<Start + Is>()...);
+}
+
+template<size_t Start, size_t End, typename... Ts>
+__host__ __device__ auto tuple_slice(const CudaTuple<Ts...>& t) {
+    return tuple_slice_impl<Start, End>(t, std::make_index_sequence<End - Start>{});
+}
+
+
+/**
+ * @brief Main flow builder class for GPU-accelerated functional programming
+ * 
+ * The flow class enables building chains of operations that execute on the GPU
+ * with automatic task fusion, type safety, and asynchronous execution.
+ * 
+ * @tparam ExecutorType Type of the task executor
+ * @tparam Holders Operation holder types in the flow chain
+ * 
+ * @section flow_usage Basic Usage
+ * 
+ * ```cpp
+ * // Create executor
+ * TestExecutor* executor = TestExecutor::generate_on_device(3, 100, 10, 64);
+ * 
+ * // Define operations
+ * struct AddOne {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+ *         return wrap(x + 1);
+ *     }
+ * };
+ * 
+ * struct IsEven {
+ *     template<typename Context>
+ *     __device__ bool operator()(Context& ctx, int x) const {
+ *         return x % 2 == 0;
+ *     }
+ * };
+ * 
+ * struct MultiplyTwo {
+ *     template<typename Context>
+ *     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
+ *         return wrap(x * 2);
+ *     }
+ * };
+ * 
+ * // Build flow
+ * auto my_flow = flow(executor)
+ *     .transform(AddOne{})
+ *     .filter(IsEven{})
+ *     .transform(MultiplyTwo{});
+ * 
+ * // Execute
+ * auto finalized = my_flow.finalize_with_result();
+ * auto handle = finalized.submit(42);
+ * executor->launch_tasks();
+ * 
+ * // Get result
+ * auto result_tuple = handle.get();  // Returns CudaTuple<int>
+ * int result = result_tuple.template get<0>();  // Extract value
+ * ```
+ * 
+ * @section flow_features Key Features
+ * 
+ * - **Automatic Fusion**: Adjacent fusable operations combined into single kernels
+ * - **Type Safety**: Compile-time type checking of operation chains
+ * - **Zero Overhead**: All flow building happens at compile time
+ * - **Parallel Execution**: Configurable block and tile sizes
+ * - **Asynchronous**: Non-blocking execution with futures
+ * 
+ * @see transform(), filter(), reduce(), for_each(), aggregate(), subflow(), while_loop()
+ */
+template<typename ExecutorType, typename... Holders>
+class flow {
+    CudaTuple<Holders...> holders;
+    ExecutorType* executor;  // Store typed executor pointer
+    
+public:
+    // Expose types for type computation
+    using executor_type = ExecutorType;
+    using holder_tuple_type = CudaTuple<Holders...>;
+    using holder_chain_type = typename ConvertTupleToHolderChain<holder_tuple_type>::type;
+    
+    // Accessor for executor
+    __host__ __device__ ExecutorType* get_executor() const { return executor; }
+    
+    // Executor is required
+    __host__ __device__ explicit flow(ExecutorType* exec) : executor(exec) {}
+    
+    // Internal constructor for chaining (preserves executor)
+    template<typename... H>
+    __host__ __device__ flow(ExecutorType* exec, H... h) : holders(h...), executor(exec) {}
+    
+    // Transform with op_builder
+    template<typename F, uint32_t BlockSize, uint32_t TileSize>
+    __host__ __device__ auto transform(op_builder<F, BlockSize, TileSize> builder) {
+        auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, BlockSize, TileSize>(builder.func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            #ifdef __CUDA_ARCH__
+            printf("transform: added holder, now have %lu holders\n", new_holders.size());
+            #endif
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Add a transformation operation to the flow
+     * 
+     * Applies a function to transform each input value. The function receives
+     * a context reference and the input value(s), and returns the transformed result.
+     * 
+     * @tparam F Functor type with operator()(Context&, Args...) defined
+     * @param func Transformation functor (must be stateless)
+     * @return New flow with transformation appended
+     * 
+     * @note Fusable with adjacent transform/filter operations
+     * @note Automatically unwraps CudaTuple arguments
+     * 
+     * **Examples**:
+     * ```cpp
+     * // Simple transformation
+     * .transform([](auto& ctx, int x) { return x + 1; })
+     * 
+     * // Multi-value output
+     * .transform([](auto& ctx, int x) { return wrap(x * 2, x + 1); })
+     * 
+     * // Using context
+     * .transform([](auto& ctx, int x) { 
+     *     return x + ctx.thread_id; 
+     * })
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto transform(F func) {
+        auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, 1, 1>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            #ifdef __CUDA_ARCH__
+            printf("transform: added holder, now have %lu holders\n", new_holders.size());
+            #endif
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    // Filter with op_builder
+    template<typename F, uint32_t BlockSize, uint32_t TileSize>
+    __host__ __device__ auto filter(op_builder<F, BlockSize, TileSize> builder) {
+        auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, BlockSize, TileSize>(builder.func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Add a filter operation to the flow
+     * 
+     * Conditionally passes values through based on a predicate. If the predicate
+     * returns true, the value continues to the next operation. If false, the
+     * flow terminates for that value.
+     * 
+     * @tparam F Predicate functor type returning bool
+     * @param func Filter predicate (must be stateless)
+     * @return New flow with filter appended
+     * 
+     * @note Fusable with adjacent transform/filter operations
+     * 
+     * **Examples**:
+     * ```cpp
+     * // Keep only even numbers
+     * .filter([](auto& ctx, int x) { return x % 2 == 0; })
+     * 
+     * // Range check
+     * .filter([](auto& ctx, int x) { return x > 0 && x < 100; })
+     * 
+     * // Multiple conditions
+     * .filter([](auto& ctx, int x) { return x > 0; })
+     * .filter([](auto& ctx, int x) { return x < 100; })
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto filter(F func) {
+        auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, 1, 1>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Add a parallel reduction operation to the flow
+     * 
+     * Combines multiple values into a single result using parallel reduction.
+     * The reducer must inherit from ReducerBase and implement aggregate(),
+     * get_result(), and default_value() methods.
+     * 
+     * @tparam F Reducer type (must inherit from ReducerBase)
+     * @param func Reducer instance
+     * @return New flow with reduction appended
+     * 
+     * @note Not fusable - creates task boundary
+     * @note Uses atomic operations for thread-safe aggregation
+     * @note Result is automatically extracted after reduction completes
+     * 
+     * **Example**:
+     * ```cpp
+     * struct SumReducer : ReducerBase<SumReducer, int> {
+     *     __device__ void aggregate(int* acc, int value) {
+     *         atomicAdd(acc, value);
+     *     }
+     *     __device__ int get_result() const { return accumulator; }
+     *     __device__ static int default_value() { return 0; }
+     * };
+     * 
+     * auto flow = flow()
+     *     .transform([](auto& ctx, int x) { return x * 2; })
+     *     .reduce(SumReducer{});  // Sum all values
+     * ```
+     * 
+     * @see ReducerBase
+     */
+    template<typename F>
+    __host__ __device__ auto reduce(F func) {
+        auto holder = lambda_holder<F, operator_type::REDUCE, false>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    // Overload for op_builder to support .block() and .tile()
+    template<typename F, uint32_t BlockSize, uint32_t TileSize>
+    __host__ __device__ auto reduce(op_builder<F, BlockSize, TileSize> builder) {
+        auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, BlockSize, TileSize>(builder.func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Add a parallel iteration operation to the flow
+     * 
+     * Executes a functor for each element in a multi-dimensional range.
+     * The functor must provide a get_dims() method that returns the iteration
+     * dimensions.
+     * 
+     * @tparam F Functor type with get_dims() method
+     * @param func Iteration functor
+     * @return New flow with for_each appended
+     * 
+     * @note Not fusable - creates task boundary
+     * @note Executes in parallel across all indices
+     * 
+     * **Example**:
+     * ```cpp
+     * struct Process2D {
+     *     int width, height;
+     *     
+     *     __device__ Dims get_dims() const { 
+     *         return Dims{width, height}; 
+     *     }
+     *     
+     *     template<typename Context>
+     *     __device__ void operator()(Context& ctx, int input) const {
+     *         int x = ctx.index.x;
+     *         int y = ctx.index.y;
+     *         // Process element at (x, y) with input value
+     *     }
+     * };
+     * 
+     * auto flow = flow()
+     *     .transform([](auto& ctx, int x) { return x + 1; })
+     *     .for_each(Process2D{1024, 768});
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto for_each(F func) {
+        auto holder = for_each_holder<F>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Add an aggregation operation to the flow
+     * 
+     * Collects values into a data structure (e.g., ConcurrentVector).
+     * The aggregator functor receives each value and stores it.
+     * 
+     * @tparam F Aggregator functor type
+     * @param func Aggregation functor
+     * @return New flow with aggregation appended
+     * 
+     * @note Not fusable - creates task boundary
+     * @note Must use thread-safe data structures
+     * 
+     * **Example**:
+     * ```cpp
+     * struct VectorAggregator {
+     *     ConcurrentVector<int>* vec;
+     *     
+     *     template<typename Context>
+     *     __device__ void operator()(Context& ctx, int value) const {
+     *         vec->push_back(value);
+     *     }
+     * };
+     * 
+     * ConcurrentVector<int> results;
+     * auto flow = flow()
+     *     .filter([](auto& ctx, int x) { return x > 0; })
+     *     .aggregate(VectorAggregator{&results});
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto aggregate(F func) {
+        auto holder = lambda_holder<F, operator_type::AGGREGATE, false>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Execute another flow asynchronously as a nested operation
+     * 
+     * Launches a subflow as a separate asynchronous task. The subflow executes
+     * in parallel and returns a DeviceFuture pointer that can be used by
+     * subsequent operations.
+     * 
+     * @tparam SubHolders Operation holder types in the subflow
+     * @param sub_flow The subflow to execute
+     * @return New flow with subflow appended
+     * 
+     * @note Not fusable - creates task boundary
+     * @note Enables parallel decomposition of work
+     * @note Returns DeviceFuture pointer to subflow result
+     * 
+     * **Example**:
+     * ```cpp
+     * // Define subflow
+     * auto sub = flow(&executor)
+     *     .transform([](auto& ctx, int x) { return x * 2; })
+     *     .transform([](auto& ctx, int x) { return x + 1; });
+     * 
+     * // Use in parent flow
+     * auto parent = flow(&executor)
+     *     .transform([](auto& ctx, int x) { return x + 10; })
+     *     .subflow(sub)  // Returns DeviceFuture<int>*
+     *     .transform([](auto& ctx, int result) { 
+     *         return result * 3;  // Uses subflow result
+     *     });
+     * ```
+     */
+    template<typename... SubHolders>
+    __host__ __device__ auto subflow(flow<ExecutorType, SubHolders...> sub_flow) {
+        auto holder = subflow_holder<flow<ExecutorType, SubHolders...>>(sub_flow);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Repeat a subflow while a condition is true
+     * 
+     * Evaluates the condition before each iteration. If true, executes the
+     * body subflow. Repeats until the condition returns false.
+     * 
+     * @tparam ConditionFunctor Condition predicate type
+     * @tparam SubHolders Operation holder types in the loop body
+     * @param condition Condition functor returning bool
+     * @param sub_flow Loop body subflow
+     * @return New flow with while loop appended
+     * 
+     * @note Not fusable - creates task boundary
+     * @note Condition evaluated before each iteration
+     * @note Loop body receives output from previous iteration
+     * 
+     * **Example**:
+     * ```cpp
+     * // Condition: continue while value < 100
+     * struct LessThan100 {
+     *     template<typename Context>
+     *     __device__ bool operator()(Context& ctx, int x) const {
+     *         return x < 100;
+     *     }
+     * };
+     * 
+     * // Loop body: double the value
+     * auto body = flow(&executor)
+     *     .transform([](auto& ctx, int x) { return x * 2; });
+     * 
+     * // While loop
+     * auto flow = flow(&executor)
+     *     .transform([](auto& ctx, int x) { return x + 1; })
+     *     .while_loop(LessThan100{}, body);  // Doubles until >= 100
+     * ```
+     */
+    template<typename ConditionFunctor, typename... SubHolders>
+    __host__ __device__ auto while_loop(ConditionFunctor condition, flow<ExecutorType, SubHolders...> sub_flow) {
+        auto condition_holder = while_condition_holder<ConditionFunctor>(condition);
+        auto body_holder = while_body_holder<flow<ExecutorType, SubHolders...>>(sub_flow);
+        
+        if constexpr (sizeof...(Holders) == 0) {
+            auto new_holders = make_tuple(condition_holder, body_holder);
+            return flow<ExecutorType, decltype(condition_holder), decltype(body_holder)>(executor, new_holders);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(condition_holder, body_holder));
+            return flow<ExecutorType, Holders..., decltype(condition_holder), decltype(body_holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Set the number of parallel blocks for the last operation
+     * 
+     * Configures the last operation in the flow to execute with the specified
+     * number of parallel blocks. This enables parallel execution across multiple
+     * GPU blocks.
+     * 
+     * @tparam NewBlockSize Number of blocks (must be compile-time constant)
+     * @return New flow with updated block size
+     * 
+     * **Example**:
+     * ```cpp
+     * auto flow = flow()
+     *     .transform([](auto& ctx, int x) { return x + 1; })
+     *     .block<256>();  // Execute with 256 parallel blocks
+     * ```
+     */
+    template<uint32_t NewBlockSize>
+    __host__ __device__ auto block() {
+        static_assert(sizeof...(Holders) > 0, "Cannot set block size on empty flow");
+        return modify_last_holder_block_size<NewBlockSize>();
+    }
+    
+    // Modify tile_size of last holder
+    template<uint32_t NewTileSize>
+    __host__ __device__ auto tile() {
+        static_assert(sizeof...(Holders) > 0, "Cannot set tile size on empty flow");
+        return modify_last_holder_tile_size<NewTileSize>();
+    }
+    
+private:
+    // Helper to modify last holder's block_size
+    template<uint32_t NewBlockSize, size_t... Is>
+    __host__ __device__ auto modify_last_impl_block(std::index_sequence<Is...>) {
+        constexpr size_t last_idx = sizeof...(Holders) - 1;
+        auto new_holders = make_tuple(modify_holder_block<NewBlockSize, Is, last_idx>(holders.template get<Is>())...);
+        return flow<ExecutorType, decltype(modify_holder_block<NewBlockSize, Is, last_idx>(holders.template get<Is>()))...>(
+            executor, modify_holder_block<NewBlockSize, Is, last_idx>(holders.template get<Is>())...
+        );
+    }
+    
+    template<uint32_t NewBlockSize>
+    __host__ __device__ auto modify_last_holder_block_size() {
+        return modify_last_impl_block<NewBlockSize>(std::index_sequence_for<Holders...>{});
+    }
+    
+    template<uint32_t NewBlockSize, size_t Idx, size_t LastIdx, typename H>
+    __host__ __device__ auto modify_holder_block(H holder) {
+        if constexpr (Idx == LastIdx) {
+            return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, H::tile_size>(holder.lambda);
+        } else {
+            return holder;
+        }
+    }
+    
+    // Helper to modify last holder's tile_size
+    template<uint32_t NewTileSize, size_t... Is>
+    __host__ __device__ auto modify_last_impl_tile(std::index_sequence<Is...>) {
+        constexpr size_t last_idx = sizeof...(Holders) - 1;
+        return flow<ExecutorType, decltype(modify_holder_tile<NewTileSize, Is, last_idx>(holders.template get<Is>()))...>(
+            executor, modify_holder_tile<NewTileSize, Is, last_idx>(holders.template get<Is>())...
+        );
+    }
+    
+    template<uint32_t NewTileSize>
+    __host__ __device__ auto modify_last_holder_tile_size() {
+        return modify_last_impl_tile<NewTileSize>(std::index_sequence_for<Holders...>{});
+    }
+    
+    template<uint32_t NewTileSize, size_t Idx, size_t LastIdx, typename H>
+    __host__ __device__ auto modify_holder_tile(H holder) {
+        if constexpr (Idx == LastIdx) {
+            return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, H::block_size, NewTileSize>(holder.lambda);
+        } else {
+            return holder;
+        }
+    }
+    
+public:
+    
+    template<typename F>
+    __host__ __device__ auto recurse(F func) {
+        auto holder = lambda_holder<F, operator_type::RECURSE, false>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    // Convert flow to CudaTuple chain
+    __host__ __device__ auto to_chain() {
+        return holders;
+    }
+    
+    // Submit flow to executor with initial arguments
+    template<typename... Args>
+    __device__ void submit(uint32_t round, Args... args);
+    
+    // Finalize flow for execution (executor already stored with type)
+    auto finalize() {
+        return FinalizedFlow<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
+    }
+    
+    // Finalize flow with automatic future completion
+    auto finalize_with_result() {
+        // Check if last holder is a subflow
+        if constexpr (sizeof...(Holders) > 0) {
+            using LastHolder = typename std::tuple_element<sizeof...(Holders) - 1, std::tuple<Holders...>>::type;
+            if constexpr (LastHolder::operation == operator_type::SUBFLOW) {
+                // Add a passthrough transform after the subflow
+                auto flow_with_passthrough = this->transform(PassthroughTransform{});
+                return flow_with_passthrough.finalize_with_result();
+            } else {
+                return FinalizedFlowWithResult<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
+            }
+        } else {
+            return FinalizedFlowWithResult<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
+        }
+    }
+    
+private:
+    
+public:
+};
+
+// Helper to calculate fusable group size at compile time
+template<size_t Index, typename... Holders>
+constexpr size_t get_fusable_group_size() {
+    if constexpr (Index >= sizeof...(Holders)) {
+        return 0;
+    } else {
+        using current_type = std::tuple_element_t<Index, std::tuple<Holders...>>;
+        if constexpr (current_type::fusable && (Index + 1 < sizeof...(Holders))) {
+            using next_type = std::tuple_element_t<Index + 1, std::tuple<Holders...>>;
+            // Check if can fuse with next (both fusable + matching block/tile)
+            if constexpr (CanFuse<current_type, next_type>::value) {
+                return 1 + get_fusable_group_size<Index + 1, Holders...>();
+            } else if constexpr (!next_type::fusable && SizesMatch<current_type, next_type>::value) {
+                // Non-fusable terminator with matching sizes
+                return 2; // current + terminator
+            } else {
+                // Cannot include next (size mismatch)
+                return 1;
+            }
+        } else {
+            return 1;
+        }
+    }
+}
+
+// Fusion function that groups fusable operations
+template<typename... Holders>
+__host__ __device__ auto fusion(CudaTuple<Holders...> chain) {
+    return fusion_impl(chain, std::index_sequence_for<Holders...>{});
+}
+
+// Implementation helper
+template<typename... Holders, size_t... Is>
+__host__ __device__ auto fusion_impl(CudaTuple<Holders...> chain, std::index_sequence<Is...>) {
+    return build_fusion_groups<0>(chain, CudaTuple<>{});
+}
+
+// Recursive fusion group builder
+template<size_t Index, typename... Holders, typename... Groups>
+__host__ __device__ auto build_fusion_groups(CudaTuple<Holders...> chain, CudaTuple<Groups...> groups) {
+    ANDES_DEBUG_PRINT("build_fusion_groups: Index=%lu, total_holders=%lu, current_groups=%lu\n", 
+           Index, sizeof...(Holders), sizeof...(Groups));
+    
+    if constexpr (Index >= sizeof...(Holders)) {
+        // End of chain
+        ANDES_DEBUG_PRINT("  -> End of chain, returning %lu groups\n", sizeof...(Groups));
+        return groups;
+    } else {
+        using current_type = std::tuple_element_t<Index, std::tuple<Holders...>>;
+        
+        ANDES_DEBUG_PRINT("  -> Current holder: fusable=%d, block=%u, tile=%u\n",
+               (int)current_type::fusable, current_type::block_size, current_type::tile_size);
+        
+        if constexpr (current_type::fusable) {
+            // Start new fusable group - collect until non-fusable or end
+            auto fusable_group = collect_fusable_group<Index>(chain);
+            constexpr size_t group_size = get_fusable_group_size<Index, Holders...>();
+            ANDES_DEBUG_PRINT("  -> Collected fusable group of size %lu, advancing to Index=%lu\n", 
+                   group_size, Index + group_size);
+            auto new_groups = tuple_cat(groups, make_tuple(fusable_group));
+            return build_fusion_groups<Index + group_size>(chain, new_groups);
+        } else {
+            // Non-fusable operation - single element group
+            ANDES_DEBUG_PRINT("  -> Non-fusable, creating single-element group, advancing to Index=%lu\n", Index + 1);
+            auto current_holder = chain.template get<Index>();
+            auto single_group = make_tuple(current_holder);
+            auto new_groups = tuple_cat(groups, make_tuple(single_group));
+            return build_fusion_groups<Index + 1>(chain, new_groups);
+        }
+    }
+}
+
+// Collect consecutive fusable operations into a group
+template<size_t StartIndex, typename... Holders>
+__host__ __device__ auto collect_fusable_group(CudaTuple<Holders...> chain) {
+    return collect_fusable_impl<StartIndex, StartIndex>(chain, CudaTuple<>{});
+}
+
+template<size_t StartIndex, size_t CurrentIndex, typename... Holders, typename... GroupHolders>
+__host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaTuple<GroupHolders...> group) {
+    if constexpr (CurrentIndex >= sizeof...(Holders)) {
+        // End of chain
+        return group;
+    } else {
+        auto current_holder = chain.template get<CurrentIndex>();
+        auto new_group = tuple_cat(group, make_tuple(current_holder));
+        
+        ANDES_DEBUG_PRINT("collect_fusable_impl: Index=%lu, current fusable=%d block=%u tile=%u\n",
+               CurrentIndex, (int)decltype(current_holder)::fusable,
+               decltype(current_holder)::block_size, decltype(current_holder)::tile_size);
+        
+        if constexpr (decltype(current_holder)::fusable && (CurrentIndex + 1 < sizeof...(Holders))) {
+            // Current is fusable, check next
+            auto next_holder = chain.template get<CurrentIndex + 1>();
+            using CurrentType = decltype(current_holder);
+            using NextType = decltype(next_holder);
+            
+            ANDES_DEBUG_PRINT("Fusion check: current block=%u tile=%u, next fusable=%d block=%u tile=%u, sizes_match=%d\n",
+                   CurrentType::block_size, CurrentType::tile_size,
+                   (int)NextType::fusable,
+                   NextType::block_size, NextType::tile_size,
+                   (int)SizesMatch<CurrentType, NextType>::value);
+            
+            if constexpr (CanFuse<CurrentType, NextType>::value) {
+                // Both fusable with matching sizes, continue collecting
+                return collect_fusable_impl<StartIndex, CurrentIndex + 1>(chain, new_group);
+            } else if constexpr (!NextType::fusable && SizesMatch<CurrentType, NextType>::value) {
+                // Next is non-fusable but sizes match, include it as terminator
+                ANDES_DEBUG_PRINT("  -> Including non-fusable as terminator (sizes match)\n");
+                auto final_group = tuple_cat(new_group, make_tuple(next_holder));
+                return final_group;
+            } else {
+                // Sizes don't match, stop here
+                printf("  -> Stopping fusion due to block/tile mismatch, returning group with %lu holders\n", new_group.size());
+                return new_group;
+            }
+        } else {
+            // Current is non-fusable or end of chain
+            ANDES_DEBUG_PRINT("  -> Non-fusable or end of chain, returning group with %lu holders\n", new_group.size());
+            return new_group;
+        }
+    }
+}
+
+// Forward declare FinalizedFlow
+template<typename FlowType, typename ExecutorType>
+class FinalizedFlow;
+
+// Forward declare TaskPath
+template<typename FlowType, typename ExecutorType>
+class TaskPath;
+
+// Implementation of submit() method
+template<typename ExecutorType, typename... Holders>
+template<typename... Args>
+__device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... args) {
+    TaskPath<flow<ExecutorType, Holders...>, ExecutorType> path(*this, executor, round);
+    auto* task = path.template getNextTask<0>(make_arg_pack(args...));
+    if (task) {
+        executor->submit(task, round);
+    }
+}
+
+// Implementation of finalize() method
+} // namespace andes
+
+#endif // andes_FLOW_CUH

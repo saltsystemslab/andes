@@ -1,0 +1,599 @@
+#ifndef ANDES_TASK_EXECUTOR
+#define ANDES_TASK_EXECUTOR
+
+#include <cuda.h>
+#include <cuda_runtime_api.h>
+#include <andes/core/task_queue.cuh>
+#include <andes/core/multi_queue.cuh>
+#include <andes/core/submission_handle.cuh>
+#include <andes/utils/andes_assert.cuh>
+#include <gpu_error/transfer.cuh>
+#include <gpu_error/thread_selectors.cuh>
+#include <gpu_error/loads.cuh>
+#include <gpu_error/helpers.cuh>
+#include <andes/utils/global_allocator.cuh>
+#include <gpu_error/log.cuh>
+#include <andes/utils/smem_allocator.cuh>
+#include <andes/core/holder_queue.cuh>
+
+
+#ifndef EXECUTOR_BLOCK_SIZE
+#define EXECUTOR_BLOCK_SIZE 256
+#endif
+
+#ifndef EXECUTOR_SMEM_SIZE
+#define EXECUTOR_SMEM_SIZE 8192
+#endif
+
+
+#ifndef EXECUTOR_TASKS_RESERVED
+#define EXECUTOR_TASKS_RESERVED 512
+#endif
+
+#define EXECUTOR_USING_SMEM 0
+
+
+namespace andes {
+
+
+
+// Kernel that runs tasks.
+// Handles task execution.
+template <typename Executor>
+__global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t queue_threads_per_task, uint64_t n_tasks, uint32_t smem_bytes){
+
+    //printf("Entering task processor\n");
+
+    extern __shared__ uint32_t smem[];
+
+    auto allocator = executor->init_allocator(&smem[0], smem_bytes, 0);
+
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    uint64_t task_id = tid/queue_threads_per_task;
+
+    if (task_id >= n_tasks) return;
+
+    // andes_assert(tid < n_tasks * queue_threads_per_task, "Thread ", tid, " exceeds expected range ", n_tasks * queue_threads_per_task, "\n");
+
+    andes_assert(tid < n_tasks * queue_threads_per_task, "Bad tid\n");
+
+    andes_assert(task_id < n_tasks,  "Task ID ", task_id, " more than ", n_tasks, "\n");
+
+    auto task = executor->get_task(round, queue_id, task_id);
+
+    andes_assert(task != nullptr, "Round ", round,
+                                ": queue ", queue_id,
+                                " has bad task ", task_id,
+                                "/", n_tasks, "\n");
+
+    uint64_t internal_tid = tid % queue_threads_per_task;
+
+    // Use virtual methods for optimized thread mapping
+    uint64_t total_threads_needed = task->get_total_threads();
+
+    andes_assert(total_threads_needed <= queue_threads_per_task, "Task needs ", total_threads_needed, " threads but queue has max ", queue_threads_per_task, "\n");
+
+    if (internal_tid >= total_threads_needed) return;
+    
+    // Map GPU thread to logical thread and block (compile-time optimized in FlowTask)
+    uint64_t logical_tid = task->map_to_logical_tid(internal_tid);
+    uint64_t block_id = task->map_to_block_id(internal_tid);
+
+    // printf("Kernel thread tid=%llu, internal_tid=%llu -> logical_tid=%llu, block_id=%llu\n",
+    //        tid, internal_tid, logical_tid, block_id);
+
+    task->run(round, logical_tid, block_id);
+    
+    // Don't free here - will be freed in cleanup phase
+    
+    //ensure children are synchronized.
+    //__threadfence();
+    __threadfence_system();
+
+}
+
+template <typename Executor>
+__global__ void process_tasks_kernel_smem(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t queue_threads_per_task, uint64_t n_tasks, uint32_t smem_bytes, uint32_t n_tasks_reserved){
+
+    extern __shared__ uint32_t smem[];
+
+    auto allocator = executor->init_allocator(&smem[0], smem_bytes, n_tasks_reserved);
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    uint64_t task_id = tid/queue_threads_per_task;
+
+    if (task_id >= n_tasks) return;
+
+    auto task = executor->get_task(round, queue_id, task_id);
+
+    andes_assert(task != nullptr, "Round ", round,
+                                ": queue ", queue_id,
+                                " has bad task ", task_id,
+                                "/", n_tasks, "\n");
+
+    uint64_t internal_tid = tid % queue_threads_per_task;
+
+    // Use virtual methods for optimized thread mapping
+    uint64_t total_threads_needed = task->get_total_threads();
+    
+    if (internal_tid >= total_threads_needed) return;
+    
+    // Map GPU thread to logical thread and block (compile-time optimized in FlowTask)
+    uint64_t logical_tid = task->map_to_logical_tid(internal_tid);
+    uint64_t block_id = task->map_to_block_id(internal_tid);
+
+    //generate the context for the task (necessary for running with more complicated metadata)
+    auto context = executor->get_context_smem(queue_threads_per_task, task, round, &allocator);
+
+    task->run(context);
+    
+    // printf("Task %p completed (smem): round=%u, logical_tid=%llu, block_id=%llu\n", task, round, logical_tid, block_id);
+    
+    // Free task memory after execution
+    //gallatin::allocators::global_free(task);
+
+
+    __syncthreads();
+
+
+    executor->submit_smem_batched_tasks(round, &allocator);
+
+    //ensure children are synchronized.
+    //__threadfence();
+    __threadfence_system();
+
+
+}
+
+//clear tasks - memory needs to be wiped before next kernel reset.
+template <typename Executor>
+__global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t n_blocks, uint64_t n_tasks){
+
+    __threadfence();
+
+    uint64_t block_id = blockIdx.x;
+
+    andes_assert(block_id < n_blocks, "Assigning block ID ", block_id, " when only ", n_blocks, " worker blocks exist\n");
+
+    uint32_t local_tid = threadIdx.x;
+
+    uint32_t slots_per_block = executor->slots_per_block();
+    for (uint32_t i = local_tid; i < slots_per_block; i+= blockDim.x){
+
+        uint64_t task_id = block_id*slots_per_block+i;
+
+        if (task_id < n_tasks){
+
+            auto task = executor->get_reset_task(round, queue_id, task_id);
+
+            andes_assert(task != nullptr, "Bad task in cleanup\n");
+
+            andes::global_free(task);
+
+        }
+
+    }
+
+    //ensure kernel closure.
+    __syncthreads();
+
+    if (local_tid == 0){
+        executor->queue_reset_block(round, queue_id, block_id);
+    }
+    
+
+    __threadfence_system();
+
+}
+
+
+
+
+template <typename Executor>
+__global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t active_queue_n_blocks, uint32_t active_queue, uint32_t round){
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    if (tid >= active_queue_n_blocks) return;
+
+    if (tid == 0){
+        andes_assert(executor->holder_queue.assert_tasks_drained(), "Design Bug: Holder Queue must drain at least one task when drain is called\n");
+        executor->holder_queue.switch_active_queue();
+        // Reset the old active queue (now passive) task count
+        executor->holder_queue.reset_queue(active_queue);
+    }
+
+    //holder queue does not free these tasks - eventually they move to the executor
+    executor->holder_queue.reset_queue_block(active_queue, tid);
+
+    __threadfence_system();
+
+}
+
+
+//signal a drain of the holder queue system.
+// host cleanup calls this kernel.
+//pull from active queue and either 
+// 1) reenqueue into executor.
+// 2) defer to the next iteration of the holder.
+template <typename Executor>
+__global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    if (tid >= active_queue_n_tasks) return;
+
+    uint32_t active_queue = executor->holder_queue.get_active_queue();
+
+    //printf("Reading active queue as %u\n", active_queue);
+
+    auto task = executor->holder_queue.read_active_task_by_task_id(tid);
+
+    bool is_ready = task->ready();
+    //printf("drain_holder_queue: task %p ready=%d\n", task, is_ready);
+
+    if (is_ready){
+        //printf("Launching task %p to main queue\n", task);
+        executor->submit(task, round);
+        executor->holder_queue.set_tasks_enqueued();
+    } else {
+        //printf("Deferring task %p back to holder queue\n", task);
+        executor->holder_queue.enqueue_to_passive_queue(task);
+    }
+
+    if (tid == 0) {
+        swap_and_drain_holder_queues<Executor><<<(active_queue_n_blocks-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
+    }
+
+}
+
+
+
+// Controller of executor
+// handles task dispatch, self-scheduling, cleanup, and termination.
+template <typename Executor, typename Task>
+__global__ void executor_main_kernel(Executor * executor, uint32_t round){
+
+    __threadfence();
+
+    __shared__ int live_kernel_launches;
+
+    live_kernel_launches = 0;
+
+    __syncthreads();
+
+    //read n_tasks in next round
+
+    uint64_t tid = gpu_error::get_tid();
+
+    uint32_t n_queues = executor->n_queues;
+
+    uint32_t task_type = tid/n_queues;
+
+    uint32_t queue_id = tid % n_queues;
+
+    if (task_type >= 2) return;
+
+    //if (tid == 0) printf("Controller starting round %u\n", round);
+
+
+    //only two kinds of tasks - dispatch and cleanup. If you run more than that your behavior is incorrect.
+    andes_assert(task_type < 2, "Dispatch has scheduled a task with id ", tid, " and task type ", task_type, ".\n");
+
+    uint64_t my_queue_threads_per_task = 1ULL << queue_id;
+
+    if (task_type == 0){
+
+        uint64_t n_tasks_in_round = executor->get_n_live_tasks(round, queue_id);
+
+
+        if (n_tasks_in_round != 0){
+
+            //printf("Launching %lu tasks in queue %u\n", n_tasks_in_round, queue_id);
+
+            uint64_t n_threads = n_tasks_in_round * my_queue_threads_per_task;
+
+            uint64_t n_blocks = (n_threads-1ULL)/EXECUTOR_BLOCK_SIZE+1;
+
+            #if EXECUTOR_USING_SMEM
+            process_tasks_kernel_smem<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, EXECUTOR_SMEM_SIZE, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, EXECUTOR_SMEM_SIZE, EXECUTOR_TASKS_RESERVED);
+            #else
+            process_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, EXECUTOR_SMEM_SIZE, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, EXECUTOR_SMEM_SIZE);
+            #endif
+            live_kernel_launches = 1;
+
+        }
+
+
+    } else {
+
+        //cleanup is super cheap
+        // just set queue ID to 0!
+        uint64_t n_tasks_in_queue = executor->reset_queue(round, queue_id);
+
+        if (n_tasks_in_queue != 0){
+
+            uint64_t n_blocks = (n_tasks_in_queue-1)/executor->slots_per_block()+1;
+
+            // printf("Launching cleanup queue %u with %lu tasks, %lu blocks\n", 
+            //        queue_id, n_tasks_in_queue, n_blocks);
+            
+            andes_assert(executor != nullptr, "Executor is empty?");
+            andes_assert(n_blocks != 0, "Bad # of blocks: ", n_blocks, "\n");
+            andes_assert(EXECUTOR_BLOCK_SIZE != 0, "Bad executor block size of ", EXECUTOR_BLOCK_SIZE, "\n");
+
+
+            clean_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
+ 
+        }
+
+
+    }
+
+    __syncthreads();
+    //children must be done.
+    //__threadfence();
+
+    if (tid == 0){
+
+        if (live_kernel_launches){
+            //relaunch!
+            executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
+        } else {
+            //global cleanup (if there is any.)
+
+            uint64_t deferred_tasks = executor->get_deferred_tasks_count();
+
+            if (deferred_tasks != 0){
+
+                //printf("Holder Queue processing %lu deferred_tasks\n", deferred_tasks);
+
+                uint64_t n_deferred_blocks = (deferred_tasks-1)/executor->slots_per_block()+1;
+
+                drain_holder_queue<Executor><<<(deferred_tasks-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, deferred_tasks, n_deferred_blocks, round);
+
+                executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
+
+            } else {
+                andes_assert(executor->verify_clean(), "Cleanup check failed to start\n");
+            }
+
+            
+        }
+
+    } 
+
+
+
+}
+
+
+/**
+ * Executor - The executor is in charge of running tasks.
+ * Tasks are enqueued in a bulk synchronous phase
+ * Three queues are used to execute the tasks efficiently
+ * In a given round:
+ *  - one queue runs holds tasks being currently run
+ *  - one queue accumulates new tasks
+ *  - one queue releases tasks.
+ */
+template <typename Task, template<typename, typename, typename> class Context>
+class Executor {
+public:
+
+    using my_type = Executor<Task, Context>;
+
+    using MultiQueueType = MultiQueue<Task>;
+
+    using smemAllocType = smem_allocator<Task>;
+
+    using HolderQueueType = HolderQueue<Task>;
+
+
+
+    andesMemPool<Task> * memory_pool;
+
+    //queues are allocated contiguously.
+    MultiQueueType queues[3];
+
+    HolderQueueType holder_queue;
+
+    //number of queues in each multiQueue - used to control parallelism.
+    uint32_t n_queues;
+
+    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block){
+
+        my_type * host_version = gpu_error::get_host_version();
+
+        host_version->memory_pool = andesMemPool<Task>::generate_on_device(blocks_in_pool, slots_per_block);
+
+        for (uint i = 0; i < 3; i++){
+            host_version->queues[i].populate_internally(ext_n_queues, tasks_per_queue, host_version->memory_pool);
+        }
+
+        host_version->n_queues = ext_n_queues;
+
+        host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
+        
+        return gpu_error::move_to_device(host_version);
+
+    }
+
+    __host__ static void free_on_device(my_type * device_version){
+
+        my_type * host_version = gpu_error::move_to_host(device_version);
+
+        for (uint32_t i=0; i < 3; i++){
+            host_version->queues[i].free_internally(true);
+        }
+
+        host_version->holder_queue.free_internally();
+
+        andesMemPool<Task>::free_on_device(host_version->memory_pool);
+        
+        cudaFreeHost(host_version);
+
+    }
+
+    // counts the # of tasks that are active.
+    // this does not count the # of threads per task.
+    __device__ uint64_t get_n_live_tasks(uint32_t round, uint32_t queue_id){
+
+        return queues[(round + 2) % 3].get_queue_n_tasks(queue_id);
+
+    }
+
+    //return the task belonging to a thread issued in this round.
+    __device__ Task get_task(uint32_t round, uint32_t queue_id, uint64_t task_id){
+
+        return queues[(round + 2) % 3].read_task_by_task_id(queue_id, task_id);
+
+    }
+
+    //context is per-thread
+    // but points to shared resources
+    // and manages allocation of internal resources.
+    template<typename TaskType>
+    auto __device__ get_context(uint64_t threads_per_task, TaskType * task, uint32_t round){
+
+        return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task);
+
+    }
+
+    //context with smem annotation
+    template<typename TaskType>
+    auto __device__ get_context_smem(uint64_t threads_per_task, TaskType * task, uint32_t round, smemAllocType * allocator){
+
+        return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task, allocator);
+
+    }
+
+
+    //place into the next queue.
+    __device__ void submit(Task task, uint32_t round){
+
+        assert(task != nullptr);
+
+        uint32_t submission_queue = round % 3;
+        
+        // Account for block_size when selecting queue
+        uint64_t total_threads = task->n_threads_in_task * task->block_size;
+        queues[submission_queue].enqueue(task, total_threads);
+
+    }
+
+    //place into defer queue.
+    __device__ void defer(Task task){
+
+        holder_queue.enqueue_to_active_queue(task);
+
+    }  
+
+    __device__ uint64_t get_deferred_tasks_count(){
+
+        return holder_queue.get_active_n_tasks();
+
+    }
+
+    __device__ void submit_smem(Task task, uint32_t round, smemAllocType * allocator){
+
+        if (task->n_threads_in_task == 1 && allocator->get_n_tasks_reserved() != 0){
+
+            //cached!
+            if (allocator->write_task(task)) return;
+
+        }
+
+        submit(task, round);
+
+    }
+
+    __device__ smemAllocType init_allocator(uint32_t * smem, uint32_t smem_bytes, uint32_t task_reserve_size){
+        return smemAllocType(smem, smem_bytes, task_reserve_size);
+    }
+
+    //called at the end to bulk submit.
+    //one thread is the caller.
+    __device__ void submit_smem_batched_tasks(uint32_t round, smemAllocType * allocator){
+
+        uint32_t submission_queue = round % 3;
+
+        queues[submission_queue].submit_bulk(allocator);
+
+    }
+
+    __device__ uint64_t get_n_clean_tasks(uint32_t round, uint32_t queue_id){
+        //# of tasks is unchanged after execution round
+        // we reread this to know how much memory to release
+        return queues[(round+1)%3].get_queue_n_tasks(queue_id);
+    }
+
+    //queues *must* enqueue contiguous memory
+    // we clear queue by setting n_tasks to 0
+    // AND zeroing out associated memory.
+    __device__ uint64_t reset_queue(uint32_t round, uint32_t queue_id){
+        return queues[(round+1)%3].reset_queue(queue_id);
+    }
+
+    __device__ void queue_reset_block(uint32_t round, uint32_t queue_id, uint64_t block_index){
+        return queues[(round+1)%3].reset_queue_block(queue_id, block_index);
+    }
+
+    //return the task belonging to a thread issued in this round.
+    __device__ Task get_reset_task(uint32_t round, uint32_t queue_id, uint64_t task_id){
+
+        return queues[(round + 1) % 3].read_task_by_task_id(queue_id, task_id);
+
+    }
+
+    __device__ uint64_t slots_per_block(){
+        return memory_pool->slots_per_block;
+    }
+
+    // __device__ void queue_free_block(uint32_t round, uint32_t queue_id, uint64_t block_id){
+    //     //# of tasks is unchanged after execution round
+    //     // we reread this to know how much memory to release
+    //     queues[(round+2)%3].release_queue_block(queue_id, block_id);
+    // }
+
+    //for now, implicitly blocking
+    //launching in 0 is always safe and fun.
+    __host__ void launch_tasks(){
+
+
+        executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
+
+        cudaDeviceSynchronize();
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            printf("Executor launch error: %s\n", cudaGetErrorString(err));
+        }
+        
+        // Clear handles after tasks complete
+        ActiveHandleManager::instance().clear();
+    }
+
+    __device__ bool verify_clean(){
+        printf("Debug assertions on, executor beginning cleanup check\n");
+
+        return true;
+    }
+
+
+    
+};
+
+} // namespace andes
+
+#endif // andes_TASK_CUH

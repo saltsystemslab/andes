@@ -40,8 +40,8 @@ __pycache__/
 *.out
 *.exe
 
-# Core dumps
-core
+# Core dumps (but not include/andes/core/ directory)
+/core
 core.*
 *.core
 

@@ -1,0 +1,943 @@
+/**
+ * @file task.cuh
+ * @brief GPU task implementation for flow execution
+ * 
+ * Implements FlowTask which executes fused operation chains on GPU.
+ * Handles operation dispatch, metadata management, and result propagation.
+ */
+
+#ifndef andes_TASK_CUH
+#include <andes/utils/andes_assert.cuh>
+#define andes_TASK_CUH
+
+#include <cuda.h>
+#include <cuda_runtime_api.h>
+#include <andes/core/task_base.cuh>
+#include <andes/core/submission_handle.cuh>
+#include <andes/core/type_annotation.cuh>
+#include <andes/core/holder_chain.cuh>
+#include <andes/core/flow_types.cuh>
+#include <andes/core/future.cuh>
+#include <andes/utils/tuple.cuh>
+#include <andes/utils/arg_pack.cuh>
+#include <andes/utils/dims.cuh>
+#include <andes/utils/dummy_context.cuh>
+#include <andes/utils/concurrent_vector.cuh>
+#include <andes/operations/for_each.cuh>
+#include <andes/operations/reduce.cuh>
+
+namespace andes {
+
+/**
+ * @brief Find index of operation type in holder chain
+ * 
+ * @tparam Op Operation type to find
+ * @tparam HolderChain Chain to search
+ * @tparam StartIdx Starting index
+ * @tparam NumHolders Total number of holders
+ */
+template<operator_type Op, typename HolderChain, size_t StartIdx, size_t NumHolders>
+struct FindOperationIndex {
+    template<size_t Idx>
+    static constexpr size_t find() {
+        if constexpr (Idx >= NumHolders) {
+            return NumHolders;
+        } else {
+            using h = typename HolderChain::template holder_at<Idx>;
+            if constexpr (h::operation == Op) {
+                return Idx;
+            } else {
+                return find<Idx + 1>();
+            }
+        }
+    }
+    
+    static constexpr size_t value = find<StartIdx>();
+};
+
+/// Convenience alias for finding AGGREGATE operations
+template<typename HolderChain, size_t StartIdx, size_t NumHolders>
+using FindAggregateIndex = FindOperationIndex<operator_type::AGGREGATE, HolderChain, StartIdx, NumHolders>;
+
+/// Convenience alias for finding REDUCE operations
+template<typename HolderChain, size_t StartIdx, size_t NumHolders>
+using FindReduceIndex = FindOperationIndex<operator_type::REDUCE, HolderChain, StartIdx, NumHolders>;
+
+/**
+ * @brief Convert CudaTuple to DeviceFuture pointer type
+ * 
+ * @tparam T CudaTuple type
+ */
+template<typename T>
+struct TupleToDeviceFuture;
+
+template<typename... Ts>
+struct TupleToDeviceFuture<CudaTuple<Ts...>> {
+    using type = DeviceFuture<Ts...>*;
+};
+
+/**
+ * @brief Type trait to detect DeviceFuture pointer types
+ * 
+ * @tparam T Type to check
+ */
+template<typename T>
+struct is_device_future_ptr : std::false_type {};
+
+template<typename... ResultTypes>
+struct is_device_future_ptr<DeviceFuture<ResultTypes...>*> : std::true_type {};
+
+/**
+ * @brief Extract dimension count from DIMS type
+ * 
+ * @tparam T Type to extract from
+ * @return Number of dimensions
+ */
+template<typename T>
+constexpr uint32_t extract_n_dims() {
+    return 1;  // Default
+}
+
+template<uint32_t N>
+constexpr uint32_t extract_n_dims<DIMS<N>>() {
+    return N;
+}
+
+/**
+ * @brief Kernel to construct FlowTask on device
+ * 
+ * @tparam FlowTaskType Task type to construct
+ * @tparam HolderChainType Chain of operation holders
+ * @tparam TaskPathType Task path type
+ * @tparam N_DIMS Number of dimensions
+ * @tparam Args Argument types
+ */
+template<typename FlowTaskType, typename HolderChainType, typename TaskPathType, uint32_t N_DIMS, typename... Args>
+__global__ void construct_flow_task_kernel(FlowTaskType* d_task, HolderChainType holder_chain, ArgPack<Args...> args, std::remove_reference_t<TaskPathType>* task_path_ptr, DIMS<N_DIMS> dims) {
+    new(d_task) FlowTaskType(holder_chain, args, task_path_ptr, dims);
+}
+
+// Forward declarations
+template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
+struct FlowTask;
+
+// Metadata container for tasks
+template<typename MetadataType = void>
+struct TaskMetadata {
+    MetadataType* data;
+    
+    __host__ __device__ TaskMetadata() : data(nullptr) {}
+    __host__ __device__ TaskMetadata(MetadataType* d) : data(d) {}
+    
+    __device__ MetadataType* get() { return data; }
+    __device__ const MetadataType* get() const { return data; }
+};
+
+// Specialization for no metadata
+template<>
+struct TaskMetadata<void> {
+    __host__ __device__ TaskMetadata() {}
+    __device__ void* get() { return nullptr; }
+    __device__ const void* get() const { return nullptr; }
+};
+
+// Constexpr helper to get num_metadata_slots
+template<typename T>
+constexpr size_t get_num_metadata_slots() {
+    if constexpr (std::is_void_v<T>) {
+        return 0;
+    } else {
+        return std::remove_reference_t<T>::num_metadata_slots;
+    }
+}
+
+// Legacy type-based wrapper for compatibility
+template<typename T>
+struct GetNumMetadataSlots {
+    static constexpr size_t value = get_num_metadata_slots<T>();
+};
+
+// Helper to get flow_type_pairs, handling void TaskPathType
+template<typename TaskPathType, typename InitialArgsTuple, bool IsVoid = std::is_void_v<std::remove_reference_t<TaskPathType>>>
+struct GetFlowTypePairs {
+    using type = typename std::remove_reference_t<TaskPathType>::template WithInitialArgs<InitialArgsTuple>::flow_type_pairs;
+};
+
+template<typename TaskPathType, typename InitialArgsTuple>
+struct GetFlowTypePairs<TaskPathType, InitialArgsTuple, true> {
+    using type = void;  // Dummy type for standalone mode
+};
+
+// Forward declarations for helpers used in FlowTask
+template<typename ArgsTuple>
+struct ExtractArgsForSubflow;
+
+template<typename ArgsTuple>
+struct ExtractArgsForWhileBody;
+
+template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
+struct FlowTask : public GpuTaskBase {
+    static constexpr size_t NUM_METADATA_SLOTS = GetNumMetadataSlots<TaskPathType>::value;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    // Pre-computed type information for the original flow (computed once, shared by all tasks)
+    using flow_type_pairs = typename GetFlowTypePairs<TaskPathType, InitialArgsTuple>::type;
+    
+    HolderChainType holder_chain;
+    ArgPack<Args...> args;
+    std::remove_reference_t<TaskPathType>* task_path_ptr;
+    void* metadata_slots[NUM_METADATA_SLOTS > 0 ? NUM_METADATA_SLOTS : 1];  // Array of metadata pointers
+    DIMS<N_DIMS> dims;  // Dimension object for this task
+    
+    __host__ __device__ FlowTask(HolderChainType h, ArgPack<Args...> a, std::remove_reference_t<TaskPathType>* tp, DIMS<N_DIMS> d, uint32_t n_threads = 1) 
+        : GpuTaskBase(n_threads, BlockSize, TileSize), holder_chain(h), args(a), task_path_ptr(tp), dims(d) {
+        
+        // Initialize metadata slots to nullptr
+        if constexpr (NUM_METADATA_SLOTS > 0) {
+            for (size_t i = 0; i < NUM_METADATA_SLOTS; ++i) {
+                metadata_slots[i] = nullptr;
+            }
+        }
+    }
+
+public:
+    
+    // Override with compile-time optimized versions
+    __device__ uint64_t get_total_threads() const override {
+        return n_threads_in_task * BlockSize;
+    }
+    
+    __device__ uint64_t map_to_logical_tid(uint64_t internal_tid) const override {
+        if constexpr (BlockSize == 1) {
+            return internal_tid;
+        } else {
+            return internal_tid / BlockSize;
+        }
+    }
+    
+    __device__ uint64_t map_to_block_id(uint64_t internal_tid) const override {
+        if constexpr (BlockSize == 1) {
+            return 0;
+        } else {
+            return internal_tid % BlockSize;
+        }
+    }
+    
+    // Implement virtual metadata accessors
+    __device__ void set_metadata_slot(size_t slot, void* ptr) override {
+        //andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds\n");
+        if constexpr (NUM_METADATA_SLOTS > 0) {
+            metadata_slots[slot] = ptr;
+        }
+    }
+    
+    __device__ void* get_metadata_slot(size_t slot) const override {
+        //andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds\n");
+        if constexpr (NUM_METADATA_SLOTS > 0) {
+            void* ptr = metadata_slots[slot];
+            andes_assert(ptr != nullptr, "Metadata slot is null\n");
+            return ptr;
+        }
+        return nullptr;
+    }
+    
+    // Explicit copy constructors
+    FlowTask(const FlowTask& other) = default;
+    FlowTask(FlowTask&& other) = default;
+    FlowTask& operator=(const FlowTask& other) = default;
+    FlowTask& operator=(FlowTask&& other) = default;
+    
+    // Static method to construct FlowTask on device with proper vtable
+    static FlowTask* copy_to_device(HolderChainType holder_chain, ArgPack<Args...> args, std::remove_reference_t<TaskPathType>* task_path_ptr = nullptr, DIMS<N_DIMS> dims = DIMS<N_DIMS>(1)) {
+        FlowTask* d_task;
+        cudaMalloc(&d_task, sizeof(FlowTask));
+        
+        // Launch kernel to construct on device
+        construct_flow_task_kernel<FlowTask, HolderChainType, TaskPathType, N_DIMS><<<1, 1>>>(d_task, holder_chain, args, task_path_ptr, dims);
+        cudaDeviceSynchronize();
+        
+        return d_task;
+    }
+    
+    __host__ __device__ void debug_print_addresses() const {
+        #ifdef __CUDA_ARCH__
+        printf("Device FlowTask: this=%p, holder_chain=%p, args=%p, sizeof(FlowTask)=%zu\n", 
+               (void*)this, (void*)&holder_chain, (void*)&args, sizeof(*this));
+        #else
+        printf("Host FlowTask: this=%p, holder_chain=%p, args=%p, sizeof(FlowTask)=%zu\n", 
+               (void*)this, (void*)&holder_chain, (void*)&args, sizeof(*this));
+        #endif
+        holder_chain.debug_print_addresses();
+    }
+    
+    template<typename... OutputArgs>
+    __device__ GpuTaskBase* getNextTask(OutputArgs... output_args) {
+        if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
+            // Check if we have a single ArgPack argument to avoid double-wrapping
+            if constexpr (sizeof...(OutputArgs) == 1 && (is_arg_pack_v<OutputArgs> || ...)) {
+                auto output_pack = (output_args, ...); // Get the single ArgPack
+                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->parent_reducer_ptr);
+            } else {
+                auto output_pack = make_arg_pack(output_args...);
+                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->parent_reducer_ptr);
+            }
+        } else {
+            return nullptr;
+        }
+    }
+    
+    __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
+        printf("Task %p run() called: reducer_ptr=%p, parent_reducer_ptr=%p\n", 
+               this, this->reducer_ptr, this->parent_reducer_ptr);
+        
+        //printf("FlowTask::run() START: round=%u, tid=%llu, block_id=%u\n", round, tid, block_id);
+        if constexpr (std::is_same_v<std::remove_reference_t<TaskPathType>, void>) {
+            // No TaskPath - standalone test mode, just execute chain
+            DummyContext dummy_ctx;
+            execute_chain<0>(args, dummy_ctx);
+            return dummy_ctx.filter_passed;
+        } else {
+            // Full mode with TaskPath and executor
+            // tile_id is which tile within the block (sequential: 0, 1, 2, ...)
+            uint32_t tile_id = block_id / tile_size;
+            auto ctx = task_path_ptr->make_context(this, round, tid, block_id, tile_id);
+            
+            // Execute the chain
+            auto results = execute_chain<0>(args, ctx);
+
+            // Submit next task if filter passed
+            if (ctx.filter_passed) {
+                // If this is the last task and we have a future, write results to it
+                if constexpr (TaskIndex + 1 >= TaskPathType::task_count) {
+                    printf("Last task in chain: TaskIndex=%lu, task_count=%lu, future_ptr=%p, parent_reducer_ptr=%p\n",
+                           TaskIndex, TaskPathType::task_count, this->future_ptr, this->parent_reducer_ptr);
+                    if (this->future_ptr != nullptr) {
+                        // Handle both ArgPack and CudaTuple results
+                        if constexpr (is_arg_pack_v<decltype(results)>) {
+                            // ArgPack case
+                            using ResultTuple = typename std::decay_t<decltype(results)>::as_tuple_type;
+                            using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                            auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                            future->set(argpack_to_tuple(results));
+                        } else if constexpr (is_cuda_tuple<decltype(results)>::value) {
+                            // CudaTuple case
+                            using ResultTuple = std::decay_t<decltype(results)>;
+                            using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                            auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                            future->set(results);
+                        }
+                    }
+                    
+                    // Task completed - decrement parent's pending defers
+                    if (this->parent_reducer_ptr != nullptr) {
+                        uint32_t old_count = atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+                        printf("Task %p completed: decremented parent pending_defers from %u to %u (parent_reducer=%p)\n",
+                               this, old_count, old_count - 1, this->parent_reducer_ptr);
+                    }
+                }
+                
+                // Ensure results is an ArgPack
+                if constexpr (is_arg_pack_v<decltype(results)>) {
+                    ctx.submit_next_task(results);
+                } else {
+                    ctx.submit_next_task(make_arg_pack(results));
+                }
+                //printf("FlowTask::run() submitted next task: round=%u, tid=%llu\n", round, tid);
+            }
+            
+            //printf("FlowTask::run() END: round=%u, tid=%llu\n", round, tid);
+            return ctx.filter_passed;
+        }
+    }
+    
+    __device__ void destroy() override {
+        // Cleanup if needed
+    }
+    
+    __device__ bool ready() const override {
+        // If this task has a reducer, check if all deferred children have completed
+        if (this->reducer_ptr != nullptr) {
+            uint32_t pending = this->reducer_ptr->pending_defers;
+            if (pending != 0) {
+                printf("Task %p ready check: reducer_ptr=%p, pending_defers=%u (not ready)\n", 
+                       this, this->reducer_ptr, pending);
+                return false;  // Still have pending deferred children
+            }
+            printf("Task %p ready check: reducer_ptr=%p, pending_defers=0 (ready!)\n", this, this->reducer_ptr);
+        } else {
+            printf("Task %p ready check: reducer_ptr=nil (ready - no defer check)\n", this);
+        }
+        
+        // Check if all input arguments (futures) are ready
+        return check_args_ready<0>();
+    }
+    
+private:
+    template<size_t Index>
+    __device__ bool check_args_ready() const {
+        if constexpr (Index >= sizeof...(Args)) {
+            return true;  // All args checked
+        } else {
+            using ArgType = typename std::tuple_element<Index, std::tuple<Args...>>::type;
+            auto& arg = args.template get<Index>();
+            
+            // Check if this arg is a DeviceFuture pointer
+            if constexpr (is_device_future_ptr<ArgType>::value) {
+                if (arg != nullptr && !arg->is_ready()) {
+                    return false;  // Future not ready
+                }
+            }
+            
+            return check_args_ready<Index + 1>();
+        }
+    }
+    
+public:
+    
+    // Helper to cleanup flow-managed futures in args
+    template<typename... ArgTypes, size_t... Is>
+    __device__ void cleanup_future_args_impl(ArgPack<ArgTypes...>& args, std::index_sequence<Is...>) {
+        (cleanup_single_arg(args.template get<Is>()), ...);
+    }
+    
+    template<typename T>
+    __device__ void cleanup_single_arg(T& arg) {
+        // Check if arg is a Future pointer
+        if constexpr (is_future_ptr_v<T>) {
+            if (arg != nullptr && arg->flow_managed) {
+                printf("CLEANUP: Freeing flow-managed future %p\n", arg);
+                andes::global_free(arg);
+            }
+        }
+    }
+    
+    template<typename... ArgTypes>
+    __device__ void cleanup_future_args(ArgPack<ArgTypes...>& args) {
+        cleanup_future_args_impl(args, std::make_index_sequence<sizeof...(ArgTypes)>{});
+    }
+    
+    template<size_t Index, typename CurrentArgPack, typename Context>
+    __device__ auto execute_chain(CurrentArgPack current_args, Context& ctx) {
+        // Cleanup flow-managed futures in args at the start of the chain
+        if constexpr (Index == 0) {
+            //printf("execute_chain: cleaning up future args\n");
+            cleanup_future_args(current_args);
+            //printf("execute_chain: cleanup complete\n");
+        }
+        
+        //printf("execute_chain: Index=%lu, num_holders=%lu\n", Index, (size_t)HolderChainType::num_holders);
+        
+        constexpr size_t num_holders = HolderChainType::num_holders;
+        if constexpr (Index >= num_holders) {
+            return current_args;
+        } else {
+            auto& holder = holder_chain.holders.template get<Index>();
+
+            if constexpr (holder.operation == operator_type::TRANSFORM || 
+                          holder.operation == operator_type::AGGREGATE_PASSTHROUGH) {
+                //printf("execute_chain: applying TRANSFORM at Index=%lu\n", Index);
+                auto result = apply_holder(holder, current_args, ctx);
+                //printf("execute_chain: TRANSFORM complete at Index=%lu\n", Index);
+                // Only wrap in ArgPack if it's not already an ArgPack
+                if constexpr (is_arg_pack_v<decltype(result)>) {
+                    return execute_chain<Index + 1>(result, ctx);
+                } else {
+                    auto wrapped_result = make_arg_pack(result);
+                    return execute_chain<Index + 1>(wrapped_result, ctx);
+                }
+            }
+            else if constexpr (holder.operation == operator_type::FILTER) {
+                ctx.filter_passed = apply_holder(holder, current_args, ctx);
+
+                if (!ctx.filter_passed) {
+                    // Filter failed - return default with same type as successful execution
+                    using success_type = decltype(execute_chain<Index + 1>(current_args, ctx));
+                    return success_type{};
+                }
+                return execute_chain<Index + 1>(current_args, ctx);
+            }
+            else if constexpr (holder.operation == operator_type::RECURSE) {
+                auto result = apply_holder(holder, current_args, ctx);
+                // Only wrap in ArgPack if it's not already an ArgPack
+                if constexpr (is_arg_pack_v<decltype(result)>) {
+                    return execute_chain<Index + 1>(result, ctx);
+                } else {
+                    auto wrapped_result = make_arg_pack(result);
+                    return execute_chain<Index + 1>(wrapped_result, ctx);
+                }
+            }
+            else if constexpr (holder.operation == operator_type::SUBFLOW) {
+                // SUBFLOW: Like REDUCE/AGGREGATE, this breaks fusion and spawns a task
+                // Must be the last operation in its fused group
+                static_assert(Index + 1 >= num_holders,
+                             "SUBFLOW must be the last operation in a fused group");
+                
+                auto* subflow_taskpath = holder.device_taskpath;
+                
+                // Set executor on subflow TaskPath
+                subflow_taskpath->set_executor(ctx.executor, ctx.round);
+                
+                // Compute the subflow's result type
+                using args_tuple_type = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                using subflow_result_type = typename ExtractArgsForSubflow<args_tuple_type>::template apply<std::decay_t<decltype(holder)>, decltype(ctx)>;
+                
+                // Allocate DeviceFuture for subflow result
+                using FutureType = typename TupleToDeviceFuture<subflow_result_type>::type;
+                using FutureValueType = typename std::remove_pointer<FutureType>::type;
+                void* future_mem = andes::global_malloc(sizeof(FutureValueType));
+                auto* subflow_future = reinterpret_cast<FutureValueType*>(future_mem);
+                // Zero out memory and set flow_managed flag
+                // Don't call constructor since CudaTuple may not have default constructor
+                memset(subflow_future, 0, sizeof(FutureValueType));
+                subflow_future->ready = false;
+                subflow_future->flow_managed = true;
+                
+                // Create the first task with current args and the future
+                using ArgsTuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                auto* subflow_task = subflow_taskpath->template createNextTask<0, ArgsTuple>(
+                    current_args, 
+                    DIMS<1>(1),
+                    nullptr,
+                    subflow_future,  // Pass future so subflow writes result
+                    ctx.current_task->reducer_ptr  // Pass current reducer as parent
+                );
+
+                andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
+                
+                // Defer the subflow task
+                ctx.executor->submit(subflow_task, ctx.round);
+                
+                // Create continuation task - it will read from the future when it runs
+                if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
+                    // Pass the future as args - continuation will read from it
+                    auto continuation_args = make_arg_pack(subflow_future);
+                    auto* continuation_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        continuation_args,
+                        ctx.current_task->reducer_ptr,  // Pass reducer to continuation
+                        this->future_ptr,
+                        ctx.current_task->parent_reducer_ptr  // Pass parent reducer
+                    );
+
+                    andes_assert(continuation_task != nullptr, "Bad continuation task allocation\n");
+                    
+                    // If this task has a reducer, pass it as parent to continuation
+                    if (ctx.current_task->reducer_ptr != nullptr) {
+                        atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                        printf("SUBFLOW defer: incremented pending_defers from %u to %u (reducer=%p, continuation_task=%p)\n", 
+                               ctx.current_task->reducer_ptr->pending_defers - 1, ctx.current_task->reducer_ptr->pending_defers, 
+                               ctx.current_task->reducer_ptr, continuation_task);
+                    }
+                    
+                    ctx.executor->defer(continuation_task);
+
+                }
+                
+                // Mark filter_passed=false so current task doesn't create continuation
+                ctx.filter_passed = false;
+                
+                // Return default-constructed result type for type deduction
+                return make_default_for_type_deduction<subflow_result_type>();
+            }
+            else if constexpr (holder.operation == operator_type::WHILE_CONDITION) {
+                // WHILE_CONDITION: Evaluate condition and decide whether to continue loop
+                // This is its own task, WHILE_BODY is the next task
+                bool continue_loop = apply_holder(holder, current_args, ctx);
+                
+                if (continue_loop) {
+                    // Continue to WHILE_BODY (next task, TaskIndex + 1)
+                    // Create continuation task normally - the run() method will handle it
+                    ctx.filter_passed = true;
+                    return current_args;
+                } else {
+                    // Skip WHILE_BODY and jump to the task after it (TaskIndex + 2)
+                    if constexpr (TaskIndex + 2 < TaskPathType::task_count) {
+                        // Create task for after the loop
+                        auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 2, InitialArgsTuple>(
+                            current_args,
+                            this->reducer_ptr,
+                            this->future_ptr
+                        );
+                        andes_assert(skip_task != nullptr, "Bad skip task allocation\n");
+                        ctx.executor->submit(skip_task, ctx.round);
+                    } else if (this->future_ptr != nullptr) {
+                        // Loop is last task - manually set the future
+                        // Unwrap any DeviceFutures in current_args
+                        auto unwrapped_result = current_args.unwrap_all();
+                        
+                        // Now set the future with the unwrapped result
+                        using ResultTuple = decltype(unwrapped_result);
+                        using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                        auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                        future->set(unwrapped_result);
+                    }
+                    // Don't create normal continuation
+                    ctx.filter_passed = false;
+                    return current_args;
+                }
+            }
+            else if constexpr (holder.operation == operator_type::WHILE_BODY) {
+                // WHILE_BODY: Execute the subflow, then re-enqueue the condition
+                // WHILE_CONDITION is the previous task (TaskIndex - 1)
+                static_assert(TaskIndex > 0, "WHILE_BODY must come after WHILE_CONDITION (TaskIndex > 0)");
+                
+                auto* subflow_taskpath = holder.device_taskpath;
+                subflow_taskpath->set_executor(ctx.executor, ctx.round);
+                
+                // Compute the subflow's result type - use ExtractArgsForWhileBody to unwrap futures
+                using args_tuple_type = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                using subflow_result_type = typename ExtractArgsForWhileBody<args_tuple_type>::template apply<std::decay_t<decltype(holder)>, decltype(ctx)>;
+                
+                // Allocate DeviceFuture for subflow result
+                using FutureType = typename TupleToDeviceFuture<subflow_result_type>::type;
+                using FutureValueType = typename std::remove_pointer<FutureType>::type;
+                void* future_mem = andes::global_malloc(sizeof(FutureValueType));
+                auto* subflow_future = reinterpret_cast<FutureValueType*>(future_mem);
+                memset(subflow_future, 0, sizeof(FutureValueType));
+                subflow_future->ready = false;
+                subflow_future->flow_managed = true;
+                
+                // Create the subflow task
+                using ArgsTuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                
+                // CRITICAL: Use unwrapped type for template parameter
+                // At runtime, resolve_args will unwrap futures from the ArgPack
+                // But the type system must see the unwrapped type to analyze the subflow correctly
+                using UnwrappedArgsTuple = typename SimpleUnwrapTuple<ArgsTuple>::type;
+                
+                auto* subflow_task = subflow_taskpath->template createNextTask<0, UnwrappedArgsTuple>(
+                    current_args,  // ArgPack - resolve_args will unwrap at runtime
+                    DIMS<1>(1),
+                    nullptr,
+                    subflow_future,
+                    ctx.current_task->reducer_ptr  // Pass current reducer as parent
+                );
+                andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
+                ctx.executor->submit(subflow_task, ctx.round);
+                
+                // Create task to re-check condition (TaskIndex - 1 = WHILE_CONDITION task)
+                // The condition task will read from the subflow future
+                // Use unwrapped type here too - resolve_args will unwrap the future at runtime
+                using ConditionArgsTuple = typename SimpleUnwrapTuple<CudaTuple<FutureType>>::type;
+                auto condition_args = make_arg_pack(subflow_future);
+                auto* condition_task = task_path_ptr->template createNextTask<TaskIndex - 1, ConditionArgsTuple>(
+                    condition_args,  // ArgPack with future - resolve_args will unwrap
+                    ctx.current_task->reducer_ptr,  // Pass reducer to condition re-check
+                    this->future_ptr,
+                    ctx.current_task->parent_reducer_ptr  // Pass parent reducer
+                );
+                andes_assert(condition_task != nullptr, "Bad condition task allocation\n");
+                
+                // If this task has a reducer, increment pending_defers
+                if (ctx.current_task->reducer_ptr != nullptr) {
+                    atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                    printf("WHILE_BODY defer: incremented pending_defers from %u to %u (reducer=%p)\n", 
+                           ctx.current_task->reducer_ptr->pending_defers - 1, ctx.current_task->reducer_ptr->pending_defers,
+                           ctx.current_task->reducer_ptr);
+                }
+                
+                ctx.executor->defer(condition_task);
+                
+                // Mark filter_passed=false so current task doesn't create continuation
+                ctx.filter_passed = false;
+                
+                return current_args;
+            }
+            else if constexpr (holder.operation == operator_type::FOR_EACH) {
+                // FOR_EACH always spawns a multi-threaded task for the next group
+                static_assert(TaskIndex + 1 < TaskPathType::task_count, 
+                             "FOR_EACH must not be the last operation in a flow");
+                
+                // Get dims from the for_each holder
+                auto dims = apply_holder(holder, current_args, ctx);
+                uint64_t total_size = dims.get_size();
+                
+                // Create next task with the dims from for_each (N_DIMS deduced from dims)
+                auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                    current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->parent_reducer_ptr);
+                next_task->n_threads_in_task = total_size;
+                printf("FOR_EACH: created next_task=%p, parent_reducer_ptr=%p\n", 
+                       next_task, next_task->parent_reducer_ptr);
+
+                //printf("FOR_EACH: tid=%llu submitting task\n", ctx.my_tid);
+                
+                // Ensure task is fully initialized before submitting
+                __threadfence_system();
+                
+                // Submit the task to next round so it gets executed
+                ctx.executor->submit(next_task, ctx.round);
+                
+                //printf("FOR_EACH: tid=%llu done, setting filter_passed=false\n", ctx.my_tid);
+                
+                //next task doesn't depend on launch of this - return.
+                ctx.filter_passed = false;
+                
+                //printf("FOR_EACH: tid=%llu returning\n", ctx.my_tid);
+                
+                return current_args;
+            }
+            else if constexpr (holder.operation == operator_type::BUILD_METADATA) {
+                printf("BUILD_METADATA: tid=%llu, meta_type=%d\n", ctx.my_tid, (int)holder.meta_type);
+                // BUILD_METADATA: allocate reducer/vector for upcoming REDUCE/AGGREGATE operation
+                if constexpr (holder.meta_type == metadata_type::REDUCE) {
+                    // Find the REDUCE holder in the FULL flow (before fusion)
+                    // BUILD_METADATA and REDUCE may be in different fused groups
+                    using injected_chain_type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                    using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+                    
+                    // Find REDUCE in the full chain (search from current index forward)
+                    constexpr size_t reduce_index = FindReduceIndex<full_holder_chain, Index, full_holder_chain::num_holders>::value;
+                    static_assert(reduce_index < full_holder_chain::num_holders, "REDUCE not found in flow");
+                    
+                    // Get the reduce holder type
+                    using reduce_holder_type = typename full_holder_chain::template holder_at<reduce_index>;
+                    using reducer_type = std::decay_t<decltype(reduce_holder_type::lambda)>;
+                    
+                    // Allocate and construct reducer
+                    void* mem = andes::global_malloc(sizeof(ReducerMetadata<reducer_type>));
+                    auto* meta = new(mem) ReducerMetadata<reducer_type>(reducer_type{});
+                    ctx.current_task->reducer_ptr = meta;
+                } else if constexpr (holder.meta_type == metadata_type::AGGREGATE) {
+                    // Use pre-computed type information from FlowTask
+                    constexpr size_t aggregate_index = holder.source_index;
+                    
+                    // Get input args for this aggregate from pre-computed type pairs
+                    using aggregate_input_args = typename GetInputTypesAt<flow_type_pairs, aggregate_index>::type;
+                    
+                    // Get the aggregate holder from original flow
+                    using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
+                    using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
+                    using aggregate_holder_type = typename original_flow_type::template holder_at<aggregate_index>;
+                    using result_type = typename ApplyArgsToHolderWithContext<aggregate_holder_type, DummyContext, aggregate_input_args>::type;
+                    
+                    // Allocate ConcurrentVector
+                    void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<result_type>));
+                    auto* vec = new(vec_mem) ConcurrentVector<result_type>();
+                    vec->init();
+                    
+                    // Wrap in AggregateMetadata
+                    void* meta_mem = andes::global_malloc(sizeof(AggregateMetadata<result_type>));
+                    auto* meta = new(meta_mem) AggregateMetadata<result_type>(vec);
+                    ctx.current_task->reducer_ptr = meta;
+                }
+                // Pass through arguments unchanged
+                return execute_chain<Index + 1>(current_args, ctx);
+            }
+            else if constexpr (holder.operation == operator_type::REDUCE) {
+                // REDUCE must be the last operation in its fused group
+                static_assert(Index + 1 >= num_holders,
+                             "REDUCE must be the last operation in a fused group");
+                
+                // Get reducer from task
+                using reducer_type = std::decay_t<decltype(holder.lambda)>;
+                
+                // Check that reducer has default_value() method
+                static_assert(requires { reducer_type::default_value(); },
+                    "\n\n"
+                    "\033[1;31m"
+                    "================================================================================\n"
+                    "ERROR: Reducer must have a static default_value() method.\n"
+                    "================================================================================\033[0m\n"
+                    "\n"
+                    "Your reducer needs to provide a default/identity value for initialization.\n"
+                    "\n"
+                    "\033[1;32mEXAMPLE:\033[0m\n"
+                    "  struct SumReducer {\n"
+                    "    int sum = 0;\n"
+                    "    \n"
+                    "    template<typename Context>\n"
+                    "    __device__ int operator()(Context& ctx, int value) {\n"
+                    "      return atomicAdd(&sum, value);\n"
+                    "    }\n"
+                    "    \n"
+                    "    __device__ int get_result() const { return sum; }\n"
+                    "    \n"
+                    "    \033[1;33m// Required: default/identity value\033[0m\n"
+                    "    __device__ static int default_value() { return 0; }\n"
+                    "  };\n"
+                    "\n"
+                    "================================================================================\n"
+                );
+                
+                auto* meta = static_cast<ReducerMetadata<reducer_type>*>(ctx.current_task->reducer_ptr);
+                auto& reducer = meta->reducer;
+                
+                // All threads execute the reducer and get the old value
+                auto old_value = current_args.apply_with_context(reducer, ctx);
+                
+                // Check if this was the first contribution (old_value == default)
+                // If so, try to claim finalization rights
+                if (old_value == reducer_type::default_value()) {
+                    if (reducer.try_finalize()) {
+                        // Won finalization - create next task and defer it
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            current_args,
+                            this->reducer_ptr,
+                            this->future_ptr
+                        );
+                        andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                        ctx.filter_passed = false;
+                    } else {
+                        // Someone else claimed it first
+                        ctx.filter_passed = false;
+                    }
+                } else {
+                    // Not the first contribution, don't finalize
+                    ctx.filter_passed = false;
+                }
+                
+                // REDUCE returns empty - result extracted by EXTRACT_REDUCER_RESULT
+                return make_arg_pack();
+            }
+            else if constexpr (holder.operation == operator_type::AGGREGATE) {
+                // AGGREGATE must be the last operation in its fused group
+                static_assert(Index + 1 >= num_holders,
+                             "AGGREGATE must be the last operation in a fused group");
+                
+                // All threads execute the aggregate lambda and push to vector
+                auto result = current_args.apply_with_context(holder.lambda, ctx);
+                using result_type = std::decay_t<decltype(result)>;
+                auto* meta = reinterpret_cast<AggregateMetadata<result_type>*>(ctx.current_task->reducer_ptr);
+                auto* vec = meta->vector;
+                vec->push_back(result);
+                
+                // Only one thread should spawn the next task - use try_finalize to claim it
+                if (vec->try_finalize()) {
+                    // Won finalization - create next task and defer it
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        make_arg_pack(vec),
+                        this->reducer_ptr,
+                        this->future_ptr
+                    );
+                    andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
+                    ctx.executor->defer(next_task);
+                    ctx.filter_passed = false;
+                } else {
+                    ctx.filter_passed = false;
+                }
+                
+                // AGGREGATE returns the vector pointer to pass to next task
+                return make_arg_pack(vec);
+            }
+            else if constexpr (holder.operation == operator_type::EXTRACT_REDUCER_RESULT) {
+                // Extract result from reducer
+                auto result = apply_holder(holder, current_args, ctx);
+                return execute_chain<Index + 1>(result, ctx);
+            } 
+            else {
+                // Other operations (AGGREGATE, etc)
+                apply_holder(holder, current_args, ctx);
+                return execute_chain<Index + 1>(current_args, ctx);
+            }
+        }
+    }
+    
+    template<typename Holder, typename CurrentArgPack, typename Context>
+    __device__ auto apply_holder(Holder& holder, CurrentArgPack& args, Context& ctx) {
+        if constexpr (Holder::operation == operator_type::BUILD_METADATA) {
+            // metadata_builder_holder is itself callable
+            return args.apply_with_context(holder, ctx);
+        } else if constexpr (Holder::operation == operator_type::EXTRACT_REDUCER_RESULT) {
+            // extract_reducer_result_holder is itself callable
+            return holder(ctx);
+        } else if constexpr (Holder::operation == operator_type::AGGREGATE_PASSTHROUGH) {
+            // aggregate_passthrough_holder is itself callable
+            return args.apply_with_context(holder, ctx);
+        } else if constexpr (Holder::operation == operator_type::SUBFLOW) {
+            // SUBFLOW: Never actually executed - handled in execute_chain
+            // Use ComputeHolderOutput to get the correct result type
+            using args_tuple_type = typename std::decay_t<decltype(args)>::as_tuple_type;
+            using result_type = typename ExtractArgsForSubflow<args_tuple_type>::template apply<Holder, decltype(ctx)>;
+            // Return default-constructed result for type deduction only
+            return make_default_for_type_deduction<result_type>();
+        } else if constexpr (Holder::operation == operator_type::WHILE_CONDITION) {
+            // WHILE_CONDITION: Apply the condition functor
+            return args.apply_with_context(holder.condition, ctx);
+        } else if constexpr (Holder::operation == operator_type::WHILE_BODY) {
+            // WHILE_BODY: Never actually executed - handled in execute_chain
+            using args_tuple_type = typename std::decay_t<decltype(args)>::as_tuple_type;
+            using result_type = typename ExtractArgsForSubflow<args_tuple_type>::template apply<Holder, decltype(ctx)>;
+            return make_default_for_type_deduction<result_type>();
+        } else {
+            // Other holders have a lambda member
+            return args.apply_with_context(holder.lambda, ctx);
+        }
+    }
+    // Helper to unwrap DeviceFuture types
+    template<typename T>
+    struct UnwrapIfFuture {
+        using type = T;
+    };
+    
+    template<typename... Ts>
+    struct UnwrapIfFuture<DeviceFuture<Ts...>*> {
+        using type = CudaTuple<Ts...>;
+    };
+    
+    // Helper to unwrap all types in a tuple
+    template<typename... Ts>
+    struct UnwrapTupleTypes;
+    
+    template<typename... Ts>
+    struct UnwrapTupleTypes<CudaTuple<Ts...>> {
+        // For now, just pass through - proper implementation would unwrap each type
+        using type = CudaTuple<Ts...>;
+    };
+    
+    // Helper to unpack tuple args for SUBFLOW
+    template<typename ArgsTuple>
+    struct ExtractArgsForSubflow;
+    
+    template<typename... ArgTypes>
+    struct ExtractArgsForSubflow<CudaTuple<ArgTypes...>> {
+        template<typename Holder, typename Context>
+        using apply = typename ComputeHolderOutput<Holder, Context, ArgTypes...>::type;
+    };
+    
+    // Specialization for WHILE_BODY - unwrap futures before passing to subflow
+    template<typename ArgsTuple>
+    struct ExtractArgsForWhileBody;
+    
+    template<typename... ArgTypes>
+    struct ExtractArgsForWhileBody<CudaTuple<ArgTypes...>> {
+        // Unwrap each arg type individually
+        template<typename T>
+        struct Unwrap { using type = T; };
+        
+        template<typename T>
+        struct Unwrap<DeviceFuture<T>*> { using type = T; };
+        
+        template<typename... Ts>
+        struct Unwrap<DeviceFuture<Ts...>*> { using type = CudaTuple<Ts...>; };
+        
+        // Pass unwrapped types to ComputeHolderOutput
+        template<typename Holder, typename Context>
+        using apply = typename ComputeHolderOutput<Holder, Context, typename Unwrap<ArgTypes>::type...>::type;
+    };
+    
+    // Helper to create default-constructed value for type deduction
+    // This is never actually executed - only used for compile-time type inference
+    
+    // Specialization for ArgPack
+    template<typename... PackArgs>
+    __device__ static ArgPack<PackArgs...> make_default_for_type_deduction_impl(ArgPack<PackArgs...>*) {
+        return make_default_argpack<PackArgs...>();
+    }
+    
+    // Specialization for CudaTuple
+    template<typename... TupleTypes>
+    __device__ static CudaTuple<TupleTypes...> make_default_for_type_deduction_impl(CudaTuple<TupleTypes...>*) {
+        return make_default_tuple<TupleTypes...>();
+    }
+    
+    // Dispatcher
+    template<typename ResultType>
+    __device__ static ResultType make_default_for_type_deduction() {
+        return make_default_for_type_deduction_impl(static_cast<ResultType*>(nullptr));
+    }
+};
+
+} // namespace andes
+
+#endif // andes_TASK_CUH

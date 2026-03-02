@@ -1656,11 +1656,13 @@ constexpr size_t get_fusable_group_size() {
             // Check if can fuse with next (both fusable + matching block/tile)
             if constexpr (CanFuse<current_type, next_type>::value) {
                 return 1 + get_fusable_group_size<Index + 1, Holders...>();
-            } else if constexpr (!next_type::fusable && SizesMatch<current_type, next_type>::value) {
-                // Non-fusable terminator with matching sizes
+            } else if constexpr (!next_type::fusable && 
+                                 next_type::operation != operator_type::WHILE_CONDITION &&
+                                 SizesMatch<current_type, next_type>::value) {
+                // Non-fusable terminator with matching sizes (but not while_condition)
                 return 2; // current + terminator
             } else {
-                // Cannot include next (size mismatch)
+                // Cannot include next (size mismatch or while_condition)
                 return 1;
             }
         } else {
@@ -1750,8 +1752,10 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
             if constexpr (CanFuse<CurrentType, NextType>::value) {
                 // Both fusable with matching sizes, continue collecting
                 return collect_fusable_impl<StartIndex, CurrentIndex + 1>(chain, new_group);
-            } else if constexpr (!NextType::fusable && SizesMatch<CurrentType, NextType>::value) {
-                // Next is non-fusable but sizes match, include it as terminator
+            } else if constexpr (!NextType::fusable && 
+                                 NextType::operation != operator_type::WHILE_CONDITION &&
+                                 SizesMatch<CurrentType, NextType>::value) {
+                // Next is non-fusable but sizes match, include it as terminator (but not while_condition)
                 ANDES_DEBUG_PRINT("  -> Including non-fusable as terminator (sizes match)\n");
                 auto final_group = tuple_cat(new_group, make_tuple(next_holder));
                 return final_group;

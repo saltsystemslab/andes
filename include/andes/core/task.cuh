@@ -707,6 +707,20 @@ public:
                     void* meta_mem = andes::global_malloc(sizeof(AggregateMetadata<result_type>));
                     auto* meta = new(meta_mem) AggregateMetadata<result_type>(vec);
                     ctx.current_task->reducer_ptr = meta;
+                } else if constexpr (holder.meta_type == metadata_type::CLOSE) {
+                    // Use pre-computed type information from FlowTask
+                    constexpr size_t close_index = holder.source_index;
+                    
+                    // Get input args for close operation
+                    using close_input_args = typename GetInputTypesAt<flow_type_pairs, close_index>::type;
+                    
+                    // Close stores the input args directly (identity)
+                    using stored_type = close_input_args;
+                    
+                    // Allocate CloseMetadata
+                    void* meta_mem = andes::global_malloc(sizeof(CloseMetadata<stored_type>));
+                    auto* meta = new(meta_mem) CloseMetadata<stored_type>();
+                    ctx.current_task->reducer_ptr = meta;
                 }
                 // Pass through arguments unchanged
                 return execute_chain<Index + 1>(current_args, ctx);
@@ -810,6 +824,38 @@ public:
                 // AGGREGATE returns the vector pointer to pass to next task
                 return make_arg_pack(vec);
             }
+            else if constexpr (holder.operation == operator_type::CLOSE) {
+                // CLOSE must be the last operation in its fused group
+                static_assert(Index + 1 >= num_holders,
+                             "CLOSE must be the last operation in a fused group");
+                
+                // Get metadata with stored value type
+                using stored_type = std::decay_t<decltype(current_args)>;
+                auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
+                
+                // Only one thread should win and store its args
+                if (meta->try_finalize()) {
+                    // Won - store this thread's args using placement new
+                    new (&meta->get_stored_value()) stored_type(current_args);
+                    
+                    // Create next task with stored args
+                    // Pass reducer_ptr forward so close_passthrough can clean it up
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        meta->get_stored_value(),
+                        this->reducer_ptr,
+                        this->future_ptr,
+                        this->parent_reducer_ptr
+                    );
+                    andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
+                    ctx.executor->defer(next_task);
+                    ctx.filter_passed = false;
+                } else {
+                    ctx.filter_passed = false;
+                }
+                
+                // Return stored args
+                return meta->get_stored_value();
+            }
             else if constexpr (holder.operation == operator_type::EXTRACT_REDUCER_RESULT) {
                 // Extract result from reducer
                 auto result = apply_holder(holder, current_args, ctx);
@@ -833,6 +879,9 @@ public:
             return holder(ctx);
         } else if constexpr (Holder::operation == operator_type::AGGREGATE_PASSTHROUGH) {
             // aggregate_passthrough_holder is itself callable
+            return args.apply_with_context(holder, ctx);
+        } else if constexpr (Holder::operation == operator_type::CLOSE_PASSTHROUGH) {
+            // close_passthrough_holder is itself callable
             return args.apply_with_context(holder, ctx);
         } else if constexpr (Holder::operation == operator_type::SUBFLOW) {
             // SUBFLOW: Never actually executed - handled in execute_chain

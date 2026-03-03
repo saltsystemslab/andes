@@ -238,6 +238,18 @@ struct ComputeIntermediateResultImpl<Context, operator_type::AGGREGATE_PASSTHROU
     using type = CudaTuple<Args...>;
 };
 
+// CLOSE specialization - forwards input args unchanged
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::CLOSE, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// CLOSE_PASSTHROUGH specialization - forwards input args unchanged
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::CLOSE_PASSTHROUGH, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 // SUBFLOW specialization - trace through subflow to get result type
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::SUBFLOW, Holder, Args...> {

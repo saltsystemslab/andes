@@ -61,10 +61,11 @@ struct SegmentChain<H> {
 template<typename H1, typename H2, typename... Rest>
 struct SegmentChain<H1, H2, Rest...> {
 private:
-    /// Check if H1 ends a segment (is REDUCE or AGGREGATE)
+    /// Check if H1 ends a segment (is REDUCE, AGGREGATE, or CLOSE)
     static constexpr bool h1_needs_meta = 
         H1::operation == operator_type::REDUCE || 
-        H1::operation == operator_type::AGGREGATE;
+        H1::operation == operator_type::AGGREGATE ||
+        H1::operation == operator_type::CLOSE;
     
     using rest_segments = typename SegmentChain<H2, Rest...>::type;
     
@@ -215,14 +216,21 @@ private:
     using LastHolder = typename GetLast<Holders...>::type;
     
     // Helper to extract lambda type only if holder has one
-    template<typename H, bool HasLambda>
+    template<typename H, bool HasMeta, bool IsClose = (H::operation == operator_type::CLOSE)>
     struct ExtractLambdaType {
         using type = void;
     };
     
+    // Specialization for holders with metadata that have lambda (REDUCE, AGGREGATE)
     template<typename H>
-    struct ExtractLambdaType<H, true> {
+    struct ExtractLambdaType<H, true, false> {
         using type = std::decay_t<decltype(H::lambda)>;
+    };
+    
+    // Specialization for CLOSE (has metadata but no lambda)
+    template<typename H>
+    struct ExtractLambdaType<H, true, true> {
+        using type = void;
     };
     
 public:
@@ -230,11 +238,13 @@ public:
     static constexpr bool value = 
         LastHolder::operation != operator_type::EXTRACT_REDUCER_RESULT &&
         (LastHolder::operation == operator_type::REDUCE ||
-         LastHolder::operation == operator_type::AGGREGATE);
+         LastHolder::operation == operator_type::AGGREGATE ||
+         LastHolder::operation == operator_type::CLOSE);
     
     static constexpr metadata_type meta_type = 
-        LastHolder::operation == operator_type::REDUCE ? 
-        metadata_type::REDUCE : metadata_type::AGGREGATE;
+        LastHolder::operation == operator_type::REDUCE ? metadata_type::REDUCE :
+        LastHolder::operation == operator_type::AGGREGATE ? metadata_type::AGGREGATE :
+        metadata_type::CLOSE;
     
     // Extract the reducer/aggregator type from the last holder (only if it has lambda)
     using reducer_type = typename ExtractLambdaType<LastHolder, value>::type;
@@ -328,10 +338,13 @@ public:
                     >::type,
                     aggregate_passthrough_holder<>
                 >::type,
-                // For other metadata types: just prepend BUILD_METADATA
-                typename PrependToChain<
-                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type>,
-                    UpdatedHolders
+                // For CLOSE: prepend BUILD_METADATA and append close_passthrough
+                typename AppendToChain<
+                    typename PrependToChain<
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void>,
+                        UpdatedHolders
+                    >::type,
+                    close_passthrough_holder<>
                 >::type
             >
         >,
@@ -505,6 +518,12 @@ private:
         } else if constexpr (InjHolder::operation == operator_type::AGGREGATE_PASSTHROUGH) {
             // Aggregate passthrough is injected, not from original
             return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::CLOSE_PASSTHROUGH) {
+            // Close passthrough is injected, not from original
+            return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::CLOSE) {
+            // Close holder has no lambda, just construct it
+            return InjHolder{};
         } else {
             // Otherwise, copy lambda from original holder and construct new holder type
             // Count how many non-injected holders come before this position
@@ -530,7 +549,8 @@ private:
     static constexpr size_t count_impl(std::index_sequence<Is...>) {
         return (((TypeAt<Is, InjectedHolders...>::type::operation != operator_type::BUILD_METADATA &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_REDUCER_RESULT &&
-                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::AGGREGATE_PASSTHROUGH) ? 1 : 0) + ...);
+                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::AGGREGATE_PASSTHROUGH &&
+                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::CLOSE_PASSTHROUGH) ? 1 : 0) + ...);
     }
 };
 

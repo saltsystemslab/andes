@@ -251,6 +251,19 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsy
     using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 
+// Specialization for CLOSE: forwards input args unchanged
+template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<close_holder<BlockSize, TileSize>, Context, Args...> {
+    // Close just forwards the input args
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for CLOSE_PASSTHROUGH: forwards input args unchanged
+template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<close_passthrough_holder<BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 // Specialization for SUBFLOW: trace through subflow to get result type
 template<typename SubFlowType, typename Context, typename... Args>
 struct ComputeHolderOutput<subflow_holder<SubFlowType>, Context, Args...> {

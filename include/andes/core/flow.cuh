@@ -479,7 +479,9 @@ enum class operator_type {
   CLEANUP_FUTURE,               ///< Injected operation to free future after continuation
   WHILE_CONDITION,              ///< Check condition for while loop
   WHILE_BODY,                   ///< Execute body of while loop (subflow)
-  AGGREGATE_PASSTHROUGH         ///< Injected operation to pass aggregate vector to continuation
+  AGGREGATE_PASSTHROUGH,        ///< Injected operation to pass aggregate vector to continuation
+  CLOSE,                        ///< Synchronize and forward one thread's args
+  CLOSE_PASSTHROUGH             ///< Injected operation to clean up close metadata
 };
 
 /**
@@ -503,6 +505,8 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::WHILE_CONDITION: return "WHILE_CONDITION";
         case operator_type::WHILE_BODY: return "WHILE_BODY";
         case operator_type::AGGREGATE_PASSTHROUGH: return "AGGREGATE_PASSTHROUGH";
+        case operator_type::CLOSE: return "CLOSE";
+        case operator_type::CLOSE_PASSTHROUGH: return "CLOSE_PASSTHROUGH";
         default: return "UNKNOWN";
     }
 }
@@ -515,7 +519,8 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
 enum class metadata_type {
   REDUCE,      ///< Metadata for reduction operations
   AGGREGATE,   ///< Metadata for aggregation operations
-  FOR_EACH     ///< Metadata for parallel iteration
+  FOR_EACH,    ///< Metadata for parallel iteration
+  CLOSE        ///< Metadata for close operation
 };
 
 /**
@@ -692,6 +697,49 @@ struct aggregate_passthrough_holder {
     }
     
     constexpr aggregate_passthrough_holder() = default;
+};
+
+// Holder for close operation - synchronizes and forwards one thread's args
+template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct close_holder {
+    static constexpr operator_type operation = operator_type::CLOSE;
+    static constexpr bool fusable = false;  // Not fusable - needs synchronization
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    constexpr close_holder() = default;
+};
+
+// Passthrough holder for close continuation - cleans up metadata
+template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct close_passthrough_holder {
+    static constexpr operator_type operation = operator_type::CLOSE_PASSTHROUGH;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    template<typename Context, typename... Args>
+    __device__ auto operator()(Context& ctx, Args... args) const {
+        // Clean up the close metadata
+        if (ctx.current_task->reducer_ptr != nullptr) {
+            andes::global_free(ctx.current_task->reducer_ptr);
+        }
+        return wrap(args...);
+    }
+    
+    constexpr close_passthrough_holder() = default;
 };
 
 // Holder for cleaning up futures after continuation reads from them
@@ -1430,6 +1478,45 @@ public:
     template<typename F>
     __host__ __device__ auto aggregate(F func) {
         auto holder = lambda_holder<F, operator_type::AGGREGATE, false>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
+     * @brief Synchronize parallel tasks and forward one thread's arguments
+     * 
+     * Acts as a barrier - waits for all parallel tasks to complete, then
+     * picks one "winning" thread and forwards its arguments unchanged to
+     * the next operation. Useful for executing a single operation after
+     * parallel work without reduction.
+     * 
+     * @return New flow with close operation appended
+     * 
+     * @note Not fusable - creates task boundary
+     * @note Uses optimized ld_acq semantics for performance
+     * 
+     * **Example**:
+     * ```cpp
+     * auto flow = flow(executor)
+     *     .for_each([](auto& ctx, int n) { return DIMS<1>(n); })
+     *     .transform([](auto& ctx, int id) { 
+     *         update_shared_data(id);
+     *         return wrap(id);
+     *     })
+     *     .close()  // Wait for all updates, forward one thread's args
+     *     .transform([](auto& ctx, int id) {
+     *         finalize_shared_data();  // Executes once
+     *         return wrap(id);
+     *     });
+     * ```
+     */
+    template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+    __host__ __device__ auto close() {
+        auto holder = close_holder<BlockSize, TileSize>{};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {

@@ -17,23 +17,30 @@ namespace andes {
  * @brief Check if operation needs metadata
  * 
  * @tparam Holder Operation holder type
- * @return true if REDUCE or AGGREGATE
+ * @return true if REDUCE, AGGREGATE, or CLOSE
  */
 template<typename Holder>
 constexpr bool needs_metadata() {
     return Holder::operation == operator_type::REDUCE ||
-           Holder::operation == operator_type::AGGREGATE;
+           Holder::operation == operator_type::AGGREGATE ||
+           Holder::operation == operator_type::CLOSE;
 }
 
 /**
  * @brief Get metadata type for a holder
  * 
  * @tparam Holder Operation holder type
- * @return Metadata type (REDUCE or AGGREGATE)
+ * @return Metadata type (REDUCE, AGGREGATE, or CLOSE)
  */
 template<typename Holder>
 constexpr metadata_type get_metadata_type() {
-    return Holder::operation == operator_type::REDUCE ? metadata_type::REDUCE : metadata_type::AGGREGATE;
+    if constexpr (Holder::operation == operator_type::REDUCE) {
+        return metadata_type::REDUCE;
+    } else if constexpr (Holder::operation == operator_type::AGGREGATE) {
+        return metadata_type::AGGREGATE;
+    } else {
+        return metadata_type::CLOSE;
+    }
 }
 
 /**

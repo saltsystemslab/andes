@@ -56,6 +56,7 @@ TEST_TARGETS=(
     "subflow_tests"
     "while_loop_tests"
     "reducer_tests"
+    "close_tests"
 )
 
 for target in "${TEST_TARGETS[@]}"; do

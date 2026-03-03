@@ -853,7 +853,7 @@ public:
                         "When using aggregate with BlockSize > 1, you must use the shared API:\n"
                         "\n"
                         "\033[32m// CORRECT:\033[0m\n"
-                        "  auto* vec = ctx.get_shared_vector<int>(capacity);\n"
+                        "  auto* vec = ctx.template get_shared_vector<int>(capacity);\n"
                         "  // ... populate vec ...\n"
                         "  return vec;  // Return pointer\n"
                         "\n"

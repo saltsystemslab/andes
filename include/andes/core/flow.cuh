@@ -635,7 +635,13 @@ struct extract_reducer_result_holder {
     
     template<typename T>
     struct result_type_helper<T, std::void_t<decltype(std::declval<T>().get_result())>> {
-        using type = CudaTuple<decltype(std::declval<T>().get_result())>;
+        using raw_result = decltype(std::declval<T>().get_result());
+        // If result is already a CudaTuple, don't wrap it again
+        using type = typename std::conditional<
+            is_cuda_tuple<raw_result>::value,
+            raw_result,
+            CudaTuple<raw_result>
+        >::type;
     };
     
     using result_type = typename result_type_helper<ReducerType>::type;
@@ -645,12 +651,19 @@ struct extract_reducer_result_holder {
      * 
      * @tparam Context Execution context type
      * @param ctx Execution context containing reducer metadata
-     * @return Wrapped result value
+     * @return Wrapped result value (or unwrapped if already CudaTuple)
      */
     template<typename Context>
     __device__ auto operator()(Context& ctx) const {
         auto* meta = static_cast<ReducerMetadata<ReducerType>*>(ctx.current_task->reducer_ptr);
-        return wrap(meta->reducer.get_result());
+        auto result = meta->reducer.get_result();
+        
+        // If result is already a CudaTuple, return as-is; otherwise wrap it
+        if constexpr (is_cuda_tuple<decltype(result)>::value) {
+            return result;
+        } else {
+            return wrap(result);
+        }
     }
     
     constexpr extract_reducer_result_holder() = default;

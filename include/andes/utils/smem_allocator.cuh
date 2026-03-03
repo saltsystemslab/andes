@@ -7,12 +7,12 @@
  */
 
 #ifndef SMEM_ALLOCATOR
-#include <andes/utils/andes_assert.cuh>
 #define SMEM_ALLOCATOR
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <gpu_error/log.cuh>
+#include <andes/utils/andes_assert.cuh>
 
 
 #include <type_traits>
@@ -33,7 +33,6 @@ namespace andes {
    * void* ptr = alloc.malloc(128);  // Allocate 128 bytes
    * @endcode
    */
-  template<typename Task_type>
   struct smem_allocator {
 
     uint32_t * memory;  ///< Pointer to shared memory
@@ -68,7 +67,7 @@ namespace andes {
      * @param n_bytes_smem Total shared memory size in bytes
      * @param n_tasks_reserved Number of tasks to reserve space for
      */
-    __device__ smem_allocator(uint32_t * shared_memory, uint32_t n_bytes_smem, uint32_t n_tasks_reserved){
+    __device__ smem_allocator(uint32_t * shared_memory, uint32_t n_bytes_smem){
 
       memory = shared_memory;
 
@@ -78,27 +77,18 @@ namespace andes {
 
         //main memory controller. 
 
-        uint64_t n_task_bytes = n_tasks_reserved*sizeof(Task_type);
-
         //first 16 bytes reserved - after thah we have scratch for n_tasks_reserved.
-        memory[0] = 16 + round_bytes_up(n_task_bytes);
+        memory[0] = 16;
         memory[1] = n_bytes_smem;
-        memory[2] = 0;  
-        memory[3] = n_tasks_reserved;
 
         andes_assert(memory[0] < memory[1], "Too many bytes requested: space needed is ", memory[0], " space reserved is ", memory[1], "\n");
 
       }
 
-      
 
       //all threads must participate in sync.
       __syncthreads(); 
 
-    }
-
-    __device__ uint32_t get_n_tasks_reserved(){
-      return memory[3];
     }
 
 
@@ -118,42 +108,6 @@ namespace andes {
 
     }
 
-    __device__ Task_type * get_tasks(){
-
-      andes_assert(memory[3] != 0, "No space reserved for tasking\n");
-
-      Task_type * task_array = (Task_type *) (memory+4);
-      andes_assert(task_array != nullptr, "Bad task array\n");
-
-
-      return  task_array;
-    }
-
-    //return actual # of stored tasks
-    //either n_tasks or n_tasks_reserved.
-    __device__ uint32_t get_n_tasks(){
-
-      uint32_t min_tasks = (memory[2] < memory[3]) ? memory[2] : memory[3];
-
-      return min_tasks;
-    }
-
-    __device__ bool write_task(Task_type my_task){
-      uint32_t write_slot = atomicAdd(&memory[2], 1U);
-
-      if (write_slot < memory[3]){
-        Task_type * task_memory = (Task_type *) (memory+4);
-
-        task_memory[write_slot] = my_task;
-
-        return true;
-
-      }
-
-      return false;
-
-
-    }
   };
 
 }

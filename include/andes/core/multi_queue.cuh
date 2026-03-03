@@ -186,15 +186,6 @@ public:
         queues[queue_id].reset_block(block_index);
     }
 
-    __device__ void submit_bulk(smem_allocator<Task> * smem_tasks){
-
-
-        queues[0].add_bulk_tasks_parallel(smem_tasks->get_tasks(), smem_tasks->get_n_tasks(), smem_tasks->get_raw_memory_uint64());
-
-        //queues[0].add_bulk_tasks(smem_tasks->get_tasks(), smem_tasks->get_n_tasks());
-
-    }
-
     
 };
 

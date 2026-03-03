@@ -100,6 +100,9 @@ ConfigureTestExecutable(reducer_tests "${CMAKE_CURRENT_SOURCE_DIR}/reducer_tests
 # Add close tests
 ConfigureTestExecutable(close_tests "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
 
+# Add local_vector tests
+ConfigureTestExecutable(local_vector_tests "${CMAKE_CURRENT_SOURCE_DIR}/local_vector_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
+
 #include final superTest that links everyone
 
 file(GLOB_RECURSE sources
@@ -131,3 +134,4 @@ gtest_discover_tests(subflow_tests)
 gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(reducer_tests)
 gtest_discover_tests(close_tests)
+gtest_discover_tests(local_vector_tests)

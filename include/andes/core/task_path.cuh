@@ -180,6 +180,7 @@ public:
     template<typename FlowTaskType>
     struct TaskPathContext {
         TaskPath* task_path;
+        smem_allocator shared_allocator;
         ExecutorType* executor;
         uint32_t round;
         FlowTaskType* current_task;
@@ -187,6 +188,7 @@ public:
         uint32_t block_id;  // Block ID within task (0 to block_size-1)
         uint32_t tile_id;   // Tile ID within block (0 to tile_size-1)
         bool filter_passed;  // Thread-local filter state
+        
         
         __device__ void set_metadata_slot(size_t slot, void* ptr) {
             current_task->metadata_slots[slot] = ptr;
@@ -212,11 +214,6 @@ public:
             if (next != nullptr) {
                 if constexpr (!std::is_same_v<ExecutorType, void>) {
                     executor->submit(next, round);
-                } else {
-                    // DEBUG ONLY: No executor - directly run next task for testing
-                    printf("DEBUG ONLY: Running next task directly (no executor)\n");
-                    next->run(round, 0);
-                    andes::global_free(next);
                 }
             }
         }
@@ -272,6 +269,27 @@ public:
                 return cooperative_groups::tiled_partition<tile_size>(block_team);
             }
         }
+
+        template <typename T>
+        __device__ LocalVector<T> * get_shared_vector(uint32_t default_capacity){
+
+            auto block_team = get_block_team();
+
+            LocalVector<T> * vector;
+
+            //first thread in the block
+            if (block_id == 0){
+
+                void* mem = shared_allocator.allocate(sizeof(LocalVector<T>));
+                vector = new(mem) LocalVector<T>();
+
+            }
+
+            vector = block_team.shfl(vector, 0);
+            
+            return vector;
+
+        }
         
         template<typename T>
         __device__ T* get_backing_array(size_t index) const {
@@ -282,9 +300,9 @@ public:
     };
     
     template<typename FlowTaskType>
-    __device__ auto make_context(FlowTaskType* task, uint32_t round, uint64_t tid, uint32_t block_id = 0, uint32_t tile_id = 0) {
+    __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0, uint32_t tile_id = 0) {
         // Use the tid passed from executor (already gated and calculated correctly)
-        return TaskPathContext<FlowTaskType>{this, executor_ptr, round, task, tid, block_id, tile_id, true};
+        return TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true};
     }
     
 private:

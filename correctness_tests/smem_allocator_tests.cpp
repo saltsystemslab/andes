@@ -28,18 +28,6 @@ TEST_F(SmemAllocatorTest, AllocationAlignment) {
     EXPECT_EQ(test_smem_allocation_alignment(), TEST_SUCCESS);
 }
 
-TEST_F(SmemAllocatorTest, TaskWrite) {
-    EXPECT_EQ(test_smem_task_write(), TEST_SUCCESS);
-}
-
-TEST_F(SmemAllocatorTest, MultipleTaskWrites) {
-    EXPECT_EQ(test_smem_multiple_task_writes(), TEST_SUCCESS);
-}
-
-TEST_F(SmemAllocatorTest, TaskOverflow) {
-    EXPECT_EQ(test_smem_task_overflow(), TEST_SUCCESS);
-}
-
 TEST_F(SmemAllocatorTest, ConcurrentAllocations) {
     EXPECT_EQ(test_smem_concurrent_allocations(), TEST_SUCCESS);
 }

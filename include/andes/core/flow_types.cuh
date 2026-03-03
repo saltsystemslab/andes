@@ -35,6 +35,7 @@
  */
 
 #include <andes/utils/tuple.cuh>
+#include <andes/utils/local_vector.cuh>
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/dummy_context.cuh>
@@ -244,7 +245,20 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsy
     
     template<typename... UnwrappedArgs>
     struct ComputeElementType<CudaTuple<UnwrappedArgs...>> {
-        using type = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+        using result_type = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+        
+        // Helper to extract element type
+        template<typename T, typename = void>
+        struct ExtractElement {
+            using type = T;  // Not a LocalVector, use as-is
+        };
+        
+        template<typename T>
+        struct ExtractElement<T, std::enable_if_t<is_local_vector<T>::value>> {
+            using type = typename T::value_type;  // LocalVector, extract element type
+        };
+        
+        using type = typename ExtractElement<result_type>::type;
     };
     
     using element_type = typename ComputeElementType<UnwrappedArgsTuple>::type;

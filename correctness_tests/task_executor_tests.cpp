@@ -84,14 +84,6 @@ TEST_F(TaskExecutorTest, TwoBillionAndChangeThreadsOneTask) {
     EXPECT_EQ(test_large_task_launch(2147483647U), TEST_SUCCESS);
 }
 
-TEST_F(TaskExecutorTest, TestSmemSubmission) {
-    EXPECT_EQ(test_smem_submission(), TEST_SUCCESS);
-}
-
-TEST_F(TaskExecutorTest, TestSmemSubmissionFull) {
-    EXPECT_EQ(test_smem_submission_full(), TEST_SUCCESS);
-}
-
 TEST_F(TaskExecutorTest, TaskPathExecution) {
     EXPECT_EQ(test_taskpath_execution(), TEST_SUCCESS);
 }

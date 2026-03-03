@@ -22,22 +22,20 @@ struct SimpleTask {
 __global__ void test_init_kernel(int* result, uint32_t smem_size) {
     extern __shared__ uint32_t smem[];
     
-    andes::smem_allocator<SimpleTask> allocator(smem, smem_size, 10);
+    andes::smem_allocator allocator(smem, smem_size);
     
-    andes_assert(smem[0] > 16+10*sizeof(SimpleTask), "Rounded up init");
+    andes_assert(smem[0] == 16, "Rounded up init");
     andes_assert(smem[1] == smem_size, "Bad init size read");
-    andes_assert(smem[2] == 0, "Task initialized early");
-    andes_assert(smem[3] == 10, "Max task size visible");
 
     if (threadIdx.x == 0) {
-        *result = (smem[1] == smem_size && smem[2] == 0 && smem[3] == 10) ? TEST_SUCCESS : TEST_FAILURE;
+        *result = (smem[1] == smem_size && smem[0] == 16) ? TEST_SUCCESS : TEST_FAILURE;
     }
 }
 
 __global__ void test_single_alloc_kernel(int* result) {
     extern __shared__ uint32_t smem[];
     
-    andes::smem_allocator<SimpleTask> allocator(smem, 1024, 10);
+    andes::smem_allocator allocator(smem, 1024);
     
     if (threadIdx.x == 0) {
         void* ptr = allocator.allocate(64);
@@ -51,7 +49,7 @@ __global__ void test_single_alloc_kernel(int* result) {
 __global__ void test_multiple_alloc_kernel(int* result) {
     extern __shared__ uint32_t smem[];
     
-    andes::smem_allocator<SimpleTask> allocator(smem, 2048, 10);
+    andes::smem_allocator allocator(smem, 2048);
     
     if (threadIdx.x == 0) {
         void* ptr1 = allocator.allocate(64);
@@ -64,7 +62,7 @@ __global__ void test_multiple_alloc_kernel(int* result) {
 __global__ void test_alignment_kernel(int* result) {
     extern __shared__ uint32_t smem[];
     
-    andes::smem_allocator<SimpleTask> allocator(smem, 2048, 10);
+    andes::smem_allocator allocator(smem, 2048);
     
     if (threadIdx.x == 0) {
         void* ptr1 = allocator.allocate(17);
@@ -75,51 +73,13 @@ __global__ void test_alignment_kernel(int* result) {
     }
 }
 
-__global__ void test_task_write_kernel(int* result) {
-    extern __shared__ uint32_t smem[];
-    
-    andes::smem_allocator<SimpleTask> allocator(smem, 2048, 10);
-    
-    if (threadIdx.x == 0) {
-        SimpleTask task(42);
-        bool success = allocator.write_task(task);
-        *result = success ? TEST_SUCCESS : TEST_FAILURE;
-    }
-}
 
-__global__ void test_multiple_task_writes_kernel(int* result) {
-    extern __shared__ uint32_t smem[];
-    
-    andes::smem_allocator<SimpleTask> allocator(smem, 2048, 10);
-    
-    if (threadIdx.x == 0) {
-        bool all_success = true;
-        for (int i = 0; i < 5; i++) {
-            SimpleTask task(i);
-            all_success &= allocator.write_task(task);
-        }
-        *result = all_success ? TEST_SUCCESS : TEST_FAILURE;
-    }
-}
 
-__global__ void test_task_overflow_kernel(int* result) {
-    extern __shared__ uint32_t smem[];
-    
-    andes::smem_allocator<SimpleTask> allocator(smem, 2048, 3);
-    
-    if (threadIdx.x == 0) {
-        bool s1 = allocator.write_task(SimpleTask(1));
-        bool s2 = allocator.write_task(SimpleTask(2));
-        bool s3 = allocator.write_task(SimpleTask(3));
-        bool s4 = allocator.write_task(SimpleTask(4));
-        *result = (s1 && s2 && s3 && !s4) ? TEST_SUCCESS : TEST_FAILURE;
-    }
-}
 
 __global__ void test_concurrent_alloc_kernel(int* result) {
     extern __shared__ uint32_t smem[];
     
-    andes::smem_allocator<SimpleTask> allocator(smem, 4096, 0);
+    andes::smem_allocator allocator(smem, 4096);
     
     void* ptr = allocator.allocate(16);
     
@@ -213,47 +173,6 @@ int test_smem_allocation_alignment() {
     return result;
 }
 
-int test_smem_task_write() {
-    int* d_result;
-    cudaMalloc(&d_result, sizeof(int));
-    
-    test_task_write_kernel<<<1, 1, 2048>>>(d_result);
-    cudaDeviceSynchronize();
-    
-    int result;
-    cudaMemcpy(&result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
-    cudaFree(d_result);
-    
-    return result;
-}
-
-int test_smem_multiple_task_writes() {
-    int* d_result;
-    cudaMalloc(&d_result, sizeof(int));
-    
-    test_multiple_task_writes_kernel<<<1, 1, 2048>>>(d_result);
-    cudaDeviceSynchronize();
-    
-    int result;
-    cudaMemcpy(&result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
-    cudaFree(d_result);
-    
-    return result;
-}
-
-int test_smem_task_overflow() {
-    int* d_result;
-    cudaMalloc(&d_result, sizeof(int));
-    
-    test_task_overflow_kernel<<<1, 1, 2048>>>(d_result);
-    cudaDeviceSynchronize();
-    
-    int result;
-    cudaMemcpy(&result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
-    cudaFree(d_result);
-    
-    return result;
-}
 
 int test_smem_concurrent_allocations() {
     int* d_result;

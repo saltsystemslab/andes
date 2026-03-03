@@ -46,7 +46,7 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
 
     extern __shared__ uint32_t smem[];
 
-    auto allocator = executor->init_allocator(&smem[0], smem_bytes, 0);
+    auto allocator = executor->init_allocator(&smem[0], smem_bytes);
 
 
     __threadfence_system();
@@ -86,69 +86,13 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
     // printf("Kernel thread tid=%llu, internal_tid=%llu -> logical_tid=%llu, block_id=%llu\n",
     //        tid, internal_tid, logical_tid, block_id);
 
-    task->run(round, logical_tid, block_id);
+    task->run(allocator, round, logical_tid, block_id);
     
     // Don't free here - will be freed in cleanup phase
     
     //ensure children are synchronized.
     //__threadfence();
     __threadfence_system();
-
-}
-
-template <typename Executor>
-__global__ void process_tasks_kernel_smem(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t queue_threads_per_task, uint64_t n_tasks, uint32_t smem_bytes, uint32_t n_tasks_reserved){
-
-    extern __shared__ uint32_t smem[];
-
-    auto allocator = executor->init_allocator(&smem[0], smem_bytes, n_tasks_reserved);
-
-    __threadfence_system();
-
-    uint64_t tid = gpu_error::get_tid();
-
-    uint64_t task_id = tid/queue_threads_per_task;
-
-    if (task_id >= n_tasks) return;
-
-    auto task = executor->get_task(round, queue_id, task_id);
-
-    andes_assert(task != nullptr, "Round ", round,
-                                ": queue ", queue_id,
-                                " has bad task ", task_id,
-                                "/", n_tasks, "\n");
-
-    uint64_t internal_tid = tid % queue_threads_per_task;
-
-    // Use virtual methods for optimized thread mapping
-    uint64_t total_threads_needed = task->get_total_threads();
-    
-    if (internal_tid >= total_threads_needed) return;
-    
-    // Map GPU thread to logical thread and block (compile-time optimized in FlowTask)
-    uint64_t logical_tid = task->map_to_logical_tid(internal_tid);
-    uint64_t block_id = task->map_to_block_id(internal_tid);
-
-    //generate the context for the task (necessary for running with more complicated metadata)
-    auto context = executor->get_context_smem(queue_threads_per_task, task, round, &allocator);
-
-    task->run(context);
-    
-    // printf("Task %p completed (smem): round=%u, logical_tid=%llu, block_id=%llu\n", task, round, logical_tid, block_id);
-    
-    // Free task memory after execution
-    //gallatin::allocators::global_free(task);
-
-
-    __syncthreads();
-
-
-    executor->submit_smem_batched_tasks(round, &allocator);
-
-    //ensure children are synchronized.
-    //__threadfence();
-    __threadfence_system();
-
 
 }
 
@@ -396,7 +340,7 @@ public:
 
     using MultiQueueType = MultiQueue<Task>;
 
-    using smemAllocType = smem_allocator<Task>;
+    using smemAllocType = smem_allocator;
 
     using HolderQueueType = HolderQueue<Task>;
 
@@ -464,20 +408,20 @@ public:
     //context is per-thread
     // but points to shared resources
     // and manages allocation of internal resources.
-    template<typename TaskType>
-    auto __device__ get_context(uint64_t threads_per_task, TaskType * task, uint32_t round){
+    // template<typename TaskType>
+    // auto __device__ get_context(uint64_t threads_per_task, TaskType * task, uint32_t round){
 
-        return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task);
+    //     return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task);
 
-    }
+    // }
 
-    //context with smem annotation
-    template<typename TaskType>
-    auto __device__ get_context_smem(uint64_t threads_per_task, TaskType * task, uint32_t round, smemAllocType * allocator){
+    // //context with smem annotation
+    // template<typename TaskType>
+    // auto __device__ get_context_smem(uint64_t threads_per_task, TaskType * task, uint32_t round, smemAllocType * allocator){
 
-        return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task, allocator);
+    //     return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task, allocator);
 
-    }
+    // }
 
 
     //place into the next queue.
@@ -506,21 +450,8 @@ public:
 
     }
 
-    __device__ void submit_smem(Task task, uint32_t round, smemAllocType * allocator){
-
-        if (task->n_threads_in_task == 1 && allocator->get_n_tasks_reserved() != 0){
-
-            //cached!
-            if (allocator->write_task(task)) return;
-
-        }
-
-        submit(task, round);
-
-    }
-
-    __device__ smemAllocType init_allocator(uint32_t * smem, uint32_t smem_bytes, uint32_t task_reserve_size){
-        return smemAllocType(smem, smem_bytes, task_reserve_size);
+    __device__ smemAllocType init_allocator(uint32_t * smem, uint32_t smem_bytes){
+        return smemAllocType(smem, smem_bytes);
     }
 
     //called at the end to bulk submit.

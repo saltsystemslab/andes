@@ -45,7 +45,7 @@ struct TestTask : public GpuTaskBase {
     __host__ __device__ TestTask(int* r = nullptr, int v = 0, uint32_t n = 1) 
         : GpuTaskBase(n), result(r), value(v) {}
     
-    __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
+    __device__ bool run(smem_allocator alloc, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         if (result != nullptr) {
             atomicAdd(result, value);
         }
@@ -72,7 +72,7 @@ struct RecursiveTask : public GpuTaskBase {
     __host__ __device__ RecursiveTask(int* r, int depth, int max, uint32_t n, TestExecutor* exec, uint32_t rnd)
         : GpuTaskBase(n), result(r), depth_counter(depth), max_depth(max), executor(exec), round(rnd) {}
     
-    __device__ bool run(uint32_t exec_round, uint64_t tid, uint32_t block_id = 0) override {
+    __device__ bool run(smem_allocator alloc, uint32_t exec_round, uint64_t tid, uint32_t block_id = 0) override {
         int current_depth = depth_counter;
         atomicAdd(result, 1);
         
@@ -100,7 +100,7 @@ struct DeferredTask : public GpuTaskBase {
     __host__ __device__ DeferredTask(int* r = nullptr, int v = 0, uint32_t n = 1)
         : GpuTaskBase(n), result(r), value(v) {}
     
-    __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
+    __device__ bool run(smem_allocator alloc, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         if (result != nullptr) {
             atomicAdd(result, value);
         }

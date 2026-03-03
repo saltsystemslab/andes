@@ -82,7 +82,10 @@ __host__ __device__ constexpr int triple_func(int x) { return x * 3; }
     
 template<typename FlowTaskType>
 __global__ void test_flow_task_by_value_kernel(FlowTaskType task, bool* result) {
-    *result = task.run(0, 0);
+    
+    __shared__ uint32_t data[4];
+    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+    *result = task.run(allocator, 0, 0);
 }
 
 int test_flow_task_by_value() {
@@ -118,7 +121,9 @@ int test_flow_task_by_value() {
 
 template<typename TaskType>
 __global__ void run_flow_task_kernel(TaskType* task, bool* result) {
-    *result = task->run(0, 0);  // Pass round 0 for test
+    __shared__ uint32_t data[4];
+    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+    *result = task->run(allocator, 0, 0);  // Pass round 0 for test
 }
 
 int test_flow_task_copy_to_device_method() {
@@ -432,7 +437,9 @@ __global__ void create_and_run_flow_task_kernel(HolderChainType holder_chain, Ar
     FlowTask<void, 0, HolderChainType, 1, 1, 1, CudaTuple<Args...>, Args...> task(holder_chain, args, nullptr, DIMS<1>(1));
     printf("=== DEVICE ADDRESSES ===\n");
     task.debug_print_addresses();
-    *result = task.run(0, 0);
+    __shared__ uint32_t data[4];
+    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+    *result = task.run(allocator, 0, 0);
 }
 
 int test_flow_task_basic_execution() {

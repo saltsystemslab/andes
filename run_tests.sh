@@ -57,6 +57,7 @@ TEST_TARGETS=(
     "while_loop_tests"
     "reducer_tests"
     "close_tests"
+    "local_vector_tests"
 )
 
 for target in "${TEST_TARGETS[@]}"; do

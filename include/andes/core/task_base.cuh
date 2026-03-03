@@ -14,6 +14,7 @@
 #include <gpu_error/transfer.cuh>
 #include <gpu_error/thread_selectors.cuh>
 #include <gpu_error/log.cuh>
+#include <andes/utils/smem_allocator.cuh>
 
 namespace andes {
 
@@ -54,7 +55,7 @@ struct GpuTaskBase {
    * @param block_id Block ID for parallel execution
    * @return true if task should continue, false if complete
    */
-  virtual __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) = 0;
+  virtual __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) = 0;
   
   /**
    * @brief Destroy the task and free resources

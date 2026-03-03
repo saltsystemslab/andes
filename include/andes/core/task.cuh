@@ -23,6 +23,7 @@
 #include <andes/utils/dims.cuh>
 #include <andes/utils/dummy_context.cuh>
 #include <andes/utils/concurrent_vector.cuh>
+#include <andes/utils/local_vector.cuh>
 #include <andes/operations/for_each.cuh>
 #include <andes/operations/reduce.cuh>
 
@@ -291,7 +292,7 @@ public:
         }
     }
     
-    __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
+    __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         
         //printf("FlowTask::run() START: round=%u, tid=%llu, block_id=%u\n", round, tid, block_id);
         if constexpr (std::is_same_v<std::remove_reference_t<TaskPathType>, void>) {
@@ -303,7 +304,7 @@ public:
             // Full mode with TaskPath and executor
             // tile_id is which tile within the block (sequential: 0, 1, 2, ...)
             uint32_t tile_id = block_id / tile_size;
-            auto ctx = task_path_ptr->make_context(this, round, tid, block_id, tile_id);
+            auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id, tile_id);
             
             // Execute the chain
             auto results = execute_chain<0>(args, ctx);
@@ -798,31 +799,122 @@ public:
                 static_assert(Index + 1 >= num_holders,
                              "AGGREGATE must be the last operation in a fused group");
                 
-                // All threads execute the aggregate lambda and push to vector
+                // All threads execute the aggregate lambda
                 auto result = current_args.apply_with_context(holder.lambda, ctx);
                 using result_type = std::decay_t<decltype(result)>;
-                auto* meta = reinterpret_cast<AggregateMetadata<result_type>*>(ctx.current_task->reducer_ptr);
-                auto* vec = meta->vector;
-                vec->push_back(result);
                 
-                // Only one thread should spawn the next task - use try_finalize to claim it
-                if (vec->try_finalize()) {
-                    // Won finalization - create next task and defer it
-                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        make_arg_pack(vec),
-                        this->reducer_ptr,
-                        this->future_ptr,
-                        this->parent_reducer_ptr
-                    );
-                    andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
-                    ctx.executor->defer(next_task);
-                    ctx.filter_passed = false;
-                } else {
-                    ctx.filter_passed = false;
+                // Check if result is a LocalVector pointer (shared)
+                if constexpr (is_local_vector_ptr<result_type>::value) {
+                    // LocalVector pointer case - shared vector from context
+                    using element_type = typename local_vector_ptr_element_type<result_type>::type;
+                    auto* meta = reinterpret_cast<AggregateMetadata<element_type>*>(ctx.current_task->reducer_ptr);
+                    auto* vec = meta->vector;
+                    
+                    auto block = ctx.get_block_team();
+                    
+                    // Cooperatively push elements with block stride
+                    for (size_t i = ctx.block_id; i < result->size(); i += BlockSize) {
+                        vec->push_back((*result)[i]);
+                    }
+                    block.sync();  // Ensure all threads finish pushing
+                    
+                    // Thread 0 releases the shared LocalVector
+                    if (ctx.block_id == 0) {
+                        result->release();
+                    }
+                    
+                    // Only one thread should spawn the next task
+                    if (vec->try_finalize()) {
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            make_arg_pack(vec),
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->parent_reducer_ptr
+                        );
+                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                        ctx.filter_passed = false;
+                    } else {
+                        ctx.filter_passed = false;
+                    }
+                    
+                    return make_arg_pack(vec);
                 }
-                
-                // AGGREGATE returns the vector pointer to pass to next task
-                return make_arg_pack(vec);
+                // Check if result is a LocalVector (by value - old API)
+                else if constexpr (is_local_vector<result_type>::value) {
+                    // LocalVector by value is not safe with BlockSize > 1
+                    static_assert(BlockSize == 1, 
+                        "\n\n"
+                        "\033[1;31m"
+                        "================================================================================\n"
+                        "ERROR: LocalVector by value is not supported with BlockSize > 1.\n"
+                        "================================================================================\033[0m\n"
+                        "\n"
+                        "When using aggregate with BlockSize > 1, you must use the shared API:\n"
+                        "\n"
+                        "\033[32m// CORRECT:\033[0m\n"
+                        "  auto* vec = ctx.get_shared_vector<int>(capacity);\n"
+                        "  // ... populate vec ...\n"
+                        "  return vec;  // Return pointer\n"
+                        "\n"
+                        "\033[31m// WRONG:\033[0m\n"
+                        "  LocalVector<int> vec;  // By value - not safe with blocks\n"
+                        "  return vec;\n"
+                        "\n"
+                        "================================================================================\n"
+                    );
+                    
+                    // LocalVector case - bulk append all elements
+                    using element_type = typename result_type::value_type;
+                    auto* meta = reinterpret_cast<AggregateMetadata<element_type>*>(ctx.current_task->reducer_ptr);
+                    auto* vec = meta->vector;
+                    
+                    // Single thread - push all elements
+                    for (size_t i = 0; i < result.size(); i++) {
+                        vec->push_back(result[i]);
+                    }
+
+                    result.release();
+                    
+                    // Only one thread should spawn the next task
+                    if (vec->try_finalize()) {
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            make_arg_pack(vec),
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->parent_reducer_ptr
+                        );
+                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                        ctx.filter_passed = false;
+                    } else {
+                        ctx.filter_passed = false;
+                    }
+                    
+                    return make_arg_pack(vec);
+                } else {
+                    // Regular aggregate - single value
+                    auto* meta = reinterpret_cast<AggregateMetadata<result_type>*>(ctx.current_task->reducer_ptr);
+                    auto* vec = meta->vector;
+                    vec->push_back(result);
+                    
+                    // Only one thread should spawn the next task
+                    if (vec->try_finalize()) {
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            make_arg_pack(vec),
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->parent_reducer_ptr
+                        );
+                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                        ctx.filter_passed = false;
+                    } else {
+                        ctx.filter_passed = false;
+                    }
+                    
+                    return make_arg_pack(vec);
+                }
             }
             else if constexpr (holder.operation == operator_type::CLOSE) {
                 // CLOSE must be the last operation in its fused group

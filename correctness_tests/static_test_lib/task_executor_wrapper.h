@@ -31,8 +31,6 @@ float benchmark_task_throughput(int n_tasks, int n_iterations);
 float benchmark_queue_scaling(int base_tasks, int queue_multiplier);
 int test_recursive_stress(int n_tasks);
 int test_large_task_launch(uint32_t threads_per_task);
-int test_smem_submission();
-int test_smem_submission_full();
 int test_taskpath_execution();
 int test_taskpath_with_transform();
 int test_finalized_flow_submit();

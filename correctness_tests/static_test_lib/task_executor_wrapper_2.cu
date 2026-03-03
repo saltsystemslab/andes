@@ -43,7 +43,7 @@ struct TestTask : public GpuTaskBase {
     __host__ __device__ TestTask(int* r = nullptr, int v = 0, uint32_t n = 1) 
         : GpuTaskBase(n), result(r), value(v) {}
     
-    __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
+    __device__ bool run(smem_allocator alloc, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         if (result != nullptr) {
             atomicAdd(result, value);
         }
@@ -70,7 +70,7 @@ struct RecursiveTask : public GpuTaskBase {
     __host__ __device__ RecursiveTask(int* r, int depth, int max, uint32_t n, TestExecutor* exec, uint32_t rnd)
         : GpuTaskBase(n), result(r), depth_counter(depth), max_depth(max), executor(exec), round(rnd) {}
     
-    __device__ bool run(uint32_t exec_round, uint64_t tid, uint32_t block_id = 0) override {
+    __device__ bool run(smem_allocator alloc, uint32_t exec_round, uint64_t tid, uint32_t block_id = 0) override {
         int current_depth = depth_counter;
         atomicAdd(result, 1);
         
@@ -98,7 +98,7 @@ struct DeferredTask : public GpuTaskBase {
     __host__ __device__ DeferredTask(int* r = nullptr, int v = 0, uint32_t n = 1)
         : GpuTaskBase(n), result(r), value(v) {}
     
-    __device__ bool run(uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
+    __device__ bool run(smem_allocator alloc, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         if (result != nullptr) {
             atomicAdd(result, value);
         }
@@ -116,161 +116,6 @@ struct DeferredTask : public GpuTaskBase {
 
 using TestExecutor = Executor<GpuTaskBase*, TestContext>;
 using RecursiveExecutor = Executor<GpuTaskBase*, TestContext>;
-
-
-__global__ void smem_submit_tasks_full(TestExecutor* executor, TestTask** tasks, int n_tasks, int* result, uint32_t round, uint32_t threads_per_task, uint32_t smem_bytes) {
-    
-    extern __shared__ uint32_t smem[];
-
-    andes::smem_allocator<GpuTaskBase*> allocator((uint32_t *)&smem[0], smem_bytes, 64);
-
-    int tid = threadIdx.x + blockIdx.x * blockDim.x;
-    
-    if (tid == 0) {
-        // Check that queue is empty before enqueuing
-        uint64_t current_n_tasks = executor->queues[round % 3].queues[0].get_n_tasks();
-        andes_assert(current_n_tasks == 0, "Queue not empty before enqueue: ", current_n_tasks, " tasks already present\n");
-    }
-    __syncthreads();
-
-
-    for (uint32_t i = tid; i < n_tasks; i += blockDim.x){
-
-        if (i < n_tasks) {
-            tasks[i] = (TestTask*)andes::global_malloc(sizeof(TestTask));
-            andes_assert(tasks[i] != nullptr, "Failed to allocate task");
-            new (tasks[i]) TestTask(result, 1, threads_per_task);
-            executor->submit_smem(tasks[i],round, &allocator);
-
-           
-        }
-
-    }
-
-    __syncthreads();
-
-    executor->submit_smem_batched_tasks(round, &allocator);
-
-
-
-
-}
-
-__global__ void smem_submit_tasks(TestExecutor* executor, TestTask** tasks, int n_tasks, int* result, uint32_t round, uint32_t threads_per_task, uint32_t smem_bytes) {
-    
-    extern __shared__ uint32_t smem[];
-
-    andes::smem_allocator<GpuTaskBase*> allocator((uint32_t *)&smem[0], smem_bytes, 64);
-
-    int tid = threadIdx.x + blockIdx.x * blockDim.x;
-    
-    if (tid == 0) {
-        // Check that queue is empty before enqueuing
-        uint64_t current_n_tasks = executor->queues[round % 3].queues[0].get_n_tasks();
-        andes_assert(current_n_tasks == 0, "Queue not empty before enqueue: ", current_n_tasks, " tasks already present\n");
-    }
-    __syncthreads();
-
-
-    for (uint32_t i = tid; i < n_tasks; i += blockDim.x){
-
-        if (i < n_tasks) {
-            tasks[i] = (TestTask*)andes::global_malloc(sizeof(TestTask));
-            andes_assert(tasks[i] != nullptr, "Failed to allocate task");
-            new (tasks[i]) TestTask(result, 1, threads_per_task);
-            executor->submit_smem(tasks[i],round, &allocator);
-
-           
-        }
-
-    }
-
-    //final submission
-    // executor->submit_smem_batched_tasks(round, smem_allocator<Task> * allocator){
-
-
-}
-
-int test_smem_submission(){
-
-    ensure_allocator_initialized_executor_2();
-    const uint32_t n_queues = 32;
-    const uint32_t tasks_per_queue = 1000;
-    const uint64_t blocks_in_pool = 1000;
-    const uint64_t slots_per_block = 64;
-    const int n_tasks = 128;
-    const int threads_per_task = 1;
-    
-    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
-    if (executor == nullptr) return TEST_FAILURE;
-    
-    int* d_result;
-    cudaMalloc(&d_result, sizeof(int));
-    cudaMemset(d_result, 0, sizeof(int));
-    
-    TestTask** d_tasks;
-    cudaMalloc(&d_tasks, n_tasks * sizeof(TestTask*));
-    
-    smem_submit_tasks<<<1, 128, 1024>>>(executor, d_tasks, n_tasks, d_result, 2, threads_per_task, 1024);
-
-    cudaDeviceSynchronize();
-    
-    launch_executor(executor, 0);
-    cudaDeviceSynchronize();
-    
-    int h_result;
-    cudaMemcpy(&h_result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
-    
-    cudaFree(d_result);
-    cudaFree(d_tasks);
-    TestExecutor::free_on_device(executor);
-
-    printf("Result: %d, threads %u\n", h_result, threads_per_task);
-    
-    return (h_result == 64) ? TEST_SUCCESS : TEST_FAILURE;
-
-}
-
-//variant that deposits into queue as well.
-int test_smem_submission_full(){
-
-    ensure_allocator_initialized_executor_2();
-    const uint32_t n_queues = 32;
-    const uint32_t tasks_per_queue = 1000;
-    const uint64_t blocks_in_pool = 1000;
-    const uint64_t slots_per_block = 64;
-    const int n_tasks = 128;
-    const int threads_per_task = 1;
-    
-    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
-    if (executor == nullptr) return TEST_FAILURE;
-    
-    int* d_result;
-    cudaMalloc(&d_result, sizeof(int));
-    cudaMemset(d_result, 0, sizeof(int));
-    
-    TestTask** d_tasks;
-    cudaMalloc(&d_tasks, n_tasks * sizeof(TestTask*));
-    
-    smem_submit_tasks_full<<<1, 128, 1024>>>(executor, d_tasks, n_tasks, d_result, 2, threads_per_task, 1024);
-
-    cudaDeviceSynchronize();
-    
-    launch_executor(executor, 0);
-    cudaDeviceSynchronize();
-    
-    int h_result;
-    cudaMemcpy(&h_result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
-    
-    cudaFree(d_result);
-    cudaFree(d_tasks);
-    TestExecutor::free_on_device(executor);
-
-    printf("Result: %d, threads %u\n", h_result, threads_per_task);
-    
-    return (h_result == 128) ? TEST_SUCCESS : TEST_FAILURE;
-
-}
 
 // TaskPath tests
 
@@ -397,10 +242,14 @@ int test_taskpath_execution() {
 
 template<typename TaskPathType>
 __global__ void run_taskpath_transform_kernel(int* result, TaskPathType* task_path) {
+    
+    __shared__ uint32_t data[4];
+    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+
     if (threadIdx.x == 0) {
         auto* task = task_path->template getNextTask<0>(make_arg_pack(5));
         if (task) {
-            task->run(0, 0);
+            task->run(allocator, 0, 0);
             *result = 1;
         }
     }

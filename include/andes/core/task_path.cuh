@@ -413,7 +413,7 @@ public:
     __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, nullptr, nullptr, nullptr);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, nullptr, nullptr, nullptr, nullptr);
     }
     
     // Overload with reducer parameter
@@ -421,15 +421,15 @@ public:
     __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, nullptr, nullptr);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, nullptr, nullptr, nullptr);
     }
     
-    // Overload with reducer, future, and parent_reducer parameters (MANDATORY - no 3-arg version)
+    // Overload with reducer, future, carry, and parent_reducer parameters
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, ReducerMetadataBase* parent_reducer) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, parent_reducer);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer);
     }
     
 private:
@@ -448,7 +448,7 @@ public:
     
     // Generic: create task with N_DIMS dimensions (N_DIMS deduced from dims argument)
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, ReducerMetadataBase* parent_reducer) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
         
         auto current_fused_group = fused_groups.template get<Index>();
@@ -467,9 +467,10 @@ public:
         andes_assert(mem != nullptr, "Bad allocation\n");
         auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
         
-        // Pass reducer, future, and parent_reducer to child task
+        // Pass reducer, future, carry, and parent_reducer to child task
         task->reducer_ptr = reducer;
         task->future_ptr = future;
+        task->carry_ptr = carry;
         task->parent_reducer_ptr = parent_reducer;
         
         return task;

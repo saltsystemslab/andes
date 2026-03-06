@@ -416,7 +416,7 @@ __global__ void submit_with_future_kernel(
         using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
         
         // Pass future pointer so task can write results directly
-        auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr);
+        auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr);
         if (first_task != nullptr) {
             //printf("Deferring task %p (will check ready() before execution)\n", first_task);
             executor->defer(first_task);

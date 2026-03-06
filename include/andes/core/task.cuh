@@ -282,10 +282,10 @@ public:
             // Check if we have a single ArgPack argument to avoid double-wrapping
             if constexpr (sizeof...(OutputArgs) == 1 && (is_arg_pack_v<OutputArgs> || ...)) {
                 auto output_pack = (output_args, ...); // Get the single ArgPack
-                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->parent_reducer_ptr);
+                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr);
             } else {
                 auto output_pack = make_arg_pack(output_args...);
-                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->parent_reducer_ptr);
+                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr);
             }
         } else {
             return nullptr;
@@ -494,6 +494,7 @@ public:
                     DIMS<1>(1),
                     nullptr,
                     subflow_future,  // Pass future so subflow writes result
+                    nullptr,  // No carry for subflow
                     ctx.current_task->reducer_ptr  // Pass current reducer as parent
                 );
 
@@ -515,6 +516,7 @@ public:
                         continuation_args,
                         ctx.current_task->reducer_ptr,  // Pass reducer to continuation
                         this->future_ptr,
+                        this->carry_ptr,
                         ctx.current_task->parent_reducer_ptr  // Pass parent reducer
                     );
 
@@ -548,6 +550,7 @@ public:
                             current_args,
                             this->reducer_ptr,
                             this->future_ptr,
+                            this->carry_ptr,
                             this->parent_reducer_ptr
                         );
                         andes_assert(skip_task != nullptr, "Bad skip task allocation\n");
@@ -602,6 +605,7 @@ public:
                     DIMS<1>(1),
                     nullptr,
                     subflow_future,
+                    nullptr,  // No carry for subflow
                     ctx.current_task->reducer_ptr  // Pass current reducer as parent
                 );
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
@@ -619,6 +623,7 @@ public:
                     condition_args,  // ArgPack with future - resolve_args will unwrap
                     ctx.current_task->reducer_ptr,  // Pass reducer to condition re-check
                     this->future_ptr,
+                    this->carry_ptr,
                     ctx.current_task->parent_reducer_ptr  // Pass parent reducer
                 );
                 andes_assert(condition_task != nullptr, "Bad condition task allocation\n");
@@ -646,7 +651,7 @@ public:
                 
                 // Create next task with the dims from for_each (N_DIMS deduced from dims)
                 auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                    current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->parent_reducer_ptr);
+                    current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
                 next_task->n_threads_in_task = total_size;
 
                 //printf("FOR_EACH: tid=%llu submitting task\n", ctx.my_tid);
@@ -777,6 +782,7 @@ public:
                             current_args,
                             this->reducer_ptr,
                             this->future_ptr,
+                            this->carry_ptr,
                             this->parent_reducer_ptr
                         );
                         andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
@@ -829,6 +835,7 @@ public:
                             make_arg_pack(vec),
                             this->reducer_ptr,
                             this->future_ptr,
+                            this->carry_ptr,
                             this->parent_reducer_ptr
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
@@ -882,6 +889,7 @@ public:
                             make_arg_pack(vec),
                             this->reducer_ptr,
                             this->future_ptr,
+                            this->carry_ptr,
                             this->parent_reducer_ptr
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
@@ -904,6 +912,7 @@ public:
                             make_arg_pack(vec),
                             this->reducer_ptr,
                             this->future_ptr,
+                            this->carry_ptr,
                             this->parent_reducer_ptr
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
@@ -936,6 +945,7 @@ public:
                         meta->get_stored_value(),
                         this->reducer_ptr,
                         this->future_ptr,
+                            this->carry_ptr,
                         this->parent_reducer_ptr
                     );
                     andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");

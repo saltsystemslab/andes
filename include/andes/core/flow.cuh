@@ -481,7 +481,9 @@ enum class operator_type {
   WHILE_BODY,                   ///< Execute body of while loop (subflow)
   AGGREGATE_PASSTHROUGH,        ///< Injected operation to pass aggregate vector to continuation
   CLOSE,                        ///< Synchronize and forward one thread's args
-  CLOSE_PASSTHROUGH             ///< Injected operation to clean up close metadata
+  CLOSE_PASSTHROUGH,            ///< Injected operation to clean up close metadata
+  CARRY,                        ///< Store current args into carry_ptr
+  READD                         ///< Retrieve carried args and prepend to current args
 };
 
 /**
@@ -507,6 +509,8 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::AGGREGATE_PASSTHROUGH: return "AGGREGATE_PASSTHROUGH";
         case operator_type::CLOSE: return "CLOSE";
         case operator_type::CLOSE_PASSTHROUGH: return "CLOSE_PASSTHROUGH";
+        case operator_type::CARRY: return "CARRY";
+        case operator_type::READD: return "READD";
         default: return "UNKNOWN";
     }
 }
@@ -740,6 +744,41 @@ struct close_passthrough_holder {
     }
     
     constexpr close_passthrough_holder() = default;
+};
+
+// Holder for CARRY - lambda splits args into (carried, passthrough)
+// carry_holder is just a tag; the actual CARRY uses lambda_holder<Lambda, operator_type::CARRY>
+template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct carry_holder {
+    static constexpr operator_type operation = operator_type::CARRY;
+    static constexpr bool fusable = false;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    constexpr carry_holder() = default;
+};
+
+// Holder for READD - retrieves carried args and appends to current args
+template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct readd_holder {
+    static constexpr operator_type operation = operator_type::READD;
+    static constexpr bool fusable = false;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    constexpr readd_holder() = default;
 };
 
 // Holder for cleaning up futures after continuation reads from them
@@ -1525,6 +1564,35 @@ public:
         }
     }
     
+    /**
+     * @brief Store selected args via lambda for later retrieval by readd()
+     * Lambda receives current args, returns wrap(carried_tuple, passthrough_tuple)
+     */
+    template<typename F>
+    __host__ __device__ auto carry(F func) {
+        auto holder = lambda_holder<F, operator_type::CARRY, false>{func};
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Retrieve carried args and append them to current args
+     */
+    template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+    __host__ __device__ auto readd() {
+        auto holder = readd_holder<BlockSize, TileSize>{};
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
     /**
      * @brief Execute another flow asynchronously as a nested operation
      * 

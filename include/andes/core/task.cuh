@@ -189,6 +189,17 @@ struct FlowTask : public GpuTaskBase {
     // Pre-computed type information for the original flow (computed once, shared by all tasks)
     using flow_type_pairs = typename GetFlowTypePairs<TaskPathType, InitialArgsTuple>::type;
     
+    // Carried type for this fused group (from the injected chain's type pairs)
+    template<typename TP, typename = void>
+    struct ComputeCarriedType { using type = CudaTuple<>; };
+    
+    template<typename TP>
+    struct ComputeCarriedType<TP, std::enable_if_t<!std::is_void_v<TP>>> {
+        using type = typename std::remove_reference_t<TP>::template GetCarriedTypeForGroup<TaskIndex, InitialArgsTuple>::type;
+    };
+    
+    using carried_type = typename ComputeCarriedType<TaskPathType>::type;
+    
     HolderChainType holder_chain;
     ArgPack<Args...> args;
     std::remove_reference_t<TaskPathType>* task_path_ptr;
@@ -924,6 +935,31 @@ public:
                     
                     return make_arg_pack(vec);
                 }
+            }
+            else if constexpr (holder.operation == operator_type::CARRY) {
+                // CARRY: lambda splits args into (carried, passthrough)
+                auto result = apply_holder(holder, current_args, ctx);
+                auto carried_data = result.template get<0>();
+                auto passthrough = result.template get<1>();
+                
+                if (ctx.get_tid() == 0) {
+                    using carry_tuple_type = decltype(carried_data);
+                    void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
+                    new(carry_mem) carry_tuple_type(carried_data);
+                    ctx.current_task->carry_ptr = carry_mem;
+                }
+                
+                auto next_args = tuple_to_argpack(passthrough);
+                return execute_chain<Index + 1>(next_args, ctx);
+            }
+            else if constexpr (holder.operation == operator_type::READD) {
+                // READD: append carried args to current args
+                auto* carry_data = static_cast<carried_type*>(ctx.current_task->carry_ptr);
+                auto as_argpack = ensure_argpack(current_args);
+                auto next_args = concat_argpack_tuple(as_argpack, *carry_data);
+                andes::global_free(carry_data);
+                ctx.current_task->carry_ptr = nullptr;
+                return execute_chain<Index + 1>(next_args, ctx);
             }
             else if constexpr (holder.operation == operator_type::CLOSE) {
                 // CLOSE must be the last operation in its fused group

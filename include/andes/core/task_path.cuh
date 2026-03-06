@@ -120,6 +120,10 @@ public:
                      "InitialArgsTuple must be a CudaTuple<...>, not a raw type or reference");
         
         using flow_type_pairs = typename DetermineOriginalArguments<original_holder_chain_type, DummyContext, 0, InitialArgsTuple>::type;
+        
+        // Type pairs for injected chain - used for carried_type lookup per fused group
+        using injected_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+        using injected_type_pairs = typename DetermineOriginalArguments<injected_holder_chain, DummyContext, 0, InitialArgsTuple>::type;
     };
 
 private:
@@ -179,6 +183,7 @@ public:
     // Context for FlowTask execution
     template<typename FlowTaskType>
     struct TaskPathContext {
+        using carried_type = CudaTuple<>;
         TaskPath* task_path;
         smem_allocator shared_allocator;
         ExecutorType* executor;
@@ -443,6 +448,30 @@ private:
     __device__ static DIMS<N_DIMS> make_default_dims_impl(std::index_sequence<Is...>) {
         return DIMS<N_DIMS>(((void)Is, 1)...);  // Each dimension = 1, (void)Is suppresses warning
     }
+    
+    // Map fused group index to starting holder index in injected chain
+    template<size_t GroupIdx>
+    struct GetInjectedStartIndex {
+        template<size_t Idx, size_t HolderIdx, typename = void>
+        struct Impl { static constexpr size_t value = HolderIdx; };
+        
+        template<size_t Idx, size_t HolderIdx>
+        struct Impl<Idx, HolderIdx, std::enable_if_t<(Idx < GroupIdx)>> {
+            using group = std::decay_t<decltype(std::declval<fused_groups_type>().template get<Idx>())>;
+            static constexpr size_t value = Impl<Idx + 1, HolderIdx + group::size()>::value;
+        };
+        
+        static constexpr size_t value = Impl<0, 0>::value;
+    };
+
+public:
+    // Get carried_type for a fused group from injected_type_pairs
+    template<size_t GroupIdx, typename InitialArgsTuple>
+    struct GetCarriedTypeForGroup {
+        static constexpr size_t holder_idx = GetInjectedStartIndex<GroupIdx>::value;
+        using pairs = typename WithInitialArgs<InitialArgsTuple>::injected_type_pairs;
+        using type = typename GetCarriedTypeAt<pairs, holder_idx>::type;
+    };
     
 public:
     

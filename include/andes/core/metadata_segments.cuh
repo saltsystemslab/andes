@@ -524,6 +524,8 @@ private:
         } else if constexpr (InjHolder::operation == operator_type::CLOSE) {
             // Close holder has no lambda, just construct it
             return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::READD) {
+            return InjHolder{};
         } else {
             // Otherwise, copy lambda from original holder and construct new holder type
             // Count how many non-injected holders come before this position

@@ -500,6 +500,33 @@ __host__ __device__ CudaTuple<Args...> argpack_to_tuple_impl(const ArgPack<Args.
 }
 
 /**
+ * Helper to concatenate ArgPack with CudaTuple
+ */
+template <typename... Args1, typename... Args2, size_t... Is, size_t... Js>
+__host__ __device__ ArgPack<Args1..., Args2...> concat_argpack_tuple_impl(
+    const ArgPack<Args1...>& pack, const CudaTuple<Args2...>& tuple,
+    std::index_sequence<Is...>, std::index_sequence<Js...>) {
+    return ArgPack<Args1..., Args2...>(pack.template get<Is>()..., tuple.template get<Js>()...);
+}
+
+template <typename... Args1, typename... Args2>
+__host__ __device__ ArgPack<Args1..., Args2...> concat_argpack_tuple(
+    const ArgPack<Args1...>& pack, const CudaTuple<Args2...>& tuple) {
+    return concat_argpack_tuple_impl(pack, tuple,
+                                     std::index_sequence_for<Args1...>{},
+                                     std::index_sequence_for<Args2...>{});
+}
+
+// ensure_argpack: convert CudaTuple to ArgPack, pass ArgPack through
+template<typename... Args>
+__host__ __device__ ArgPack<Args...> ensure_argpack(const ArgPack<Args...>& pack) { return pack; }
+
+template<typename... Args>
+__host__ __device__ ArgPack<Args...> ensure_argpack(const CudaTuple<Args...>& tuple) {
+    return tuple_to_argpack(tuple);
+}
+
+/**
  * Helper to create a default-constructed ArgPack for type deduction
  * This is never actually executed - only used for compile-time type inference
  */

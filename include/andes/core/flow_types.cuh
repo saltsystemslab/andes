@@ -146,11 +146,12 @@ struct FlattenArgs<T, Rest...> {
     using type = typename Concat<first, rest>::type;
 };
 
-// Pair of input and output types for a holder
-template<typename InputTypes, typename OutputTypes>
+// Pair of input and output types for a holder, plus carried_type at this position
+template<typename InputTypes, typename OutputTypes, typename CarriedType = CudaTuple<>>
 struct TypePair {
     using input = InputTypes;
     using output = OutputTypes;
+    using carried = CarriedType;
 };
 
 // Compute input and output types for all holders in the original flow
@@ -265,6 +266,54 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsy
     using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 
+// Specialization for CARRY (lambda_holder): output is the passthrough tuple (second element)
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize>, Context, Args...> {
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+    
+    template<typename UnwrappedTuple>
+    struct ComputeResult;
+    
+    template<typename... UnwrappedArgs>
+    struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
+        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize>::template result_type_with_args<Context, UnwrappedArgs...>;
+        // nested is CudaTuple<CudaTuple<Carried...>, CudaTuple<Passthrough...>>
+        // Extract second element (passthrough)
+        using type = std::decay_t<decltype(std::declval<nested>().template get<1>())>;
+    };
+    
+    using type = typename ComputeResult<UnwrappedArgsTuple>::type;
+};
+
+// Helper to extract carried type from CARRY lambda result (first element)
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ExtractCarriedFromCarryHolder {
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+    
+    template<typename UnwrappedTuple>
+    struct Impl;
+    
+    template<typename... UnwrappedArgs>
+    struct Impl<CudaTuple<UnwrappedArgs...>> {
+        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize>::template result_type_with_args<Context, UnwrappedArgs...>;
+        using type = std::decay_t<decltype(std::declval<nested>().template get<0>())>;
+    };
+    
+    using type = typename Impl<UnwrappedArgsTuple>::type;
+};
+
+// Specialization for CARRY: forwards arguments unchanged
+template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<carry_holder<BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for READD: placeholder (real output computed in DetermineOriginalArgumentsHelper)
+template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<readd_holder<BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 // Specialization for CLOSE: forwards input args unchanged
 template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
 struct ComputeHolderOutput<close_holder<BlockSize, TileSize>, Context, Args...> {
@@ -275,6 +324,24 @@ struct ComputeHolderOutput<close_holder<BlockSize, TileSize>, Context, Args...> 
 // Specialization for CLOSE_PASSTHROUGH: forwards input args unchanged
 template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
 struct ComputeHolderOutput<close_passthrough_holder<BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for BUILD_METADATA: passes through args unchanged
+template<metadata_type MetaType, size_t MetadataSlot, size_t SourceIndex, typename DataType, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<metadata_builder_holder<MetaType, MetadataSlot, SourceIndex, DataType, BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for EXTRACT_REDUCER_RESULT: returns reducer result type
+template<typename ReducerType, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<extract_reducer_result_holder<ReducerType, BlockSize, TileSize>, Context, Args...> {
+    using type = typename extract_reducer_result_holder<ReducerType, BlockSize, TileSize>::result_type;
+};
+
+// Specialization for AGGREGATE_PASSTHROUGH: passes through args unchanged
+template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<aggregate_passthrough_holder<BlockSize, TileSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
@@ -340,15 +407,48 @@ struct ExtractArgs<CudaTuple<Args...>> {
     using apply = typename ComputeHolderOutput<Holder, Context, Args...>::type;
 };
 
+// Concat two CudaTuples
+template<typename T1, typename T2>
+struct ConcatTuples;
+
+template<typename... Ts1, typename... Ts2>
+struct ConcatTuples<CudaTuple<Ts1...>, CudaTuple<Ts2...>> {
+    using type = CudaTuple<Ts1..., Ts2...>;
+};
+
 // Helper to process current holder (optimized - reduced nesting)
+// Tracks carried_type through the chain via Context
 template<typename HolderChain, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
 struct DetermineOriginalArgumentsHelper {
     using current_holder = typename HolderChain::template holder_at<CurrentIndex>;
-    using output_type = typename ExtractArgs<CurrentArgs>::template apply<current_holder, Context>;
-    using current_pair = TypePair<CurrentArgs, output_type>;
     
-    // Recurse with output as new input
-    using type = typename DetermineOriginalArguments<HolderChain, Context, CurrentIndex + 1, output_type, AccumulatedPairs..., current_pair>::type;
+    static constexpr bool is_carry = current_holder::operation == operator_type::CARRY;
+    static constexpr bool is_readd = current_holder::operation == operator_type::READD;
+    
+    // Compute output: READD appends carried args, others use normal ComputeHolderOutput
+    using normal_output = typename ExtractArgs<CurrentArgs>::template apply<current_holder, Context>;
+    using readd_output = typename ConcatTuples<CurrentArgs, typename Context::carried_type>::type;
+    using output_type = std::conditional_t<is_readd, readd_output, normal_output>;
+    
+    // Extract carried type from CARRY lambda result (first element of nested tuple)
+    template<typename Holder, typename Args, typename = void>
+    struct GetCarryExtract { using type = typename Context::carried_type; };
+    
+    template<typename L, bool A, size_t S, uint32_t BS, uint32_t TS, typename... As>
+    struct GetCarryExtract<lambda_holder<L, operator_type::CARRY, A, S, BS, TS>, CudaTuple<As...>> {
+        using type = typename ExtractCarriedFromCarryHolder<L, A, S, BS, TS, Context, As...>::type;
+    };
+    
+    using next_carried = std::conditional_t<is_carry, typename GetCarryExtract<current_holder, CurrentArgs>::type,
+                         std::conditional_t<is_readd, CudaTuple<>, typename Context::carried_type>>;
+    
+    struct NextContext : Context {
+        using carried_type = next_carried;
+    };
+    
+    using current_pair = TypePair<CurrentArgs, output_type, typename Context::carried_type>;
+    
+    using type = typename DetermineOriginalArguments<HolderChain, NextContext, CurrentIndex + 1, output_type, AccumulatedPairs..., current_pair>::type;
 };
 
 // Helper to extract input types for a specific index
@@ -369,6 +469,16 @@ template<typename... Pairs, size_t Index>
 struct GetOutputTypesAt<CudaTuple<Pairs...>, Index> {
     using pair = typename std::tuple_element<Index, std::tuple<Pairs...>>::type;
     using type = typename pair::output;
+};
+
+// Helper to get carried_type at a specific index from type pairs
+template<typename TypePairs, size_t Index>
+struct GetCarriedTypeAt;
+
+template<typename... Pairs, size_t Index>
+struct GetCarriedTypeAt<CudaTuple<Pairs...>, Index> {
+    using pair = typename std::tuple_element<Index, std::tuple<Pairs...>>::type;
+    using type = typename pair::carried;
 };
 
 } // namespace andes

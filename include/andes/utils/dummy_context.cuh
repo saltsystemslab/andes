@@ -24,6 +24,7 @@ namespace andes {
  */
 struct DummyContext {
     bool filter_passed = true;  ///< For standalone test mode
+    using carried_type = CudaTuple<>;
     
     /// Return placeholder coordinates
     __host__ __device__ auto get_coords() const {

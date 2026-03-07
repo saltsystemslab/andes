@@ -257,11 +257,6 @@ public:
         __device__ uint32_t get_tile_rank() const {
             return tile_id;
         }
-
-        // Deprecated aliases
-        __device__ uint64_t get_tid() const { return get_task_id(); }
-        __device__ uint32_t get_block_id() const { return get_block_rank(); }
-        __device__ uint32_t get_tile_id() const { return get_tile_rank(); }
         
         // Get block team - threads within the same block_size group
         __device__ auto get_block_team() const {

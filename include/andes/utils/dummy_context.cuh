@@ -42,14 +42,11 @@ struct DummyContext {
     
     /// Thread ID access
     __device__ uint64_t get_task_id() const { return 0; }
-    __device__ uint64_t get_tid() const { return 0; }
     __device__ uint64_t get_parent_tid() const { return 0; }
     
-    /// Block and tile ID access
+    /// Block and tile rank access
     __device__ uint32_t get_block_rank() const { return 0; }
     __device__ uint32_t get_tile_rank() const { return 0; }
-    __device__ uint32_t get_block_id() const { return 0; }
-    __device__ uint32_t get_tile_id() const { return 0; }
     
     /// Cooperative group access (returns dummy thread)
     __device__ auto get_block_team() const {

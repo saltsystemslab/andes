@@ -3,7 +3,7 @@
 #SBATCH --nodelist=d4067
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
+#SBATCH --cpus-per-task=24
 #SBATCH --gres=gpu:1
 #SBATCH --job-name=andes_debug_tests
 #SBATCH --output=andes_debug_tests_%j.log
@@ -12,9 +12,8 @@
 
 module load cuda
 module load anaconda3
-module load intel/mkl-2025.0
+module load cmake
 
-conda activate /projects/SaltSystemsLab/zikun/env
 export GTEST_COLOR=1
 
 cd /projects/SaltSystemsLab/hunter/andes

@@ -84,7 +84,7 @@ template<typename FlowTaskType>
 __global__ void test_flow_task_by_value_kernel(FlowTaskType task, bool* result) {
     
     __shared__ uint32_t data[4];
-    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+    smem_allocator allocator((uint32_t *)&data,16U);  // Create default allocator
     *result = task.run(allocator, 0, 0);
 }
 
@@ -122,7 +122,7 @@ int test_flow_task_by_value() {
 template<typename TaskType>
 __global__ void run_flow_task_kernel(TaskType* task, bool* result) {
     __shared__ uint32_t data[4];
-    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+    smem_allocator allocator((uint32_t *)&data,16U);  // Create default allocator
     *result = task->run(allocator, 0, 0);  // Pass round 0 for test
 }
 
@@ -438,7 +438,7 @@ __global__ void create_and_run_flow_task_kernel(HolderChainType holder_chain, Ar
     printf("=== DEVICE ADDRESSES ===\n");
     task.debug_print_addresses();
     __shared__ uint32_t data[4];
-    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+    smem_allocator allocator((uint32_t *)&data,16U);  // Create default allocator
     *result = task.run(allocator, 0, 0);
 }
 

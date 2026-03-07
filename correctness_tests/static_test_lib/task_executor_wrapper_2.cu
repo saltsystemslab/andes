@@ -244,7 +244,7 @@ template<typename TaskPathType>
 __global__ void run_taskpath_transform_kernel(int* result, TaskPathType* task_path) {
     
     __shared__ uint32_t data[4];
-    smem_allocator allocator((uint32_t *)&data,0U);  // Create default allocator
+    smem_allocator allocator((uint32_t *)&data,16U);  // Create default allocator
 
     if (threadIdx.x == 0) {
         auto* task = task_path->template getNextTask<0>(make_arg_pack(5));

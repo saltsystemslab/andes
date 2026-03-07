@@ -1,15 +1,20 @@
 #!/bin/bash
 
 # Script to build and run all tests with optional compute-sanitizer
-# Usage: ./run_tests.sh [--sanitizer]
+# Usage: ./run_tests.sh [--sanitizer] [build_dir]
 
 set -e
 
 # Parse arguments
 USE_SANITIZER=false
-if [[ "$1" == "--sanitizer" ]]; then
-    USE_SANITIZER=true
-fi
+CUSTOM_BUILD_DIR=""
+for arg in "$@"; do
+    if [[ "$arg" == "--sanitizer" ]]; then
+        USE_SANITIZER=true
+    else
+        CUSTOM_BUILD_DIR="$arg"
+    fi
+done
 
 # Colors for output
 RED='\033[0;31m'
@@ -19,7 +24,11 @@ NC='\033[0m' # No Color
 
 # Get script directory
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-BUILD_DIR="${SCRIPT_DIR}/build"
+if [ -n "$CUSTOM_BUILD_DIR" ]; then
+    BUILD_DIR="$CUSTOM_BUILD_DIR"
+else
+    BUILD_DIR="${SCRIPT_DIR}/build"
+fi
 RESULTS_FILE="${SCRIPT_DIR}/test_results_$(date +%Y%m%d_%H%M%S).txt"
 
 echo "========================================" | tee "$RESULTS_FILE"

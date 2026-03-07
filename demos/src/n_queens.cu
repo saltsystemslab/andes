@@ -68,7 +68,7 @@ struct play_n_queens_one_round {
     
     template<typename Context>
     __device__ CudaTuple<solution, int> operator()(Context& ctx, solution previous_solution, int position) const {
-        int my_queen_column = ctx.get_tid();
+        int my_queen_column = ctx.get_task_id();
         return wrap(solution::extend(previous_solution, position, my_queen_column), position);
     }
 };

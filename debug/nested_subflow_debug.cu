@@ -20,7 +20,7 @@ struct GenerateRange {
 struct GetTid {
     template<typename Ctx>
     __device__ CudaTuple<int> operator()(Ctx& ctx, int) const {
-        return wrap(ctx.get_tid());
+        return wrap(ctx.get_task_id());
     }
 };
 
@@ -62,7 +62,7 @@ struct vecFanOut {
 struct ReadVector {
     template<typename Ctx, typename VectorType>
     __device__ CudaTuple<int> operator()(Ctx& ctx, VectorType* vector) const {
-        uint64_t tid = ctx.get_tid();
+        uint64_t tid = ctx.get_task_id();
         return wrap((*vector)[tid].template get<0>());
     }
 };

@@ -46,7 +46,7 @@ struct GenerateRange {
 struct Identity {
     template<typename Ctx>
     __device__ CudaTuple<int> operator()(Ctx& ctx, int id) const {
-        return wrap(ctx.get_tid());
+        return wrap(ctx.get_task_id());
     }
 };
 

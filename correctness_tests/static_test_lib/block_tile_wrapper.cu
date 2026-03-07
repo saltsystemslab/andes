@@ -36,8 +36,8 @@ struct BlockAwareOp {
     
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int input) const {
-        uint32_t block_id = ctx.get_block_id();
-        uint64_t tid = ctx.get_tid();
+        uint32_t block_id = ctx.get_block_rank();
+        uint64_t tid = ctx.get_task_id();
         
         printf("BlockAwareOp: tid=%llu, block_id=%u, input=%d, writing to output[%u]\n", 
                tid, block_id, input, block_id);
@@ -185,7 +185,7 @@ struct MultiplyByBlockId {
     
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int input) const {
-        uint32_t block_id = ctx.get_block_id();
+        uint32_t block_id = ctx.get_block_rank();
         int result = input * (block_id + 1);
         output[block_id] = result;
         return wrap(result);
@@ -247,7 +247,7 @@ struct BlockTeamSum {
         
         // Use task ID (from for_each) as index, not block_id
         if (team.thread_rank() == 0 && results) {
-            results[ctx.get_tid()] = sum;
+            results[ctx.get_task_id()] = sum;
         }
         
         return wrap(sum);
@@ -321,7 +321,7 @@ struct TileTeamMax {
         int max_val = cooperative_groups::reduce(team, value, cooperative_groups::greater<int>());
         
         if (team.thread_rank() == 0 && results) {
-            uint32_t idx = ctx.get_tid() * 2 + ctx.get_tile_id();
+            uint32_t idx = ctx.get_task_id() * 2 + ctx.get_tile_rank();
             results[idx] = max_val;
         }
         

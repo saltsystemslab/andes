@@ -29,21 +29,21 @@ struct GenerateRange {
 struct GetTid {
     template<typename Ctx>
     __device__ CudaTuple<int> operator()(Ctx& ctx, int start) const {
-        return wrap(ctx.get_tid() + 1);
+        return wrap(ctx.get_task_id() + 1);
     }
 };
 
 struct GetTidUint32 {
     template<typename Ctx>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, uint32_t start) const {
-        return wrap((uint32_t)(ctx.get_tid() + 1));
+        return wrap((uint32_t)(ctx.get_task_id() + 1));
     }
 };
 
 struct GetTidUint64 {
     template<typename Ctx>
     __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t start) const {
-        return wrap((uint64_t)(ctx.get_tid() + 1));
+        return wrap((uint64_t)(ctx.get_task_id() + 1));
     }
 };
 

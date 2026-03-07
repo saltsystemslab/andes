@@ -16,7 +16,7 @@ struct GenerateRange {
 struct GetTid {
     template<typename Ctx>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, uint32_t input) const {
-        return wrap(ctx.get_tid());
+        return wrap(ctx.get_task_id());
     }
 };
 

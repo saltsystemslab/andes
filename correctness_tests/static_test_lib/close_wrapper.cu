@@ -34,7 +34,7 @@ struct GenerateRange {
 struct IncrementValue {
     template<typename Ctx>
     __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t id) const {
-        return wrap(ctx.get_tid() + 1);
+        return wrap(ctx.get_task_id() + 1);
     }
 };
 

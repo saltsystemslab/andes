@@ -50,7 +50,7 @@ struct GenerateTwo {
 struct GetTidPlusVal {
     template<typename Ctx, typename T>
     __device__ CudaTuple<T> operator()(Ctx& ctx, T val) const {
-        return wrap(val + ctx.get_tid());
+        return wrap(val + ctx.get_task_id());
     }
 };
 
@@ -75,7 +75,7 @@ struct GenerateTen {
 struct GetTid {
     template<typename Ctx, typename T>
     __device__ CudaTuple<int> operator()(Ctx& ctx, T val) const {
-        return wrap(ctx.get_tid());
+        return wrap(ctx.get_task_id());
     }
 };
 
@@ -159,7 +159,7 @@ struct GenerateThree {
 struct ComputeProduct {
     template<typename Ctx, typename T1, typename T2>
     __device__ CudaTuple<int> operator()(Ctx& ctx, T1 a, T2 b) const {
-        return wrap(a * b * ctx.get_tid());
+        return wrap(a * b * ctx.get_task_id());
     }
 };
 

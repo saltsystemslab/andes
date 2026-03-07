@@ -207,7 +207,7 @@ struct ForEachDims250 {
 struct ForEachDimsTid {
     template<typename Context>
     __device__ auto operator()(Context& ctx, uint64_t parent_tid) const {
-        uint64_t my_tid = ctx.get_tid();
+        uint64_t my_tid = ctx.get_task_id();
         uint64_t spawn_count = parent_tid > 0 ? parent_tid : 1;
         // printf("ForEachDimsTid: my_tid=%llu, parent_tid=%llu, spawning %llu children\n", 
         //        my_tid, parent_tid, spawn_count);
@@ -218,7 +218,7 @@ struct ForEachDimsTid {
 struct AssertParentTid {
     template<typename Context>
     __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t parent_tid) const {
-        uint64_t my_tid = ctx.get_tid();
+        uint64_t my_tid = ctx.get_task_id();
         uint64_t expected_max = parent_tid > 0 ? parent_tid - 1 : 0;
         // printf("AssertParentTid: my_tid=%llu, parent_tid=%llu\n", my_tid, parent_tid);
         if (my_tid > expected_max) {
@@ -254,7 +254,7 @@ struct CoordSumU64 {
 struct GetTid {
     template<typename Context>
     __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t input) const {
-        return wrap(ctx.get_tid());
+        return wrap(ctx.get_task_id());
     }
 };
 
@@ -330,7 +330,7 @@ struct WriteResult {
     
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int value) const {
-        uint64_t tid = ctx.get_tid();
+        uint64_t tid = ctx.get_task_id();
         if (results && tid < 100) {
             results[tid] = value;
         }
@@ -345,7 +345,7 @@ struct WriteReducedResult {
     
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int value) const {
-        uint64_t tid = ctx.get_tid();
+        uint64_t tid = ctx.get_task_id();
         if (results && tid < 100) {
             results[tid] = value;
         }
@@ -360,7 +360,7 @@ struct WriteReducedResultU64 {
     
     template<typename Context>
     __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t value) const {
-        uint64_t tid = ctx.get_tid();
+        uint64_t tid = ctx.get_task_id();
         if (results && tid < 100) {
             results[tid] = value;
         }
@@ -376,7 +376,7 @@ struct AddTen {
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, const int& x) const {
         int result = x + 10;
-        uint64_t tid = ctx.get_tid();
+        uint64_t tid = ctx.get_task_id();
         if (results && tid < 100) {
             results[tid] = result;
         }

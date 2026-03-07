@@ -56,7 +56,7 @@ template<int N>
 struct extract_initial_state {
     template<typename Context>
     __device__ CudaTuple<bitboard_state<N>, int> operator()(Context& ctx, int dummy) const {
-        int tid = ctx.get_tid();
+        int tid = ctx.get_task_id();
         
         if (tid == 0) {
             return wrap(bitboard_state<N>(), 0);
@@ -94,7 +94,7 @@ struct place_queen_at_position {
     template<typename Context>
     __device__ CudaTuple<bitboard_state<N>, int> operator()(Context& ctx, bitboard_state<N> state, int pos) const {
         int valid = state.valid_positions();
-        int tid = ctx.get_tid();
+        int tid = ctx.get_task_id();
         int round = pos;
         
         // Apply same mask as for_each

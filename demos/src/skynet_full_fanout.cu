@@ -20,7 +20,7 @@ struct FanOut10Mil {
 struct AccumulateId {
     template<typename Context>
     __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint32_t input) const {
-        return wrap(ctx.get_tid());
+        return wrap(ctx.get_task_id());
     }
 };
 

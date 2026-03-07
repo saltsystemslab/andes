@@ -52,7 +52,7 @@ struct SpawnTableCapacity {
 struct KeyIsTid_Val1 {
     template<typename Ctx>
     __device__ CudaTuple<int, int> operator()(Ctx& ctx) {
-        return make_tuple((int)ctx.get_tid(), 1);
+        return make_tuple((int)ctx.get_task_id(), 1);
     }
 };
 
@@ -69,7 +69,7 @@ template<int NumBuckets>
 struct KeyModN {
     template<typename Ctx>
     __device__ CudaTuple<int, int> operator()(Ctx& ctx) {
-        return make_tuple((int)(ctx.get_tid() % NumBuckets), 1);
+        return make_tuple((int)(ctx.get_task_id() % NumBuckets), 1);
     }
 };
 
@@ -77,7 +77,7 @@ struct KeyModN {
 struct PassTableAndTid {
     template<typename Ctx, typename Table>
     __device__ CudaTuple<Table*, uint32_t> operator()(Ctx& ctx, Table* table) const {
-        return wrap(table, (uint32_t)ctx.get_tid());
+        return wrap(table, (uint32_t)ctx.get_task_id());
     }
 };
 

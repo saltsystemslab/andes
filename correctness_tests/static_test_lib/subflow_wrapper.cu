@@ -100,7 +100,7 @@ struct vecFanOut {
 struct GetTid {
     template<typename Ctx>
     __device__ CudaTuple<int> operator()(Ctx& ctx, int start) const {
-        return wrap(ctx.get_tid()+1);
+        return wrap(ctx.get_task_id()+1);
     }
 };
 
@@ -117,7 +117,7 @@ struct ReadVector {
     template<typename Context, typename vectorType>
     __host__ __device__ CudaTuple<int> operator()(Context& ctx, vectorType * vector) const {
         
-        uint64_t tid = ctx.get_tid();
+        uint64_t tid = ctx.get_task_id();
 
         return wrap((*vector)[tid].template get<0>());
     }

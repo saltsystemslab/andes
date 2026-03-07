@@ -21,10 +21,10 @@ export GTEST_COLOR=1
 # Navigate to project directory
 cd /projects/SaltSystemsLab/hunter/andes
 
-mkdir build
+mkdir -p build
 cd build
 cmake ..
 cd ..
 
 # Run the tests
-./run_tests.sh --sanitizer
+./run_tests.sh --sanitizer build

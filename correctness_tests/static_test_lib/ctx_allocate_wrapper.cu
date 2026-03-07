@@ -1,8 +1,5 @@
 #include "ctx_allocate_wrapper.h"
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include <andes/andes.cuh>
 #include <cuda_runtime.h>
 
 using namespace andes;
@@ -26,6 +23,16 @@ struct AllocAndWrite {
         *ptr = input * 2;
         output[0] = *ptr;
         return wrap(*ptr);
+    }
+};
+
+struct SumReducerU32 {
+    __device__ uint32_t accumulate(uint32_t* acc, uint32_t value) {
+        return atomicAdd(acc, value);
+    }
+    
+    __device__ static uint32_t get_default() {
+        return 0;
     }
 };
 

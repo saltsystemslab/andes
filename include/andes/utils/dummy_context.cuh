@@ -41,10 +41,13 @@ struct DummyContext {
     __device__ void submit_next_task(ArgPack<Args...> results) {}
     
     /// Thread ID access
+    __device__ uint64_t get_task_id() const { return 0; }
     __device__ uint64_t get_tid() const { return 0; }
     __device__ uint64_t get_parent_tid() const { return 0; }
     
     /// Block and tile ID access
+    __device__ uint32_t get_block_rank() const { return 0; }
+    __device__ uint32_t get_tile_rank() const { return 0; }
     __device__ uint32_t get_block_id() const { return 0; }
     __device__ uint32_t get_tile_id() const { return 0; }
     

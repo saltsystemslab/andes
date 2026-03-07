@@ -847,7 +847,7 @@ struct init_aggregate_table_holder {
     template<typename Context, typename... Args>
     __device__ auto operator()(Context& ctx, Args&&... args) const {
         auto* meta = static_cast<AggregateByKeyMetadata<Key, Value>*>(ctx.current_task->reducer_ptr);
-        meta->get_table()->init_slot(ctx.get_tid());
+        meta->get_table()->init_slot(ctx.get_task_id());
         return make_arg_pack(std::forward<Args>(args)...);
     }
     

@@ -713,7 +713,7 @@ public:
                     current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
                 next_task->n_threads_in_task = total_size;
 
-                //printf("FOR_EACH: tid=%llu submitting task\n", ctx.my_tid);
+                //printf("FOR_EACH: tid=%llu submitting task\n", ctx.get_task_id());
                 
                 // Ensure task is fully initialized before submitting
                 __threadfence_system();
@@ -721,12 +721,12 @@ public:
                 // Submit the task to next round so it gets executed
                 ctx.executor->submit(next_task, ctx.round);
                 
-                //printf("FOR_EACH: tid=%llu done, setting filter_passed=false\n", ctx.my_tid);
+                //printf("FOR_EACH: tid=%llu done, setting filter_passed=false\n", ctx.get_task_id());
                 
                 //next task doesn't depend on launch of this - return.
                 ctx.filter_passed = false;
                 
-                //printf("FOR_EACH: tid=%llu returning\n", ctx.my_tid);
+                //printf("FOR_EACH: tid=%llu returning\n", ctx.get_task_id());
                 
                 return current_args;
             }
@@ -735,14 +735,14 @@ public:
                 auto dims_result = current_args.apply_with_context(holder.lambda, ctx);
                 uint64_t capacity = dims_result.dimensions[0];
                 
-                printf("SET_TABLE_SIZE: tid=%llu capacity=%llu\n", ctx.my_tid, capacity);
+                printf("SET_TABLE_SIZE: tid=%llu capacity=%llu\n", ctx.get_task_id(), capacity);
                 
                 // Allocate and store capacity metadata
                 void* meta_mem = andes::global_malloc(sizeof(TableCapacityMetadata));
                 auto* meta = new(meta_mem) TableCapacityMetadata(capacity);
                 ctx.current_task->reducer_ptr = meta;
                 
-                printf("SET_TABLE_SIZE: tid=%llu stored metadata at %p\n", ctx.my_tid, meta);
+                printf("SET_TABLE_SIZE: tid=%llu stored metadata at %p\n", ctx.get_task_id(), meta);
                 
                 // Pass through args unchanged
                 return current_args;
@@ -756,7 +756,7 @@ public:
                 auto passthrough_args = result.template get<1>();  // CudaTuple<Args...>
                 
                 // Store carried data in carry_ptr (only once per task)
-                if (ctx.get_tid() == 0) {
+                if (ctx.get_task_id() == 0) {
                     using carry_tuple_type = decltype(carried_data);
                     void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
                     auto* carry_ptr_typed = new(carry_mem) carry_tuple_type(carried_data);
@@ -836,11 +836,11 @@ public:
                     // Read capacity from the TableCapacityMetadata set by set_table_size
                     auto* capacity_meta = reinterpret_cast<TableCapacityMetadata*>(ctx.current_task->reducer_ptr);
                     
-                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity_meta=%p\n", ctx.my_tid, capacity_meta);
+                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity_meta=%p\n", ctx.get_task_id(), capacity_meta);
                     
                     uint64_t capacity = capacity_meta->capacity;
                     
-                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity=%llu\n", ctx.my_tid, capacity);
+                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity=%llu\n", ctx.get_task_id(), capacity);
                     
                     // Free the capacity metadata
                     andes::global_free(capacity_meta);
@@ -962,13 +962,13 @@ public:
                     auto block = ctx.get_block_team();
                     
                     // Cooperatively push elements with block stride
-                    for (size_t i = ctx.block_id; i < result->size(); i += BlockSize) {
+                    for (size_t i = ctx.get_block_rank(); i < result->size(); i += BlockSize) {
                         vec->push_back((*result)[i]);
                     }
                     block.sync();  // Ensure all threads finish pushing
                     
                     // Thread 0 releases the shared LocalVector
-                    if (ctx.block_id == 0) {
+                    if (ctx.get_block_rank() == 0) {
                         result->release();
                     }
                     
@@ -1088,7 +1088,7 @@ public:
                     auto block = ctx.get_block_team();
                     
                     // Cooperatively insert key-value pairs with block stride
-                    for (size_t i = ctx.block_id; i < result->size(); i += BlockSize) {
+                    for (size_t i = ctx.get_block_rank(); i < result->size(); i += BlockSize) {
                         auto kv = (*result)[i];
                         auto key = get<0>(kv);
                         auto value = get<1>(kv);
@@ -1098,7 +1098,7 @@ public:
                     block.sync();
                     
                     // Thread 0 releases the shared LocalVector
-                    if (ctx.block_id == 0) {
+                    if (ctx.get_block_rank() == 0) {
                         result->release();
                     }
                     
@@ -1155,7 +1155,7 @@ public:
                 static_assert(Index + 1 >= num_holders,
                              "CLOSE must be the last operation in a fused group");
                 
-                //printf("CLOSE: tid=%llu executing\n", ctx.my_tid);
+                //printf("CLOSE: tid=%llu executing\n", ctx.get_task_id());
                 
                 // Get metadata with stored value type
                 using stored_type = std::decay_t<decltype(current_args)>;
@@ -1163,7 +1163,7 @@ public:
                 
                 // Only one thread should win and store its args
                 if (meta->try_finalize()) {
-                    //printf("CLOSE: tid=%llu won, spawning continuation\n", ctx.my_tid);
+                    //printf("CLOSE: tid=%llu won, spawning continuation\n", ctx.get_task_id());
                     // Won - store this thread's args using placement new
                     new (&meta->get_stored_value()) stored_type(current_args);
                     

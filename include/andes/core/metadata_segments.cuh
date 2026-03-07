@@ -61,11 +61,13 @@ struct SegmentChain<H> {
 template<typename H1, typename H2, typename... Rest>
 struct SegmentChain<H1, H2, Rest...> {
 private:
-    /// Check if H1 ends a segment (is REDUCE, AGGREGATE, or CLOSE)
+    /// Check if H1 ends a segment (is REDUCE, AGGREGATE, AGGREGATE_BY_KEY, CLOSE, or SET_TABLE_SIZE)
     static constexpr bool h1_needs_meta = 
         H1::operation == operator_type::REDUCE || 
         H1::operation == operator_type::AGGREGATE ||
-        H1::operation == operator_type::CLOSE;
+        H1::operation == operator_type::AGGREGATE_BY_KEY ||
+        H1::operation == operator_type::CLOSE ||
+        H1::operation == operator_type::SET_TABLE_SIZE;
     
     using rest_segments = typename SegmentChain<H2, Rest...>::type;
     
@@ -239,11 +241,13 @@ public:
         LastHolder::operation != operator_type::EXTRACT_REDUCER_RESULT &&
         (LastHolder::operation == operator_type::REDUCE ||
          LastHolder::operation == operator_type::AGGREGATE ||
+         LastHolder::operation == operator_type::AGGREGATE_BY_KEY ||
          LastHolder::operation == operator_type::CLOSE);
     
     static constexpr metadata_type meta_type = 
         LastHolder::operation == operator_type::REDUCE ? metadata_type::REDUCE :
         LastHolder::operation == operator_type::AGGREGATE ? metadata_type::AGGREGATE :
+        LastHolder::operation == operator_type::AGGREGATE_BY_KEY ? metadata_type::AGGREGATE_BY_KEY :
         metadata_type::CLOSE;
     
     // Extract the reducer/aggregator type from the last holder (only if it has lambda)
@@ -266,6 +270,87 @@ struct AppendToChain;
 template<typename... Holders, typename Holder>
 struct AppendToChain<HolderChain<Holders...>, Holder> {
     using type = HolderChain<Holders..., Holder>;
+};
+
+// Helper to insert init holders after set_table_size
+template<typename Chain, typename MetadataHolder>
+struct InsertAfterSetTableSize {
+    using type = Chain; // Default: no change
+};
+
+template<typename MetadataHolder>
+struct InsertAfterSetTableSize<HolderChain<>, MetadataHolder> {
+    using type = HolderChain<>;
+};
+
+template<typename H, typename... Rest, typename MetadataHolder>
+struct InsertAfterSetTableSize<HolderChain<H, Rest...>, MetadataHolder> {
+    using type = std::conditional_t<
+        H::operation == operator_type::SET_TABLE_SIZE,
+        // Found set_table_size - insert BUILD_METADATA and init holders after it
+        HolderChain<H, MetadataHolder, spawn_table_init_holder<int, int>, init_aggregate_table_holder<int, int>, close_holder<>, Rest...>,
+        // Not set_table_size - keep H and recurse on rest
+        typename PrependToChain<H, typename InsertAfterSetTableSize<HolderChain<Rest...>, MetadataHolder>::type>::type
+    >;
+};
+
+// Helper to inject AGGREGATE_BY_KEY init flow with proper Key/Value types
+template<typename Chain, size_t SlotIndex, size_t SourceIndex>
+struct InjectAggregateByKeyInit;
+
+template<typename... Holders, size_t SlotIndex, size_t SourceIndex>
+struct InjectAggregateByKeyInit<HolderChain<Holders...>, SlotIndex, SourceIndex> {
+private:
+    // Find aggregate_by_key holder and extract Key/Value types
+    template<typename... Hs>
+    struct FindAggregateByKey {
+        using type = void;  // Default: not found
+        static constexpr bool found = false;
+    };
+    
+    template<typename H, typename... Rest>
+    struct FindAggregateByKey<H, Rest...> {
+        using type = std::conditional_t<
+            H::operation == operator_type::AGGREGATE_BY_KEY,
+            H,  // Found it
+            typename FindAggregateByKey<Rest...>::type
+        >;
+        static constexpr bool found = H::operation == operator_type::AGGREGATE_BY_KEY || FindAggregateByKey<Rest...>::found;
+    };
+    
+    using abk_search = FindAggregateByKey<Holders...>;
+    using abk_holder = typename abk_search::type;
+    
+    // Only extract types if we found an aggregate_by_key holder
+    template<typename Holder, bool Found>
+    struct ExtractTypes {
+        using Key = int;    // Dummy types
+        using Value = int;
+    };
+    
+    template<typename Holder>
+    struct ExtractTypes<Holder, true> {
+        struct DummyContext {};
+        using abk_result = typename Holder::template result_type_with_args<DummyContext>;
+        using Key = std::decay_t<decltype(std::declval<abk_result>().template get<0>())>;
+        using Value = std::decay_t<decltype(std::declval<abk_result>().template get<1>())>;
+    };
+    
+    using types = ExtractTypes<abk_holder, abk_search::found>;
+    using Key = typename types::Key;
+    using Value = typename types::Value;
+    
+public:
+    using type = typename PrependToChain<
+        metadata_builder_holder<metadata_type::AGGREGATE_BY_KEY, SlotIndex, SourceIndex, void>,
+        typename PrependToChain<
+            spawn_table_init_holder<Key, Value>,
+            typename PrependToChain<
+                init_aggregate_table_holder<Key, Value>,
+                HolderChain<Holders...>
+            >::type
+        >::type
+    >::type;
 };
 
 // Helper to update a holder's metadata_slot
@@ -338,14 +423,19 @@ public:
                     >::type,
                     aggregate_passthrough_holder<>
                 >::type,
-                // For CLOSE: prepend BUILD_METADATA and append close_passthrough
-                typename AppendToChain<
-                    typename PrependToChain<
-                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void>,
-                        UpdatedHolders
-                    >::type,
-                    close_passthrough_holder<>
-                >::type
+                // For AGGREGATE_BY_KEY: prepend BUILD_METADATA and init flow before the segment
+                std::conditional_t<
+                    SegmentInfo::meta_type == metadata_type::AGGREGATE_BY_KEY,
+                    typename InjectAggregateByKeyInit<UpdatedHolders, SlotIndex, SourceIndex>::type,
+                    // For CLOSE: prepend BUILD_METADATA and append close_passthrough
+                    typename AppendToChain<
+                        typename PrependToChain<
+                            metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void>,
+                            UpdatedHolders
+                        >::type,
+                        close_passthrough_holder<>
+                    >::type
+                >
             >
         >,
         HolderChain<Holders...>
@@ -454,6 +544,13 @@ struct TypeAt<0, T, Rest...> {
     using type = T;
 };
 
+// Helper to check if holder has DimsFunctor_t
+template<typename H, typename = void>
+struct has_dims_functor : std::false_type {};
+
+template<typename H>
+struct has_dims_functor<H, std::void_t<typename H::DimsFunctor_t>> : std::true_type {};
+
 // Helper to construct injected tuple from original holders
 template<typename OrigTuple, typename InjectedTuple>
 struct ConstructInjectedTuple;
@@ -477,9 +574,17 @@ private:
     __host__ static auto get_holder(const CudaTuple<OrigHolders...>& orig) {
         using InjHolder = typename TypeAt<InjIdx, InjectedHolders...>::type;
         
-        // If it's BUILD_METADATA or EXTRACT_REDUCER_RESULT, create a new one
+        // If it's BUILD_METADATA, check if it's set_table_size_holder (needs lambda copied)
         if constexpr (InjHolder::operation == operator_type::BUILD_METADATA) {
-            return InjHolder{};
+            if constexpr (has_dims_functor<InjHolder>::value) {
+                // This is set_table_size_holder - copy lambda from original
+                constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+                auto& orig_holder = orig.template get<orig_idx>();
+                return InjHolder{orig_holder.lambda};
+            } else {
+                // Regular BUILD_METADATA - create empty
+                return InjHolder{};
+            }
         } else if constexpr (InjHolder::operation == operator_type::EXTRACT_REDUCER_RESULT) {
             return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::SUBFLOW) {
@@ -524,16 +629,25 @@ private:
         } else if constexpr (InjHolder::operation == operator_type::CLOSE) {
             // Close holder has no lambda, just construct it
             return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::SPAWN_TABLE_INIT) {
+            // spawn_table_init_holder is injected, construct with no args
+            return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::INIT_AGGREGATE_TABLE) {
+            // init_aggregate_table_holder is injected, construct with no args
+            return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::CARRY) {
+            // CARRY is now lambda_holder with a functor
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& orig_holder = orig.template get<orig_idx>();
+            return InjHolder{orig_holder.lambda};
         } else if constexpr (InjHolder::operation == operator_type::READD) {
+            // readd_holder has no data, just construct it
             return InjHolder{};
         } else {
-            // Otherwise, copy lambda from original holder and construct new holder type
-            // Count how many non-injected holders come before this position
+            // Copy lambda from original holder
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
-            // Get the lambda from the original holder
-            auto lambda = orig.template get<orig_idx>().lambda;
-            // Construct the injected holder type with the lambda
-            return InjHolder{lambda};
+            auto& orig_holder = orig.template get<orig_idx>();
+            return InjHolder{orig_holder.lambda};
         }
     }
     
@@ -549,10 +663,28 @@ private:
     
     template<size_t InjIdx, size_t... Is>
     static constexpr size_t count_impl(std::index_sequence<Is...>) {
-        return (((TypeAt<Is, InjectedHolders...>::type::operation != operator_type::BUILD_METADATA &&
-                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_REDUCER_RESULT &&
+        return (((TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_REDUCER_RESULT &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::AGGREGATE_PASSTHROUGH &&
-                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::CLOSE_PASSTHROUGH) ? 1 : 0) + ...);
+                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::CLOSE_PASSTHROUGH &&
+                  !is_metadata_builder<typename TypeAt<Is, InjectedHolders...>::type>() &&
+                  !is_aggregate_by_key_init_holder<typename TypeAt<Is, InjectedHolders...>::type>()) ? 1 : 0) + ...);
+    }
+    
+    // Helper to detect metadata_builder_holder
+    template<typename H>
+    static constexpr bool is_metadata_builder() {
+        if constexpr (requires { H::meta_type; H::slot_index; H::source_index; }) {
+            return true;
+        } else {
+            return false;
+        }
+    }
+    
+    // Helper to detect aggregate_by_key initialization holders
+    template<typename H>
+    static constexpr bool is_aggregate_by_key_init_holder() {
+        return H::operation == operator_type::SPAWN_TABLE_INIT ||
+               H::operation == operator_type::INIT_AGGREGATE_TABLE;
     }
 };
 

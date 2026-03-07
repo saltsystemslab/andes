@@ -437,6 +437,7 @@
 // #include <andes/utils/tuple.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/tuple.cuh>
+#include <andes/utils/dims.cuh>
 #include <andes/operations/reduce.cuh>
 #include <andes/core/holder_chain.cuh>
 
@@ -472,6 +473,7 @@ enum class operator_type {
   REDUCE,                       ///< Parallel reduction operation
   FOR_EACH,                     ///< Parallel iteration operation
   AGGREGATE,                    ///< Aggregation operation
+  AGGREGATE_BY_KEY,             ///< Aggregate into hash table by key
   RECURSE,                      ///< Recursive operation
   BUILD_METADATA,               ///< Injected operation to build metadata before parallel ops
   EXTRACT_REDUCER_RESULT,       ///< Injected operation to extract result from reducer
@@ -483,7 +485,10 @@ enum class operator_type {
   CLOSE,                        ///< Synchronize and forward one thread's args
   CLOSE_PASSTHROUGH,            ///< Injected operation to clean up close metadata
   CARRY,                        ///< Store current args into carry_ptr
-  READD                         ///< Retrieve carried args and prepend to current args
+  READD,                        ///< Retrieve carried args and prepend to current args
+  INIT_AGGREGATE_TABLE,         ///< Initialize aggregate_by_key hash table slots
+  SET_TABLE_SIZE,               ///< Set capacity for aggregate_by_key table
+  SPAWN_TABLE_INIT              ///< Spawn tasks to initialize aggregate_by_key table
 };
 
 /**
@@ -511,6 +516,10 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::CLOSE_PASSTHROUGH: return "CLOSE_PASSTHROUGH";
         case operator_type::CARRY: return "CARRY";
         case operator_type::READD: return "READD";
+        case operator_type::AGGREGATE_BY_KEY: return "AGGREGATE_BY_KEY";
+        case operator_type::INIT_AGGREGATE_TABLE: return "INIT_AGGREGATE_TABLE";
+        case operator_type::SET_TABLE_SIZE: return "SET_TABLE_SIZE";
+        case operator_type::SPAWN_TABLE_INIT: return "SPAWN_TABLE_INIT";
         default: return "UNKNOWN";
     }
 }
@@ -521,10 +530,11 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
  * Used to identify what metadata needs to be built before execution.
  */
 enum class metadata_type {
-  REDUCE,      ///< Metadata for reduction operations
-  AGGREGATE,   ///< Metadata for aggregation operations
-  FOR_EACH,    ///< Metadata for parallel iteration
-  CLOSE        ///< Metadata for close operation
+  REDUCE,           ///< Metadata for reduction operations
+  AGGREGATE,        ///< Metadata for aggregation operations
+  AGGREGATE_BY_KEY, ///< Metadata for aggregate by key operations
+  FOR_EACH,         ///< Metadata for parallel iteration
+  CLOSE             ///< Metadata for close operation
 };
 
 /**
@@ -779,6 +789,95 @@ struct readd_holder {
     using result_type_with_args = CudaTuple<Args...>;
     
     constexpr readd_holder() = default;
+};
+
+// Holder to set table size for aggregate_by_key
+template<typename DimsFunctor, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct set_table_size_holder {
+    using DimsFunctor_t = DimsFunctor;
+    
+    static constexpr operator_type operation = operator_type::SET_TABLE_SIZE;
+    static constexpr bool fusable = false;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    DimsFunctor lambda;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    constexpr set_table_size_holder(DimsFunctor df) : lambda(df) {}
+};
+
+template<typename F, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct aggregate_by_key_holder {
+    static constexpr operator_type operation = operator_type::AGGREGATE_BY_KEY;
+    static constexpr bool fusable = false;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    F lambda;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = decltype(std::declval<F>()(std::declval<Ctx&>(), std::declval<Args>()...));
+    
+    constexpr aggregate_by_key_holder(F f) : lambda(f) {}
+};
+
+// Holder for initializing aggregate_by_key table buckets
+template<typename Key, typename Value, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct init_aggregate_table_holder {
+    static constexpr operator_type operation = operator_type::INIT_AGGREGATE_TABLE;
+    static constexpr bool fusable = false;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    template<typename Context, typename... Args>
+    __device__ auto operator()(Context& ctx, Args&&... args) const {
+        auto* meta = static_cast<AggregateByKeyMetadata<Key, Value>*>(ctx.current_task->reducer_ptr);
+        meta->get_table()->init_slot(ctx.get_tid());
+        return make_arg_pack(std::forward<Args>(args)...);
+    }
+    
+    constexpr init_aggregate_table_holder() = default;
+};
+
+// Holder to spawn FOR_EACH for table initialization
+template<typename Key, typename Value, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct spawn_table_init_holder {
+    using Key_t = Key;
+    using Value_t = Value;
+    
+    static constexpr operator_type operation = operator_type::SPAWN_TABLE_INIT;
+    static constexpr bool fusable = false;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+    
+    template<typename Context>
+    __device__ auto operator()(Context& ctx) const {
+        auto* meta = static_cast<AggregateByKeyMetadata<Key, Value>*>(ctx.current_task->reducer_ptr);
+        return DIMS<1>(meta->capacity);
+    }
+    
+    constexpr spawn_table_init_holder() = default;
 };
 
 // Holder for cleaning up futures after continuation reads from them
@@ -1564,6 +1663,34 @@ public:
         }
     }
     
+    /**
+     * @brief Set table size for subsequent aggregate_by_key operation
+     */
+    template<typename DimsFunctor, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+    __host__ __device__ auto set_table_size(DimsFunctor dims_func) {
+        auto holder = set_table_size_holder<DimsFunctor, BlockSize, TileSize>{dims_func};
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Aggregate values into hash table by key
+     */
+    template<typename F>
+    __host__ __device__ auto aggregate_by_key(F func) {
+        auto holder = aggregate_by_key_holder<F>{func};
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
     /**
      * @brief Store selected args via lambda for later retrieval by readd()
      * Lambda receives current args, returns wrap(carried_tuple, passthrough_tuple)

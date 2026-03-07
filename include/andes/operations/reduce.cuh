@@ -10,6 +10,7 @@
 #define ANDES_REDUCE_CUH
 
 #include <andes/utils/concurrent_vector.cuh>
+#include <andes/utils/aggregate_hash_table.cuh>
 #include <gpu_error/loads.cuh>
 
 namespace andes {
@@ -22,6 +23,41 @@ namespace andes {
 struct ReducerMetadataBase {
     uint32_t pending_defers = 0;  ///< Count of deferred tasks that must complete before finalization
     virtual ~ReducerMetadataBase() = default;
+};
+
+/**
+ * @brief Base class for aggregate_by_key metadata
+ */
+struct AggregateByKeyMetadataBase : ReducerMetadataBase {
+    void* table;
+    uint64_t capacity;
+    uint32_t completed_threads;  // Atomic counter: last thread to finish spawns continuation
+    uint32_t init_count;  // Separate counter for INIT_AGGREGATE_TABLE (bug #4 fix)
+    
+    __device__ AggregateByKeyMetadataBase(void* t, uint64_t cap) 
+        : table(t), capacity(cap), completed_threads(0), init_count(0) {}
+};
+
+/// Metadata for aggregate_by_key operation
+template<typename Key, typename Value>
+struct AggregateByKeyMetadata : AggregateByKeyMetadataBase {
+    using ValueVector = ConcurrentVector<Value, 64, 4096>;
+    using table_type = AggregateHashTable<Key, Value>;
+    
+    __device__ AggregateByKeyMetadata(table_type* t, uint64_t cap) 
+        : AggregateByKeyMetadataBase(t, cap) {}
+    
+    __device__ table_type* get_table() {
+        return static_cast<table_type*>(table);
+    }
+    
+    __device__ void set_thread_count(uint32_t count) {
+        // Not needed — we use completed_threads counting up
+    }
+    
+    __device__ bool try_finalize(uint32_t total_threads) {
+        return atomicAdd(&completed_threads, 1u) == (total_threads - 1);
+    }
 };
 
 /**
@@ -73,6 +109,13 @@ struct CloseMetadata : ReducerMetadataBase {
     __device__ T& get_stored_value() {
         return *reinterpret_cast<T*>(stored_value_buffer);
     }
+};
+
+/// Simple metadata to store table capacity
+struct TableCapacityMetadata : ReducerMetadataBase {
+    uint64_t capacity;
+    
+    __device__ TableCapacityMetadata(uint64_t cap) : capacity(cap) {}
 };
 
 } // namespace andes

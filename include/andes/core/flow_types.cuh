@@ -37,6 +37,7 @@
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/local_vector.cuh>
 #include <andes/utils/concurrent_vector.cuh>
+#include <andes/utils/aggregate_hash_table.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/dummy_context.cuh>
 #include <andes/core/flow.cuh>
@@ -343,6 +344,46 @@ struct ComputeHolderOutput<extract_reducer_result_holder<ReducerType, BlockSize,
 template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
 struct ComputeHolderOutput<aggregate_passthrough_holder<BlockSize, TileSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
+};
+
+// Specialization for SET_TABLE_SIZE: passes through args unchanged
+template<typename DimsFunctor, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<set_table_size_holder<DimsFunctor, BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for SPAWN_TABLE_INIT: passes through args unchanged
+template<typename Key, typename Value, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<spawn_table_init_holder<Key, Value, BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for INIT_AGGREGATE_TABLE: passes through args unchanged
+template<typename Key, typename Value, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<init_aggregate_table_holder<Key, Value, BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for AGGREGATE_BY_KEY: returns hash table pointer
+template<typename F, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<aggregate_by_key_holder<F, BlockSize, TileSize>, Context, Args...> {
+    using holder_type = aggregate_by_key_holder<F, BlockSize, TileSize>;
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+    
+    template<typename UnwrappedTuple>
+    struct ComputeKeyValue;
+    
+    template<typename... UnwrappedArgs>
+    struct ComputeKeyValue<CudaTuple<UnwrappedArgs...>> {
+        using result_type = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+        using key_type = std::decay_t<decltype(std::declval<result_type>().template get<0>())>;
+        using value_type = std::decay_t<decltype(std::declval<result_type>().template get<1>())>;
+    };
+    
+    using key_type = typename ComputeKeyValue<UnwrappedArgsTuple>::key_type;
+    using value_type = typename ComputeKeyValue<UnwrappedArgsTuple>::value_type;
+    using table_type = AggregateHashTable<key_type, value_type>;
+    using type = CudaTuple<table_type*>;
 };
 
 // Specialization for SUBFLOW: trace through subflow to get result type

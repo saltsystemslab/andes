@@ -388,6 +388,34 @@ struct ComputeIntermediateResultImpl<Context, operator_type::RECURSE, Holder, Ar
 };
 
 template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SET_TABLE_SIZE, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SPAWN_TABLE_INIT, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::INIT_AGGREGATE_TABLE, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::AGGREGATE_BY_KEY, Holder, Args...> {
+    using result_type = typename Holder::template result_type_with_args<Context, Args...>;
+    
+    template<typename T> struct ExtractKeyValue;
+    template<typename K, typename V>
+    struct ExtractKeyValue<CudaTuple<K, V>> { using key_type = K; using value_type = V; };
+    
+    using kv = ExtractKeyValue<result_type>;
+    using table_type = typename AggregateByKeyMetadata<typename kv::key_type, typename kv::value_type>::table_type;
+    using type = CudaTuple<table_type*>;
+};
+
+template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResult {
     using type = typename ComputeIntermediateResultImpl<Context, Holder::operation, Holder, Args...>::type;
 };

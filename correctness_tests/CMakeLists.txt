@@ -106,6 +106,9 @@ ConfigureTestExecutable(local_vector_tests "${CMAKE_CURRENT_SOURCE_DIR}/local_ve
 # Add carry/readd tests
 ConfigureTestExecutable(carry_readd_tests "${CMAKE_CURRENT_SOURCE_DIR}/carry_readd_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
 
+# Add aggregate_by_key tests
+ConfigureTestExecutable(aggregate_by_key_tests "${CMAKE_CURRENT_SOURCE_DIR}/aggregate_by_key_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
+
 #include final superTest that links everyone
 
 file(GLOB_RECURSE sources
@@ -139,3 +142,4 @@ gtest_discover_tests(reducer_tests)
 gtest_discover_tests(close_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(carry_readd_tests)
+gtest_discover_tests(aggregate_by_key_tests)

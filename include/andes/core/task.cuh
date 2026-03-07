@@ -68,6 +68,10 @@ using FindAggregateIndex = FindOperationIndex<operator_type::AGGREGATE, HolderCh
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindReduceIndex = FindOperationIndex<operator_type::REDUCE, HolderChain, StartIdx, NumHolders>;
 
+/// Convenience alias for finding CARRY operations
+template<typename HolderChain, size_t StartIdx, size_t NumHolders>
+using FindCarryIndex = FindOperationIndex<operator_type::CARRY, HolderChain, StartIdx, NumHolders>;
+
 /**
  * @brief Convert CudaTuple to DeviceFuture pointer type
  * 
@@ -180,6 +184,17 @@ struct ExtractArgsForSubflow;
 template<typename ArgsTuple>
 struct ExtractArgsForWhileBody;
 
+// Helper to get injected_chain_type, handling void TaskPathType
+template<typename TaskPathType, typename = void>
+struct GetInjectedChain {
+    using type = CudaTuple<>;  // Empty tuple if no injected chain
+};
+
+template<typename TaskPathType>
+struct GetInjectedChain<TaskPathType, std::enable_if_t<!std::is_void_v<TaskPathType>>> {
+    using type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+};
+
 template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
 struct FlowTask : public GpuTaskBase {
     static constexpr size_t NUM_METADATA_SLOTS = GetNumMetadataSlots<TaskPathType>::value;
@@ -189,7 +204,16 @@ struct FlowTask : public GpuTaskBase {
     // Pre-computed type information for the original flow (computed once, shared by all tasks)
     using flow_type_pairs = typename GetFlowTypePairs<TaskPathType, InitialArgsTuple>::type;
     
-    // Carried type for this fused group (from the injected chain's type pairs)
+    // Compute carried type from InitialArgsTuple
+    using injected_chain_type = typename GetInjectedChain<TaskPathType>::type;
+    using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+    
+    // Create a context with initial_args_tuple for FindCarryTypes
+    struct DummyContextWithInitialArgs : DummyContext {
+        using initial_args_tuple = InitialArgsTuple;
+        using carried_type = CudaTuple<>;
+    };
+    
     template<typename TP, typename = void>
     struct ComputeCarriedType { using type = CudaTuple<>; };
     
@@ -411,7 +435,7 @@ public:
         // Check if arg is a Future pointer
         if constexpr (is_future_ptr_v<T>) {
             if (arg != nullptr && arg->flow_managed) {
-                printf("CLEANUP: Freeing flow-managed future %p\n", arg);
+                //printf("CLEANUP: Freeing flow-managed future %p\n", arg);
                 andes::global_free(arg);
             }
         }
@@ -438,8 +462,31 @@ public:
             return current_args;
         } else {
             auto& holder = holder_chain.holders.template get<Index>();
-
-            if constexpr (holder.operation == operator_type::TRANSFORM || 
+            if constexpr (holder.operation == operator_type::INIT_AGGREGATE_TABLE) {
+                // INIT_AGGREGATE_TABLE: Use typed holder to init slot properly
+                static_assert(Index + 1 >= num_holders,
+                             "INIT_AGGREGATE_TABLE must be the last operation in a fused group");
+                
+                apply_holder(holder, current_args, ctx);
+                
+                auto* meta = static_cast<AggregateByKeyMetadataBase*>(ctx.current_task->reducer_ptr);
+                // Use init_count (not finalized_flag) to avoid conflict with aggregate_by_key
+                if (atomicCAS(&meta->init_count, 0u, 1u) == 0) {
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        current_args,
+                        ctx.current_task->reducer_ptr,
+                        ctx.current_task->future_ptr,
+                        ctx.current_task->carry_ptr,
+                        ctx.current_task->parent_reducer_ptr
+                    );
+                    andes_assert(next_task != nullptr, "Bad init continuation task allocation\n");
+                    ctx.executor->defer(next_task);
+                }
+                
+                ctx.filter_passed = false;
+                return current_args;
+            }
+            else if constexpr (holder.operation == operator_type::TRANSFORM || 
                           holder.operation == operator_type::AGGREGATE_PASSTHROUGH) {
                 //printf("execute_chain: applying TRANSFORM at Index=%lu\n", Index);
                 auto result = apply_holder(holder, current_args, ctx);
@@ -505,7 +552,7 @@ public:
                     DIMS<1>(1),
                     nullptr,
                     subflow_future,  // Pass future so subflow writes result
-                    nullptr,  // No carry for subflow
+                    nullptr,  // Subflows don't inherit carry_ptr from parent
                     ctx.current_task->reducer_ptr  // Pass current reducer as parent
                 );
 
@@ -527,7 +574,7 @@ public:
                         continuation_args,
                         ctx.current_task->reducer_ptr,  // Pass reducer to continuation
                         this->future_ptr,
-                        this->carry_ptr,
+                        ctx.current_task->carry_ptr,  // Pass carry_ptr to continuation
                         ctx.current_task->parent_reducer_ptr  // Pass parent reducer
                     );
 
@@ -616,7 +663,7 @@ public:
                     DIMS<1>(1),
                     nullptr,
                     subflow_future,
-                    nullptr,  // No carry for subflow
+                    nullptr,  // Subflows don't inherit carry_ptr from parent
                     ctx.current_task->reducer_ptr  // Pass current reducer as parent
                 );
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
@@ -634,7 +681,7 @@ public:
                     condition_args,  // ArgPack with future - resolve_args will unwrap
                     ctx.current_task->reducer_ptr,  // Pass reducer to condition re-check
                     this->future_ptr,
-                    this->carry_ptr,
+                    ctx.current_task->carry_ptr,  // Pass carry_ptr to loop back
                     ctx.current_task->parent_reducer_ptr  // Pass parent reducer
                 );
                 andes_assert(condition_task != nullptr, "Bad condition task allocation\n");
@@ -651,16 +698,17 @@ public:
                 
                 return current_args;
             }
-            else if constexpr (holder.operation == operator_type::FOR_EACH) {
-                // FOR_EACH always spawns a multi-threaded task for the next group
+            else if constexpr (holder.operation == operator_type::FOR_EACH || 
+                               holder.operation == operator_type::SPAWN_TABLE_INIT) {
+                // FOR_EACH and SPAWN_TABLE_INIT always spawn a multi-threaded task for the next group
                 static_assert(TaskIndex + 1 < TaskPathType::task_count, 
-                             "FOR_EACH must not be the last operation in a flow");
+                             "FOR_EACH/SPAWN_TABLE_INIT must not be the last operation in a flow");
                 
-                // Get dims from the for_each holder
+                // Get dims from the holder
                 auto dims = apply_holder(holder, current_args, ctx);
                 uint64_t total_size = dims.get_size();
                 
-                // Create next task with the dims from for_each (N_DIMS deduced from dims)
+                // Create next task with the dims (N_DIMS deduced from dims)
                 auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                     current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
                 next_task->n_threads_in_task = total_size;
@@ -682,8 +730,54 @@ public:
                 
                 return current_args;
             }
+            else if constexpr (holder.operation == operator_type::SET_TABLE_SIZE) {
+                // SET_TABLE_SIZE: Call lambda to get capacity, allocate metadata, and store it
+                auto dims_result = current_args.apply_with_context(holder.lambda, ctx);
+                uint64_t capacity = dims_result.dimensions[0];
+                
+                printf("SET_TABLE_SIZE: tid=%llu capacity=%llu\n", ctx.my_tid, capacity);
+                
+                // Allocate and store capacity metadata
+                void* meta_mem = andes::global_malloc(sizeof(TableCapacityMetadata));
+                auto* meta = new(meta_mem) TableCapacityMetadata(capacity);
+                ctx.current_task->reducer_ptr = meta;
+                
+                printf("SET_TABLE_SIZE: tid=%llu stored metadata at %p\n", ctx.my_tid, meta);
+                
+                // Pass through args unchanged
+                return current_args;
+            }
+            else if constexpr (holder.operation == operator_type::CARRY) {
+                // CARRY: Apply holder to get nested tuple, store carried data in carry_ptr
+                auto result = current_args.apply_with_context(holder.lambda, ctx);
+                
+                // result is CudaTuple<CudaTuple<CarriedTypes...>, CudaTuple<Args...>>
+                auto carried_data = result.template get<0>();  // CudaTuple<CarriedTypes...>
+                auto passthrough_args = result.template get<1>();  // CudaTuple<Args...>
+                
+                // Store carried data in carry_ptr (only once per task)
+                if (ctx.get_tid() == 0) {
+                    using carry_tuple_type = decltype(carried_data);
+                    void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
+                    auto* carry_ptr_typed = new(carry_mem) carry_tuple_type(carried_data);
+                    ctx.current_task->carry_ptr = carry_ptr_typed;
+                }
+                
+                // Convert passthrough CudaTuple to ArgPack and continue to next holder
+                auto next_args = tuple_to_argpack(passthrough_args);
+                return execute_chain<Index + 1>(next_args, ctx);
+            }
+            else if constexpr (holder.operation == operator_type::READD) {
+                auto* carry_data = static_cast<carried_type*>(ctx.current_task->carry_ptr);
+                auto as_argpack = ensure_argpack(current_args);
+                auto next_args = concat_argpack_tuple(as_argpack, *carry_data);
+                andes::global_free(carry_data);
+                ctx.current_task->carry_ptr = nullptr;
+                return execute_chain<Index + 1>(next_args, ctx);
+            }
             else if constexpr (holder.operation == operator_type::BUILD_METADATA) {
                 // BUILD_METADATA: allocate reducer/vector for upcoming REDUCE/AGGREGATE operation
+                
                 if constexpr (holder.meta_type == metadata_type::REDUCE) {
                     // Find the REDUCE holder in the FULL flow (before fusion)
                     // BUILD_METADATA and REDUCE may be in different fused groups
@@ -732,12 +826,50 @@ public:
                     using close_input_args = typename GetInputTypesAt<flow_type_pairs, close_index>::type;
                     
                     // Close stores the input args directly (identity)
-                    using stored_type = close_input_args;
+                    using close_stored_type = close_input_args;
                     
                     // Allocate CloseMetadata
-                    void* meta_mem = andes::global_malloc(sizeof(CloseMetadata<stored_type>));
-                    auto* meta = new(meta_mem) CloseMetadata<stored_type>();
-                    ctx.current_task->reducer_ptr = meta;
+                    void* close_meta_mem = andes::global_malloc(sizeof(CloseMetadata<close_stored_type>));
+                    auto* close_meta = new(close_meta_mem) CloseMetadata<close_stored_type>();
+                    ctx.current_task->reducer_ptr = close_meta;
+                } else if constexpr (holder.meta_type == metadata_type::AGGREGATE_BY_KEY) {
+                    // Read capacity from the TableCapacityMetadata set by set_table_size
+                    auto* capacity_meta = reinterpret_cast<TableCapacityMetadata*>(ctx.current_task->reducer_ptr);
+                    
+                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity_meta=%p\n", ctx.my_tid, capacity_meta);
+                    
+                    uint64_t capacity = capacity_meta->capacity;
+                    
+                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity=%llu\n", ctx.my_tid, capacity);
+                    
+                    // Free the capacity metadata
+                    andes::global_free(capacity_meta);
+                    
+                    // Use pre-computed type information from FlowTask
+                    constexpr size_t aggregate_by_key_index = holder.source_index;
+                    
+                    // Get input args for this aggregate_by_key from pre-computed type pairs
+                    using aggregate_by_key_input_args = typename GetInputTypesAt<flow_type_pairs, aggregate_by_key_index>::type;
+                    
+                    // Get the aggregate_by_key holder from original flow
+                    using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
+                    using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
+                    using aggregate_by_key_holder_type = typename original_flow_type::template holder_at<aggregate_by_key_index>;
+                    using abk_result_type = typename ApplyArgsToHolderWithContext<aggregate_by_key_holder_type, DummyContext, aggregate_by_key_input_args>::type;
+                    
+                    // Extract Key and Value types from result (CudaTuple<Key, Value>)
+                    using abk_key_type = std::decay_t<decltype(std::declval<abk_result_type>().template get<0>())>;
+                    using abk_value_type = std::decay_t<decltype(std::declval<abk_result_type>().template get<1>())>;
+                    using abk_metadata_type = AggregateByKeyMetadata<abk_key_type, abk_value_type>;
+                    using abk_table_type = typename abk_metadata_type::table_type;
+                    
+                    // Allocate custom hash table structure
+                    abk_table_type* table = abk_table_type::create(capacity, 42);
+                    
+                    // Wrap in AggregateByKeyMetadata (table will be initialized by injected flow)
+                    void* abk_meta_mem = andes::global_malloc(sizeof(abk_metadata_type));
+                    auto* abk_meta = new(abk_meta_mem) abk_metadata_type(table, table->capacity);
+                    ctx.current_task->reducer_ptr = abk_meta;
                 }
                 // Pass through arguments unchanged
                 return execute_chain<Index + 1>(current_args, ctx);
@@ -936,35 +1068,94 @@ public:
                     return make_arg_pack(vec);
                 }
             }
-            else if constexpr (holder.operation == operator_type::CARRY) {
-                // CARRY: lambda splits args into (carried, passthrough)
-                auto result = apply_holder(holder, current_args, ctx);
-                auto carried_data = result.template get<0>();
-                auto passthrough = result.template get<1>();
+            else if constexpr (holder.operation == operator_type::AGGREGATE_BY_KEY) {
+                // AGGREGATE_BY_KEY must be the last operation in its fused group
+                static_assert(Index + 1 >= num_holders,
+                             "AGGREGATE_BY_KEY must be the last operation in a fused group");
                 
-                if (ctx.get_tid() == 0) {
-                    using carry_tuple_type = decltype(carried_data);
-                    void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
-                    new(carry_mem) carry_tuple_type(carried_data);
-                    ctx.current_task->carry_ptr = carry_mem;
+                // Execute the lambda to get key-value pair(s)
+                auto result = current_args.apply_with_context(holder.lambda, ctx);
+                using result_type = std::decay_t<decltype(result)>;
+                
+                // Check if result is LocalVector pointer (cooperative insertion)
+                if constexpr (is_local_vector_ptr<result_type>::value) {
+                    // Extract Key and Value types from LocalVector<CudaTuple<Key, Value>>*
+                    using kv_tuple = typename local_vector_ptr_element_type<result_type>::type;
+                    using key_type = typename std::tuple_element<0, typename kv_tuple::tuple_type>::type;
+                    using value_type = typename std::tuple_element<1, typename kv_tuple::tuple_type>::type;
+                    
+                    auto* meta = reinterpret_cast<AggregateByKeyMetadata<key_type, value_type>*>(ctx.current_task->reducer_ptr);
+                    auto block = ctx.get_block_team();
+                    
+                    // Cooperatively insert key-value pairs with block stride
+                    for (size_t i = ctx.block_id; i < result->size(); i += BlockSize) {
+                        auto kv = (*result)[i];
+                        auto key = get<0>(kv);
+                        auto value = get<1>(kv);
+                        
+                        meta->get_table()->insert_or_append(key, value);
+                    }
+                    block.sync();
+                    
+                    // Thread 0 releases the shared LocalVector
+                    if (ctx.block_id == 0) {
+                        result->release();
+                    }
+                    
+                    // Only one thread spawns continuation
+                    if (meta->try_finalize(this->n_threads_in_task)) {
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            make_arg_pack(meta->get_table()),
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr
+                        );
+                        andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                        ctx.filter_passed = false;
+                    } else {
+                        ctx.filter_passed = false;
+                    }
+                    
+                    return make_arg_pack(meta->get_table());
+                } else {
+                    // Single key-value pair insertion
+                    using key_type = std::decay_t<decltype(std::declval<result_type>().template get<0>())>;
+                    using value_type = std::decay_t<decltype(std::declval<result_type>().template get<1>())>;
+                    
+                    auto* meta = reinterpret_cast<AggregateByKeyMetadata<key_type, value_type>*>(ctx.current_task->reducer_ptr);
+                    
+                    auto key = result.template get<0>();
+                    auto value = result.template get<1>();
+                    
+                    meta->get_table()->insert_or_append(key, value);
+                    
+                    // Only one thread spawns continuation
+                    if (meta->try_finalize(this->n_threads_in_task)) {
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            make_arg_pack(meta->get_table()),
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr
+                        );
+                        andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                        ctx.filter_passed = false;
+                    } else {
+                        ctx.filter_passed = false;
+                    }
+                    
+                    return make_arg_pack(meta->get_table());
                 }
-                
-                auto next_args = tuple_to_argpack(passthrough);
-                return execute_chain<Index + 1>(next_args, ctx);
-            }
-            else if constexpr (holder.operation == operator_type::READD) {
-                // READD: append carried args to current args
-                auto* carry_data = static_cast<carried_type*>(ctx.current_task->carry_ptr);
-                auto as_argpack = ensure_argpack(current_args);
-                auto next_args = concat_argpack_tuple(as_argpack, *carry_data);
-                andes::global_free(carry_data);
-                ctx.current_task->carry_ptr = nullptr;
-                return execute_chain<Index + 1>(next_args, ctx);
             }
             else if constexpr (holder.operation == operator_type::CLOSE) {
                 // CLOSE must be the last operation in its fused group
                 static_assert(Index + 1 >= num_holders,
                              "CLOSE must be the last operation in a fused group");
+                
+                //printf("CLOSE: tid=%llu executing\n", ctx.my_tid);
                 
                 // Get metadata with stored value type
                 using stored_type = std::decay_t<decltype(current_args)>;
@@ -972,6 +1163,7 @@ public:
                 
                 // Only one thread should win and store its args
                 if (meta->try_finalize()) {
+                    //printf("CLOSE: tid=%llu won, spawning continuation\n", ctx.my_tid);
                     // Won - store this thread's args using placement new
                     new (&meta->get_stored_value()) stored_type(current_args);
                     
@@ -981,7 +1173,7 @@ public:
                         meta->get_stored_value(),
                         this->reducer_ptr,
                         this->future_ptr,
-                            this->carry_ptr,
+                        this->carry_ptr,
                         this->parent_reducer_ptr
                     );
                     andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
@@ -997,12 +1189,22 @@ public:
             else if constexpr (holder.operation == operator_type::EXTRACT_REDUCER_RESULT) {
                 // Extract result from reducer
                 auto result = apply_holder(holder, current_args, ctx);
-                return execute_chain<Index + 1>(result, ctx);
+                auto result_pack = tuple_to_argpack(result);
+                return execute_chain<Index + 1>(result_pack, ctx);
             } 
             else {
-                // Other operations (AGGREGATE, etc)
-                apply_holder(holder, current_args, ctx);
-                return execute_chain<Index + 1>(current_args, ctx);
+                // Other operations - apply and continue with result
+                auto result = apply_holder(holder, current_args, ctx);
+                
+                // Convert result to ArgPack if it's a CudaTuple
+                if constexpr (std::is_same_v<decltype(result), decltype(current_args)>) {
+                    // Result is already an ArgPack
+                    return execute_chain<Index + 1>(result, ctx);
+                } else {
+                    // Result is a CudaTuple, convert to ArgPack
+                    auto result_pack = tuple_to_argpack(result);
+                    return execute_chain<Index + 1>(result_pack, ctx);
+                }
             }
         }
     }
@@ -1036,9 +1238,18 @@ public:
             using args_tuple_type = typename std::decay_t<decltype(args)>::as_tuple_type;
             using result_type = typename ExtractArgsForSubflow<args_tuple_type>::template apply<Holder, decltype(ctx)>;
             return make_default_for_type_deduction<result_type>();
-        } else {
-            // Other holders have a lambda member
+        } else if constexpr (Holder::operation == operator_type::SET_TABLE_SIZE) {
+            // SET_TABLE_SIZE: Call lambda and return args unchanged
             return args.apply_with_context(holder.lambda, ctx);
+        } else if constexpr (Holder::operation == operator_type::INIT_AGGREGATE_TABLE) {
+            // INIT_AGGREGATE_TABLE: Call operator() directly
+            return args.apply_with_context(holder, ctx);
+        } else if constexpr (requires { holder.lambda; }) {
+            // Holders with lambda member
+            return args.apply_with_context(holder.lambda, ctx);
+        } else {
+            // Holders with operator() directly (e.g., spawn_table_init_holder)
+            return args.apply_with_context(holder, ctx);
         }
     }
     // Helper to unwrap DeviceFuture types

@@ -25,6 +25,9 @@ Thumbs.db
 *.swo
 *~
 
+# KIRO
+.kiro*
+
 # Python
 __pycache__/
 *.py[cod]

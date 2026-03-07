@@ -251,9 +251,9 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             uint64_t n_blocks = (n_threads-1ULL)/EXECUTOR_BLOCK_SIZE+1;
 
             #if EXECUTOR_USING_SMEM
-            process_tasks_kernel_smem<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, EXECUTOR_SMEM_SIZE, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, EXECUTOR_SMEM_SIZE, EXECUTOR_TASKS_RESERVED);
+            process_tasks_kernel_smem<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes, EXECUTOR_TASKS_RESERVED);
             #else
-            process_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, EXECUTOR_SMEM_SIZE, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, EXECUTOR_SMEM_SIZE);
+            process_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
             #endif
             live_kernel_launches = 1;
 
@@ -356,7 +356,9 @@ public:
     //number of queues in each multiQueue - used to control parallelism.
     uint32_t n_queues;
 
-    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block){
+    uint32_t smem_bytes = EXECUTOR_SMEM_SIZE;
+
+    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE){
 
         my_type * host_version = gpu_error::get_host_version();
 
@@ -367,6 +369,8 @@ public:
         }
 
         host_version->n_queues = ext_n_queues;
+
+        host_version->smem_bytes = ext_smem_bytes;
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
         

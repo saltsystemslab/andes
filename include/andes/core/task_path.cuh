@@ -206,6 +206,16 @@ public:
         __device__ void* allocate(uint32_t n_bytes) {
             return shared_allocator.allocate(n_bytes);
         }
+
+        template<typename Group>
+        __device__ void* allocate(uint32_t n_bytes, Group& team) {
+            void* ptr = nullptr;
+            if (team.thread_rank() == 0) {
+                ptr = shared_allocator.allocate(n_bytes);
+            }
+            ptr = team.shfl(ptr, 0);
+            return ptr;
+        }
         
         // Convenience accessor for user metadata (futures, etc)
         __device__ void* metadata() const {

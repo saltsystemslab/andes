@@ -58,6 +58,8 @@ TEST_TARGETS=(
     "reducer_tests"
     "close_tests"
     "local_vector_tests"
+    "carry_readd_tests"
+    "aggregate_by_key_tests"
 )
 
 for target in "${TEST_TARGETS[@]}"; do

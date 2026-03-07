@@ -81,7 +81,7 @@ namespace andes {
         memory[0] = 16;
         memory[1] = n_bytes_smem;
 
-        andes_assert(memory[0] < memory[1], "Too many bytes requested: space needed is ", memory[0], " space reserved is ", memory[1], "\n");
+        andes_assert(memory[0] <= memory[1], "Too many bytes requested: space needed is ", memory[0], " space reserved is ", memory[1], "\n");
 
       }
 

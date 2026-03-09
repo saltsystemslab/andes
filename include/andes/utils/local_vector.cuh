@@ -65,6 +65,15 @@ public:
             andes::global_free(data_);
         }
     }
+
+    template <typename Context>
+    __device__ void release_deferred(Context & ctx){
+
+        if (data_ != nullptr){
+            ctx.defer_free(data_);
+        }
+        
+    }
     
     __device__ void push_back(const T& value) {
         if (size_ >= capacity_) {

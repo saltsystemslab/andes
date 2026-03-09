@@ -707,27 +707,34 @@ public:
                 // Get dims from the holder
                 auto dims = apply_holder(holder, current_args, ctx);
                 uint64_t total_size = dims.get_size();
-                
-                // Create next task with the dims (N_DIMS deduced from dims)
-                auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                    current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
-                next_task->n_threads_in_task = total_size;
 
-                //printf("FOR_EACH: tid=%llu submitting task\n", ctx.get_task_id());
+
+                if (total_size != 0){
+
+                    // Create next task with the dims (N_DIMS deduced from dims)
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
+                    next_task->n_threads_in_task = total_size;
+
+                    //printf("FOR_EACH: tid=%llu submitting task\n", ctx.get_task_id());
+                    
+                    // Ensure task is fully initialized before submitting
+                    __threadfence_system();
+                    
+                    // Submit the task to next round so it gets executed
+                    ctx.executor->submit(next_task, ctx.round);
+                    
+                    //printf("FOR_EACH: tid=%llu done, setting filter_passed=false\n", ctx.get_task_id());
+                    
+                    //next task doesn't depend on launch of this - return.
+                    ctx.filter_passed = false;
+                    
+                    //printf("FOR_EACH: tid=%llu returning\n", ctx.get_task_id());
+                    
+
+                }
                 
-                // Ensure task is fully initialized before submitting
-                __threadfence_system();
-                
-                // Submit the task to next round so it gets executed
-                ctx.executor->submit(next_task, ctx.round);
-                
-                //printf("FOR_EACH: tid=%llu done, setting filter_passed=false\n", ctx.get_task_id());
-                
-                //next task doesn't depend on launch of this - return.
-                ctx.filter_passed = false;
-                
-                //printf("FOR_EACH: tid=%llu returning\n", ctx.get_task_id());
-                
+
                 return current_args;
             }
             else if constexpr (holder.operation == operator_type::SET_TABLE_SIZE) {

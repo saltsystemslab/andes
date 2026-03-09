@@ -220,3 +220,301 @@ int test_abk_with_filter_and_reduce() {
 int test_abk_high_collision() {
     return run_abk_count_values<SetCapacity<128>, SpawnN<1000>, KeyModN<3>>(1000);
 }
+
+// ============================================================================
+// Tests with arguments passed to aggregate_by_key
+// ============================================================================
+
+// Transform produces a value that aggregate_by_key receives as an argument
+struct TransformToKeyArg {
+    template<typename Ctx>
+    __device__ CudaTuple<int> operator()(Ctx& ctx) {
+        return wrap((int)ctx.get_task_id());
+    }
+};
+
+// aggregate_by_key functor that receives an int argument
+struct AbkWithIntArg {
+    template<typename Ctx>
+    __device__ CudaTuple<int, int> operator()(Ctx& ctx, int key) {
+        return wrap(key % 5, 1);
+    }
+};
+
+// Test: transform -> aggregate_by_key where the functor takes args
+int test_abk_with_args() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    // 50 items, keys = tid % 5, so 5 unique keys, 50 total values
+    auto f = flow(executor)
+        .set_table_size(SetCapacity<64>{})
+        .for_each(SpawnN<50>{})
+        .transform(TransformToKeyArg{})
+        .aggregate_by_key(AbkWithIntArg{})
+        .for_each(SpawnTableCapacity{})
+        .transform(PassTableAndTid{})
+        .filter(FilterFilled{})
+        .transform(CountSlotValues{})
+        .reduce(ReducerWrapper<SumReducerU32>{});
+
+    auto handle = f.finalize_with_result().submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result = handle.get();
+    uint32_t total = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (total == 50) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// Tests with different data types
+// ============================================================================
+
+// uint64_t keys
+struct AbkUint64Key {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t, int> operator()(Ctx& ctx) {
+        return wrap((uint64_t)ctx.get_task_id(), 1);
+    }
+};
+
+struct SpawnTableCapacityU64 {
+    template<typename Ctx, typename Table>
+    __device__ DIMS<1> operator()(Ctx& ctx, Table* table) const {
+        return DIMS<1>(table->capacity);
+    }
+};
+
+struct PassTableAndTidU64 {
+    template<typename Ctx, typename Table>
+    __device__ CudaTuple<Table*, uint32_t> operator()(Ctx& ctx, Table* table) const {
+        return wrap(table, (uint32_t)ctx.get_task_id());
+    }
+};
+
+struct FilterFilledU64 {
+    template<typename Ctx, typename Table>
+    __device__ bool operator()(Ctx& ctx, Table* table, uint32_t index) const {
+        return table->is_index_filled(index);
+    }
+};
+
+struct CountSlotValuesU64 {
+    template<typename Ctx, typename Table>
+    __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+    }
+};
+
+int test_abk_uint64_keys() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    auto f = flow(executor)
+        .set_table_size(SetCapacity<128>{})
+        .for_each(SpawnN<20>{})
+        .aggregate_by_key(AbkUint64Key{})
+        .for_each(SpawnTableCapacityU64{})
+        .transform(PassTableAndTidU64{})
+        .filter(FilterFilledU64{})
+        .transform(CountSlotValuesU64{})
+        .reduce(ReducerWrapper<SumReducerU32>{});
+
+    auto handle = f.finalize_with_result().submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result = handle.get();
+    uint32_t total = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (total == 20) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// float values
+struct AbkFloatValue {
+    template<typename Ctx>
+    __device__ CudaTuple<int, float> operator()(Ctx& ctx) {
+        return wrap((int)(ctx.get_task_id() % 4), 1.0f);
+    }
+};
+
+struct CountSlotValuesFloat {
+    template<typename Ctx, typename Table>
+    __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+    }
+};
+
+int test_abk_float_values() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    // 40 items, 4 keys, each gets 10 float values
+    auto f = flow(executor)
+        .set_table_size(SetCapacity<64>{})
+        .for_each(SpawnN<40>{})
+        .aggregate_by_key(AbkFloatValue{})
+        .for_each(SpawnTableCapacityU64{})
+        .transform(PassTableAndTidU64{})
+        .filter(FilterFilledU64{})
+        .transform(CountSlotValuesFloat{})
+        .reduce(ReducerWrapper<SumReducerU32>{});
+
+    auto handle = f.finalize_with_result().submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result = handle.get();
+    uint32_t total = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (total == 40) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// Tests with multiple arguments to aggregate_by_key
+// ============================================================================
+
+// Transform produces two values that aggregate_by_key receives
+struct TransformToTwoArgs {
+    template<typename Ctx>
+    __device__ CudaTuple<int, float> operator()(Ctx& ctx) {
+        return wrap((int)ctx.get_task_id(), (float)(ctx.get_task_id() * 2));
+    }
+};
+
+// aggregate_by_key functor that receives (int, float) args
+struct AbkWithMultiArgs {
+    template<typename Ctx>
+    __device__ CudaTuple<int, float> operator()(Ctx& ctx, int id, float val) {
+        return wrap(id % 3, val);
+    }
+};
+
+struct CountSlotValuesMulti {
+    template<typename Ctx, typename Table>
+    __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+    }
+};
+
+int test_abk_with_multi_args() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    // 30 items, keys = tid % 3, 3 unique keys, 30 total values
+    auto f = flow(executor)
+        .set_table_size(SetCapacity<64>{})
+        .for_each(SpawnN<30>{})
+        .transform(TransformToTwoArgs{})
+        .aggregate_by_key(AbkWithMultiArgs{})
+        .for_each(SpawnTableCapacityU64{})
+        .transform(PassTableAndTidU64{})
+        .filter(FilterFilledU64{})
+        .transform(CountSlotValuesMulti{})
+        .reduce(ReducerWrapper<SumReducerU32>{});
+
+    auto handle = f.finalize_with_result().submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result = handle.get();
+    uint32_t total = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (total == 30) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// Test with uint64_t key + args from transform
+// ============================================================================
+
+struct TransformToU64Arg {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx) {
+        return wrap((uint64_t)ctx.get_task_id());
+    }
+};
+
+struct AbkU64KeyWithArg {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t, int> operator()(Ctx& ctx, uint64_t id) {
+        return wrap(id % 7, 1);
+    }
+};
+
+int test_abk_uint64_key_with_args() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    // 70 items, keys = tid % 7, 7 unique keys, 70 total values
+    auto f = flow(executor)
+        .set_table_size(SetCapacity<128>{})
+        .for_each(SpawnN<70>{})
+        .transform(TransformToU64Arg{})
+        .aggregate_by_key(AbkU64KeyWithArg{})
+        .for_each(SpawnTableCapacityU64{})
+        .transform(PassTableAndTidU64{})
+        .filter(FilterFilledU64{})
+        .transform(CountSlotValuesU64{})
+        .reduce(ReducerWrapper<SumReducerU32>{});
+
+    auto handle = f.finalize_with_result().submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result = handle.get();
+    uint32_t total = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (total == 70) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// Test with CudaTuple value type: key=int, value=CudaTuple<int, float>
+// ============================================================================
+
+struct AbkTupleValue {
+    template<typename Ctx>
+    __device__ CudaTuple<int, CudaTuple<int, float>> operator()(Ctx& ctx) {
+        int tid = (int)ctx.get_task_id();
+        return wrap(tid % 4, wrap(tid, (float)(tid * 0.5f)));
+    }
+};
+
+struct CountSlotValuesTuple {
+    template<typename Ctx, typename Table>
+    __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+    }
+};
+
+int test_abk_tuple_value_type() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    // 40 items, 4 keys, each gets 10 CudaTuple<int,float> values. Total = 40.
+    auto f = flow(executor)
+        .set_table_size(SetCapacity<64>{})
+        .for_each(SpawnN<40>{})
+        .aggregate_by_key(AbkTupleValue{})
+        .for_each(SpawnTableCapacityU64{})
+        .transform(PassTableAndTidU64{})
+        .filter(FilterFilledU64{})
+        .transform(CountSlotValuesTuple{})
+        .reduce(ReducerWrapper<SumReducerU32>{});
+
+    auto handle = f.finalize_with_result().submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result = handle.get();
+    uint32_t total = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (total == 40) ? TEST_SUCCESS : TEST_FAILURE;
+}

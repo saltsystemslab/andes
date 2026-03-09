@@ -831,51 +831,37 @@ struct aggregate_by_key_holder {
 };
 
 // Holder for initializing aggregate_by_key table buckets
-template<typename Key, typename Value, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<size_t SourceIndex, uint32_t BlockSize = 1, uint32_t TileSize = 1>
 struct init_aggregate_table_holder {
     static constexpr operator_type operation = operator_type::INIT_AGGREGATE_TABLE;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    static constexpr size_t source_index = SourceIndex;
     
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
     
     template<typename Ctx, typename... Args>
     using result_type_with_args = CudaTuple<Args...>;
-    
-    template<typename Context, typename... Args>
-    __device__ auto operator()(Context& ctx, Args&&... args) const {
-        auto* meta = static_cast<AggregateByKeyMetadata<Key, Value>*>(ctx.current_task->reducer_ptr);
-        meta->get_table()->init_slot(ctx.get_task_id());
-        return make_arg_pack(std::forward<Args>(args)...);
-    }
     
     constexpr init_aggregate_table_holder() = default;
 };
 
 // Holder to spawn FOR_EACH for table initialization
-template<typename Key, typename Value, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<size_t SourceIndex, uint32_t BlockSize = 1, uint32_t TileSize = 1>
 struct spawn_table_init_holder {
-    using Key_t = Key;
-    using Value_t = Value;
-    
     static constexpr operator_type operation = operator_type::SPAWN_TABLE_INIT;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    static constexpr size_t source_index = SourceIndex;
     
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
     
     template<typename Ctx, typename... Args>
     using result_type_with_args = CudaTuple<Args...>;
-    
-    template<typename Context>
-    __device__ auto operator()(Context& ctx) const {
-        auto* meta = static_cast<AggregateByKeyMetadata<Key, Value>*>(ctx.current_task->reducer_ptr);
-        return DIMS<1>(meta->capacity);
-    }
     
     constexpr spawn_table_init_holder() = default;
 };

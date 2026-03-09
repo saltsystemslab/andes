@@ -288,65 +288,25 @@ struct InsertAfterSetTableSize<HolderChain<H, Rest...>, MetadataHolder> {
     using type = std::conditional_t<
         H::operation == operator_type::SET_TABLE_SIZE,
         // Found set_table_size - insert BUILD_METADATA and init holders after it
-        HolderChain<H, MetadataHolder, spawn_table_init_holder<int, int>, init_aggregate_table_holder<int, int>, close_holder<>, Rest...>,
+        HolderChain<H, MetadataHolder, spawn_table_init_holder<0>, init_aggregate_table_holder<0>, close_holder<>, Rest...>,
         // Not set_table_size - keep H and recurse on rest
         typename PrependToChain<H, typename InsertAfterSetTableSize<HolderChain<Rest...>, MetadataHolder>::type>::type
     >;
 };
 
-// Helper to inject AGGREGATE_BY_KEY init flow with proper Key/Value types
+// Helper to inject AGGREGATE_BY_KEY init flow
 template<typename Chain, size_t SlotIndex, size_t SourceIndex>
 struct InjectAggregateByKeyInit;
 
 template<typename... Holders, size_t SlotIndex, size_t SourceIndex>
 struct InjectAggregateByKeyInit<HolderChain<Holders...>, SlotIndex, SourceIndex> {
-private:
-    // Find aggregate_by_key holder and extract Key/Value types
-    template<typename... Hs>
-    struct FindAggregateByKey {
-        using type = void;  // Default: not found
-        static constexpr bool found = false;
-    };
-    
-    template<typename H, typename... Rest>
-    struct FindAggregateByKey<H, Rest...> {
-        using type = std::conditional_t<
-            H::operation == operator_type::AGGREGATE_BY_KEY,
-            H,  // Found it
-            typename FindAggregateByKey<Rest...>::type
-        >;
-        static constexpr bool found = H::operation == operator_type::AGGREGATE_BY_KEY || FindAggregateByKey<Rest...>::found;
-    };
-    
-    using abk_search = FindAggregateByKey<Holders...>;
-    using abk_holder = typename abk_search::type;
-    
-    // Only extract types if we found an aggregate_by_key holder
-    template<typename Holder, bool Found>
-    struct ExtractTypes {
-        using Key = int;    // Dummy types
-        using Value = int;
-    };
-    
-    template<typename Holder>
-    struct ExtractTypes<Holder, true> {
-        struct DummyContext {};
-        using abk_result = typename Holder::template result_type_with_args<DummyContext>;
-        using Key = std::decay_t<decltype(std::declval<abk_result>().template get<0>())>;
-        using Value = std::decay_t<decltype(std::declval<abk_result>().template get<1>())>;
-    };
-    
-    using types = ExtractTypes<abk_holder, abk_search::found>;
-    using Key = typename types::Key;
-    using Value = typename types::Value;
-    
 public:
     using type = typename PrependToChain<
         metadata_builder_holder<metadata_type::AGGREGATE_BY_KEY, SlotIndex, SourceIndex, void>,
         typename PrependToChain<
-            spawn_table_init_holder<Key, Value>,
+            spawn_table_init_holder<SourceIndex>,
             typename PrependToChain<
-                init_aggregate_table_holder<Key, Value>,
+                init_aggregate_table_holder<SourceIndex>,
                 HolderChain<Holders...>
             >::type
         >::type

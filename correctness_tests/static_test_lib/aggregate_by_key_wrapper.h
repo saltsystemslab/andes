@@ -10,6 +10,12 @@ extern "C" {
     int test_abk_duplicate_keys_multiple_values();
     int test_abk_with_filter_and_reduce();
     int test_abk_high_collision();
+    int test_abk_with_args();
+    int test_abk_uint64_keys();
+    int test_abk_float_values();
+    int test_abk_with_multi_args();
+    int test_abk_uint64_key_with_args();
+    int test_abk_tuple_value_type();
 }
 
 #endif // AGGREGATE_BY_KEY_WRAPPER_H

@@ -33,6 +33,30 @@ TEST(AggregateByKeyTest, HighCollision) {
     EXPECT_EQ(test_abk_high_collision(), 0);
 }
 
+TEST(AggregateByKeyTest, WithArgs) {
+    EXPECT_EQ(test_abk_with_args(), 0);
+}
+
+TEST(AggregateByKeyTest, Uint64Keys) {
+    EXPECT_EQ(test_abk_uint64_keys(), 0);
+}
+
+TEST(AggregateByKeyTest, FloatValues) {
+    EXPECT_EQ(test_abk_float_values(), 0);
+}
+
+TEST(AggregateByKeyTest, WithMultiArgs) {
+    EXPECT_EQ(test_abk_with_multi_args(), 0);
+}
+
+TEST(AggregateByKeyTest, Uint64KeyWithArgs) {
+    EXPECT_EQ(test_abk_uint64_key_with_args(), 0);
+}
+
+TEST(AggregateByKeyTest, TupleValueType) {
+    EXPECT_EQ(test_abk_tuple_value_type(), 0);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

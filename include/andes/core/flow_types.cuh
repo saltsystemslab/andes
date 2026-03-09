@@ -353,14 +353,14 @@ struct ComputeHolderOutput<set_table_size_holder<DimsFunctor, BlockSize, TileSiz
 };
 
 // Specialization for SPAWN_TABLE_INIT: passes through args unchanged
-template<typename Key, typename Value, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<spawn_table_init_holder<Key, Value, BlockSize, TileSize>, Context, Args...> {
+template<size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<spawn_table_init_holder<SourceIndex, BlockSize, TileSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for INIT_AGGREGATE_TABLE: passes through args unchanged
-template<typename Key, typename Value, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<init_aggregate_table_holder<Key, Value, BlockSize, TileSize>, Context, Args...> {
+template<size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<init_aggregate_table_holder<SourceIndex, BlockSize, TileSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 

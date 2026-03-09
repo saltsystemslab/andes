@@ -463,13 +463,23 @@ public:
         } else {
             auto& holder = holder_chain.holders.template get<Index>();
             if constexpr (holder.operation == operator_type::INIT_AGGREGATE_TABLE) {
-                // INIT_AGGREGATE_TABLE: Use typed holder to init slot properly
+                // INIT_AGGREGATE_TABLE: deduce table type from source_index and init slot
                 static_assert(Index + 1 >= num_holders,
                              "INIT_AGGREGATE_TABLE must be the last operation in a fused group");
                 
-                apply_holder(holder, current_args, ctx);
+                // Deduce Key/Value types the same way BUILD_METADATA does
+                constexpr size_t abk_index = holder.source_index;
+                using abk_input_args = typename GetInputTypesAt<flow_type_pairs, abk_index>::type;
+                using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
+                using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
+                using abk_holder_type = typename original_flow_type::template holder_at<abk_index>;
+                using abk_result_type = typename ApplyArgsToHolderWithContext<abk_holder_type, DummyContext, abk_input_args>::type;
+                using abk_key_type = std::decay_t<decltype(std::declval<abk_result_type>().template get<0>())>;
+                using abk_value_type = std::decay_t<decltype(std::declval<abk_result_type>().template get<1>())>;
                 
-                auto* meta = static_cast<AggregateByKeyMetadataBase*>(ctx.current_task->reducer_ptr);
+                auto* meta = static_cast<AggregateByKeyMetadata<abk_key_type, abk_value_type>*>(ctx.current_task->reducer_ptr);
+                meta->get_table()->init_slot(ctx.get_task_id());
+                
                 // Use init_count (not finalized_flag) to avoid conflict with aggregate_by_key
                 if (atomicCAS(&meta->init_count, 0u, 1u) == 0) {
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
@@ -698,11 +708,10 @@ public:
                 
                 return current_args;
             }
-            else if constexpr (holder.operation == operator_type::FOR_EACH || 
-                               holder.operation == operator_type::SPAWN_TABLE_INIT) {
-                // FOR_EACH and SPAWN_TABLE_INIT always spawn a multi-threaded task for the next group
+            else if constexpr (holder.operation == operator_type::FOR_EACH) {
+                // FOR_EACH always spawns a multi-threaded task for the next group
                 static_assert(TaskIndex + 1 < TaskPathType::task_count, 
-                             "FOR_EACH/SPAWN_TABLE_INIT must not be the last operation in a flow");
+                             "FOR_EACH must not be the last operation in a flow");
                 
                 // Get dims from the holder
                 auto dims = apply_holder(holder, current_args, ctx);
@@ -734,6 +743,27 @@ public:
 
                 }
                 
+
+                return current_args;
+            }
+            else if constexpr (holder.operation == operator_type::SPAWN_TABLE_INIT) {
+                // SPAWN_TABLE_INIT: deduce capacity from metadata base, spawn init tasks
+                static_assert(TaskIndex + 1 < TaskPathType::task_count, 
+                             "SPAWN_TABLE_INIT must not be the last operation in a flow");
+                
+                auto* meta = static_cast<AggregateByKeyMetadataBase*>(ctx.current_task->reducer_ptr);
+                auto dims = DIMS<1>(meta->capacity);
+                uint64_t total_size = dims.get_size();
+
+                if (total_size != 0){
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
+                    next_task->n_threads_in_task = total_size;
+
+                    __threadfence_system();
+                    ctx.executor->submit(next_task, ctx.round);
+                    ctx.filter_passed = false;
+                }
 
                 return current_args;
             }
@@ -1248,9 +1278,6 @@ public:
         } else if constexpr (Holder::operation == operator_type::SET_TABLE_SIZE) {
             // SET_TABLE_SIZE: Call lambda and return args unchanged
             return args.apply_with_context(holder.lambda, ctx);
-        } else if constexpr (Holder::operation == operator_type::INIT_AGGREGATE_TABLE) {
-            // INIT_AGGREGATE_TABLE: Call operator() directly
-            return args.apply_with_context(holder, ctx);
         } else if constexpr (requires { holder.lambda; }) {
             // Holders with lambda member
             return args.apply_with_context(holder.lambda, ctx);

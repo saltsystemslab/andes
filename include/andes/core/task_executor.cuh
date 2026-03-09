@@ -21,17 +21,9 @@
 #define EXECUTOR_BLOCK_SIZE 256
 #endif
 
-#ifndef EXECUTOR_SMEM_SIZE
-#define EXECUTOR_SMEM_SIZE 8192
+#ifndef EXECUTOR_SMEM_SIZE_DEFAULT
+#define EXECUTOR_SMEM_SIZE_DEFAULT 8192
 #endif
-
-
-#ifndef EXECUTOR_TASKS_RESERVED
-#define EXECUTOR_TASKS_RESERVED 512
-#endif
-
-#define EXECUTOR_USING_SMEM 0
-
 
 namespace andes {
 
@@ -203,6 +195,58 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
 }
 
 
+template <typename Executor>
+__global__ void swap_and_drain_free_queues(Executor * executor, uint64_t active_queue_n_blocks, uint32_t active_queue, uint32_t round){
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    if (tid >= active_queue_n_blocks) return;
+
+    if (tid == 0){
+        executor->free_queue.switch_active_queue();
+        // Reset the old active queue (now passive) task count
+        executor->free_queue.reset_queue(active_queue);
+    }
+
+    //holder queue does not free these tasks - eventually they move to the executor
+    executor->free_queue.reset_queue_block(active_queue, tid);
+
+    __threadfence_system();
+
+}
+
+
+//signal a drain of the holder queue system.
+// host cleanup calls this kernel.
+//pull from active queue and either 
+// 1) reenqueue into executor.
+// 2) defer to the next iteration of the holder.
+template <typename Executor>
+__global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    if (tid >= active_queue_n_tasks) return;
+
+    uint32_t active_queue = executor->free_queue.get_active_queue();
+
+    //printf("Reading active queue as %u\n", active_queue);
+
+    void * allocation = (void *) executor->free_queue.read_active_task_by_task_id(tid);
+
+    andes::global_free(allocation);
+
+    if (tid == 0) {
+        swap_and_drain_free_queues<Executor><<<(active_queue_n_blocks-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
+    }
+
+}
+
+
 
 // Controller of executor
 // handles task dispatch, self-scheduling, cleanup, and termination.
@@ -227,7 +271,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
     uint32_t queue_id = tid % n_queues;
 
-    if (task_type >= 2) return;
+    if (tid > n_queues*2) return;
 
     //if (tid == 0) printf("Controller starting round %u\n", round);
 
@@ -250,17 +294,13 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             uint64_t n_blocks = (n_threads-1ULL)/EXECUTOR_BLOCK_SIZE+1;
 
-            #if EXECUTOR_USING_SMEM
-            process_tasks_kernel_smem<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes, EXECUTOR_TASKS_RESERVED);
-            #else
             process_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
-            #endif
             live_kernel_launches = 1;
 
         }
 
 
-    } else {
+    } else if (task_type == 1) {
 
         //cleanup is super cheap
         // just set queue ID to 0!
@@ -280,6 +320,24 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             clean_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
  
+        }
+
+
+    } else {
+        //one thread releases free queue
+        andes_assert(task_type == 2 && queue_id == 0, "Bad thread selector admitted task type ", task_type, " with queue_id ", queue_id, " TID ", gpu_error::get_tid(), "\n");
+
+        uint64_t deferred_frees = executor->get_deferred_frees_count();
+
+        if (deferred_frees != 0){
+
+            printf("Freeing %lu deferred allocations in round %u\n", deferred_frees, round);
+
+            uint64_t n_deferred_blocks = (deferred_frees-1)/executor->slots_per_block()+1;
+
+            drain_free_queue<Executor><<<(deferred_frees-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, deferred_frees, n_deferred_blocks, round);
+
+
         }
 
 
@@ -344,7 +402,9 @@ public:
 
     using HolderQueueType = HolderQueue<Task>;
 
+    using FreeQueueType = HolderQueue<Task, true>;
 
+    static_assert(sizeof(Task) == 8, "Bad task size");
 
     andesMemPool<Task> * memory_pool;
 
@@ -353,12 +413,14 @@ public:
 
     HolderQueueType holder_queue;
 
+    FreeQueueType free_queue;
+
     //number of queues in each multiQueue - used to control parallelism.
     uint32_t n_queues;
 
-    uint32_t smem_bytes = EXECUTOR_SMEM_SIZE;
+    uint32_t smem_bytes;
 
-    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE){
+    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
 
         my_type * host_version = gpu_error::get_host_version();
 
@@ -373,6 +435,8 @@ public:
         host_version->smem_bytes = ext_smem_bytes;
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
+
+        host_version->free_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
         
         return gpu_error::move_to_device(host_version);
 
@@ -387,6 +451,8 @@ public:
         }
 
         host_version->holder_queue.free_internally();
+
+        host_version->free_queue.free_internally();
 
         andesMemPool<Task>::free_on_device(host_version->memory_pool);
         
@@ -448,9 +514,21 @@ public:
 
     }  
 
+    __device__ void defer_free(void * allocation){
+
+        free_queue.enqueue_to_active_queue((Task) allocation);
+
+    }  
+
     __device__ uint64_t get_deferred_tasks_count(){
 
         return holder_queue.get_active_n_tasks();
+
+    }
+
+    __device__ uint64_t get_deferred_frees_count(){
+
+        return free_queue.get_active_n_tasks();
 
     }
 

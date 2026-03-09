@@ -161,4 +161,12 @@ TEST_F(TaskExecutorTest, FutureLoopedHandle) {
     EXPECT_EQ(test_looped_handle(), TEST_SUCCESS);
 }
 
+TEST_F(TaskExecutorTest, DeferredFree) {
+    EXPECT_EQ(test_defer_free(), TEST_SUCCESS);
+}
+
+TEST_F(TaskExecutorTest, DeferredVectorFree) {
+    EXPECT_EQ(test_defer_free_vector(), TEST_SUCCESS);
+}
+
 

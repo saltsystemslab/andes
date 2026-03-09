@@ -47,6 +47,9 @@ struct DummyContext {
     /// Block and tile rank access
     __device__ uint32_t get_block_rank() const { return 0; }
     __device__ uint32_t get_tile_rank() const { return 0; }
+
+    //memory defer
+    __device__ void defer_free(void * allocation){ return; }
     
     /// Cooperative group access (returns dummy thread)
     __device__ auto get_block_team() const {

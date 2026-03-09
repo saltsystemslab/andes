@@ -32,6 +32,8 @@ private:
         size_t new_capacity = capacity_ == 0 ? 4 : capacity_ * 2;
         T* new_data = static_cast<T*>(andes::global_malloc(new_capacity * sizeof(T)));
         
+        andes_assert(new_data != nullptr, "Bad vector allocation\n");
+        
         // Copy existing elements
         for (size_t i = 0; i < size_; i++) {
             new (new_data + i) T(data_[i]);
@@ -54,6 +56,7 @@ public:
 
         T * new_data = static_cast<T*>(andes::global_malloc(capacity_ * sizeof(T)));
 
+        andes_assert(new_data != nullptr, "Bad vector allocation\n");
         data_ = new_data;
     }
 

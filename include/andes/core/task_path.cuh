@@ -216,6 +216,11 @@ public:
             ptr = team.shfl(ptr, 0);
             return ptr;
         }
+
+        template <typename T>
+        __device__ void defer_free(T * allocation){
+            executor->defer_free((void *) allocation);
+        };
         
         // Convenience accessor for user metadata (futures, etc)
         __device__ void* metadata() const {

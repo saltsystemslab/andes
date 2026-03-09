@@ -10,6 +10,7 @@
 #include <andes/utils/andes_assert.cuh>
 #include <andes/core/flow.cuh>
 #include <andes/utils/andes_assert.cuh>
+#include <andes/operations/reducer_wrapper.cuh>
 
 
 using namespace andes;
@@ -628,5 +629,168 @@ int test_finalized_flow_with_result_reuse() {
     TestExecutor::free_on_device(executor);
     
     return (result1 == 18 && result2 == 36 && result1_cached == 18) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+
+struct DoNothing {
+
+    template <typename Context>
+    __device__ CudaTuple<> operator()(Context & ctx){
+
+        return wrap();
+    }
+
+};
+
+
+template <typename Executor>
+__global__ void submit_random_allocations(Executor * executor){
+
+    uint64_t tid = gpu_error::get_tid();
+
+    void * allocation = andes::global_malloc(4*tid+4);
+
+    executor->defer_free(allocation);
+
+
+}
+
+
+int test_defer_free() {
+    ensure_allocator_initialized_executor_2();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000000;
+    const uint64_t blocks_in_pool = 10000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    // Flow: for_each(1000) -> for_each(1000) -> GetTid -> for_each(tid) -> return_one -> reduce
+    // First two for_each create 1M tasks, but each has LOCAL tids 0-999
+    // So we get 1000 tasks × (1+1+2+...+999) = 1000 × 499501 = 499501000
+    auto my_flow = flow(executor)
+        .transform(DoNothing{});
+
+    auto finalized = my_flow.finalize();
+
+    finalized.submit();
+
+    submit_random_allocations<TestExecutor><<<1,256>>>(executor);
+
+    cudaDeviceSynchronize();
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    TestExecutor::free_on_device(executor);
+    
+    return TEST_SUCCESS;
+}
+
+
+struct for_each_1000 {
+
+    template <typename Context>
+    __device__ DIMS<1> operator()(Context & ctx){
+
+        return DIMS<1>(1000);
+    }
+
+}; 
+
+
+struct for_each_with_vec {
+
+    template <typename Context>
+    __device__ DIMS<1> operator()(Context & ctx, int * memory){
+
+        return DIMS<1>(1000);
+    }
+
+}; 
+
+
+struct createVector {
+
+    template <typename Context>
+    __device__ CudaTuple<int *> operator()(Context & ctx){
+
+        int * memory = (int *) andes::global_malloc(1000*sizeof(int));
+
+        for (int i = 0; i < 1000; i++){
+            memory[i] = i;
+        }
+
+        return wrap(memory);
+        
+    }
+
+};
+
+struct splitVector {
+
+    template <typename Context>
+    __device__ CudaTuple<int> operator()(Context & ctx, int * memory){
+
+        uint my_id = ctx.get_task_id();
+
+        if (my_id == 0){
+            ctx.defer_free(memory);
+        }
+
+        return wrap(memory[my_id]);
+        
+    }
+
+};
+
+struct SumReducerInt {
+    __device__ int accumulate(int* acc, int value) {
+        return atomicAdd(acc, value);
+    }
+    
+    __device__ static int get_default() {
+        return 0;
+    }
+};
+
+
+int test_defer_free_vector() {
+    ensure_allocator_initialized_executor_2();
+    
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000000;
+    const uint64_t blocks_in_pool = 10000;
+    const uint64_t slots_per_block = 1024;
+    
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+    
+    // Flow: for_each(1000) -> for_each(1000) -> GetTid -> for_each(tid) -> return_one -> reduce
+    // First two for_each create 1M tasks, but each has LOCAL tids 0-999
+    // So we get 1000 tasks × (1+1+2+...+999) = 1000 × 499501 = 499501000
+    auto my_flow = flow(executor)
+        .for_each(for_each_1000{})
+        .transform(createVector{})
+        .for_each(for_each_with_vec{})
+        .transform(splitVector{})
+        .reduce(ReducerWrapper<SumReducerInt>{});
+
+    auto finalized = my_flow.finalize_with_result();
+
+    auto handle1 = finalized.submit();
+    
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int result = handle1.get().template get<0>();
+
+    printf("Result is %d\n", result);
+
+    TestExecutor::free_on_device(executor);
+    
+    return (result == 499500000) ? TEST_SUCCESS : TEST_FAILURE;
 }
 

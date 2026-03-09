@@ -21,11 +21,11 @@ namespace andes {
  * These are operations that can't be scheduled immediately - either due to a dependency
  *  that is unfulfilled or due to an unknown scheduling duration (i.e. recursion delaying a reduction)
  */
-template <typename Task>
+template <typename Task, bool uses_mempool = false>
 class HolderQueue {
 public:
 
-    using queue_type = InternalTaskQueue<Task, false>;
+    using queue_type = InternalTaskQueue<Task, uses_mempool>;
 
     andesMemPool<Task> * memory_pool;
 

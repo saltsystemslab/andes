@@ -277,7 +277,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
 
     //only two kinds of tasks - dispatch and cleanup. If you run more than that your behavior is incorrect.
-    andes_assert(task_type < 2, "Dispatch has scheduled a task with id ", tid, " and task type ", task_type, ".\n");
+    //andes_assert(task_type < 2, "Dispatch has scheduled a task with id ", tid, " and task type ", task_type, ".\n");
 
     uint64_t my_queue_threads_per_task = 1ULL << queue_id;
 

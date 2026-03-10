@@ -19,7 +19,7 @@ namespace andes {
  */
 template<typename Key, typename Value, Key EmptyKey = static_cast<Key>(0xFFFFFFFFFFFFFFFFULL)>
 struct AggregateHashTable {
-    using ValueVector = ConcurrentVector<Value, 64, 4096>;
+    using ValueVector = ConcurrentVector<Value, 64, 1048576>;
     
     struct Entry {
         Key key;

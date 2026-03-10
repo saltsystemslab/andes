@@ -145,6 +145,20 @@ struct AggregateHashTable {
     __device__ CudaTuple<Key, ValueVector*> get_by_index(uint64_t idx) const {
         return wrap(table[idx].key, table[idx].values);
     }
+
+    __device__ void release(){
+
+        if (table != nullptr) andes::global_free(table);
+    }
+
+    template <typename Context>
+    __device__ void release_deferred(Context & ctx){
+
+        if (table != nullptr){
+            ctx.defer_free(table);
+        }
+
+    }
 };
 
 } // namespace andes

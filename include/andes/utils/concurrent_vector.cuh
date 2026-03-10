@@ -98,6 +98,15 @@ struct ConcurrentVector {
             }
         }
     }
+
+    template <typename Context>
+    __device__ void release_deferred(Context & ctx){
+        for (uint32_t i = 0; i < n_directory; i++) {
+            if (directory[i] != nullptr){
+                ctx.defer_free(directory[i]);
+            }
+        }
+    }
     
     /**
      * @brief Add a new backing array at directory index

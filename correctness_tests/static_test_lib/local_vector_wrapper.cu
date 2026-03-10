@@ -63,7 +63,7 @@ struct GeneratePairsLocal {
 struct GetVectorSize {
     template<typename Ctx, typename VectorType>
     __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, VectorType* vec) const {
-        uint64_t size = vec->get_size();
+        uint64_t size = vec->size();
         vec->release();
         return wrap(size);
     }

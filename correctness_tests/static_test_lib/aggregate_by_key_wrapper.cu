@@ -95,8 +95,8 @@ struct CountSlotValues {
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
         auto kv = table->get_by_index(index);
 
-        printf("Size of key %u is %u\n", kv.template get<0>(), (uint32_t)kv.template get<1>()->get_size());
-        return wrap((uint32_t)kv.template get<1>()->get_size());
+        printf("Size of key %u is %u\n", kv.template get<0>(), (uint32_t)kv.template get<1>()->size());
+        return wrap((uint32_t)kv.template get<1>()->size());
     }
 };
 
@@ -305,7 +305,7 @@ struct FilterFilledU64 {
 struct CountSlotValuesU64 {
     template<typename Ctx, typename Table>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
-        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->size());
     }
 };
 
@@ -345,7 +345,7 @@ struct AbkFloatValue {
 struct CountSlotValuesFloat {
     template<typename Ctx, typename Table>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
-        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->size());
     }
 };
 
@@ -398,7 +398,7 @@ struct AbkWithMultiArgs {
 struct CountSlotValuesMulti {
     template<typename Ctx, typename Table>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
-        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->size());
     }
 };
 
@@ -489,7 +489,7 @@ struct AbkTupleValue {
 struct CountSlotValuesTuple {
     template<typename Ctx, typename Table>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, Table* table, uint32_t index) const {
-        return wrap((uint32_t)table->get_by_index(index).template get<1>()->get_size());
+        return wrap((uint32_t)table->get_by_index(index).template get<1>()->size());
     }
 };
 

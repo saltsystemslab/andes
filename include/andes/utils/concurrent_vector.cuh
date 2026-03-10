@@ -46,7 +46,7 @@ constexpr uint32_t numberOfBits(uint64_t x) {
  * vec.push_back(42);
  * 
  * // Get final size
- * uint64_t count = vec.get_size();
+ * uint64_t count = vec.size();
  * @endcode
  */
 template <typename T, uint64_t min_items = 64, uint64_t max_items = 1048576>
@@ -58,7 +58,7 @@ struct ConcurrentVector {
     
     T* directory[n_directory];  ///< Directory of backing arrays
     uint64_t locks;             ///< Lock bits for directory entries
-    uint64_t size;              ///< Current size
+    uint64_t size_;              ///< Current size
     uint64_t finalized;         ///< Finalization flag
     
     /**
@@ -67,7 +67,7 @@ struct ConcurrentVector {
      * Must be called before first use. Allocates initial backing array.
      */
     __device__ void init() {
-        size = 0;
+        size_ = 0;
         locks = 0;
         finalized = 0;
         
@@ -165,7 +165,7 @@ struct ConcurrentVector {
     }
     
     __device__ uint64_t push_back(const T& item) {
-        uint64_t my_index = atomicAdd((unsigned long long int*)&size, 1ULL);
+        uint64_t my_index = atomicAdd((unsigned long long int*)&size_, 1ULL);
         
         if (my_index >= max_items) return ~0ULL;
         
@@ -195,8 +195,8 @@ struct ConcurrentVector {
         return directory[directory_index][local_index];
     }
     
-    __device__ uint64_t get_size() const {
-        return size;
+    __device__ uint64_t size() const {
+        return size_;
     }
 };
 

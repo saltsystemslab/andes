@@ -42,7 +42,7 @@ struct PrintVectorSize {
     template<typename Context, typename Vector>
     __host__ __device__ CudaTuple<> operator()(Context& ctx, Vector* vec) const {
         #ifdef __CUDA_ARCH__
-        printf("Vector size: %lu\n", vec->get_size());
+        printf("Vector size: %lu\n", vec->size());
         #endif
         return wrap();
     }
@@ -69,13 +69,13 @@ struct PrintPairs {
     template<typename Context, typename Vector>
     __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, Vector* vec) const {
         #ifdef __CUDA_ARCH__
-        printf("Vector has %lu pairs:\n", vec->get_size());
-        for (size_t i = 0; i < vec->get_size(); i++) {
+        printf("Vector has %lu pairs:\n", vec->size());
+        for (size_t i = 0; i < vec->size(); i++) {
             auto pair = (*vec)[i];
             printf("  [%lu]: (%d, %d)\n", i, pair.template get<0>(), pair.template get<1>());
         }
         #endif
-        return wrap(vec->get_size());
+        return wrap(vec->size());
     }
 };
 
@@ -278,7 +278,7 @@ struct PassThroughU64 {
 struct PrintAndReturnSize {
     template<typename Context, typename Vector>
     __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, Vector* vec) const {
-        uint64_t size = vec->get_size();
+        uint64_t size = vec->size();
         #ifdef __CUDA_ARCH__
         if (threadIdx.x == 0 && blockIdx.x == 0) {
             printf("Aggregate vector size: %lu\n", size);

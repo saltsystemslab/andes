@@ -135,8 +135,8 @@ int test_concurrent_vector_multi_thread() {
     ConcurrentVector<int> h_vec;
     cudaMemcpy(&h_vec, d_vec, sizeof(ConcurrentVector<int>), cudaMemcpyDeviceToHost);
     
-    printf("Expected size: %d, Actual size: %llu\n", total, h_vec.size);
-    bool success = (h_vec.size == total);
+    printf("Expected size: %d, Actual size: %llu\n", total, h_vec.size_);
+    bool success = (h_vec.size_ == total);
     
     cudaFree(d_vec);
     
@@ -185,7 +185,7 @@ int test_concurrent_vector_growth() {
     ConcurrentVector<int, 4, 256> h_vec;
     cudaMemcpy(&h_vec, d_vec, sizeof(ConcurrentVector<int, 4, 256>), cudaMemcpyDeviceToHost);
     
-    printf("Inserted %d items, vector size: %llu\n", n, h_vec.size);
+    printf("Inserted %d items, vector size: %llu\n", n, h_vec.size_);
     
     // Verify all items using bitarray
     const int bitarray_size = (n + 63) / 64;
@@ -206,7 +206,7 @@ int test_concurrent_vector_growth() {
     
     // Check that all values 0 to n-1 are present exactly once
     printf("Verifying all %d items are unique and in range:\n", n);
-    bool success = (h_vec.size == n);
+    bool success = (h_vec.size_ == n);
     
     if (h_duplicate_count > 0) {
         printf("  ERROR: Found %llu duplicate values\n", h_duplicate_count);
@@ -276,10 +276,10 @@ int test_concurrent_vector_large_scale() {
     ConcurrentVector<int, 1, 2097152> h_vec;
     cudaMemcpy(&h_vec, d_vec, sizeof(ConcurrentVector<int, 1, 2097152>), cudaMemcpyDeviceToHost);
     
-    printf("Expected size: %d, Actual size: %llu\n", total, h_vec.size);
-    bool success = (h_vec.size == total);
+    printf("Expected size: %d, Actual size: %llu\n", total, h_vec.size_);
+    bool success = (h_vec.size_ == total);
     
-    if (h_vec.size == 0) {
+    if (h_vec.size_ == 0) {
         printf("ERROR: No items were inserted!\n");
         cudaFree(d_vec);
         return TEST_FAILURE;

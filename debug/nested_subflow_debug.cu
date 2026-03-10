@@ -55,7 +55,7 @@ struct PassThrough {
 struct vecFanOut {
     template<typename Ctx, typename VectorType>
     __device__ DIMS<1> operator()(Ctx& ctx, VectorType* vec) const {
-        return DIMS<1>(vec->get_size());
+        return DIMS<1>(vec->size());
     }
 };
 

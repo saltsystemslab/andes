@@ -237,7 +237,7 @@
  * struct PrintVectorSize {
  *     template<typename Context, typename Vector>
  *     __device__ CudaTuple<> operator()(Context& ctx, Vector* vec) const {
- *         printf("Vector size: %lu\n", vec->get_size());
+ *         printf("Vector size: %lu\n", vec->size());
  *         return wrap();
  *     }
  * };

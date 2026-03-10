@@ -33,7 +33,7 @@ struct PassThrough {
 struct GetVectorSize {
     template<typename Context, typename Vector>
     __device__ CudaTuple<uint64_t> operator()(Context& ctx, Vector* vec) const {
-        return wrap(vec->get_size());
+        return wrap(vec->size());
     }
 };
 

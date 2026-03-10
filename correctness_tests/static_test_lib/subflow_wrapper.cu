@@ -93,7 +93,7 @@ struct GenerateRange {
 struct vecFanOut {
     template<typename Ctx, typename vectorType>
     __device__ DIMS<1> operator()(Ctx& ctx, vectorType *vec) const {
-        return DIMS<1>(vec->get_size());  // Generate 10 items
+        return DIMS<1>(vec->size());  // Generate 10 items
     }
 };
 

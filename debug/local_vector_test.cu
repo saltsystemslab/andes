@@ -42,7 +42,7 @@ struct GetVectorSize {
     template <typename Ctx, typename VectorType>
     __device__ CudaTuple<uint64_t> operator()(Ctx & xtx, VectorType * vec){
 
-        uint64_t size = vec->get_size();
+        uint64_t size = vec->size();
 
         vec->release();
 

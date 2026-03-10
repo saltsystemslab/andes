@@ -1198,30 +1198,53 @@ public:
                 using stored_type = std::decay_t<decltype(current_args)>;
                 auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
                 
-                // Only one thread should win and store its args
-                if (meta->try_finalize()) {
-                    //printf("CLOSE: tid=%llu won, spawning continuation\n", ctx.get_task_id());
-                    // Won - store this thread's args using placement new
-                    new (&meta->get_stored_value()) stored_type(current_args);
-                    
-                    // Create next task with stored args
-                    // Pass reducer_ptr forward so close_passthrough can clean it up
-                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        meta->get_stored_value(),
-                        this->reducer_ptr,
-                        this->future_ptr,
-                        this->carry_ptr,
-                        this->parent_reducer_ptr
-                    );
-                    andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
-                    ctx.executor->defer(next_task);
-                    ctx.filter_passed = false;
+                // If BlockSize > 1, only first thread finalizes
+                if constexpr (holder.block_size > 1) {
+                    if (threadIdx.x == 0) {
+                        if (meta->try_finalize()) {
+                            // Won - store this thread's args using placement new
+                            new (&meta->get_stored_value()) stored_type(current_args);
+                            
+                            // Create next task with stored args
+                            auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                meta->get_stored_value(),
+                                this->reducer_ptr,
+                                this->future_ptr,
+                                this->carry_ptr,
+                                this->parent_reducer_ptr
+                            );
+                            andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
+                            ctx.executor->defer(next_task);
+                            ctx.filter_passed = false;
+                        } else {
+                            ctx.filter_passed = false;
+                        }
+                    }
+                    return meta->get_stored_value();
                 } else {
-                    ctx.filter_passed = false;
+                    // BlockSize == 1: original behavior
+                    if (meta->try_finalize()) {
+                        //printf("CLOSE: tid=%llu won, spawning continuation\n", ctx.get_task_id());
+                        // Won - store this thread's args using placement new
+                        new (&meta->get_stored_value()) stored_type(current_args);
+                        
+                        // Create next task with stored args
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            meta->get_stored_value(),
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr
+                        );
+                        andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                        ctx.filter_passed = false;
+                    } else {
+                        ctx.filter_passed = false;
+                    }
+                    
+                    return meta->get_stored_value();
                 }
-                
-                // Return stored args
-                return meta->get_stored_value();
             }
             else if constexpr (holder.operation == operator_type::EXTRACT_REDUCER_RESULT) {
                 // Extract result from reducer

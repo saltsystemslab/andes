@@ -43,6 +43,12 @@ TEST_F(CloseTests, WithSingleThreadFilter) {
     EXPECT_EQ(result, 1) << "Close with single thread filter failed";
 }
 
+TEST_F(CloseTests, WithBlockSize32) {
+    int result = 0;
+    test_close_with_block_size_32(&result);
+    EXPECT_EQ(result, 1) << "Close with BlockSize=32 failed";
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

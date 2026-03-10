@@ -21,6 +21,9 @@ extern "C" {
     
     // Close with filter leaving only one thread
     void test_close_with_single_thread_filter(int* result);
+    
+    // Close with BlockSize=32
+    void test_close_with_block_size_32(int* result);
 }
 
 #endif // ANDES_CLOSE_WRAPPER_H

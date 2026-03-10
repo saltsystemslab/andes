@@ -214,3 +214,24 @@ extern "C" void test_close_with_single_thread_filter(int* result) {
     *result = (final_value == 2) ? 1 : 0;
     TestExecutor::free_on_device(executor);
 }
+
+// Test 7: Close with BlockSize=32
+extern "C" void test_close_with_block_size_32(int* result) {
+    ensure_allocator_close();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1'000'000, 10'000, 1024);
+    
+    auto test_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(IncrementValue{})
+        .close<32>()  // BlockSize=32
+        .transform(MultiplyByTwo{});
+    
+    auto future = test_flow.finalize_with_result().submit(1000ULL);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    
+    uint64_t final_value = future.get().template get<0>();
+    // Thread 0 should win, result should be (0 + 1) * 2 = 2
+    *result = (final_value == 2) ? 1 : 0;
+    TestExecutor::free_on_device(executor);
+}

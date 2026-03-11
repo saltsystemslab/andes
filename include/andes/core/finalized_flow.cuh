@@ -654,9 +654,51 @@ private:
     template<size_t HolderIdx, typename Holder>
     void print_holder_impl() const {
         printf("  [%lu] %s", HolderIdx, operator_type_to_string(Holder::operation));
-        printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
-               Holder::block_size, Holder::tile_size,
-               Holder::fusable ? "true" : "false");
+        
+        // Special handling for subflows
+        if constexpr (Holder::operation == operator_type::SUBFLOW) {
+            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
+                   Holder::block_size, Holder::tile_size,
+                   Holder::fusable ? "true" : "false");
+            
+            // Print nested subflow structure
+            if constexpr (requires { typename Holder::SubFlowType_t; }) {
+                using SubFlowType = typename Holder::SubFlowType_t;
+                using SubTaskPathType = TaskPath<SubFlowType, ExecutorType>;
+                using SubFusedGroups = typename SubTaskPathType::fused_groups_type;
+                
+                printf("      Subflow (%lu groups):\n", (size_t)SubTaskPathType::task_count);
+                print_subflow_groups<SubFusedGroups>(std::make_index_sequence<SubFusedGroups::size()>{});
+            }
+        } else {
+            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
+                   Holder::block_size, Holder::tile_size,
+                   Holder::fusable ? "true" : "false");
+        }
+    }
+    
+    // Print subflow groups with indentation
+    template<typename SubFusedGroups, size_t... Is>
+    void print_subflow_groups(std::index_sequence<Is...>) const {
+        (print_subflow_group<Is, TupleTypeAt_t<Is, SubFusedGroups>>(), ...);
+    }
+    
+    template<size_t GroupIdx, typename Group>
+    void print_subflow_group() const {
+        printf("        Group %lu:\n", GroupIdx);
+        print_subflow_holders<Group>(std::make_index_sequence<Group::size()>{});
+    }
+    
+    template<typename Group, size_t... Is>
+    void print_subflow_holders(std::index_sequence<Is...>) const {
+        (print_subflow_holder<Is, TupleTypeAt_t<Is, Group>>(), ...);
+    }
+    
+    template<size_t HolderIdx, typename Holder>
+    void print_subflow_holder() const {
+        printf("          [%lu] %s (BlockSize=%u, TileSize=%u)\n",
+               HolderIdx, operator_type_to_string(Holder::operation),
+               Holder::block_size, Holder::tile_size);
     }
 };
 
@@ -760,9 +802,51 @@ private:
     template<size_t HolderIdx, typename Holder>
     void print_holder_impl() const {
         printf("  [%lu] %s", HolderIdx, operator_type_to_string(Holder::operation));
-        printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
-               Holder::block_size, Holder::tile_size,
-               Holder::fusable ? "true" : "false");
+        
+        // Special handling for subflows
+        if constexpr (Holder::operation == operator_type::SUBFLOW) {
+            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
+                   Holder::block_size, Holder::tile_size,
+                   Holder::fusable ? "true" : "false");
+            
+            // Print nested subflow structure
+            if constexpr (requires { typename Holder::SubFlowType_t; }) {
+                using SubFlowType = typename Holder::SubFlowType_t;
+                using SubTaskPathType = TaskPath<SubFlowType, ExecutorType>;
+                using SubFusedGroups = typename SubTaskPathType::fused_groups_type;
+                
+                printf("      Subflow (%lu groups):\n", (size_t)SubTaskPathType::task_count);
+                print_subflow_groups<SubFusedGroups>(std::make_index_sequence<SubFusedGroups::size()>{});
+            }
+        } else {
+            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
+                   Holder::block_size, Holder::tile_size,
+                   Holder::fusable ? "true" : "false");
+        }
+    }
+    
+    // Print subflow groups with indentation
+    template<typename SubFusedGroups, size_t... Is>
+    void print_subflow_groups(std::index_sequence<Is...>) const {
+        (print_subflow_group<Is, TupleTypeAt_t<Is, SubFusedGroups>>(), ...);
+    }
+    
+    template<size_t GroupIdx, typename Group>
+    void print_subflow_group() const {
+        printf("        Group %lu:\n", GroupIdx);
+        print_subflow_holders<Group>(std::make_index_sequence<Group::size()>{});
+    }
+    
+    template<typename Group, size_t... Is>
+    void print_subflow_holders(std::index_sequence<Is...>) const {
+        (print_subflow_holder<Is, TupleTypeAt_t<Is, Group>>(), ...);
+    }
+    
+    template<size_t HolderIdx, typename Holder>
+    void print_subflow_holder() const {
+        printf("          [%lu] %s (BlockSize=%u, TileSize=%u)\n",
+               HolderIdx, operator_type_to_string(Holder::operation),
+               Holder::block_size, Holder::tile_size);
     }
 };
 

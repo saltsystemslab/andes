@@ -9,9 +9,10 @@ ConfigureExecutableAndes(multi_value_operations "${CMAKE_CURRENT_SOURCE_DIR}/mul
 ConfigureExecutableAndes(for_each_parallel "${CMAKE_CURRENT_SOURCE_DIR}/for_each_parallel.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(reduce_sum "${CMAKE_CURRENT_SOURCE_DIR}/reduce_sum.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(aggregate_collect "${CMAKE_CURRENT_SOURCE_DIR}/aggregate_collect.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(print_flow_structure "${CMAKE_CURRENT_SOURCE_DIR}/print_flow_structure.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Advanced examples
 ConfigureExecutableAndes(subflow_basic "${CMAKE_CURRENT_SOURCE_DIR}/subflow_basic.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(while_loop_basic "${CMAKE_CURRENT_SOURCE_DIR}/while_loop_basic.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(assertions_example "${CMAKE_CURRENT_SOURCE_DIR}/assertions_example.cu" "${CMAKE_CURRENT_BINARY_DIR}")
-ConfigureExecutableAndes(print_flow_structure "${CMAKE_CURRENT_SOURCE_DIR}/print_flow_structure.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(print_flow_with_subflow "${CMAKE_CURRENT_SOURCE_DIR}/print_flow_with_subflow.cu" "${CMAKE_CURRENT_BINARY_DIR}")

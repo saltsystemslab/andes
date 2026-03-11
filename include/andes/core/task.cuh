@@ -488,7 +488,16 @@ public:
                 meta->get_table()->init_slot(ctx.get_task_id());
                 
                 // Use init_count (not finalized_flag) to avoid conflict with aggregate_by_key
-                bool should_finalize = meta->guaranteed_first ? ctx.is_first : (atomicCAS(&meta->init_count, 0u, 1u) == 0);
+                bool should_finalize;
+                if (meta->guaranteed_first) {
+                    should_finalize = ctx.is_first;
+                } else {
+                    if (gpu_error::load_acquire(const_cast<const uint32_t*>(&meta->init_count)) == 1) {
+                        should_finalize = false;
+                    } else {
+                        should_finalize = (atomicCAS(&meta->init_count, 0u, 1u) == 0);
+                    }
+                }
                 if (should_finalize) {
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         current_args,

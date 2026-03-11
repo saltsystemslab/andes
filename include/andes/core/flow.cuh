@@ -1847,7 +1847,17 @@ private:
     template<uint32_t NewBlockSize, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_block(H holder) {
         if constexpr (Idx == LastIdx) {
-            return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, H::tile_size>(holder.lambda);
+            // Check if holder has a lambda member
+            if constexpr (requires { holder.lambda; }) {
+                return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, H::tile_size>(holder.lambda);
+            } else if constexpr (H::operation == operator_type::CLOSE) {
+                return close_holder<NewBlockSize, H::tile_size>{};
+            } else if constexpr (H::operation == operator_type::CLOSE_PASSTHROUGH) {
+                return close_passthrough_holder<NewBlockSize, H::tile_size>{};
+            } else {
+                // For other holders without lambda, return as-is (shouldn't happen)
+                return holder;
+            }
         } else {
             return holder;
         }
@@ -1870,7 +1880,17 @@ private:
     template<uint32_t NewTileSize, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_tile(H holder) {
         if constexpr (Idx == LastIdx) {
-            return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, H::block_size, NewTileSize>(holder.lambda);
+            // Check if holder has a lambda member
+            if constexpr (requires { holder.lambda; }) {
+                return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, H::block_size, NewTileSize>(holder.lambda);
+            } else if constexpr (H::operation == operator_type::CLOSE) {
+                return close_holder<H::block_size, NewTileSize>{};
+            } else if constexpr (H::operation == operator_type::CLOSE_PASSTHROUGH) {
+                return close_passthrough_holder<H::block_size, NewTileSize>{};
+            } else {
+                // For other holders without lambda, return as-is (shouldn't happen)
+                return holder;
+            }
         } else {
             return holder;
         }

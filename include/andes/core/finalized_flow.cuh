@@ -510,6 +510,7 @@ public:
     using flow_type = FlowType;
     using executor_type = ExecutorType;
     using task_path_type = TaskPath<FlowType, ExecutorType>;
+    using fused_groups_type = typename task_path_type::fused_groups_type;
     
     FinalizedFlowWithResult(FlowType f, ExecutorType* exec) : flow(f), executor(exec) {}
     
@@ -612,6 +613,51 @@ public:
         constexpr size_t N = std::tuple_size_v<ResultTuple>;
         return submit_with_result_type_helper<ResultType, Args...>(std::make_index_sequence<N>{}, std::forward<Args>(args)...);
     }
+    
+    // Print the flow structure with fusion information
+    void print() const {
+        printf("=== Finalized Flow Structure (With Result) ===\n");
+        printf("Total fused groups: %lu\n\n", (size_t)task_path_type::task_count);
+        print_fused_groups_impl<fused_groups_type>(std::make_index_sequence<fused_groups_type::size()>{});
+    }
+    
+private:
+    // Helper to extract type from tuple at index
+    template<size_t Idx, typename Tuple>
+    struct TupleTypeAt;
+    
+    template<size_t Idx, typename... Ts>
+    struct TupleTypeAt<Idx, CudaTuple<Ts...>> {
+        using type = typename TypeAt<Idx, Ts...>::type;
+    };
+    
+    template<size_t Idx, typename Tuple>
+    using TupleTypeAt_t = typename TupleTypeAt<Idx, Tuple>::type;
+    
+    template<typename FusedGroups, size_t... Is>
+    void print_fused_groups_impl(std::index_sequence<Is...>) const {
+        (print_group_impl<Is, TupleTypeAt_t<Is, FusedGroups>>(), ...);
+    }
+    
+    template<size_t GroupIdx, typename Group>
+    void print_group_impl() const {
+        printf("Group %lu:\n", GroupIdx);
+        print_holders_in_group_impl<Group>(std::make_index_sequence<Group::size()>{});
+        printf("\n");
+    }
+    
+    template<typename Group, size_t... Is>
+    void print_holders_in_group_impl(std::index_sequence<Is...>) const {
+        (print_holder_impl<Is, TupleTypeAt_t<Is, Group>>(), ...);
+    }
+    
+    template<size_t HolderIdx, typename Holder>
+    void print_holder_impl() const {
+        printf("  [%lu] %s", HolderIdx, operator_type_to_string(Holder::operation));
+        printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
+               Holder::block_size, Holder::tile_size,
+               Holder::fusable ? "true" : "false");
+    }
 };
 
 // Host-side wrapper that manages device TaskPath (no futures)
@@ -621,6 +667,7 @@ public:
     using executor_type = ExecutorType;
     using flow_type = FlowType;
     using TaskPathType = TaskPath<FlowType, ExecutorType>;
+    using fused_groups_type = typename TaskPathType::fused_groups_type;
     
 private:
     std::shared_ptr<TaskPathType> device_task_path;
@@ -671,6 +718,51 @@ public:
     
     TaskPathType* get_device_ptr() const {
         return device_task_path.get();
+    }
+    
+    // Print the flow structure with fusion information
+    void print() const {
+        printf("=== Finalized Flow Structure ===\n");
+        printf("Total fused groups: %lu\n\n", (size_t)TaskPathType::task_count);
+        print_fused_groups_impl<fused_groups_type>(std::make_index_sequence<fused_groups_type::size()>{});
+    }
+    
+private:
+    // Helper to extract type from tuple at index
+    template<size_t Idx, typename Tuple>
+    struct TupleTypeAt;
+    
+    template<size_t Idx, typename... Ts>
+    struct TupleTypeAt<Idx, CudaTuple<Ts...>> {
+        using type = typename TypeAt<Idx, Ts...>::type;
+    };
+    
+    template<size_t Idx, typename Tuple>
+    using TupleTypeAt_t = typename TupleTypeAt<Idx, Tuple>::type;
+    
+    template<typename FusedGroups, size_t... Is>
+    void print_fused_groups_impl(std::index_sequence<Is...>) const {
+        (print_group_impl<Is, TupleTypeAt_t<Is, FusedGroups>>(), ...);
+    }
+    
+    template<size_t GroupIdx, typename Group>
+    void print_group_impl() const {
+        printf("Group %lu:\n", GroupIdx);
+        print_holders_in_group_impl<Group>(std::make_index_sequence<Group::size()>{});
+        printf("\n");
+    }
+    
+    template<typename Group, size_t... Is>
+    void print_holders_in_group_impl(std::index_sequence<Is...>) const {
+        (print_holder_impl<Is, TupleTypeAt_t<Is, Group>>(), ...);
+    }
+    
+    template<size_t HolderIdx, typename Holder>
+    void print_holder_impl() const {
+        printf("  [%lu] %s", HolderIdx, operator_type_to_string(Holder::operation));
+        printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
+               Holder::block_size, Holder::tile_size,
+               Holder::fusable ? "true" : "false");
     }
 };
 

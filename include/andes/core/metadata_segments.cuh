@@ -309,21 +309,21 @@ struct InsertAfterSetTableSize<HolderChain<H, Rest...>, MetadataHolder> {
     using type = std::conditional_t<
         H::operation == operator_type::SET_TABLE_SIZE,
         // Found set_table_size - insert BUILD_METADATA and init holders after it
-        HolderChain<H, MetadataHolder, spawn_table_init_holder<0>, init_aggregate_table_holder<0>, close_holder<>, Rest...>,
+        HolderChain<H, MetadataHolder, spawn_table_init_holder<0>, init_aggregate_table_holder<0>, Rest...>,
         // Not set_table_size - keep H and recurse on rest
         typename PrependToChain<H, typename InsertAfterSetTableSize<HolderChain<Rest...>, MetadataHolder>::type>::type
     >;
 };
 
 // Helper to inject AGGREGATE_BY_KEY init flow
-template<typename Chain, size_t SlotIndex, size_t SourceIndex>
+template<typename Chain, size_t SlotIndex, size_t SourceIndex, bool GuaranteedFirst = false>
 struct InjectAggregateByKeyInit;
 
-template<typename... Holders, size_t SlotIndex, size_t SourceIndex>
-struct InjectAggregateByKeyInit<HolderChain<Holders...>, SlotIndex, SourceIndex> {
+template<typename... Holders, size_t SlotIndex, size_t SourceIndex, bool GuaranteedFirst>
+struct InjectAggregateByKeyInit<HolderChain<Holders...>, SlotIndex, SourceIndex, GuaranteedFirst> {
 public:
     using type = typename PrependToChain<
-        metadata_builder_holder<metadata_type::AGGREGATE_BY_KEY, SlotIndex, SourceIndex, void>,
+        metadata_builder_holder<metadata_type::AGGREGATE_BY_KEY, SlotIndex, SourceIndex, void, 1, 1, GuaranteedFirst>,
         typename PrependToChain<
             spawn_table_init_holder<SourceIndex>,
             typename PrependToChain<
@@ -408,7 +408,7 @@ public:
                 // For AGGREGATE_BY_KEY: prepend BUILD_METADATA and init flow before the segment
                 std::conditional_t<
                     SegmentInfo::meta_type == metadata_type::AGGREGATE_BY_KEY,
-                    typename InjectAggregateByKeyInit<UpdatedHolders, SlotIndex, SourceIndex>::type,
+                    typename InjectAggregateByKeyInit<UpdatedHolders, SlotIndex, SourceIndex, guaranteed_first>::type,
                     // For CLOSE: prepend BUILD_METADATA and append close_passthrough
                     typename AppendToChain<
                         typename PrependToChain<

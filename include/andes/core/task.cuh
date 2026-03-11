@@ -488,7 +488,8 @@ public:
                 meta->get_table()->init_slot(ctx.get_task_id());
                 
                 // Use init_count (not finalized_flag) to avoid conflict with aggregate_by_key
-                if (atomicCAS(&meta->init_count, 0u, 1u) == 0) {
+                bool should_finalize = meta->guaranteed_first ? ctx.is_first : (atomicCAS(&meta->init_count, 0u, 1u) == 0);
+                if (should_finalize) {
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         current_args,
                         ctx.current_task->reducer_ptr,
@@ -922,6 +923,7 @@ public:
                     // Wrap in AggregateByKeyMetadata (table will be initialized by injected flow)
                     void* abk_meta_mem = andes::global_malloc(sizeof(abk_metadata_type));
                     auto* abk_meta = new(abk_meta_mem) abk_metadata_type(table, table->capacity);
+                    abk_meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = abk_meta;
                 }
                 // Pass through arguments unchanged
@@ -985,7 +987,7 @@ public:
                         this->future_ptr,
                         this->carry_ptr,
                         this->parent_reducer_ptr,
-                        ctx.is_first
+                        meta->guaranteed_first
                     );
                     andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
                     ctx.executor->defer(next_task);
@@ -1033,7 +1035,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.is_first
+                            meta->guaranteed_first
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
                         ctx.executor->defer(next_task);

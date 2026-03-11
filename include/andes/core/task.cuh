@@ -313,14 +313,21 @@ public:
     
     template<typename... OutputArgs>
     __device__ GpuTaskBase* getNextTask(OutputArgs... output_args) {
+        // Legacy - should not be called without is_first
+        static_assert(sizeof...(OutputArgs) == 0, "getNextTask requires is_first parameter");
+        return nullptr;
+    }
+    
+    template<typename... OutputArgs>
+    __device__ GpuTaskBase* getNextTask(bool is_first, OutputArgs... output_args) {
         if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
             // Check if we have a single ArgPack argument to avoid double-wrapping
             if constexpr (sizeof...(OutputArgs) == 1 && (is_arg_pack_v<OutputArgs> || ...)) {
                 auto output_pack = (output_args, ...); // Get the single ArgPack
-                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr);
+                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, is_first);
             } else {
                 auto output_pack = make_arg_pack(output_args...);
-                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr);
+                return task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(output_pack, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, is_first);
             }
         } else {
             return nullptr;
@@ -487,7 +494,8 @@ public:
                         ctx.current_task->reducer_ptr,
                         ctx.current_task->future_ptr,
                         ctx.current_task->carry_ptr,
-                        ctx.current_task->parent_reducer_ptr
+                        ctx.current_task->parent_reducer_ptr,
+                        ctx.is_first
                     );
                     andes_assert(next_task != nullptr, "Bad init continuation task allocation\n");
                     ctx.executor->defer(next_task);
@@ -563,7 +571,8 @@ public:
                     nullptr,
                     subflow_future,  // Pass future so subflow writes result
                     nullptr,  // Subflows don't inherit carry_ptr from parent
-                    ctx.current_task->reducer_ptr  // Pass current reducer as parent
+                    ctx.current_task->reducer_ptr,  // Pass current reducer as parent
+                    true  // Subflow starts fresh — its first task is always first
                 );
 
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
@@ -585,7 +594,8 @@ public:
                         ctx.current_task->reducer_ptr,  // Pass reducer to continuation
                         this->future_ptr,
                         ctx.current_task->carry_ptr,  // Pass carry_ptr to continuation
-                        ctx.current_task->parent_reducer_ptr  // Pass parent reducer
+                        ctx.current_task->parent_reducer_ptr,  // Pass parent reducer
+                        ctx.is_first
                     );
 
                     andes_assert(continuation_task != nullptr, "Bad continuation task allocation\n");
@@ -619,7 +629,8 @@ public:
                             this->reducer_ptr,
                             this->future_ptr,
                             this->carry_ptr,
-                            this->parent_reducer_ptr
+                            this->parent_reducer_ptr,
+                            ctx.is_first
                         );
                         andes_assert(skip_task != nullptr, "Bad skip task allocation\n");
                         ctx.executor->submit(skip_task, ctx.round);
@@ -674,7 +685,8 @@ public:
                     nullptr,
                     subflow_future,
                     nullptr,  // Subflows don't inherit carry_ptr from parent
-                    ctx.current_task->reducer_ptr  // Pass current reducer as parent
+                    ctx.current_task->reducer_ptr,  // Pass current reducer as parent
+                    true  // Subflow starts fresh
                 );
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
                 ctx.executor->submit(subflow_task, ctx.round);
@@ -692,7 +704,8 @@ public:
                     ctx.current_task->reducer_ptr,  // Pass reducer to condition re-check
                     this->future_ptr,
                     ctx.current_task->carry_ptr,  // Pass carry_ptr to loop back
-                    ctx.current_task->parent_reducer_ptr  // Pass parent reducer
+                    ctx.current_task->parent_reducer_ptr,  // Pass parent reducer
+                    ctx.is_first
                 );
                 andes_assert(condition_task != nullptr, "Bad condition task allocation\n");
                 
@@ -722,7 +735,7 @@ public:
 
                     // Create next task with the dims (N_DIMS deduced from dims)
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
+                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
                     next_task->n_threads_in_task = total_size;
 
                     //printf("FOR_EACH: tid=%llu submitting task\n", ctx.get_task_id());
@@ -757,7 +770,7 @@ public:
 
                 if (total_size != 0){
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr);
+                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
                     next_task->n_threads_in_task = total_size;
 
                     __threadfence_system();
@@ -832,6 +845,7 @@ public:
                     // Allocate and construct reducer
                     void* mem = andes::global_malloc(sizeof(ReducerMetadata<reducer_type>));
                     auto* meta = new(mem) ReducerMetadata<reducer_type>(reducer_type{});
+                    meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = meta;
                 } else if constexpr (holder.meta_type == metadata_type::AGGREGATE) {
                     // Use pre-computed type information from FlowTask
@@ -854,6 +868,7 @@ public:
                     // Wrap in AggregateMetadata
                     void* meta_mem = andes::global_malloc(sizeof(AggregateMetadata<result_type>));
                     auto* meta = new(meta_mem) AggregateMetadata<result_type>(vec);
+                    meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = meta;
                 } else if constexpr (holder.meta_type == metadata_type::CLOSE) {
                     // Use pre-computed type information from FlowTask
@@ -868,6 +883,7 @@ public:
                     // Allocate CloseMetadata
                     void* close_meta_mem = andes::global_malloc(sizeof(CloseMetadata<close_stored_type>));
                     auto* close_meta = new(close_meta_mem) CloseMetadata<close_stored_type>();
+                    close_meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = close_meta;
                 } else if constexpr (holder.meta_type == metadata_type::AGGREGATE_BY_KEY) {
                     // Read capacity from the TableCapacityMetadata set by set_table_size
@@ -953,29 +969,28 @@ public:
                 // All threads execute the reducer and get the old value
                 auto old_value = current_args.apply_with_context(reducer, ctx);
                 
-                // Check if this was the first contribution (old_value == default)
-                // If so, try to claim finalization rights
-                if (old_value == reducer_type::default_value()) {
-                    if (reducer.try_finalize()) {
-                        // Won finalization - create next task and defer it
-                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                            current_args,
-                            this->reducer_ptr,
-                            this->future_ptr,
-                            this->carry_ptr,
-                            this->parent_reducer_ptr
-                        );
-                        andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
-                        ctx.executor->defer(next_task);
-                        ctx.filter_passed = false;
-                    } else {
-                        // Someone else claimed it first
-                        ctx.filter_passed = false;
-                    }
+                // Determine if this thread should spawn continuation
+                bool should_finalize;
+                if (meta->guaranteed_first) {
+                    should_finalize = ctx.is_first;
                 } else {
-                    // Not the first contribution, don't finalize
-                    ctx.filter_passed = false;
+                    // Check if this was the first contribution (old_value == default)
+                    should_finalize = (old_value == reducer_type::default_value()) && reducer.try_finalize();
                 }
+                
+                if (should_finalize) {
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        current_args,
+                        this->reducer_ptr,
+                        this->future_ptr,
+                        this->carry_ptr,
+                        this->parent_reducer_ptr,
+                        ctx.is_first
+                    );
+                    andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
+                    ctx.executor->defer(next_task);
+                }
+                ctx.filter_passed = false;
                 
                 // REDUCE returns empty - result extracted by EXTRACT_REDUCER_RESULT
                 return make_arg_pack();
@@ -1010,20 +1025,20 @@ public:
                     }
                     
                     // Only one thread should spawn the next task
-                    if (vec->try_finalize()) {
+                    bool should_finalize = meta->guaranteed_first ? ctx.is_first : vec->try_finalize();
+                    if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             make_arg_pack(vec),
                             this->reducer_ptr,
                             this->future_ptr,
                             this->carry_ptr,
-                            this->parent_reducer_ptr
+                            this->parent_reducer_ptr,
+                            ctx.is_first
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
                         ctx.executor->defer(next_task);
-                        ctx.filter_passed = false;
-                    } else {
-                        ctx.filter_passed = false;
                     }
+                    ctx.filter_passed = false;
                     
                     return make_arg_pack(vec);
                 }
@@ -1064,20 +1079,20 @@ public:
                     result.release();
                     
                     // Only one thread should spawn the next task
-                    if (vec->try_finalize()) {
+                    bool should_finalize = meta->guaranteed_first ? ctx.is_first : vec->try_finalize();
+                    if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             make_arg_pack(vec),
                             this->reducer_ptr,
                             this->future_ptr,
                             this->carry_ptr,
-                            this->parent_reducer_ptr
+                            this->parent_reducer_ptr,
+                            ctx.is_first
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
                         ctx.executor->defer(next_task);
-                        ctx.filter_passed = false;
-                    } else {
-                        ctx.filter_passed = false;
                     }
+                    ctx.filter_passed = false;
                     
                     return make_arg_pack(vec);
                 } else {
@@ -1087,20 +1102,20 @@ public:
                     vec->push_back(result);
                     
                     // Only one thread should spawn the next task
-                    if (vec->try_finalize()) {
+                    bool should_finalize = meta->guaranteed_first ? ctx.is_first : vec->try_finalize();
+                    if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             make_arg_pack(vec),
                             this->reducer_ptr,
                             this->future_ptr,
                             this->carry_ptr,
-                            this->parent_reducer_ptr
+                            this->parent_reducer_ptr,
+                            ctx.is_first
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
                         ctx.executor->defer(next_task);
-                        ctx.filter_passed = false;
-                    } else {
-                        ctx.filter_passed = false;
                     }
+                    ctx.filter_passed = false;
                     
                     return make_arg_pack(vec);
                 }
@@ -1140,20 +1155,20 @@ public:
                     }
                     
                     // Only one thread spawns continuation
-                    if (meta->try_finalize(this->n_threads_in_task)) {
+                    bool should_finalize = meta->guaranteed_first ? ctx.is_first : meta->try_finalize(this->n_threads_in_task);
+                    if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             make_arg_pack(meta->get_table()),
                             this->reducer_ptr,
                             this->future_ptr,
                             this->carry_ptr,
-                            this->parent_reducer_ptr
+                            this->parent_reducer_ptr,
+                            ctx.is_first
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
                         ctx.executor->defer(next_task);
-                        ctx.filter_passed = false;
-                    } else {
-                        ctx.filter_passed = false;
                     }
+                    ctx.filter_passed = false;
                     
                     return make_arg_pack(meta->get_table());
                 } else {
@@ -1169,20 +1184,20 @@ public:
                     meta->get_table()->insert_or_append(key, value);
                     
                     // Only one thread spawns continuation
-                    if (meta->try_finalize(this->n_threads_in_task)) {
+                    bool should_finalize = meta->guaranteed_first ? ctx.is_first : meta->try_finalize(this->n_threads_in_task);
+                    if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             make_arg_pack(meta->get_table()),
                             this->reducer_ptr,
                             this->future_ptr,
                             this->carry_ptr,
-                            this->parent_reducer_ptr
+                            this->parent_reducer_ptr,
+                            ctx.is_first
                         );
                         andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
                         ctx.executor->defer(next_task);
-                        ctx.filter_passed = false;
-                    } else {
-                        ctx.filter_passed = false;
                     }
+                    ctx.filter_passed = false;
                     
                     return make_arg_pack(meta->get_table());
                 }
@@ -1198,53 +1213,33 @@ public:
                 using stored_type = std::decay_t<decltype(current_args)>;
                 auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
                 
-                // If BlockSize > 1, only first thread finalizes
-                if constexpr (holder.block_size > 1) {
-                    if (threadIdx.x == 0) {
-                        if (meta->try_finalize()) {
-                            // Won - store this thread's args using placement new
-                            new (&meta->get_stored_value()) stored_type(current_args);
-                            
-                            // Create next task with stored args
-                            auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                                meta->get_stored_value(),
-                                this->reducer_ptr,
-                                this->future_ptr,
-                                this->carry_ptr,
-                                this->parent_reducer_ptr
-                            );
-                            andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
-                            ctx.executor->defer(next_task);
-                            ctx.filter_passed = false;
-                        } else {
-                            ctx.filter_passed = false;
-                        }
-                    }
-                    return meta->get_stored_value();
+                // Determine if this thread wins finalization
+                bool is_winner;
+                if (meta->guaranteed_first) {
+                    is_winner = ctx.is_first;
+                } else if constexpr (holder.block_size > 1) {
+                    is_winner = (threadIdx.x == 0) && meta->try_finalize();
                 } else {
-                    // BlockSize == 1: original behavior
-                    if (meta->try_finalize()) {
-                        //printf("CLOSE: tid=%llu won, spawning continuation\n", ctx.get_task_id());
-                        // Won - store this thread's args using placement new
-                        new (&meta->get_stored_value()) stored_type(current_args);
-                        
-                        // Create next task with stored args
-                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                            meta->get_stored_value(),
-                            this->reducer_ptr,
-                            this->future_ptr,
-                            this->carry_ptr,
-                            this->parent_reducer_ptr
-                        );
-                        andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
-                        ctx.executor->defer(next_task);
-                        ctx.filter_passed = false;
-                    } else {
-                        ctx.filter_passed = false;
-                    }
-                    
-                    return meta->get_stored_value();
+                    is_winner = meta->try_finalize();
                 }
+                
+                if (is_winner) {
+                    new (&meta->get_stored_value()) stored_type(current_args);
+                    
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        meta->get_stored_value(),
+                        this->reducer_ptr,
+                        this->future_ptr,
+                        this->carry_ptr,
+                        this->parent_reducer_ptr,
+                        ctx.is_first
+                    );
+                    andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
+                    ctx.executor->defer(next_task);
+                }
+                ctx.filter_passed = false;
+                
+                return meta->get_stored_value();
             }
             else if constexpr (holder.operation == operator_type::EXTRACT_REDUCER_RESULT) {
                 // Extract result from reducer

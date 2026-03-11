@@ -287,7 +287,7 @@ __global__ void test_task_path_sequential_kernel(TaskPathType* d_task_path, int 
     auto args0 = make_arg_pack(input);
 
     
-    auto task0_base = d_task_path->template getNextTask<0>(args0);
+    auto task0_base = d_task_path->template getNextTask<0>(args0, DIMS<1>(1), true);
     
     andes_assert(task0_base != nullptr, "task0_base is null\n");
     
@@ -303,7 +303,7 @@ __global__ void test_task_path_sequential_kernel(TaskPathType* d_task_path, int 
     
     // Group 1: Use result from Group 0
     auto args1 = make_arg_pack(intermediate1);
-    auto task1_base = d_task_path->template getNextTask<1>(args1);
+    auto task1_base = d_task_path->template getNextTask<1>(args1, DIMS<1>(1), true);
     
     auto group1 = d_task_path->get_fused_groups().template get<1>();
     auto holder_chain1 = HolderChain(group1);
@@ -316,7 +316,7 @@ __global__ void test_task_path_sequential_kernel(TaskPathType* d_task_path, int 
     
     // Group 2: Use result from Group 1
     auto args2 = make_arg_pack(intermediate2);
-    auto task2_base = d_task_path->template getNextTask<2>(args2);
+    auto task2_base = d_task_path->template getNextTask<2>(args2, DIMS<1>(1), true);
     
     auto group2 = d_task_path->get_fused_groups().template get<2>();
     auto holder_chain2 = HolderChain(group2);

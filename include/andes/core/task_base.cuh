@@ -37,6 +37,7 @@ struct GpuTaskBase {
   ReducerMetadataBase* reducer_ptr;  ///< Pointer to reducer (if this task has a REDUCE/AGGREGATE operation)
   ReducerMetadataBase* parent_reducer_ptr;  ///< Parent's reducer to decrement when this task completes
   void* carry_ptr;             ///< Pointer to carried data (separate from reducer)
+  bool is_first;               ///< True if the spawning thread was the designated "first"
 
   /**
    * @brief Construct a new GpuTaskBase
@@ -46,7 +47,7 @@ struct GpuTaskBase {
    * @param tiles Number of tiles for parallel execution
    */
   __host__ __device__ GpuTaskBase(uint32_t n_threads = 1, uint32_t blocks = 1, uint32_t tiles = 1) 
-    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), tile_size(tiles), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr) {}
+    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), tile_size(tiles), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr), is_first(false) {}
 
   /**
    * @brief Execute one round of the task

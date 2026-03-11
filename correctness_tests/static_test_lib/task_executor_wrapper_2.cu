@@ -248,7 +248,7 @@ __global__ void run_taskpath_transform_kernel(int* result, TaskPathType* task_pa
     smem_allocator allocator((uint32_t *)&data,16U);  // Create default allocator
 
     if (threadIdx.x == 0) {
-        auto* task = task_path->template getNextTask<0>(make_arg_pack(5));
+        auto* task = task_path->template getNextTask<0>(make_arg_pack(5), DIMS<1>(1), true);
         if (task) {
             task->run(allocator, 0, 0);
             *result = 1;

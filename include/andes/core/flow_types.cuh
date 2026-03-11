@@ -329,8 +329,8 @@ struct ComputeHolderOutput<close_passthrough_holder<BlockSize, TileSize>, Contex
 };
 
 // Specialization for BUILD_METADATA: passes through args unchanged
-template<metadata_type MetaType, size_t MetadataSlot, size_t SourceIndex, typename DataType, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<metadata_builder_holder<MetaType, MetadataSlot, SourceIndex, DataType, BlockSize, TileSize>, Context, Args...> {
+template<metadata_type MetaType, size_t MetadataSlot, size_t SourceIndex, typename DataType, uint32_t BlockSize, uint32_t TileSize, bool GuaranteedFirst, typename Context, typename... Args>
+struct ComputeHolderOutput<metadata_builder_holder<MetaType, MetadataSlot, SourceIndex, DataType, BlockSize, TileSize, GuaranteedFirst>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 

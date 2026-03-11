@@ -263,6 +263,27 @@ struct PrependToChain<Holder, HolderChain<Holders...>> {
     using type = HolderChain<Holder, Holders...>;
 };
 
+// Check if a segment has any thread-killing operations (excluding the last holder which is the finalizing op)
+// Thread-killing ops: FILTER, RECURSE, SUBFLOW, WHILE_CONDITION, WHILE_BODY
+template<typename Segment>
+struct SegmentHasThreadKillingOps;
+
+template<typename H>
+struct SegmentHasThreadKillingOps<HolderChain<H>> {
+    static constexpr bool value = false;  // Single holder = just the finalizing op
+};
+
+template<typename H, typename... Rest>
+struct SegmentHasThreadKillingOps<HolderChain<H, Rest...>> {
+    static constexpr bool this_kills = 
+        H::operation == operator_type::FILTER ||
+        H::operation == operator_type::RECURSE ||
+        H::operation == operator_type::SUBFLOW ||
+        H::operation == operator_type::WHILE_CONDITION ||
+        H::operation == operator_type::WHILE_BODY;
+    static constexpr bool value = this_kills || SegmentHasThreadKillingOps<HolderChain<Rest...>>::value;
+};
+
 // Helper to append a holder to a chain
 template<typename Chain, typename Holder>
 struct AppendToChain;
@@ -339,6 +360,7 @@ template<typename... Holders, size_t SlotIndex, size_t SourceIndex>
 struct AddMetadataToSegmentWithSlot<HolderChain<Holders...>, SlotIndex, SourceIndex> {
 private:
     using SegmentInfo = SegmentNeedsMetadata<HolderChain<Holders...>>;
+    static constexpr bool guaranteed_first = SegmentInfo::value && !SegmentHasThreadKillingOps<HolderChain<Holders...>>::value;
     
     // Helper to update holders - returns type not instance
     template<typename Seq>
@@ -368,7 +390,7 @@ public:
             SegmentInfo::meta_type == metadata_type::REDUCE,
             typename AppendToChain<
                 typename PrependToChain<
-                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type>,
+                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type, 1, 1, guaranteed_first>,
                     UpdatedHolders
                 >::type,
                 extract_reducer_result_holder<typename SegmentInfo::reducer_type>
@@ -378,7 +400,7 @@ public:
                 SegmentInfo::meta_type == metadata_type::AGGREGATE,
                 typename AppendToChain<
                     typename PrependToChain<
-                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void>,
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, 1, guaranteed_first>,
                         UpdatedHolders
                     >::type,
                     aggregate_passthrough_holder<>
@@ -390,7 +412,7 @@ public:
                     // For CLOSE: prepend BUILD_METADATA and append close_passthrough
                     typename AppendToChain<
                         typename PrependToChain<
-                            metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void>,
+                            metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, 1, guaranteed_first>,
                             UpdatedHolders
                         >::type,
                         close_passthrough_holder<>

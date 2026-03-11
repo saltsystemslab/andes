@@ -601,7 +601,7 @@ struct function_holder {
  * @tparam BlockSize Block size for parallel operations
  * @tparam TileSize Tile size for parallel operations
  */
-template<metadata_type MetaType, size_t SlotIndex, size_t SourceIndex, typename ReducerType = void, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<metadata_type MetaType, size_t SlotIndex, size_t SourceIndex, typename ReducerType = void, uint32_t BlockSize = 1, uint32_t TileSize = 1, bool GuaranteedFirst = false>
 struct metadata_builder_holder {
     static constexpr operator_type operation = operator_type::BUILD_METADATA;
     static constexpr bool fusable = true;
@@ -610,6 +610,7 @@ struct metadata_builder_holder {
     static constexpr size_t source_index = SourceIndex;  // Index in original flow
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    static constexpr bool guaranteed_first = GuaranteedFirst;  // True if no thread-killing ops in segment
     
     /**
      * @brief Operator called during flow execution
@@ -2089,7 +2090,7 @@ template<typename ExecutorType, typename... Holders>
 template<typename... Args>
 __device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... args) {
     TaskPath<flow<ExecutorType, Holders...>, ExecutorType> path(*this, executor, round);
-    auto* task = path.template getNextTask<0>(make_arg_pack(args...));
+    auto* task = path.template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
     if (task) {
         executor->submit(task, round);
     }

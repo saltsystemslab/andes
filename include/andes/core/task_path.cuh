@@ -193,6 +193,10 @@ public:
         uint32_t block_id;  // Block ID within task (0 to block_size-1)
         uint32_t tile_id;   // Tile ID within block (0 to tile_size-1)
         bool filter_passed;  // Thread-local filter state
+        bool is_first;       // True if this thread is the designated "first" (tid==0)
+
+        static constexpr uint32_t block_size = FlowTaskType::block_size;
+        static constexpr uint32_t tile_size = FlowTaskType::tile_size;
         
         
         __device__ void set_metadata_slot(size_t slot, void* ptr) {
@@ -234,7 +238,7 @@ public:
             // Only block_id=0 should spawn the next task
             if (block_id != 0) return;
             
-            auto* next = current_task->getNextTask(results);
+            auto* next = current_task->getNextTask(is_first, results);
             if (next != nullptr) {
                 if constexpr (!std::is_same_v<ExecutorType, void>) {
                     executor->submit(next, round);
@@ -278,7 +282,7 @@ public:
             if constexpr (std::is_void_v<FlowTaskType>) {
                 return cooperative_groups::this_thread();
             } else {
-                constexpr uint32_t block_size = FlowTaskType::block_size;
+                //constexpr uint32_t block_size = FlowTaskType::block_size;
                 return cooperative_groups::tiled_partition<block_size>(cooperative_groups::this_thread_block());
             }
         }
@@ -288,7 +292,7 @@ public:
             if constexpr (std::is_void_v<FlowTaskType>) {
                 return cooperative_groups::this_thread();
             } else {
-                constexpr uint32_t tile_size = FlowTaskType::tile_size;
+                //constexpr uint32_t tile_size = FlowTaskType::tile_size;
                 auto block_team = get_block_team();
                 return cooperative_groups::tiled_partition<tile_size>(block_team);
             }
@@ -326,7 +330,9 @@ public:
     template<typename FlowTaskType>
     __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0, uint32_t tile_id = 0) {
         // Use the tid passed from executor (already gated and calculated correctly)
-        return TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true};
+        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true, false};
+        ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
+        return ctx;
     }
     
 private:
@@ -434,26 +440,26 @@ public:
     // Type-safe sequential task creation
     // Uses compile-time computed N_DIMS based on previous segment
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, bool is_first) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, nullptr, nullptr, nullptr, nullptr);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, nullptr, nullptr, nullptr, nullptr, is_first);
     }
     
     // Overload with reducer parameter
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, bool is_first) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, nullptr, nullptr, nullptr);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, nullptr, nullptr, nullptr, is_first);
     }
     
     // Overload with reducer, future, carry, and parent_reducer parameters
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first);
     }
     
 private:
@@ -496,7 +502,7 @@ public:
     
     // Generic: create task with N_DIMS dimensions (N_DIMS deduced from dims argument)
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
         
         auto current_fused_group = fused_groups.template get<Index>();
@@ -520,13 +526,14 @@ public:
         task->future_ptr = future;
         task->carry_ptr = carry;
         task->parent_reducer_ptr = parent_reducer;
+        task->is_first = is_first;
         
         return task;
     }
 
     // Non-virtual template method for getting next task with specific index and arguments
     template<size_t GroupIndex, uint32_t N_DIMS = 1, typename... Args>
-    __device__ GpuTaskBase* getNextTask(ArgPack<Args...> input_args, DIMS<N_DIMS> dims = DIMS<1>(1)) {
+    __device__ GpuTaskBase* getNextTask(ArgPack<Args...> input_args, DIMS<N_DIMS> dims, bool is_first) {
         static_assert(GroupIndex < fused_groups.size(), "Group index out of bounds");
         
         auto current_fused_group = fused_groups.template get<GroupIndex>();
@@ -549,6 +556,7 @@ public:
         // Initialize to nullptr (this is for standalone usage without futures/reducers)
         task->reducer_ptr = nullptr;
         task->future_ptr = nullptr;
+        task->is_first = is_first;
         
         return task;
     }

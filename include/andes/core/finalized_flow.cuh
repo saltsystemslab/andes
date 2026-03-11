@@ -491,7 +491,7 @@ __global__ void submit_with_future_kernel(
         using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
         
         // Pass future pointer so task can write results directly
-        auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr);
+        auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
         if (first_task != nullptr) {
             //printf("Deferring task %p (will check ready() before execution)\n", first_task);
             executor->defer(first_task);
@@ -670,6 +670,12 @@ private:
                 printf("      Subflow (%lu groups):\n", (size_t)SubTaskPathType::task_count);
                 print_subflow_groups<SubFusedGroups>(std::make_index_sequence<SubFusedGroups::size()>{});
             }
+        } else if constexpr (Holder::operation == operator_type::BUILD_METADATA) {
+            if constexpr (requires { Holder::guaranteed_first; }) {
+                printf(" (GuaranteedFirst=%s)\n", Holder::guaranteed_first ? "true" : "false");
+            } else {
+                printf("\n");
+            }
         } else {
             printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
                    Holder::block_size, Holder::tile_size,
@@ -817,6 +823,12 @@ private:
                 
                 printf("      Subflow (%lu groups):\n", (size_t)SubTaskPathType::task_count);
                 print_subflow_groups<SubFusedGroups>(std::make_index_sequence<SubFusedGroups::size()>{});
+            }
+        } else if constexpr (Holder::operation == operator_type::BUILD_METADATA) {
+            if constexpr (requires { Holder::guaranteed_first; }) {
+                printf(" (GuaranteedFirst=%s)\n", Holder::guaranteed_first ? "true" : "false");
+            } else {
+                printf("\n");
             }
         } else {
             printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",

@@ -24,7 +24,11 @@ namespace andes {
  */
 struct DummyContext {
     bool filter_passed = true;  ///< For standalone test mode
+    bool is_first = true;       ///< For guaranteed_first optimization
     using carried_type = CudaTuple<>;
+
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
     
     /// Return placeholder coordinates
     __host__ __device__ auto get_coords() const {

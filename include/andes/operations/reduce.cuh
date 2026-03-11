@@ -22,6 +22,7 @@ namespace andes {
  */
 struct ReducerMetadataBase {
     uint32_t pending_defers = 0;  ///< Count of deferred tasks that must complete before finalization
+    bool guaranteed_first = false;  ///< True if no thread-killing ops between BUILD_METADATA and finalize
     virtual ~ReducerMetadataBase() = default;
 };
 

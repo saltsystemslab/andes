@@ -1,0 +1,36 @@
+#include <gtest/gtest.h>
+#include "static_test_lib/recurse_wrapper.h"
+
+class RecurseTest : public ::testing::Test {
+protected:
+    void SetUp() override {}
+    void TearDown() override {}
+};
+
+TEST_F(RecurseTest, BasicWithReduce) {
+    EXPECT_EQ(test_recurse_basic_with_reduce(), TEST_SUCCESS);
+}
+
+TEST_F(RecurseTest, TreeDepth3) {
+    EXPECT_EQ(test_recurse_tree_depth3(), TEST_SUCCESS);
+}
+
+TEST_F(RecurseTest, ZeroSubtasks) {
+    EXPECT_EQ(test_recurse_zero_subtasks(), TEST_SUCCESS);
+}
+
+TEST_F(RecurseTest, WithClose) {
+    EXPECT_EQ(test_recurse_with_close(), TEST_SUCCESS);
+}
+
+TEST_F(RecurseTest, WithFilterAndReduce) {
+    EXPECT_EQ(test_recurse_with_filter_and_reduce(), TEST_SUCCESS);
+}
+
+TEST_F(RecurseTest, LargeFanout) {
+    EXPECT_EQ(test_recurse_large_fanout(), TEST_SUCCESS);
+}
+
+TEST_F(RecurseTest, KillTask) {
+    EXPECT_EQ(test_recurse_kill_task(), TEST_SUCCESS);
+}

@@ -279,7 +279,7 @@ __global__ void test_task_path_sequential_kernel(TaskPathType* d_task_path, int 
     andes_assert(d_task_path != nullptr, "d_task_path is null\n");
 
     
-    int dummy_ctx = 0;
+    DummyContext dummy_ctx;
 
     printf("Input is %d\n", input);
     
@@ -396,7 +396,7 @@ int test_task_path_sequential_execution() {
 template<typename TupleType>
 __global__ void test_cudatuple_holders_kernel(TupleType* d_tuple, int* result, int input) {
     auto& holder = d_tuple->template get<0>();
-    int dummy_ctx = 0;
+    DummyContext dummy_ctx;
     *result = holder.lambda(dummy_ctx, input);
 }
 

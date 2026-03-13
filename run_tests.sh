@@ -70,6 +70,7 @@ TEST_TARGETS=(
     "carry_readd_tests"
     "aggregate_by_key_tests"
     "ctx_allocate_tests"
+    "recurse_tests"
 )
 
 for target in "${TEST_TARGETS[@]}"; do

@@ -103,6 +103,9 @@ ConfigureTestExecutable(close_tests "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp
 # Add local_vector tests
 ConfigureTestExecutable(local_vector_tests "${CMAKE_CURRENT_SOURCE_DIR}/local_vector_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
 
+# Add recurse tests
+ConfigureTestExecutable(recurse_tests "${CMAKE_CURRENT_SOURCE_DIR}/recurse_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
+
 # Add carry/readd tests
 ConfigureTestExecutable(carry_readd_tests "${CMAKE_CURRENT_SOURCE_DIR}/carry_readd_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -141,6 +144,7 @@ gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(reducer_tests)
 gtest_discover_tests(close_tests)
 gtest_discover_tests(local_vector_tests)
+gtest_discover_tests(recurse_tests)
 gtest_discover_tests(carry_readd_tests)
 gtest_discover_tests(aggregate_by_key_tests)
 

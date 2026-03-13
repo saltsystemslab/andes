@@ -200,6 +200,9 @@ struct FlowTask : public GpuTaskBase {
     static constexpr size_t NUM_METADATA_SLOTS = GetNumMetadataSlots<TaskPathType>::value;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    static constexpr size_t task_index = TaskIndex;
+    using task_path_type = TaskPathType;
+    using initial_args_tuple = InitialArgsTuple;
     
     // Pre-computed type information for the original flow (computed once, shared by all tasks)
     using flow_type_pairs = typename GetFlowTypePairs<TaskPathType, InitialArgsTuple>::type;
@@ -387,22 +390,22 @@ public:
                             future->set(results);
                         }
                     }
-                    
-                    // Task completed - decrement parent's pending defers
-                    if (this->parent_reducer_ptr != nullptr) {
-                        atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
-                    }
                 }
-                
+
                 // Ensure results is an ArgPack
                 if constexpr (is_arg_pack_v<decltype(results)>) {
                     ctx.submit_next_task(results);
                 } else {
                     ctx.submit_next_task(make_arg_pack(results));
                 }
-                //printf("FlowTask::run() submitted next task: round=%u, tid=%llu\n", round, tid);
+
+                if constexpr (TaskIndex + 1 >= TaskPathType::task_count) {
+                    if (this->parent_reducer_ptr != nullptr) {
+                        atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+                    }
+                }
             }
-            
+
             //printf("FlowTask::run() END: round=%u, tid=%llu\n", round, tid);
             return ctx.filter_passed;
         }

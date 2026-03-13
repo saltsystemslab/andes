@@ -25,6 +25,14 @@ namespace andes {
 struct DummyContext {
     bool filter_passed = true;  ///< For standalone test mode
     bool is_first = true;       ///< For guaranteed_first optimization
+    bool in_recurse = false;    ///< For recurse guard on subtask()
+
+    /// Kill task (no-op for type deduction)
+    __device__ void kill_task() {}
+
+    /// Subtask spawning (no-op for type deduction)
+    template<typename F, typename... SubArgs>
+    __device__ void subtask(F func, SubArgs... args) {}
     using carried_type = CudaTuple<>;
 
     static constexpr uint32_t block_size = 1;

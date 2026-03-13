@@ -73,6 +73,26 @@ struct RecurseTask : GpuTaskBase {
         return ctx.filter_passed;
     }
 
+    __device__ uint64_t get_total_threads() const override {
+        return dims.get_size() * BlockSize;
+    }
+
+    __device__ uint64_t map_to_logical_tid(uint64_t internal_tid) const override {
+        if constexpr (BlockSize == 1) {
+            return internal_tid;
+        } else {
+            return internal_tid / BlockSize;
+        }
+    }
+
+    __device__ uint64_t map_to_block_id(uint64_t internal_tid) const override {
+        if constexpr (BlockSize == 1) {
+            return 0;
+        } else {
+            return internal_tid % BlockSize;
+        }
+    }
+
     __device__ void destroy() override {}
 
     __device__ bool ready() const override {

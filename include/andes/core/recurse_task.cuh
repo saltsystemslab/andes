@@ -22,7 +22,7 @@ namespace andes {
  * same ctx interface as regular flow operations (get_coords, get_task_id, etc).
  */
 template<typename TaskPathType, size_t ContinuationIndex, typename InitialArgsTuple,
-         typename ExecutorType, uint32_t N_DIMS, typename Lambda, typename... Args>
+         typename ExecutorType, uint32_t N_DIMS, uint32_t BlockSize, typename Lambda, typename... Args>
 struct RecurseTask : GpuTaskBase {
     using CleanTaskPathType = std::remove_reference_t<TaskPathType>;
 
@@ -30,7 +30,7 @@ struct RecurseTask : GpuTaskBase {
     using task_path_type = TaskPathType;
     using initial_args_tuple = InitialArgsTuple;
     static constexpr size_t task_index = ContinuationIndex - 1;
-    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = 1;
 
     CleanTaskPathType* task_path_ptr;
@@ -41,14 +41,14 @@ struct RecurseTask : GpuTaskBase {
     void* metadata_slots[1];
 
     __device__ RecurseTask(CleanTaskPathType* tp, ExecutorType* exec, Lambda f, ArgPack<Args...> a, DIMS<N_DIMS> d)
-        : GpuTaskBase(d.get_size(), 1, 1), task_path_ptr(tp), executor(exec), func(f), args(a), dims(d) {
+        : GpuTaskBase(d.get_size(), BlockSize, 1), task_path_ptr(tp), executor(exec), func(f), args(a), dims(d) {
         metadata_slots[0] = nullptr;
     }
 
     __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         if (tid >= dims.get_size()) return true;
 
-        auto ctx = task_path_ptr->make_context(this, allocator, round, tid);
+        auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id);
         ctx.in_recurse = true;
 
         auto result = args.apply_with_context(func, ctx);

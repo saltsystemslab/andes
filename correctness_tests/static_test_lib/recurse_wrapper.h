@@ -14,5 +14,6 @@ int test_recurse_with_filter_and_reduce();
 int test_recurse_large_fanout();
 int test_recurse_kill_task();
 int test_recurse_dims_subtask();
+int test_recurse_block();
 
 #endif

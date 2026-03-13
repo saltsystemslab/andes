@@ -423,3 +423,60 @@ int test_recurse_dims_subtask() {
 
     return (result == 11ULL) ? TEST_SUCCESS : TEST_FAILURE;
 }
+
+// Test 9: Recurse with block<32> — warp-cooperative subtasks
+// Uses get_block_team() to verify threads within a block can communicate.
+// Each block elects a leader via ballot, leader contributes block_id + 1 to reduce.
+// With DIMS(128) and block<32>, we get 4 blocks (tids 0-31, 32-63, 64-95, 96-127).
+// Each block's leader contributes 1 to reduce via ReturnOneU64. Total = root(1) + 4 blocks = 5.
+struct SpawnBlockChildren {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t n) const {
+        // Only block leader spawns subtasks
+        if (n > 0 && ctx.get_block_rank() == 0) {
+            ctx.subtask(DIMS<1>(n), SpawnBlockChildren{}, (uint64_t)0);
+        }
+
+        // Only block rank 0 within each block should survive to continuation
+        if (ctx.get_block_rank() != 0) {
+            ctx.kill_task();
+        }
+
+        return wrap(n);
+    }
+};
+
+int test_recurse_block() {
+    ensure_recurse_allocator();
+
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 100;
+    const uint64_t slots_per_block = 1024;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto my_flow = flow(executor)
+        .recurse(SpawnBlockChildren{}).block<32>()
+        .transform(ReturnOneU64{})
+        .reduce(SumReduceU64Recurse{});
+
+    auto finalized = my_flow.finalize_with_result();
+    auto handle = finalized.submit((uint64_t)4);
+
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple.template get<0>();
+    // Root: 1 thread (block<32> but single-thread FlowTask), block_rank=0, survives -> 1
+    // Child DIMS(4) with block<32>: 4 logical tasks × 32 threads each = 128 total
+    // only block_rank=0 in each logical task survives -> 4 contribute 1 each
+    // Total: 1 + 4 = 5
+    printf("Recurse block<32>: result=%llu, expected=5\n", result);
+
+    TestExecutor::free_on_device(executor);
+
+    return (result == 5ULL) ? TEST_SUCCESS : TEST_FAILURE;
+}

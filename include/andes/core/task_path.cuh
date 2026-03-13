@@ -265,7 +265,7 @@ public:
                 using IAT = typename FlowTaskType::initial_args_tuple;
 
                 auto arg_pack = make_arg_pack(sub_args...);
-                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, F, SubArgs...>;
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, block_size, F, SubArgs...>;
 
                 void* mem = global_malloc(sizeof(TaskType));
                 andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
@@ -293,7 +293,7 @@ public:
                 using IAT = typename FlowTaskType::initial_args_tuple;
 
                 auto arg_pack = make_arg_pack(sub_args...);
-                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, F, SubArgs...>;
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, block_size, F, SubArgs...>;
 
                 void* mem = global_malloc(sizeof(TaskType));
                 andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");

@@ -318,6 +318,22 @@ public:
         return nullptr;
     }
     
+    // Create a subtask at the SAME TaskIndex (for recurse)
+    template<typename... SubArgs>
+    __device__ GpuTaskBase* create_subtask(SubArgs... sub_args) {
+        auto arg_pack = make_arg_pack(sub_args...);
+        // Same TaskIndex, same group — child re-enters this fused group
+        // parent_reducer_ptr = our reducer_ptr so subtask decrements pending_defers on completion
+        return task_path_ptr->template createNextTask<TaskIndex, InitialArgsTuple>(
+            arg_pack,
+            this->reducer_ptr,
+            this->future_ptr,
+            this->carry_ptr,
+            this->reducer_ptr,  // subtask tracks completion against our reducer
+            false               // subtask is never is_first
+        );
+    }
+
     template<typename... OutputArgs>
     __device__ GpuTaskBase* getNextTask(bool is_first, OutputArgs... output_args) {
         if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
@@ -538,7 +554,9 @@ public:
                 return execute_chain<Index + 1>(current_args, ctx);
             }
             else if constexpr (holder.operation == operator_type::RECURSE) {
+                ctx.in_recurse = true;
                 auto result = apply_holder(holder, current_args, ctx);
+                ctx.in_recurse = false;
                 // Only wrap in ArgPack if it's not already an ArgPack
                 if constexpr (is_arg_pack_v<decltype(result)>) {
                     return execute_chain<Index + 1>(result, ctx);

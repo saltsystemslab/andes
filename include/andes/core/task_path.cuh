@@ -194,6 +194,7 @@ public:
         uint32_t tile_id;   // Tile ID within block (0 to tile_size-1)
         bool filter_passed;  // Thread-local filter state
         bool is_first;       // True if this thread is the designated "first" (tid==0)
+        bool in_recurse;     // True when executing inside a recurse functor
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
         static constexpr uint32_t tile_size = FlowTaskType::tile_size;
@@ -246,6 +247,24 @@ public:
             }
         }
         
+        // Spawn a recursive subtask at the same fused group with new args
+        template<typename... SubArgs>
+        __device__ void subtask(SubArgs... args) {
+            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
+                andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
+                auto* new_task = current_task->create_subtask(args...);
+                andes_assert(new_task != nullptr, "Failed to allocate subtask\n");
+
+                // Track for reducer completion
+                if (current_task->reducer_ptr != nullptr) {
+                    atomicAdd(&current_task->reducer_ptr->pending_defers, 1);
+                }
+
+                __threadfence_system();
+                executor->submit(new_task, round);
+            }
+        }
+
         // Helper methods for for_each
         __host__ __device__ auto get_coords() const {
             if constexpr (std::is_void_v<FlowTaskType>) {
@@ -330,7 +349,7 @@ public:
     template<typename FlowTaskType>
     __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0, uint32_t tile_id = 0) {
         // Use the tid passed from executor (already gated and calculated correctly)
-        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true, false};
+        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true, false, false};
         ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
         return ctx;
     }

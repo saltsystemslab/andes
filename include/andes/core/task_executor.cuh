@@ -64,16 +64,16 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
 
     uint64_t internal_tid = tid % queue_threads_per_task;
 
-    // Use virtual methods for optimized thread mapping
-    uint64_t total_threads_needed = task->get_total_threads();
+    // Compute thread mapping inline from GpuTaskBase members — avoids virtual dispatch
+    uint32_t bs = task->block_size;
+    uint64_t total_threads_needed = (uint64_t)task->n_threads_in_task * bs;
 
     andes_assert(total_threads_needed <= queue_threads_per_task, "Task needs ", total_threads_needed, " threads but queue has max ", queue_threads_per_task, "\n");
 
     if (internal_tid >= total_threads_needed) return;
-    
-    // Map GPU thread to logical thread and block (compile-time optimized in FlowTask)
-    uint64_t logical_tid = task->map_to_logical_tid(internal_tid);
-    uint64_t block_id = task->map_to_block_id(internal_tid);
+
+    uint64_t logical_tid = (bs == 1) ? internal_tid : internal_tid / bs;
+    uint64_t block_id = (bs == 1) ? 0 : internal_tid % bs;
 
     // printf("Kernel thread tid=%llu, internal_tid=%llu -> logical_tid=%llu, block_id=%llu\n",
     //        tid, internal_tid, logical_tid, block_id);

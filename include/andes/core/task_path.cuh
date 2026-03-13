@@ -265,13 +265,41 @@ public:
                 using IAT = typename FlowTaskType::initial_args_tuple;
 
                 auto arg_pack = make_arg_pack(sub_args...);
-                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, F, SubArgs...>;
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, F, SubArgs...>;
 
                 void* mem = global_malloc(sizeof(TaskType));
                 andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
 
                 auto* new_task = new (mem) TaskType(
-                    current_task->task_path_ptr, executor, func, arg_pack);
+                    current_task->task_path_ptr, executor, func, arg_pack, DIMS<1>(1));
+                new_task->reducer_ptr = current_task->reducer_ptr;
+                new_task->parent_reducer_ptr = current_task->reducer_ptr;
+                new_task->future_ptr = current_task->future_ptr;
+                new_task->carry_ptr = current_task->carry_ptr;
+
+                __threadfence_system();
+                executor->submit(new_task, round);
+            }
+        }
+
+        // Spawn a multi-threaded recursive subtask with DIMS
+        template<uint32_t M, typename F, typename... SubArgs>
+        __device__ void subtask(DIMS<M> sub_dims, F func, SubArgs... sub_args) {
+            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
+                andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
+
+                constexpr size_t continuation = FlowTaskType::task_index + 1;
+                using TP = typename FlowTaskType::task_path_type;
+                using IAT = typename FlowTaskType::initial_args_tuple;
+
+                auto arg_pack = make_arg_pack(sub_args...);
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, F, SubArgs...>;
+
+                void* mem = global_malloc(sizeof(TaskType));
+                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
+
+                auto* new_task = new (mem) TaskType(
+                    current_task->task_path_ptr, executor, func, arg_pack, sub_dims);
                 new_task->reducer_ptr = current_task->reducer_ptr;
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;

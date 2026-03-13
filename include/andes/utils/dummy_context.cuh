@@ -33,6 +33,10 @@ struct DummyContext {
     /// Subtask spawning (no-op for type deduction)
     template<typename F, typename... SubArgs>
     __device__ void subtask(F func, SubArgs... args) {}
+
+    /// Multi-threaded subtask spawning with DIMS (no-op for type deduction)
+    template<uint32_t M, typename F, typename... SubArgs>
+    __device__ void subtask(DIMS<M> dims, F func, SubArgs... args) {}
     using carried_type = CudaTuple<>;
 
     static constexpr uint32_t block_size = 1;

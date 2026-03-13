@@ -378,3 +378,48 @@ int test_recurse_kill_task() {
 
     return (result == 5ULL) ? TEST_SUCCESS : TEST_FAILURE;
 }
+
+// Test 8: Recurse with DIMS-based subtask
+// Root spawns a single subtask with DIMS<1>(10) — 10 threads run the leaf functor.
+// Each of the 10 threads is a leaf (n=0), so no further children.
+// Root (1) + 10 children = 11 tasks total, each contributing 1 to reduce.
+struct SpawnDimsChildren {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t n) const {
+        if (n > 0) {
+            ctx.subtask(DIMS<1>(n), SpawnDimsChildren{}, (uint64_t)0);
+        }
+        return wrap(n);
+    }
+};
+
+int test_recurse_dims_subtask() {
+    ensure_recurse_allocator();
+
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 100;
+    const uint64_t slots_per_block = 1024;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto my_flow = flow(executor)
+        .recurse(SpawnDimsChildren{})
+        .transform(ReturnOneU64{})
+        .reduce(SumReduceU64Recurse{});
+
+    auto finalized = my_flow.finalize_with_result();
+    auto handle = finalized.submit((uint64_t)10);
+
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple.template get<0>();
+    printf("Recurse DIMS subtask: result=%llu, expected=11\n", result);
+
+    TestExecutor::free_on_device(executor);
+
+    return (result == 11ULL) ? TEST_SUCCESS : TEST_FAILURE;
+}

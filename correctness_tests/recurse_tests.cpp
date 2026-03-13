@@ -34,3 +34,7 @@ TEST_F(RecurseTest, LargeFanout) {
 TEST_F(RecurseTest, KillTask) {
     EXPECT_EQ(test_recurse_kill_task(), TEST_SUCCESS);
 }
+
+TEST_F(RecurseTest, DimsSubtask) {
+    EXPECT_EQ(test_recurse_dims_subtask(), TEST_SUCCESS);
+}

@@ -1156,25 +1156,38 @@ struct lambda_holder {
 };
 
 // Specialized holder for for_each - functor provides dims via get_dims()
-template<typename LambdaType, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<typename LambdaType, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1, bool MayBeEmpty = false>
 struct for_each_holder {
     static constexpr operator_type operation = operator_type::FOR_EACH;
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
-    
+    static constexpr bool may_be_empty = MayBeEmpty;
+
     LambdaType lambda;
-    
+
     __host__ __device__ for_each_holder(LambdaType lam) : lambda(lam) {}
-    
+
     __device__ auto get_dims() const {
         return lambda.get_dims();
     }
-    
+
     template<typename ContextType, typename... Args>
     __host__ __device__ auto apply(ContextType& ctx, Args&&... args) const {
         return lambda(ctx, std::forward<Args>(args)...);
+    }
+};
+
+// Builder for for_each that allows setting may_be_empty
+template<typename F, bool MayBeEmpty = false>
+struct for_each_builder {
+    F func;
+
+    __host__ __device__ for_each_builder(F f) : func(f) {}
+
+    __host__ __device__ auto may_be_empty() const {
+        return for_each_builder<F, true>(func);
     }
 };
 
@@ -1562,6 +1575,18 @@ public:
     template<typename F>
     __host__ __device__ auto for_each(F func) {
         auto holder = for_each_holder<F>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    // for_each with for_each_builder (supports .may_be_empty())
+    template<typename F, bool MayBeEmpty>
+    __host__ __device__ auto for_each(for_each_builder<F, MayBeEmpty> builder) {
+        auto holder = for_each_holder<F, (size_t)-1, 1, 1, MayBeEmpty>(builder.func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {

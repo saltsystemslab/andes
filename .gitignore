@@ -28,6 +28,9 @@ Thumbs.db
 # KIRO
 .kiro*
 
+# CLAUDE 
+*.claude*
+
 # Python
 __pycache__/
 *.py[cod]

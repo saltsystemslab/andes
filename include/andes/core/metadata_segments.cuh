@@ -264,7 +264,13 @@ struct PrependToChain<Holder, HolderChain<Holders...>> {
 };
 
 // Check if a segment has any thread-killing operations (excluding the last holder which is the finalizing op)
-// Thread-killing ops: FILTER, RECURSE, SUBFLOW, WHILE_CONDITION, WHILE_BODY
+// Thread-killing ops: FILTER, RECURSE, SUBFLOW, WHILE_CONDITION, WHILE_BODY, FOR_EACH with may_be_empty
+template<typename H, typename = void>
+struct HolderMayBeEmpty : std::false_type {};
+
+template<typename H>
+struct HolderMayBeEmpty<H, std::void_t<decltype(H::may_be_empty)>> : std::bool_constant<H::may_be_empty> {};
+
 template<typename Segment>
 struct SegmentHasThreadKillingOps;
 
@@ -275,12 +281,13 @@ struct SegmentHasThreadKillingOps<HolderChain<H>> {
 
 template<typename H, typename... Rest>
 struct SegmentHasThreadKillingOps<HolderChain<H, Rest...>> {
-    static constexpr bool this_kills = 
+    static constexpr bool this_kills =
         H::operation == operator_type::FILTER ||
         H::operation == operator_type::RECURSE ||
         H::operation == operator_type::SUBFLOW ||
         H::operation == operator_type::WHILE_CONDITION ||
-        H::operation == operator_type::WHILE_BODY;
+        H::operation == operator_type::WHILE_BODY ||
+        (H::operation == operator_type::FOR_EACH && HolderMayBeEmpty<H>::value);
     static constexpr bool value = this_kills || SegmentHasThreadKillingOps<HolderChain<Rest...>>::value;
 };
 
@@ -341,9 +348,9 @@ struct UpdateHolderMetadataSlot {
 };
 
 // Specialization for for_each_holder
-template<typename LambdaType, size_t OldSlot, size_t NewSlot>
-struct UpdateHolderMetadataSlot<for_each_holder<LambdaType, OldSlot>, NewSlot> {
-    using type = for_each_holder<LambdaType, NewSlot>;
+template<typename LambdaType, size_t OldSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, size_t NewSlot>
+struct UpdateHolderMetadataSlot<for_each_holder<LambdaType, OldSlot, BlockSize, TileSize, MayBeEmpty>, NewSlot> {
+    using type = for_each_holder<LambdaType, NewSlot, BlockSize, TileSize, MayBeEmpty>;
 };
 
 // Specialization for lambda_holder (REDUCE, AGGREGATE)

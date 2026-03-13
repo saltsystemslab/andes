@@ -23,5 +23,6 @@ int test_foreach_billion_block4();
 int test_foreach_dynamic_fanout();
 int test_foreach_small_fanout();
 int test_foreach_million_fanout();
+int test_foreach_zero_dims_no_close();
 
 #endif

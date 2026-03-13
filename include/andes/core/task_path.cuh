@@ -40,8 +40,8 @@ struct GetForEachNDims {
     static constexpr uint32_t value = 1;  ///< Default dimension count
 };
 
-template<typename LambdaType, size_t MetadataSlot>
-struct GetForEachNDims<for_each_holder<LambdaType, MetadataSlot>> {
+template<typename LambdaType, size_t MetadataSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty>
+struct GetForEachNDims<for_each_holder<LambdaType, MetadataSlot, BlockSize, TileSize, MayBeEmpty>> {
     static constexpr uint32_t value = 2;  ///< TODO: extract from lambda return type
 };
 

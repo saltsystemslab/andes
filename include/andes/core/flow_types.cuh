@@ -217,8 +217,8 @@ struct ComputeHolderOutput {
 };
 
 // Specialization for FOR_EACH: forwards arguments unchanged
-template<typename Lambda, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<for_each_holder<Lambda, SourceIndex, BlockSize, TileSize>, Context, Args...> {
+template<typename Lambda, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, typename Context, typename... Args>
+struct ComputeHolderOutput<for_each_holder<Lambda, SourceIndex, BlockSize, TileSize, MayBeEmpty>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 

@@ -80,3 +80,7 @@ TEST_F(ForEachTest, ForEachSmallFanout) {
 TEST_F(ForEachTest, ForEachMillionFanout) {
     EXPECT_EQ(test_foreach_million_fanout(), TEST_SUCCESS);
 }
+
+TEST_F(ForEachTest, ForEachZeroDimsNoClose) {
+    EXPECT_EQ(test_foreach_zero_dims_no_close(), TEST_SUCCESS);
+}

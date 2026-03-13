@@ -207,7 +207,6 @@ struct ForEachDims250 {
 struct ForEachDimsTid {
     template<typename Context>
     __device__ auto operator()(Context& ctx, uint64_t parent_tid) const {
-        uint64_t my_tid = ctx.get_task_id();
         uint64_t spawn_count = parent_tid > 0 ? parent_tid : 1;
         // printf("ForEachDimsTid: my_tid=%llu, parent_tid=%llu, spawning %llu children\n", 
         //        my_tid, parent_tid, spawn_count);
@@ -829,6 +828,61 @@ int test_foreach_small_fanout() {
     TestExecutor::free_on_device(executor);
     
     return (result == 100ULL) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+struct ForEachDims2 {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, uint64_t input) const {
+        return DIMS<1>(2);
+    }
+};
+
+// for_each(0) should not spawn any work or close the reducer
+struct ForEachByTid {
+    template<typename Context>
+    __device__ auto operator()(Context& ctx, uint64_t input) const {
+        uint64_t tid = ctx.get_task_id();
+        // tid=0 returns DIMS<1>(0) (no work), tid=1 returns DIMS<1>(1) (one task)
+
+        printf("TID %lu running!\n", tid);
+        return DIMS<1>(tid);
+    }
+};
+
+int test_foreach_zero_dims_no_close() {
+    ensure_foreach_allocator();
+
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 100;
+    const uint64_t slots_per_block = 1024;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    // Flow: for_each(2) -> for_each(tid) -> return_one -> reduce
+    // tid=0: for_each(0) -> spawns nothing
+    // tid=1: for_each(1) -> spawns 1 task that returns 1
+    // Reduce should get exactly 1
+    auto my_flow = flow(executor)
+        .for_each(ForEachDims2{})
+        .for_each(for_each_builder(ForEachByTid{}).may_be_empty())
+        .transform(ReturnOne{})
+        .reduce(SumReduceU64{});
+
+    auto finalized = my_flow.finalize_with_result();
+    auto handle = finalized.submit(0ULL);
+
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple.template get<0>();
+    printf("ForEach zero dims no close: result=%llu, expected=1\n", result);
+
+    TestExecutor::free_on_device(executor);
+
+    return (result == 1ULL) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
 int test_foreach_million_fanout() {

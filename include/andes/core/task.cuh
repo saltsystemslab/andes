@@ -740,6 +740,9 @@ public:
                 auto dims = apply_holder(holder, current_args, ctx);
                 uint64_t total_size = dims.get_size();
 
+                if constexpr (!holder.may_be_empty) {
+                    andes_assert(total_size != 0, "for_each returned 0 dimensions without .may_be_empty() annotation\n");
+                }
 
                 if (total_size != 0){
 
@@ -748,24 +751,17 @@ public:
                         current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
                     next_task->n_threads_in_task = total_size;
 
-                    //printf("FOR_EACH: tid=%llu submitting task\n", ctx.get_task_id());
-                    
                     // Ensure task is fully initialized before submitting
                     __threadfence_system();
-                    
+
                     // Submit the task to next round so it gets executed
                     ctx.executor->submit(next_task, ctx.round);
-                    
-                    //printf("FOR_EACH: tid=%llu done, setting filter_passed=false\n", ctx.get_task_id());
-                    
-                    //next task doesn't depend on launch of this - return.
-                    ctx.filter_passed = false;
-                    
-                    //printf("FOR_EACH: tid=%llu returning\n", ctx.get_task_id());
-                    
 
                 }
-                
+
+                // Always stop current chain - for_each is a terminal point
+                // whether it spawns work or not
+                ctx.filter_passed = false;
 
                 return current_args;
             }

@@ -1,3 +1,7 @@
 [submodule "gpu_error"]
 	path = gpu_error
 	url = https://github.com/saltsystemslab/gpu_error.git
+[submodule "gallatin"]
+	path = gallatin
+	url = https://github.com/saltsystemslab/gallatin.git
+	branch = inlined_commands

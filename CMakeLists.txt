@@ -55,11 +55,7 @@ target_include_directories(gpu_ann INTERFACE
 
 
 
-CPMAddPackage(
-  NAME gallatin
-  GITHUB_REPOSITORY saltsystemslab/gallatin
-  GIT_TAG origin/inlined_commands
-)
+add_subdirectory(gallatin)
 
 CPMAddPackage (
   NAME argparse

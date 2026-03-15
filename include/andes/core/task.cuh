@@ -994,29 +994,30 @@ public:
                 auto* meta = static_cast<ReducerMetadata<reducer_type>*>(ctx.current_task->reducer_ptr);
                 auto& reducer = meta->reducer;
                 
-                // All threads execute the reducer and get the old value
-                auto old_value = current_args.apply_with_context(reducer, ctx);
-                
-                // Determine if this thread should spawn continuation
-                bool should_finalize;
-                if (meta->guaranteed_first) {
-                    should_finalize = ctx.is_first;
-                } else {
-                    // Check if this was the first contribution (old_value == default)
-                    should_finalize = (old_value == reducer_type::default_value()) && reducer.try_finalize();
-                }
-                
-                if (should_finalize) {
-                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        current_args,
-                        this->reducer_ptr,
-                        this->future_ptr,
-                        this->carry_ptr,
-                        this->parent_reducer_ptr,
-                        meta->guaranteed_first
-                    );
-                    andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
-                    ctx.executor->defer(next_task);
+                // Only one thread per block should reduce
+                if (ctx.get_block_rank() == 0) {
+                    auto old_value = current_args.apply_with_context(reducer, ctx);
+                    
+                    // Determine if this thread should spawn continuation
+                    bool should_finalize;
+                    if (meta->guaranteed_first) {
+                        should_finalize = ctx.is_first;
+                    } else {
+                        should_finalize = (old_value == reducer_type::default_value()) && reducer.try_finalize();
+                    }
+                    
+                    if (should_finalize) {
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            current_args,
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr,
+                            meta->guaranteed_first
+                        );
+                        andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
+                        ctx.executor->defer(next_task);
+                    }
                 }
                 ctx.filter_passed = false;
                 

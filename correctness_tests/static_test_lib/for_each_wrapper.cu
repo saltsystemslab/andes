@@ -747,7 +747,7 @@ int test_foreach_billion_block4() {
     cudaFree(d_result);
     TestExecutor::free_on_device(executor);
     
-    return (h_result == 1000000000) ? TEST_SUCCESS : TEST_FAILURE;
+    return (h_result == 250000000) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
 

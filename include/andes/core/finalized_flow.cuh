@@ -737,7 +737,9 @@ public:
     // Submit without future (fire-and-forget)
     template<typename... Args>
     void submit(Args... args) {
-        auto initial_args = make_arg_pack(args...);
+        // Store input handles to keep their device futures alive
+        (store_if_handle(args), ...);
+        auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
         submit_with_future_kernel<<<1, 1>>>(
             device_task_path.get(), 
             executor, 
@@ -746,6 +748,16 @@ public:
         );
         cudaDeviceSynchronize();
     }
+    
+private:
+    template<typename T>
+    void store_if_handle(T&& arg) {
+        if constexpr (is_submission_handle<std::decay_t<T>>::value) {
+            ActiveHandleManager::instance().add(std::make_shared<std::decay_t<T>>(arg));
+        }
+    }
+    
+public:
     
     // Submit with future for result retrieval
     template<typename... ResultTypes, typename... Args>

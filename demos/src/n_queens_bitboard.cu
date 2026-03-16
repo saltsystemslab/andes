@@ -199,7 +199,7 @@ struct build_bitboard_flow {
     template<typename FlowType>
     static auto apply(FlowType flow) {
         auto next = flow
-            .for_each(for_each_valid_position<N>{})
+            .for_each(for_each_builder(for_each_valid_position<N>{}).may_be_empty())
             .transform(place_queen_at_position<N>{})
             .transform(increment_round<N>{});
         

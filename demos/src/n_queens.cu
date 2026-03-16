@@ -131,7 +131,7 @@ struct build_n_queens_flow {
     template<typename FlowType>
     static auto apply(FlowType flow) {
         auto next_flow = flow
-            .for_each(for_each_n_queens<N>{})
+            .for_each(for_each_builder(for_each_n_queens<N>{}).may_be_empty())
             .transform(play_n_queens_one_round<N>{})
             .filter(filter_valid_queens<N>{})
             .transform(increment_n_queens_round<N>{});

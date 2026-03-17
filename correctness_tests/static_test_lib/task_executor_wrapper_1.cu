@@ -274,12 +274,12 @@ int test_task_execution_direct() {
     
     // Directly launch process_tasks_kernel from host
     uint64_t n_threads = n_tasks * queue_threads_per_task;
-    uint64_t n_blocks = (n_threads - 1) / EXECUTOR_BLOCK_SIZE + 1;
+    uint64_t n_blocks = (n_threads - 1) / TestExecutor::ExecutorBlockSize + 1;
     
-    printf("Direct launch: n_tasks=%d n_threads=%lu n_blocks=%lu EXECUTOR_BLOCK_SIZE=%d\n", 
-           n_tasks, n_threads, n_blocks, EXECUTOR_BLOCK_SIZE);
+    printf("Direct launch: n_tasks=%d n_threads=%lu n_blocks=%lu TestExecutor::ExecutorBlockSize=%d\n", 
+           n_tasks, n_threads, n_blocks, TestExecutor::ExecutorBlockSize);
     
-    process_tasks_kernel<TestExecutor><<<n_blocks, EXECUTOR_BLOCK_SIZE, 8192>>>(executor, round, queue_id, queue_threads_per_task, n_tasks, 8192);
+    process_tasks_kernel<TestExecutor><<<n_blocks, TestExecutor::ExecutorBlockSize, 8192>>>(executor, round, queue_id, queue_threads_per_task, n_tasks, 8192);
     cudaDeviceSynchronize();
     
     int h_result;

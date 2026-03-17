@@ -17,10 +17,6 @@
 #include <andes/core/holder_queue.cuh>
 
 
-#ifndef EXECUTOR_BLOCK_SIZE
-#define EXECUTOR_BLOCK_SIZE 256
-#endif
-
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
 #define EXECUTOR_SMEM_SIZE_DEFAULT 8192
 #endif
@@ -189,7 +185,7 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
     }
 
     if (tid == 0) {
-        swap_and_drain_holder_queues<Executor><<<(active_queue_n_blocks-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
+        swap_and_drain_holder_queues<Executor><<<(active_queue_n_blocks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
     }
 
 }
@@ -241,7 +237,7 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
     andes::global_free(allocation);
 
     if (tid == 0) {
-        swap_and_drain_free_queues<Executor><<<(active_queue_n_blocks-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
+        swap_and_drain_free_queues<Executor><<<(active_queue_n_blocks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
     }
 
 }
@@ -292,9 +288,9 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             uint64_t n_threads = n_tasks_in_round * my_queue_threads_per_task;
 
-            uint64_t n_blocks = (n_threads-1ULL)/EXECUTOR_BLOCK_SIZE+1;
+            uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
 
-            process_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
+            process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
             live_kernel_launches = 1;
 
         }
@@ -315,10 +311,10 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             
             andes_assert(executor != nullptr, "Executor is empty?");
             andes_assert(n_blocks != 0, "Bad # of blocks: ", n_blocks, "\n");
-            andes_assert(EXECUTOR_BLOCK_SIZE != 0, "Bad executor block size of ", EXECUTOR_BLOCK_SIZE, "\n");
+            andes_assert(Executor::ExecutorBlockSize != 0, "Bad executor block size of ", Executor::ExecutorBlockSize, "\n");
 
 
-            clean_tasks_kernel<Executor><<<n_blocks, EXECUTOR_BLOCK_SIZE, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
+            clean_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
  
         }
 
@@ -335,7 +331,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             uint64_t n_deferred_blocks = (deferred_frees-1)/executor->slots_per_block()+1;
 
-            drain_free_queue<Executor><<<(deferred_frees-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, deferred_frees, n_deferred_blocks, round);
+            drain_free_queue<Executor><<<(deferred_frees-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, deferred_frees, n_deferred_blocks, round);
 
 
         }
@@ -363,7 +359,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
                 uint64_t n_deferred_blocks = (deferred_tasks-1)/executor->slots_per_block()+1;
 
-                drain_holder_queue<Executor><<<(deferred_tasks-1)/EXECUTOR_BLOCK_SIZE+1, EXECUTOR_BLOCK_SIZE, 0, cudaStreamTailLaunch>>>(executor, deferred_tasks, n_deferred_blocks, round);
+                drain_holder_queue<Executor><<<(deferred_tasks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, deferred_tasks, n_deferred_blocks, round);
 
                 executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
 
@@ -390,7 +386,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
  *  - one queue accumulates new tasks
  *  - one queue releases tasks.
  */
-template <typename Task, template<typename, typename, typename> class Context>
+template <typename Task, template<typename, typename, typename> class Context, uint32_t executorBlockSize=256>
 class Executor {
 public:
 
@@ -403,6 +399,8 @@ public:
     using HolderQueueType = HolderQueue<Task>;
 
     using FreeQueueType = HolderQueue<Task, true>;
+
+    static constexpr uint32_t ExecutorBlockSize = executorBlockSize;
 
     static_assert(sizeof(Task) == 8, "Bad task size");
 

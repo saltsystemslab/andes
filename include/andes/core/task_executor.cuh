@@ -243,6 +243,12 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 }
 
 
+// template <typename Executor, typename Task>
+// __global__ void print_stats_kernel(){
+
+// }
+
+
 
 // Controller of executor
 // handles task dispatch, self-scheduling, cleanup, and termination.
@@ -390,7 +396,7 @@ template <typename Task, template<typename, typename, typename> class Context, u
 class Executor {
 public:
 
-    using my_type = Executor<Task, Context>;
+    using my_type = Executor<Task, Context, executorBlockSize>;
 
     using MultiQueueType = MultiQueue<Task>;
 

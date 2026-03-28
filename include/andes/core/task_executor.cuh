@@ -37,7 +37,7 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
     auto allocator = executor->init_allocator(&smem[0], smem_bytes);
 
 
-    __threadfence_system();
+    __threadfence();
 
     uint64_t tid = gpu_error::get_tid();
 
@@ -80,7 +80,7 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
     
     //ensure children are synchronized.
     //__threadfence();
-    __threadfence_system();
+    __threadfence();
 
 }
 
@@ -121,7 +121,7 @@ __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t
     }
     
 
-    __threadfence_system();
+    __threadfence();
 
 }
 
@@ -131,7 +131,7 @@ __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t
 template <typename Executor>
 __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t active_queue_n_blocks, uint32_t active_queue, uint32_t round){
 
-    __threadfence_system();
+    __threadfence();
 
     uint64_t tid = gpu_error::get_tid();
 
@@ -147,7 +147,7 @@ __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t activ
     //holder queue does not free these tasks - eventually they move to the executor
     executor->holder_queue.reset_queue_block(active_queue, tid);
 
-    __threadfence_system();
+    __threadfence();
 
 }
 
@@ -160,7 +160,7 @@ __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t activ
 template <typename Executor>
 __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
 
-    __threadfence_system();
+    __threadfence();
 
     uint64_t tid = gpu_error::get_tid();
 
@@ -194,7 +194,7 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
 template <typename Executor>
 __global__ void swap_and_drain_free_queues(Executor * executor, uint64_t active_queue_n_blocks, uint32_t active_queue, uint32_t round){
 
-    __threadfence_system();
+    __threadfence();
 
     uint64_t tid = gpu_error::get_tid();
 
@@ -209,7 +209,7 @@ __global__ void swap_and_drain_free_queues(Executor * executor, uint64_t active_
     //holder queue does not free these tasks - eventually they move to the executor
     executor->free_queue.reset_queue_block(active_queue, tid);
 
-    __threadfence_system();
+    __threadfence();
 
 }
 
@@ -222,7 +222,7 @@ __global__ void swap_and_drain_free_queues(Executor * executor, uint64_t active_
 template <typename Executor>
 __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
 
-    __threadfence_system();
+    __threadfence();
 
     uint64_t tid = gpu_error::get_tid();
 

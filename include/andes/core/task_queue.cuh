@@ -226,7 +226,7 @@ public:
             }
         }
         
-        __threadfence_system();
+        __threadfence();
 
     }
 
@@ -310,13 +310,13 @@ public:
 
         __syncthreads();
         
-        __threadfence_system();
+        __threadfence();
 
     }
 
     __device__ Task read_task(uint64_t my_task_id){
 
-        __threadfence_system(); 
+        __threadfence(); 
 
         uint64_t my_task_buffer = my_task_id/memory_pool->slots_per_block;
         uint64_t my_internal_index = my_task_id % memory_pool->slots_per_block;

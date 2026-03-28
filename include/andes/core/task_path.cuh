@@ -277,7 +277,7 @@ public:
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
 
-                __threadfence_system();
+                __threadfence();
                 executor->submit(new_task, round);
             }
         }
@@ -305,7 +305,7 @@ public:
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
 
-                __threadfence_system();
+                __threadfence();
                 executor->submit(new_task, round);
             }
         }

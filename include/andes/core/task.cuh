@@ -773,7 +773,7 @@ public:
                     next_task->n_threads_in_task = total_size;
 
                     // Ensure task is fully initialized before submitting
-                    __threadfence_system();
+                    __threadfence();
 
                     // Submit the task to next round so it gets executed
                     ctx.executor->submit(next_task, ctx.round);
@@ -800,7 +800,7 @@ public:
                         current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
                     next_task->n_threads_in_task = total_size;
 
-                    __threadfence_system();
+                    __threadfence();
                     ctx.executor->submit(next_task, ctx.round);
                     ctx.filter_passed = false;
                 }

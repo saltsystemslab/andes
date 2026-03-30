@@ -250,6 +250,28 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 
 
 
+// Grid-stride kernel for single-task queues.
+// Each CUDA block processes multiple logical tasks in a loop, improving L2 cache reuse.
+// Launched with blockDim.x == task->block_size, so all threads are active.
+template <typename Executor>
+__global__ void process_single_task_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t n_logical_tasks, uint32_t smem_bytes){
+
+    extern __shared__ uint32_t smem[];
+
+    auto task = executor->get_task(round, queue_id, 0);
+
+    for (uint64_t lt = blockIdx.x; lt < n_logical_tasks; lt += gridDim.x) {
+
+        // Reset shared memory allocator for each iteration
+        auto allocator = executor->init_allocator(&smem[0], smem_bytes);
+
+        task->run(allocator, round, lt, threadIdx.x);
+
+        __syncthreads();
+    }
+}
+
+
 // Controller of executor
 // handles task dispatch, self-scheduling, cleanup, and termination.
 template <typename Executor, typename Task>
@@ -288,7 +310,21 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         uint64_t n_tasks_in_round = executor->get_n_live_tasks(round, queue_id);
 
 
-        if (n_tasks_in_round != 0){
+        if (n_tasks_in_round == 1 && my_queue_threads_per_task > Executor::ExecutorBlockSize){
+
+            // Fast path: single task with many threads — use grid-stride kernel
+            auto task = executor->get_task(round, queue_id, 0);
+            uint64_t n_logical_tasks = task->n_threads_in_task;
+            uint32_t bs = task->block_size;
+
+            // Cap grid size for L2 cache efficiency
+            constexpr uint64_t max_resident_blocks = 2048;
+            uint64_t n_blocks = n_logical_tasks < max_resident_blocks ? n_logical_tasks : max_resident_blocks;
+
+            process_single_task_kernel<Executor><<<n_blocks, bs, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, n_logical_tasks, executor->smem_bytes);
+            live_kernel_launches = 1;
+
+        } else if (n_tasks_in_round != 0){
 
             //printf("Launching %lu tasks in queue %u\n", n_tasks_in_round, queue_id);
 

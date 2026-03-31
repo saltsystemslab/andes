@@ -314,7 +314,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         uint64_t n_tasks_in_round = executor->get_n_live_tasks(round, queue_id);
 
 
-        if (n_tasks_in_round == 1 && my_queue_threads_per_task > Executor::ExecutorBlockSize){
+        if (n_tasks_in_round == 1 && my_queue_threads_per_task > Executor::ExecutorBlockSize && ANDES_ONE_TASK_KERNEL){
 
             printf("Executing fast path fused kernel\n");
             // Fast path: single task with many threads — use grid-stride kernel

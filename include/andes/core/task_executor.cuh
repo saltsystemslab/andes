@@ -21,6 +21,10 @@
 #define EXECUTOR_SMEM_SIZE_DEFAULT 8192
 #endif
 
+#ifndef ANDES_ONE_TASK_KERNEL
+#define ANDES_ONE_TASK_KERNEL 0
+#endif
+
 namespace andes {
 
 
@@ -312,6 +316,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
         if (n_tasks_in_round == 1 && my_queue_threads_per_task > Executor::ExecutorBlockSize){
 
+            printf("Executing fast path fused kernel\n");
             // Fast path: single task with many threads — use grid-stride kernel
             auto task = executor->get_task(round, queue_id, 0);
             uint64_t n_logical_tasks = task->n_threads_in_task;

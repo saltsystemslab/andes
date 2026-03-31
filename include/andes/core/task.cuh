@@ -236,12 +236,20 @@ struct FlowTask : public GpuTaskBase {
     __host__ __device__ FlowTask(HolderChainType h, ArgPack<Args...> a, std::remove_reference_t<TaskPathType>* tp, DIMS<N_DIMS> d, uint32_t n_threads = 1) 
         : GpuTaskBase(n_threads, BlockSize, TileSize), holder_chain(h), args(a), task_path_ptr(tp), dims(d) {
         
+        // Set devirtualized run pointer
+        run_direct = &FlowTask::run_trampoline;
+
         // Initialize metadata slots to nullptr
         if constexpr (NUM_METADATA_SLOTS > 0) {
             for (size_t i = 0; i < NUM_METADATA_SLOTS; ++i) {
                 metadata_slots[i] = nullptr;
             }
         }
+    }
+
+    /// Static trampoline that casts to concrete type and calls run() directly (no vtable)
+    __device__ static bool run_trampoline(GpuTaskBase* base, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id) {
+        return static_cast<FlowTask*>(base)->run(allocator, round, tid, block_id);
     }
 
 public:

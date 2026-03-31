@@ -92,6 +92,11 @@ namespace andes {
     }
 
 
+    // Reset bump pointer without __syncthreads() — caller must sync externally.
+    __device__ void reset(){
+      memory[0] = 16;
+    }
+
     //alignment to 16 bytes.
     __device__ void * allocate(uint32_t n_bytes){
 

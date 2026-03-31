@@ -39,6 +39,12 @@ struct GpuTaskBase {
   void* carry_ptr;             ///< Pointer to carried data (separate from reducer)
   bool is_first;               ///< True if the spawning thread was the designated "first"
 
+  /// Function pointer type for devirtualized run calls
+  using run_fn_t = bool (*)(GpuTaskBase*, smem_allocator, uint32_t, uint64_t, uint32_t);
+
+  /// Direct (non-virtual) run function pointer, set at construction by concrete task types
+  run_fn_t run_direct;
+
   /**
    * @brief Construct a new GpuTaskBase
    * 
@@ -47,7 +53,7 @@ struct GpuTaskBase {
    * @param tiles Number of tiles for parallel execution
    */
   __host__ __device__ GpuTaskBase(uint32_t n_threads = 1, uint32_t blocks = 1, uint32_t tiles = 1) 
-    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), tile_size(tiles), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr), is_first(false) {}
+    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), tile_size(tiles), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr), is_first(false), run_direct(nullptr) {}
 
   /**
    * @brief Execute one round of the task

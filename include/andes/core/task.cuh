@@ -221,7 +221,7 @@ struct LastHolderIsFastReduce {
     static constexpr bool value = check<N>::value;
 };
 
-// Lightweight block team — replaces cooperative_groups::tiled_partition to avoid register bloat
+// Lightweight block team — uses cooperative_groups when BS <= 32, raw sync otherwise
 template<uint32_t BS>
 struct LightBlockTeam {
     __device__ uint32_t thread_rank() const { return threadIdx.x % BS; }
@@ -229,7 +229,6 @@ struct LightBlockTeam {
     __device__ void sync() const { __syncthreads(); }
     template<typename T>
     __device__ T shfl(T val, uint32_t src) const {
-        // For full-block teams, broadcast via smem is simplest
         __shared__ T _shfl_tmp;
         if (threadIdx.x % BS == src) _shfl_tmp = val;
         __syncthreads();
@@ -246,12 +245,26 @@ struct LightCtx {
     uint64_t tid;
     uint32_t block_rank_val;
     bool filter_passed = true;
+    static constexpr uint32_t block_size = BS;
+    static constexpr uint32_t tile_size = TS;
 
     __device__ uint64_t get_task_id() const { return tid; }
     __device__ uint64_t get_tid() const { return tid; }
     __device__ uint32_t get_block_rank() const { return block_rank_val; }
-    __device__ LightBlockTeam<BS> get_block_team() const { return {}; }
-    __device__ LightBlockTeam<TS> get_tile_team() const { return {}; }
+    __device__ auto get_block_team() const {
+        if constexpr (BS <= 32) {
+            return cooperative_groups::tiled_partition<BS>(cooperative_groups::this_thread_block());
+        } else {
+            return LightBlockTeam<BS>{};
+        }
+    }
+    __device__ auto get_tile_team() const {
+        if constexpr (TS <= 32) {
+            return cooperative_groups::tiled_partition<TS>(cooperative_groups::this_thread_block());
+        } else {
+            return LightBlockTeam<TS>{};
+        }
+    }
     __device__ void* allocate(uint32_t n_bytes) { return alloc.allocate(n_bytes); }
     template<typename Group>
     __device__ void* allocate(uint32_t n_bytes, Group& team) {
@@ -285,8 +298,6 @@ template<typename KArgs, typename ExecutorType>
 __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks) {
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, KArgs::tile_size>;
-    using InitialArgsTuple = typename KArgs::initial_args_tuple;
-    constexpr size_t TaskIndex = KArgs::task_index;
 
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
@@ -299,13 +310,11 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
         LCtx ctx{allocator, valid ? logical_tid : 0, block_rank};
-        if (valid) {
-            local_args.apply_with_context(kargs.holder_chain.holders.template get<0>().lambda, ctx);
+        if constexpr (KArgs::holder_chain_type_alias::template holder_at<0>::operation != operator_type::CLOSE) {
+            if (valid) {
+                local_args.apply_with_context(kargs.holder_chain.holders.template get<0>().lambda, ctx);
+            }
         }
-    }
-
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        // Finalization handled by launch_custom_kernel
     }
 }
 
@@ -314,8 +323,6 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     using HCT = typename KArgs::holder_chain_type_alias;
     using reducer_wrapper_type = typename HCT::template holder_at<HCT::num_holders - 1>::lambda_type;
     using value_type = typename reducer_wrapper_type::value_type;
-    using InitialArgsTuple = typename KArgs::initial_args_tuple;
-    constexpr size_t TaskIndex = KArgs::task_index;
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, KArgs::tile_size>;
 
@@ -446,7 +453,9 @@ struct FlowTask : public GpuTaskBase {
     __device__ void launch_custom_kernel(void* executor_ptr, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) override {
         using executor_type = typename std::remove_reference_t<TaskPathType>::executor_type;
         auto* executor = static_cast<executor_type*>(executor_ptr);
-        uint32_t block_sz = executor_type::ExecutorBlockSize;
+        // For BS=1, no team sync needed — launch with ExecutorBlockSize for occupancy.
+        // For BS>1, launch with BS so __syncthreads() covers the full cooperative group.
+        uint32_t block_sz = (BlockSize == 1) ? executor_type::ExecutorBlockSize : BlockSize;
 
         using KArgs = KernelArgs<HolderChainType, std::remove_reference_t<TaskPathType>, BlockSize, TileSize, TaskIndex, InitialArgsTuple, Args...>;
         KArgs kargs{

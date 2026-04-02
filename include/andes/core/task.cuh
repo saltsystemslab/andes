@@ -361,15 +361,15 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
         if (valid) {
             if constexpr (run_count == 0) {
                 // CLOSE-only group: thread 0 writes input args directly
-                if (logical_tid == 0 && close_dest != nullptr) {
+                if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
                     using dest_type = decltype(local_args);
                     *static_cast<dest_type*>(close_dest) = local_args;
                 }
             } else {
                 auto result = run_holder_chain<0, run_count>(kargs.holder_chain, ctx, local_args);
                 if constexpr (last_is_close) {
-                    // First valid thread writes result to pre-allocated next task args
-                    if (logical_tid == 0 && close_dest != nullptr) {
+                    // First thread of first logical task writes result to pre-allocated next task args
+                    if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
                         auto result_pack = tuple_to_argpack(result);
                         using dest_type = decltype(result_pack);
                         *static_cast<dest_type*>(close_dest) = result_pack;

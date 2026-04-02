@@ -333,17 +333,16 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                 uint64_t n_logical_tasks = task->n_threads_in_task;
                 uint32_t bs = task->block_size;
 
-                constexpr uint64_t max_resident_blocks = 2048;
                 uint32_t tasks_per_cuda_block = Executor::ExecutorBlockSize / bs;
                 if (tasks_per_cuda_block == 0) tasks_per_cuda_block = 1;
                 uint64_t total_blocks_needed = (n_logical_tasks + tasks_per_cuda_block - 1) / tasks_per_cuda_block;
-                uint64_t n_blocks = total_blocks_needed < max_resident_blocks ? total_blocks_needed : max_resident_blocks;
 
                 if (task->fast_reduce) {
                     uint32_t launch_smem = executor->smem_bytes;
-                    task->launch_custom_kernel((void*)executor, round, n_logical_tasks, (uint32_t)n_blocks, launch_smem);
+                    task->launch_custom_kernel((void*)executor, round, n_logical_tasks, (uint32_t)total_blocks_needed, launch_smem);
                     live_kernel_launches = 1;
                 } else {
+                    uint64_t n_blocks = total_blocks_needed < 2048 ? total_blocks_needed : 2048;
                     uint32_t launch_smem = executor->smem_bytes;
                     process_single_task_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, launch_smem, cudaStreamFireAndForget>>>(executor, task, task->run_direct, round, n_logical_tasks, launch_smem, bs, (uint32_t)n_blocks);
                     live_kernel_launches = 1;

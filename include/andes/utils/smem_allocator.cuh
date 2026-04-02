@@ -107,14 +107,21 @@ namespace andes {
 
       //16 byte alignment
       uint32_t n_bytes_adjusted = round_bytes_up(n_bytes);
+      uint32_t capacity = memory[1] - 16;  // usable space after header
 
-      uint32_t reservation_start = atomicAdd(&memory[0], n_bytes_adjusted);
+      andes_assert(n_bytes_adjusted <= capacity, "Single allocation of size ", n_bytes, " exceeds total smem ", capacity, "\n");
 
-      andes_assert(reservation_start+n_bytes_adjusted <= memory[1], "Allocation of size ", n_bytes, " bleeds beyond supported size ", memory[1], "starting offset: ", reservation_start, "\n");
+      while (true) {
+          uint32_t reservation_start = atomicAdd(&memory[0], n_bytes_adjusted);
+          uint32_t offset = (reservation_start - 16) % capacity;
 
-      //printf("Reservation start is %u, memory is %lx\n", reservation_start, memory);
-      return (void *) &memory[reservation_start/4];
+          // Check if this allocation fits without wrapping mid-allocation
+          if (offset + n_bytes_adjusted <= capacity) {
+              return (void *) &memory[(16 + offset) / 4];
+          }
 
+          // Allocation straddled the wrap boundary — retry
+      }
 
     }
 

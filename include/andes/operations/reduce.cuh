@@ -43,6 +43,7 @@ struct AggregateByKeyMetadataBase : ReducerMetadataBase {
 /// Metadata for aggregate_by_key operation
 template<typename Key, typename Value>
 struct AggregateByKeyMetadata : AggregateByKeyMetadataBase {
+    using AggregateByKeyMetadataBase::try_finalize;
     using ValueVector = ConcurrentVector<Value, 64, 4096>;
     using table_type = AggregateHashTable<Key, Value>;
     

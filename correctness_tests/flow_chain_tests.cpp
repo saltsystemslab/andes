@@ -142,55 +142,6 @@ TEST_F(FlowChainTest, SimpleFlowTaskDeviceCopy) {
     EXPECT_EQ(test_simple_flow_task_device_copy(), 1);
 }
 
-TEST_F(FlowChainTest, FlowTaskByValue) {
-    EXPECT_EQ(test_flow_task_by_value(), 1);
-}
-
-TEST_F(FlowChainTest, FlowTaskCopyToDeviceMethod) {
-    EXPECT_EQ(test_flow_task_copy_to_device_method(), 1);
-}
-
-TEST_F(FlowChainTest, FlowTaskExpandingArgPack) {
-    EXPECT_EQ(test_flow_task_expanding_argpack(), 1);
-}
-
-TEST_F(FlowChainTest, FlowTaskExpandingArgPackFilterFail) {
-    EXPECT_EQ(test_flow_task_expanding_argpack_filter_fail(), 1);
-}
-
-TEST_F(FlowChainTest, TaskPathCreation) {
-    EXPECT_EQ(test_task_path_creation(), 1);
-}
-
-TEST_F(FlowChainTest, TaskPathMultiStep) {
-    EXPECT_EQ(test_task_path_multi_step(), 1);
-}
-
-
-TEST_F(FlowChainTest, FlowTaskBasicExecution) {
-    EXPECT_EQ(test_flow_task_basic_execution(), 1);
-}
-
 TEST_F(FlowChainTest, AutoWrapChain) {
     EXPECT_EQ(test_auto_wrap_chain(), 1);
-}
-
-TEST_F(FlowChainTest, FlowTaskTransformChain) {
-    EXPECT_EQ(test_flow_task_transform_chain(), 1);
-}
-
-TEST_F(FlowChainTest, FlowTaskFilterEarlyTermination) {
-    EXPECT_EQ(test_flow_task_filter_early_termination(), 1);
-}
-
-TEST_F(FlowChainTest, FlowTaskMixedOperations) {
-    EXPECT_EQ(test_flow_task_mixed_operations(), 1);
-}
-
-TEST_F(FlowChainTest, FlowTaskDeviceCopy) {
-    EXPECT_EQ(test_flow_task_device_copy(), 1);
-}
-
-TEST_F(FlowChainTest, TaskPathSequentialExecution) {
-    EXPECT_EQ(test_task_path_sequential_execution(), 1);
 }

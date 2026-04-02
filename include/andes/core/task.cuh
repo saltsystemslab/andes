@@ -29,6 +29,13 @@
 
 namespace andes {
 
+/// Trait: true if T is a non-void type whose executor_type is also non-void.
+template<typename T, typename = void>
+struct has_valid_executor : std::false_type {};
+template<typename T>
+struct has_valid_executor<T, std::void_t<typename std::remove_reference_t<T>::executor_type>>
+    : std::bool_constant<!std::is_void_v<typename std::remove_reference_t<T>::executor_type>> {};
+
 // Forward declaration from finalized_flow.cuh
 template<typename T> 
 struct ExtractCudaTupleTypes;
@@ -294,10 +301,51 @@ struct KernelArgs {
     using task_path_type = TaskPathType;
 };
 
+/// Compile-time: compute the ArgPack output type of running holders [I..Stop) starting from InputArgPack.
+template<size_t I, size_t Stop, typename HolderChainType, typename InputArgPack, typename = void>
+struct CloseOutputType {
+    using type = InputArgPack;  // I >= Stop: identity
+};
+
+template<size_t I, size_t Stop, typename HolderChainType, typename... InArgs>
+struct CloseOutputType<I, Stop, HolderChainType, ArgPack<InArgs...>, std::enable_if_t<(I < Stop)>> {
+    using holder_type = typename HolderChainType::template holder_at<I>;
+    using raw_result = typename ComputeHolderOutput<holder_type, DummyContext, InArgs...>::type;
+
+    template<typename Result>
+    struct ToArgPack;
+    template<typename... Ts>
+    struct ToArgPack<CudaTuple<Ts...>> { using type = ArgPack<Ts...>; };
+
+    using result_as_argpack = typename ToArgPack<raw_result>::type;
+    using type = typename CloseOutputType<I + 1, Stop, HolderChainType, result_as_argpack>::type;
+};
+
+/// Recursively execute holders [I..Stop) in a typed kernel, converting CudaTuple→ArgPack between steps.
+template<size_t I, size_t Stop, typename HolderChainType, typename Ctx, typename ArgPackType>
+__device__ auto run_holder_chain(HolderChainType& holders, Ctx& ctx, ArgPackType& args) {
+    if constexpr (I >= Stop) {
+        return args;
+    } else {
+        auto result = args.apply_with_context(holders.holders.template get<I>().lambda, ctx);
+        if constexpr (I + 1 >= Stop) {
+            return result;
+        } else {
+            auto next_args = tuple_to_argpack(result);
+            return run_holder_chain<I + 1, Stop>(holders, ctx, next_args);
+        }
+    }
+}
+
 template<typename KArgs, typename ExecutorType>
-__global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks) {
+__global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, KArgs::tile_size>;
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t N = HCT::num_holders;
+    constexpr bool last_is_close = (HCT::template holder_at<N - 1>::operation == operator_type::CLOSE);
+    // Run all holders, or all-but-last if last is CLOSE
+    constexpr size_t run_count = last_is_close ? (N - 1) : N;
 
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
@@ -310,9 +358,23 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
         LCtx ctx{allocator, valid ? logical_tid : 0, block_rank};
-        if constexpr (KArgs::holder_chain_type_alias::template holder_at<0>::operation != operator_type::CLOSE) {
-            if (valid) {
-                local_args.apply_with_context(kargs.holder_chain.holders.template get<0>().lambda, ctx);
+        if (valid) {
+            if constexpr (run_count == 0) {
+                // CLOSE-only group: thread 0 writes input args directly
+                if (logical_tid == 0 && close_dest != nullptr) {
+                    using dest_type = decltype(local_args);
+                    *static_cast<dest_type*>(close_dest) = local_args;
+                }
+            } else {
+                auto result = run_holder_chain<0, run_count>(kargs.holder_chain, ctx, local_args);
+                if constexpr (last_is_close) {
+                    // First valid thread writes result to pre-allocated next task args
+                    if (logical_tid == 0 && close_dest != nullptr) {
+                        auto result_pack = tuple_to_argpack(result);
+                        using dest_type = decltype(result_pack);
+                        *static_cast<dest_type*>(close_dest) = result_pack;
+                    }
+                }
             }
         }
     }
@@ -419,14 +481,8 @@ struct FlowTask : public GpuTaskBase {
 
         // Enable typed kernel for tasks that end with REDUCE (fast path) or CLOSE
         // but not for FOR_EACH or other spawning operations
-        if constexpr (has_fast_reduce) {
+        if constexpr (has_fast_reduce || has_close_ending) {
             fast_reduce = true;
-        } else {
-            // Check if last holder is CLOSE
-            constexpr auto last_op = HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation;
-            if constexpr (last_op == operator_type::CLOSE) {
-                fast_reduce = true;
-            }
         }
 
         // Initialize metadata slots to nullptr
@@ -444,13 +500,19 @@ struct FlowTask : public GpuTaskBase {
 
     static constexpr bool has_close_ending = []() constexpr {
         if constexpr (HolderChainType::num_holders > 0) {
-            return HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation == operator_type::CLOSE;
+            if constexpr (HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation != operator_type::CLOSE)
+                return false;
+            // Disable typed kernel path if any holder before CLOSE is a FILTER
+            return ![]<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((HolderChainType::template holder_at<Is>::operation == operator_type::FILTER) || ...);
+            }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
         }
         return false;
     }();
 
     /// CDP: launch a typed kernel from device code
     __device__ void launch_custom_kernel(void* executor_ptr, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) override {
+        if constexpr (has_valid_executor<TaskPathType>::value) {
         using executor_type = typename std::remove_reference_t<TaskPathType>::executor_type;
         auto* executor = static_cast<executor_type*>(executor_ptr);
         // For BS=1, no team sync needed — launch with ExecutorBlockSize for occupancy.
@@ -476,15 +538,7 @@ struct FlowTask : public GpuTaskBase {
             uint32_t total_smem = reduce_smem + smem_bytes;
             typed_reduce_kernel<KArgs, executor_type><<<capped_blocks, block_sz, total_smem, cudaStreamFireAndForget>>>(
                 kargs, executor, n_logical_tasks, capped_blocks);
-        } else if constexpr (has_close_ending) {
-            uint32_t capped_blocks = n_blocks < 65535 ? n_blocks : 65535;
-            typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
-                kargs, executor, n_logical_tasks);
-        }
 
-        // Defer continuation right here — this thread has nothing else to do.
-        // The continuation won't run until the next executor round (after tail launch sync).
-        if constexpr (has_fast_reduce || has_close_ending) {
             if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
                 if (this->reducer_ptr != nullptr) {
                     this->reducer_ptr->try_finalize();
@@ -493,7 +547,28 @@ struct FlowTask : public GpuTaskBase {
                     make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true);
                 if (next) executor->defer(next);
             }
+        } else if constexpr (has_close_ending) {
+            // Compute the output type of holders before the final CLOSE
+            constexpr size_t run_count = HolderChainType::num_holders - 1;
+            using close_output = typename CloseOutputType<0, run_count, HolderChainType, ArgPack<Args...>>::type;
+
+            // Pre-create continuation task with correct arg shape; kernel fills in the values
+            void* close_dest = nullptr;
+            GpuTaskBase* next = nullptr;
+            if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
+                close_output default_args{};
+                next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                    default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
+                    &close_dest);
+            }
+
+            uint32_t capped_blocks = n_blocks < 65535 ? n_blocks : 65535;
+            typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
+                kargs, executor, n_logical_tasks, close_dest);
+
+            if (next) executor->defer(next);
         }
+        } // end if constexpr (has_executor)
     }
 
 public:

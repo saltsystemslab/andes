@@ -520,10 +520,10 @@ public:
     
     // Overload with reducer, future, carry, and parent_reducer parameters
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
     }
     
 private:
@@ -566,7 +566,7 @@ public:
     
     // Generic: create task with N_DIMS dimensions (N_DIMS deduced from dims argument)
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
         
         auto current_fused_group = fused_groups.template get<Index>();
@@ -591,6 +591,8 @@ public:
         task->carry_ptr = carry;
         task->parent_reducer_ptr = parent_reducer;
         task->is_first = is_first;
+        
+        if (args_out) *args_out = &task->args;
         
         return task;
     }

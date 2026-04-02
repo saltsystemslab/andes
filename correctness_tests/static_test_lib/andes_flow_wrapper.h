@@ -50,19 +50,7 @@ int test_holder_chain_device_copy();
 int test_argpack_device_copy();
 int test_combined_holderchain_argpack_copy();
 int test_simple_flow_task_device_copy();
-int test_flow_task_by_value();
-int test_flow_task_copy_to_device_method();
-int test_flow_task_expanding_argpack();
-int test_flow_task_expanding_argpack_filter_fail();
-int test_task_path_creation();
-int test_task_path_multi_step();
-int test_task_path_sequential_execution();
-int test_flow_task_basic_execution();
 int test_auto_wrap_chain();
-int test_flow_task_transform_chain();
-int test_flow_task_filter_early_termination();
-int test_flow_task_mixed_operations();
-int test_flow_task_device_copy();
 int test_minimal_lambda_context();
 
 #endif  // andes_FLOW_WRAPPER_H

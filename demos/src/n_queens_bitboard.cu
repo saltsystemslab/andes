@@ -144,25 +144,38 @@ template<int N>
 struct state_to_count {
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, bitboard_state<N> state, int round) const {
-        int num_queens = __popc(state.cur);
-        
+        // Three-level early leaf: at N-3, count last 3 rows serially.
+        // This avoids spawning tasks for the densest levels of the tree.
+        if (round == N - 3) {
+            int total = 0;
+            int valid_n3 = state.valid_positions();
+            while (valid_n3) {
+                int p3 = valid_n3 & (-valid_n3);
+                valid_n3 -= p3;
+                bitboard_state<N> s2 = state.place_queen(p3, state.multiplier);
+
+                int valid_n2 = s2.valid_positions();
+                while (valid_n2) {
+                    int p2 = valid_n2 & (-valid_n2);
+                    valid_n2 -= p2;
+                    bitboard_state<N> s1 = s2.place_queen(p2, s2.multiplier);
+
+                    total += __popc(s1.valid_positions());
+                }
+            }
+            return wrap(total * state.multiplier);
+        }
+
         // Two-level early leaf: at N-2, count last 2 rows
         if (round == N - 2) {
             int total = 0;
             int valid_n2 = state.valid_positions();
-            
-            // For each valid position in row N-2
             while (valid_n2) {
                 int p = valid_n2 & (-valid_n2);
                 valid_n2 -= p;
-                
-                // Place queen and count valid positions in last row
                 bitboard_state<N> next = state.place_queen(p, state.multiplier);
-                int valid_n1 = next.valid_positions();
-                total += __popc(valid_n1);
+                total += __popc(next.valid_positions());
             }
-            
-            // Multiplier already set in state, apply it once
             return wrap(total * state.multiplier);
         }
         
@@ -203,7 +216,7 @@ struct build_bitboard_flow {
             .transform(place_queen_at_position<N>{})
             .transform(increment_round<N>{});
         
-        if constexpr (Round + 1 < N - 2) {
+        if constexpr (Round + 1 < N - 3) {
             return build_bitboard_flow<N, Round + 1>::apply(next);
         } else {
             return next.transform(state_to_count<N>{}).reduce(count_solutions{});

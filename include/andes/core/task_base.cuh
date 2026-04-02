@@ -38,6 +38,7 @@ struct GpuTaskBase {
   ReducerMetadataBase* parent_reducer_ptr;  ///< Parent's reducer to decrement when this task completes
   void* carry_ptr;             ///< Pointer to carried data (separate from reducer)
   bool is_first;               ///< True if the spawning thread was the designated "first"
+  bool fast_reduce = false;    ///< True if this task supports fast-path reduce kernel
 
   /// Function pointer type for devirtualized run calls
   using run_fn_t = bool (*)(GpuTaskBase*, smem_allocator, uint32_t, uint64_t, uint32_t);
@@ -53,7 +54,7 @@ struct GpuTaskBase {
    * @param tiles Number of tiles for parallel execution
    */
   __host__ __device__ GpuTaskBase(uint32_t n_threads = 1, uint32_t blocks = 1, uint32_t tiles = 1) 
-    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), tile_size(tiles), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr), is_first(false), run_direct(nullptr) {}
+    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), tile_size(tiles), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr), is_first(false), fast_reduce(false), run_direct(nullptr) {}
 
   /**
    * @brief Execute one round of the task
@@ -65,6 +66,11 @@ struct GpuTaskBase {
    */
   virtual __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) = 0;
   
+  /**
+   * @brief Launch a custom typed kernel via CDP. Override in FlowTask for fast-reduce.
+   */
+  virtual __device__ void launch_custom_kernel(void* executor, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) {}
+
   /**
    * @brief Destroy the task and free resources
    */

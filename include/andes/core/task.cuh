@@ -195,6 +195,110 @@ struct GetInjectedChain<TaskPathType, std::enable_if_t<!std::is_void_v<TaskPathT
     using type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
 };
 
+/// Detect whether a HolderChain ends with a REDUCE whose reducer supports fast-path tree reduction
+template<typename HolderChainType>
+struct LastHolderIsFastReduce {
+    static constexpr size_t N = HolderChainType::num_holders;
+    
+    template<size_t Num, typename = void>
+    struct check : std::false_type {};
+    
+    template<size_t Num>
+    struct check<Num, std::enable_if_t<(Num > 0)>> {
+        using last_holder = typename HolderChainType::template holder_at<Num - 1>;
+        
+        template<typename H, typename = void>
+        struct has_supports_fast : std::false_type {};
+        
+        template<typename H>
+        struct has_supports_fast<H, std::void_t<decltype(H::lambda_type::supports_fast_reduce)>>
+            : std::bool_constant<H::lambda_type::supports_fast_reduce> {};
+        
+        static constexpr bool value = 
+            (last_holder::operation == operator_type::REDUCE) && has_supports_fast<last_holder>::value;
+    };
+    
+    static constexpr bool value = check<N>::value;
+};
+
+// Typed reduce kernel — launched via CDP from FlowTask::launch_custom_kernel
+template<typename FlowTaskType, typename ExecutorType>
+__global__ void typed_reduce_kernel(FlowTaskType* task, ExecutorType* executor, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks_launched) {
+
+    using HolderChainType = typename FlowTaskType::holder_chain_type_alias;
+    using last_holder_type = typename HolderChainType::template holder_at<HolderChainType::num_holders - 1>;
+    using reducer_wrapper_type = typename last_holder_type::lambda_type;
+    using value_type = typename reducer_wrapper_type::value_type;
+    using InitialArgsTuple = typename FlowTaskType::initial_args_tuple;
+    constexpr size_t TaskIndex = FlowTaskType::task_index;
+    constexpr uint32_t BS = FlowTaskType::block_size;
+
+    extern __shared__ uint32_t smem[];
+    value_type* reduce_buf = reinterpret_cast<value_type*>(smem);
+
+    auto local_args = task->args;
+    auto* local_task_path = task->task_path_ptr;
+    value_type local_accum = reducer_wrapper_type::default_value();
+
+    uint32_t reduce_smem_used = blockDim.x * sizeof(value_type);
+    reduce_smem_used = ((reduce_smem_used - 1) / 16 + 1) * 16;
+    auto allocator = smem_allocator(
+        (uint32_t*)((char*)smem + reduce_smem_used), executor->smem_bytes);
+
+    uint32_t tasks_per_cuda_block = blockDim.x / BS;
+    uint32_t local_task_id = threadIdx.x / BS;
+    uint32_t block_rank = threadIdx.x % BS;
+
+    for (uint64_t base = blockIdx.x * tasks_per_cuda_block; base < n_logical_tasks; base += gridDim.x * tasks_per_cuda_block) {
+        uint64_t logical_tid = base + local_task_id;
+        bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
+
+        auto ctx = local_task_path->make_context(task, allocator, round,
+            valid ? logical_tid : 0, block_rank, block_rank / FlowTaskType::tile_size);
+        auto result = task->template execute_chain_compute_only<0>(local_args, ctx);
+        if (valid && block_rank == 0) {
+            local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+        }
+
+        // Only reset allocator when block_size > 1 (cooperative tasks may use ctx.allocate())
+        if (allocator.was_used()) {
+            __syncthreads();
+            if (threadIdx.x == 0) allocator.reset();
+            __syncthreads();
+        }
+    }
+
+    reduce_buf[threadIdx.x] = (block_rank == 0) ? local_accum : reducer_wrapper_type::default_value();
+    __syncthreads();
+
+    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            reduce_buf[threadIdx.x] = reducer_wrapper_type::combine(
+                reduce_buf[threadIdx.x], reduce_buf[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        using reducer_type = std::decay_t<reducer_wrapper_type>;
+        auto* meta = static_cast<ReducerMetadata<reducer_type>*>(task->reducer_ptr);
+        reducer_wrapper_type::commit(&meta->reducer.accumulator, reduce_buf[0]);
+
+        if (blockIdx.x == 0) {
+            auto* next_task = local_task_path->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                make_arg_pack(),
+                task->reducer_ptr,
+                task->future_ptr,
+                task->carry_ptr,
+                task->parent_reducer_ptr,
+                meta->guaranteed_first
+            );
+            andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
+            executor->defer(next_task);
+        }
+    }
+}
+
 template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
 struct FlowTask : public GpuTaskBase {
     static constexpr size_t NUM_METADATA_SLOTS = GetNumMetadataSlots<TaskPathType>::value;
@@ -203,6 +307,7 @@ struct FlowTask : public GpuTaskBase {
     static constexpr size_t task_index = TaskIndex;
     using task_path_type = TaskPathType;
     using initial_args_tuple = InitialArgsTuple;
+    using holder_chain_type_alias = HolderChainType;
     
     // Pre-computed type information for the original flow (computed once, shared by all tasks)
     using flow_type_pairs = typename GetFlowTypePairs<TaskPathType, InitialArgsTuple>::type;
@@ -227,6 +332,8 @@ struct FlowTask : public GpuTaskBase {
     
     using carried_type = typename ComputeCarriedType<TaskPathType>::type;
     
+    static constexpr bool has_fast_reduce = LastHolderIsFastReduce<HolderChainType>::value;
+    
     HolderChainType holder_chain;
     ArgPack<Args...> args;
     std::remove_reference_t<TaskPathType>* task_path_ptr;
@@ -239,6 +346,10 @@ struct FlowTask : public GpuTaskBase {
         // Set devirtualized run pointer
         run_direct = &FlowTask::run_trampoline;
 
+        if constexpr (has_fast_reduce) {
+            fast_reduce = true;
+        }
+
         // Initialize metadata slots to nullptr
         if constexpr (NUM_METADATA_SLOTS > 0) {
             for (size_t i = 0; i < NUM_METADATA_SLOTS; ++i) {
@@ -250,6 +361,21 @@ struct FlowTask : public GpuTaskBase {
     /// Static trampoline that casts to concrete type and calls run() directly (no vtable)
     __device__ static bool run_trampoline(GpuTaskBase* base, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id) {
         return static_cast<FlowTask*>(base)->run(allocator, round, tid, block_id);
+    }
+
+    /// CDP test: launch a typed kernel from device code
+    __device__ void launch_custom_kernel(void* executor_ptr, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) override {
+        if constexpr (has_fast_reduce) {
+            using executor_type = typename std::remove_reference_t<TaskPathType>::executor_type;
+            using reducer_wrapper_type = typename HolderChainType::template holder_at<HolderChainType::num_holders - 1>::lambda_type;
+            auto* executor = static_cast<executor_type*>(executor_ptr);
+            uint32_t block_sz = executor_type::ExecutorBlockSize;
+            uint32_t reduce_smem = block_sz * sizeof(typename reducer_wrapper_type::value_type);
+            reduce_smem = ((reduce_smem - 1) / 16 + 1) * 16;
+            uint32_t total_smem = reduce_smem + smem_bytes;
+            typed_reduce_kernel<FlowTask, executor_type><<<n_blocks, block_sz, total_smem, cudaStreamFireAndForget>>>(
+                this, executor, round, n_logical_tasks, n_blocks);
+        }
     }
 
 public:
@@ -480,6 +606,39 @@ public:
         cleanup_future_args_impl(args, std::make_index_sequence<sizeof...(ArgTypes)>{});
     }
     
+    /// Execute chain stopping before the last holder (REDUCE).
+    /// Returns the args that would have been passed to REDUCE.
+    template<size_t Index, typename CurrentArgPack, typename Context>
+    __device__ auto execute_chain_compute_only(CurrentArgPack current_args, Context& ctx) {
+        if constexpr (Index == 0) {
+            cleanup_future_args(current_args);
+        }
+        constexpr size_t num_holders = HolderChainType::num_holders;
+        // Stop before the last holder (the REDUCE)
+        if constexpr (Index >= num_holders - 1) {
+            return current_args;
+        } else {
+            // Reuse the normal chain logic for non-terminal holders
+            auto& holder = holder_chain.holders.template get<Index>();
+            // Only TRANSFORM and FILTER should appear before REDUCE in a fused group
+            if constexpr (holder.operation == operator_type::TRANSFORM) {
+                auto result = current_args.apply_with_context(holder.lambda, ctx);
+                if constexpr (is_arg_pack_v<decltype(result)>) {
+                    return execute_chain_compute_only<Index + 1>(result, ctx);
+                } else {
+                    return execute_chain_compute_only<Index + 1>(make_arg_pack(result), ctx);
+                }
+            } else if constexpr (holder.operation == operator_type::BUILD_METADATA) {
+                // BUILD_METADATA passes through args unchanged but sets up reducer_ptr
+                // In the fast path the reducer is already set up, just pass through
+                return execute_chain_compute_only<Index + 1>(current_args, ctx);
+            } else {
+                // Any other operation (FILTER, etc.): pass through
+                return execute_chain_compute_only<Index + 1>(current_args, ctx);
+            }
+        }
+    }
+
     template<size_t Index, typename CurrentArgPack, typename Context>
     __device__ auto execute_chain(CurrentArgPack current_args, Context& ctx) {
         // Cleanup flow-managed futures in args at the start of the chain

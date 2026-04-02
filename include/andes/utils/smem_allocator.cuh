@@ -97,6 +97,11 @@ namespace andes {
       memory[0] = 16;
     }
 
+    // Check if any allocation was made (bump pointer moved past initial 16)
+    __device__ bool was_used() const {
+      return memory[0] > 16;
+    }
+
     //alignment to 16 bytes.
     __device__ void * allocate(uint32_t n_bytes){
 

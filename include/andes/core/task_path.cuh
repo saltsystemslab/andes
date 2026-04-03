@@ -585,6 +585,12 @@ public:
         andes_assert(mem != nullptr, "Bad allocation\n");
         auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
         
+        // Verify task_path_ptr was written correctly
+        andes_assert(task->task_path_ptr == this, "task_path_ptr mismatch after construction! sizeof=", sizeof(task_type),
+            " holder_chain_offset=", (uintptr_t)&task->holder_chain - (uintptr_t)task,
+            " args_offset=", (uintptr_t)&task->args - (uintptr_t)task,
+            " tp_offset=", (uintptr_t)&task->task_path_ptr - (uintptr_t)task, "\n");
+        
         // Pass reducer, future, carry, and parent_reducer to child task
         task->reducer_ptr = reducer;
         task->future_ptr = future;

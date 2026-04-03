@@ -689,6 +689,7 @@ public:
             execute_chain<0>(args, dummy_ctx);
             return dummy_ctx.filter_passed;
         } else {
+            andes_assert(task_path_ptr != nullptr, "task_path_ptr is null at run() entry! TaskIndex=", TaskIndex, " this=", (void*)this, "\n");
             // Full mode with TaskPath and executor
             // tile_id is which tile within the block (sequential: 0, 1, 2, ...)
             uint32_t tile_id = block_id / tile_size;
@@ -1134,6 +1135,8 @@ public:
 
                     // Ensure task is fully initialized before submitting
                     __threadfence();
+
+                    andes_assert(ctx.executor != nullptr, "executor is null before submit in for_each! TaskIndex=", TaskIndex, " this=", (void*)this, " task_path_ptr=", (void*)task_path_ptr, "\n");
 
                     // Submit the task to next round so it gets executed
                     ctx.executor->submit(next_task, ctx.round);

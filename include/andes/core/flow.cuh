@@ -750,7 +750,10 @@ struct close_passthrough_holder {
         // Clean up the close metadata
         if (ctx.current_task->reducer_ptr != nullptr) {
             andes::global_free(ctx.current_task->reducer_ptr);
+            ctx.current_task->reducer_ptr = nullptr;
         }
+        // Verify executor survived the free
+        andes_assert(ctx.executor != nullptr, "executor corrupted after close_passthrough free!\n");
         return wrap(args...);
     }
     

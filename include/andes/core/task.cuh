@@ -596,14 +596,14 @@ public:
     
     // Implement virtual metadata accessors
     __device__ void set_metadata_slot(size_t slot, void* ptr) override {
-        //andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds\n");
+        andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds: slot=", slot, " max=", NUM_METADATA_SLOTS, "\n");
         if constexpr (NUM_METADATA_SLOTS > 0) {
             metadata_slots[slot] = ptr;
         }
     }
     
     __device__ void* get_metadata_slot(size_t slot) const override {
-        //andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds\n");
+        andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds: slot=", slot, " max=", NUM_METADATA_SLOTS, "\n");
         if constexpr (NUM_METADATA_SLOTS > 0) {
             void* ptr = metadata_slots[slot];
             andes_assert(ptr != nullptr, "Metadata slot is null\n");

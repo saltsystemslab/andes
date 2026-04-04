@@ -532,7 +532,7 @@ struct FlowTask : public GpuTaskBase {
 
         if constexpr (has_fast_reduce) {
             using reducer_wrapper_type = typename HolderChainType::template holder_at<HolderChainType::num_holders - 1>::lambda_type;
-            uint32_t capped_blocks = n_blocks < 2048 ? n_blocks : 2048;
+            uint32_t capped_blocks = n_blocks < executor->max_blocks() ? n_blocks : executor->max_blocks();
             uint32_t reduce_smem = block_sz * sizeof(typename reducer_wrapper_type::value_type);
             reduce_smem = ((reduce_smem - 1) / 16 + 1) * 16;
             uint32_t total_smem = reduce_smem + smem_bytes;
@@ -562,7 +562,7 @@ struct FlowTask : public GpuTaskBase {
                     &close_dest);
             }
 
-            uint32_t capped_blocks = n_blocks < 65535 ? n_blocks : 65535;
+            uint32_t capped_blocks = n_blocks < executor->max_blocks() ? n_blocks : executor->max_blocks();
             typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
                 kargs, executor, n_logical_tasks, close_dest);
 

@@ -106,6 +106,11 @@ if(ANDES_DEBUG)
     add_compile_definitions(ANDES_DEBUG)
 endif()
 
+option(ANDES_USE_BUDDY_ALLOCATOR "Use toy buddy allocator instead of Gallatin (for benchmarking)" OFF)
+if(ANDES_USE_BUDDY_ALLOCATOR)
+    add_compile_definitions(ANDES_USE_BUDDY_ALLOCATOR)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

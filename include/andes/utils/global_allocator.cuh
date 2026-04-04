@@ -1,13 +1,122 @@
 /**
  * @file global_allocator.cuh
- * @brief Global GPU memory allocator using Gallatin
+ * @brief Global GPU memory allocator
  * 
- * Provides fast device-side memory allocation through a global Gallatin
- * allocator instance. Used by andes for dynamic memory allocation on GPU.
+ * By default uses Gallatin for fast device-side allocation.
+ * Define ANDES_USE_BUDDY_ALLOCATOR to swap in a toy buddy allocator
+ * for benchmarking comparisons.
  */
 
 #ifndef ANDES_GLOBAL_ALLOCATOR
 #define ANDES_GLOBAL_ALLOCATOR
+
+#ifdef ANDES_USE_BUDDY_ALLOCATOR
+
+#include <andes/utils/buddy_allocator.cuh>
+#include <gpu_error/gpu_singleton.cuh>
+
+namespace andes {
+
+using global_allocator_type = BuddyAllocator;
+using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+
+__host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t /*seed*/, bool print_info=false, bool /*running_calloc*/=false){
+  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
+  global_gallatin_singleton::write_instance(local_copy);
+}
+
+__host__ inline void free_global_allocator(){
+  global_allocator_type* local_copy = global_gallatin_singleton::read_instance();
+  global_allocator_type::free_on_device(local_copy);
+}
+
+__device__ inline void* global_malloc(uint64_t num_bytes){
+  return global_gallatin_singleton::instance()->malloc(num_bytes);
+}
+
+__device__ inline void global_free(void* ptr){
+  global_gallatin_singleton::instance()->free(ptr);
+}
+
+__host__ inline void print_global_stats(){
+  // No-op for buddy allocator
+}
+
+__host__ inline void init_global_allocator_host(uint64_t num_bytes, uint64_t seed, bool print_info=true, bool running_calloc=false){
+  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
+  global_host_gallatin_singleton::write_instance(local_copy);
+}
+
+__host__ inline void free_global_allocator_host(){
+  global_allocator_type* local_copy = global_host_gallatin_singleton::read_instance();
+  global_allocator_type::free_on_device(local_copy);
+}
+
+__device__ inline void* global_malloc_host(uint64_t num_bytes){
+  return global_host_gallatin_singleton::instance()->malloc(num_bytes);
+}
+
+__device__ inline void global_free_host(void* ptr){
+  global_host_gallatin_singleton::instance()->free(ptr);
+}
+
+__host__ inline void print_global_stats_host(){}
+
+__host__ inline void init_global_allocator_combined(uint64_t num_bytes, uint64_t host_bytes, uint64_t seed, bool print_info=true, bool running_calloc=false){
+  init_global_allocator(num_bytes, seed, print_info, running_calloc);
+  init_global_allocator_host(host_bytes, seed, print_info, running_calloc);
+}
+
+__host__ inline void free_global_allocator_combined(){
+  free_global_allocator();
+  free_global_allocator_host();
+}
+
+__device__ inline void* global_malloc_combined(uint64_t num_bytes, bool on_host=false){
+  return on_host ? global_malloc_host(num_bytes) : global_malloc(num_bytes);
+}
+
+__device__ inline void global_free_combined(void* ptr, bool on_host=false){
+  if (on_host) global_free_host(ptr);
+  else global_free(ptr);
+}
+
+__device__ inline void* global_malloc_fused(uint64_t num_bytes){
+  return global_malloc(num_bytes);
+}
+
+__device__ inline void global_free_fused(void* ptr){
+  global_free(ptr);
+}
+
+__host__ inline void print_global_stats_combined(){
+  printf("Buddy Allocator (no detailed stats)\n");
+}
+
+__device__ inline void* global_malloc_poison(uint64_t bytes_needed){
+  return global_malloc(bytes_needed);
+}
+
+__device__ inline bool global_check_poison(void* /*allocation*/){
+  return true;
+}
+
+__device__ inline void global_free_poison(void* allocation){
+  global_free(allocation);
+}
+
+__device__ inline bool is_global_allocator_init(){
+  return global_gallatin_singleton::instance() != nullptr;
+}
+
+__device__ inline bool is_global_host_allocator_init(){
+  return global_host_gallatin_singleton::instance() != nullptr;
+}
+
+}  // namespace andes
+
+#else  // Default: Gallatin allocator
 
 #include <gallatin/allocators/gallatin.cuh>
 #include <gpu_error/gpu_singleton.cuh>
@@ -174,5 +283,7 @@ __device__ inline bool is_global_host_allocator_init(){
 }
 
 }  // namespace andes
+
+#endif  // ANDES_USE_BUDDY_ALLOCATOR
 
 #endif  // ANDES_GLOBAL_ALLOCATOR

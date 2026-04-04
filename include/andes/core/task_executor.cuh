@@ -342,7 +342,8 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                     task->launch_custom_kernel((void*)executor, round, n_logical_tasks, (uint32_t)total_blocks_needed, launch_smem);
                     live_kernel_launches = 1;
                 } else {
-                    uint64_t n_blocks = total_blocks_needed < 2048 ? total_blocks_needed : 2048;
+                    uint32_t max_b = executor->max_blocks();
+                    uint64_t n_blocks = total_blocks_needed < max_b ? total_blocks_needed : max_b;
                     uint32_t launch_smem = executor->smem_bytes;
                     process_single_task_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, launch_smem, cudaStreamFireAndForget>>>(executor, task, task->run_direct, round, n_logical_tasks, launch_smem, bs, (uint32_t)n_blocks);
                     live_kernel_launches = 1;
@@ -492,6 +493,10 @@ public:
 
     uint32_t smem_bytes;
 
+    uint32_t num_sms;
+
+    __device__ uint32_t max_blocks() const { return num_sms * 16; }
+
     __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
 
         my_type * host_version = gpu_error::get_host_version();
@@ -505,6 +510,12 @@ public:
         host_version->n_queues = ext_n_queues;
 
         host_version->smem_bytes = ext_smem_bytes;
+
+        int device = 0;
+        cudaGetDevice(&device);
+        int sm_count = 0;
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
+        host_version->num_sms = (uint32_t)sm_count;
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
 
@@ -574,7 +585,7 @@ public:
         uint32_t submission_queue = round % 3;
         
         // Account for block_size when selecting queue
-        uint64_t total_threads = task->n_threads_in_task * task->block_size;
+        uint64_t total_threads = (uint64_t)task->n_threads_in_task * task->block_size;
         queues[submission_queue].enqueue(task, total_threads);
 
     }

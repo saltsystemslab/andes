@@ -468,6 +468,8 @@ public:
         // Allocate device memory for the output pointer
         TaskPath** d_out_ptr;
         cudaMalloc(&d_out_ptr, sizeof(TaskPath*));
+
+        assert(d_out_ptr != nullptr);
         
         // Allocate and construct in a single kernel using global allocator
         allocate_and_construct_taskpath_kernel<TaskPath, injected_chain_type><<<1, 1>>>(d_out_ptr, injected);

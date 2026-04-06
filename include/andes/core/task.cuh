@@ -12,6 +12,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <andes/utils/andes_stats.cuh>
 #include <andes/core/task_base.cuh>
 #include <andes/core/submission_handle.cuh>
 #include <andes/core/type_annotation.cuh>
@@ -538,6 +539,7 @@ struct FlowTask : public GpuTaskBase {
             uint32_t total_smem = reduce_smem + smem_bytes;
             typed_reduce_kernel<KArgs, executor_type><<<capped_blocks, block_sz, total_smem, cudaStreamFireAndForget>>>(
                 kargs, executor, n_logical_tasks, capped_blocks);
+            ANDES_STATS_INC(stats_cdp_launches);
 
             if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
                 if (this->reducer_ptr != nullptr) {
@@ -565,6 +567,7 @@ struct FlowTask : public GpuTaskBase {
             uint32_t capped_blocks = n_blocks < executor->max_blocks() ? n_blocks : executor->max_blocks();
             typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
                 kargs, executor, n_logical_tasks, close_dest);
+            ANDES_STATS_INC(stats_cdp_launches);
 
             if (next) executor->defer(next);
         }
@@ -689,7 +692,7 @@ public:
             execute_chain<0>(args, dummy_ctx);
             return dummy_ctx.filter_passed;
         } else {
-            andes_assert(task_path_ptr != nullptr, "task_path_ptr is null at run() entry! TaskIndex=", TaskIndex, " this=", (void*)this, "\n");
+            andes_assert(task_path_ptr != nullptr, "task_path_ptr is null at run() entry! TaskIndex=", TaskIndex, " this=", (uint64_t)this, "\n");
             // Full mode with TaskPath and executor
             // tile_id is which tile within the block (sequential: 0, 1, 2, ...)
             uint32_t tile_id = block_id / tile_size;

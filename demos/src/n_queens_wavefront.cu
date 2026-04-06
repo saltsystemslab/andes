@@ -45,8 +45,8 @@ struct buffers {
 template<int N>
 __device__ buffers<N> d_bufs;
 
-constexpr int GRAIN = 128;
-constexpr int ROWS_PER_STEP = 3;  // expand 3 rows per wavefront step
+constexpr int GRAIN = 1;
+constexpr int ROWS_PER_STEP = 1;  // expand 3 rows per wavefront step
 
 // for_each: return number of chunks
 template<int N>

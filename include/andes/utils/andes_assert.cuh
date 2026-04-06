@@ -96,6 +96,8 @@ struct andes_custring {
         chars[length] = '\0';
     }
 
+    __device__ andes_custring(void* ptr) : andes_custring((uint64_t)(uintptr_t)ptr) {}
+
     __device__ void release() {
         if (chars != nullptr) {
             andes_free(chars);

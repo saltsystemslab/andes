@@ -22,6 +22,7 @@ using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type
 using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
 
 __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t /*seed*/, bool print_info=false, bool /*running_calloc*/=false){
+printf("Init Buddy allocator\n");
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
 }
@@ -137,6 +138,7 @@ using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator
  * @param running_calloc Whether to zero-initialize allocations
  */
 __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t seed, bool print_info=false, bool running_calloc=false){
+  printf("Init Gallatin\n");
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, seed, print_info, running_calloc);
   global_gallatin_singleton::write_instance(local_copy);
 }

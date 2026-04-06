@@ -12,6 +12,7 @@
 #include <gpu_error/loads.cuh>
 #include <gpu_error/helpers.cuh>
 #include <andes/utils/global_allocator.cuh>
+#include <andes/utils/andes_stats.cuh>
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/core/holder_queue.cuh>
@@ -23,6 +24,10 @@
 
 #ifndef ANDES_ONE_TASK_KERNEL
 #define ANDES_ONE_TASK_KERNEL 1
+#endif
+
+#ifdef ANDES_STATS
+// stats fields are in the Executor class; ANDES_STATS_INC defined in andes_stats.cuh
 #endif
 
 namespace andes {
@@ -311,6 +316,8 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
     if (tid > n_queues*2) return;
 
+    if (tid == 0) { ANDES_STATS_INC(stats_rounds); }
+
     //if (tid == 0) printf("Controller starting round %u\n", round);
 
 
@@ -340,12 +347,14 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                 if (task->fast_reduce) {
                     uint32_t launch_smem = executor->smem_bytes;
                     task->launch_custom_kernel((void*)executor, round, n_logical_tasks, (uint32_t)total_blocks_needed, launch_smem);
+                    ANDES_STATS_INC(stats_cdp_launches);
                     live_kernel_launches = 1;
                 } else {
                     uint32_t max_b = executor->max_blocks();
                     uint64_t n_blocks = total_blocks_needed < max_b ? total_blocks_needed : max_b;
                     uint32_t launch_smem = executor->smem_bytes;
                     process_single_task_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, launch_smem, cudaStreamFireAndForget>>>(executor, task, task->run_direct, round, n_logical_tasks, launch_smem, bs, (uint32_t)n_blocks);
+                    ANDES_STATS_INC(stats_cdp_launches);
                     live_kernel_launches = 1;
                 }
 
@@ -354,6 +363,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                 uint64_t n_threads = n_tasks_in_round * my_queue_threads_per_task;
                 uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
                 process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
+                ANDES_STATS_INC(stats_cdp_launches);
                 live_kernel_launches = 1;
             }
 
@@ -366,6 +376,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
 
             process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
+            ANDES_STATS_INC(stats_cdp_launches);
             live_kernel_launches = 1;
 
         }
@@ -390,6 +401,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
 
             clean_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
+            ANDES_STATS_INC(stats_cdp_launches);
  
         }
 
@@ -495,6 +507,11 @@ public:
 
     uint32_t num_sms;
 
+#ifdef ANDES_STATS
+    unsigned long long stats_cdp_launches;
+    unsigned long long stats_rounds;
+#endif
+
     __device__ uint32_t max_blocks() const { return num_sms * 16; }
 
     __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
@@ -516,6 +533,11 @@ public:
         int sm_count = 0;
         cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
         host_version->num_sms = (uint32_t)sm_count;
+
+#ifdef ANDES_STATS
+        host_version->stats_cdp_launches = 0;
+        host_version->stats_rounds = 0;
+#endif
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
 
@@ -542,6 +564,25 @@ public:
         cudaFreeHost(host_version);
 
     }
+
+#ifdef ANDES_STATS
+    __host__ static void print_stats(my_type* device_executor) {
+        my_type h;
+        cudaMemcpy(&h, device_executor, sizeof(my_type), cudaMemcpyDeviceToHost);
+        printf("=== Andes Stats ===\n");
+        printf("  CDP2 kernel launches : %llu\n", h.stats_cdp_launches);
+        printf("  Executor rounds      : %llu\n", h.stats_rounds);
+        printf("===================\n");
+    }
+
+    __host__ static void reset_stats(my_type* device_executor) {
+        unsigned long long zero = 0;
+        size_t offset_launches = offsetof(my_type, stats_cdp_launches);
+        size_t offset_rounds   = offsetof(my_type, stats_rounds);
+        cudaMemcpy((char*)device_executor + offset_launches, &zero, sizeof(zero), cudaMemcpyHostToDevice);
+        cudaMemcpy((char*)device_executor + offset_rounds,   &zero, sizeof(zero), cudaMemcpyHostToDevice);
+    }
+#endif
 
     // counts the # of tasks that are active.
     // this does not count the # of threads per task.
@@ -678,6 +719,11 @@ public:
         
         // Clear handles after tasks complete
         ActiveHandleManager::instance().clear();
+
+#ifdef ANDES_STATS
+        print_stats(this);
+        reset_stats(this);
+#endif
     }
 
     __device__ bool verify_clean(){

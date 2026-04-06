@@ -103,12 +103,17 @@ endif(PTXAS_VERBOSE)
 
 option(ANDES_DEBUG "Enable andes assertions" OFF)
 if(ANDES_DEBUG)
-    add_compile_definitions(ANDES_DEBUG)
+    target_compile_definitions(andes INTERFACE ANDES_DEBUG)
+endif()
+
+option(ANDES_STATS "Enable executor launch statistics" OFF)
+if(ANDES_STATS)
+    target_compile_definitions(andes INTERFACE ANDES_STATS)
 endif()
 
 option(ANDES_USE_BUDDY_ALLOCATOR "Use toy buddy allocator instead of Gallatin (for benchmarking)" OFF)
 if(ANDES_USE_BUDDY_ALLOCATOR)
-    add_compile_definitions(ANDES_USE_BUDDY_ALLOCATOR)
+    target_compile_definitions(andes INTERFACE ANDES_USE_BUDDY_ALLOCATOR)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)

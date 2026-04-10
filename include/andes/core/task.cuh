@@ -390,12 +390,16 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     using LCtx = LightCtx<BS, KArgs::tile_size>;
 
     extern __shared__ uint32_t smem[];
+#if ANDES_REDUCE_USE_TREE
     value_type* reduce_buf = reinterpret_cast<value_type*>(smem);
-    auto local_args = kargs.args;
-    value_type local_accum = reducer_wrapper_type::default_value();
     uint32_t reduce_smem_used = blockDim.x * sizeof(value_type);
     reduce_smem_used = ((reduce_smem_used - 1) / 16 + 1) * 16;
     auto allocator = smem_allocator((uint32_t*)((char*)smem + reduce_smem_used), executor->smem_bytes);
+#else
+    auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
+#endif
+    auto local_args = kargs.args;
+    value_type local_accum = reducer_wrapper_type::default_value();
     uint32_t tasks_per_cuda_block = blockDim.x / BS;
     uint32_t local_task_id = threadIdx.x / BS;
     uint32_t block_rank = threadIdx.x % BS;
@@ -404,12 +408,15 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     for (uint64_t base = blockIdx.x * tasks_per_cuda_block; base < n_logical_tasks; base += gridDim.x * tasks_per_cuda_block) {
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
-        LCtx ctx{allocator, valid ? logical_tid : 0, block_rank};
-        auto result = local_args.apply_with_context(transform_lambda, ctx);
-        if (valid && block_rank == 0)
-            local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+        if (valid) {
+            LCtx ctx{allocator, logical_tid, block_rank};
+            auto result = local_args.apply_with_context(transform_lambda, ctx);
+            if (block_rank == 0)
+                local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+        }
     }
 
+#if ANDES_REDUCE_USE_TREE
     reduce_buf[threadIdx.x] = (block_rank == 0) ? local_accum : reducer_wrapper_type::default_value();
     __syncthreads();
     value_type val = reduce_buf[threadIdx.x];
@@ -429,8 +436,14 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
         using reducer_type = std::decay_t<reducer_wrapper_type>;
         auto* meta = static_cast<ReducerMetadata<reducer_type>*>(kargs.reducer_ptr);
         reducer_wrapper_type::commit(&meta->reducer.accumulator, reduce_buf[0]);
-        // Finalization handled by launch_custom_kernel
     }
+#else
+    if (block_rank == 0) {
+        using reducer_type = std::decay_t<reducer_wrapper_type>;
+        auto* meta = static_cast<ReducerMetadata<reducer_type>*>(kargs.reducer_ptr);
+        reducer_wrapper_type::commit(&meta->reducer.accumulator, local_accum);
+    }
+#endif
 }
 
 template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
@@ -534,9 +547,13 @@ struct FlowTask : public GpuTaskBase {
         if constexpr (has_fast_reduce) {
             using reducer_wrapper_type = typename HolderChainType::template holder_at<HolderChainType::num_holders - 1>::lambda_type;
             uint32_t capped_blocks = n_blocks < executor->max_blocks() ? n_blocks : executor->max_blocks();
+#if ANDES_REDUCE_USE_TREE
             uint32_t reduce_smem = block_sz * sizeof(typename reducer_wrapper_type::value_type);
             reduce_smem = ((reduce_smem - 1) / 16 + 1) * 16;
             uint32_t total_smem = reduce_smem + smem_bytes;
+#else
+            uint32_t total_smem = smem_bytes;
+#endif
             typed_reduce_kernel<KArgs, executor_type><<<capped_blocks, block_sz, total_smem, cudaStreamFireAndForget>>>(
                 kargs, executor, n_logical_tasks, capped_blocks);
             ANDES_STATS_INC(stats_cdp_launches);

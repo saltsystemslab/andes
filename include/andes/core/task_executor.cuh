@@ -26,6 +26,10 @@
 #define ANDES_ONE_TASK_KERNEL 1
 #endif
 
+#ifndef ANDES_REDUCE_USE_TREE
+#define ANDES_REDUCE_USE_TREE 1
+#endif
+
 #ifdef ANDES_STATS
 // stats fields are in the Executor class; ANDES_STATS_INC defined in andes_stats.cuh
 #endif
@@ -512,7 +516,7 @@ public:
     unsigned long long stats_rounds;
 #endif
 
-    __device__ uint32_t max_blocks() const { return num_sms * 16; }
+    __device__ uint32_t max_blocks() const { return num_sms * 32; }
 
     __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
 

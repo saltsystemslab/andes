@@ -303,8 +303,16 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     __threadfence();
 
     __shared__ int live_kernel_launches;
+#ifdef ANDES_STATS
+    __shared__ unsigned long long round_task_count;
+    __shared__ long long round_start_clock;
+#endif
 
     live_kernel_launches = 0;
+#ifdef ANDES_STATS
+    round_task_count = 0;
+    round_start_clock = clock64();
+#endif
 
     __syncthreads();
 
@@ -334,6 +342,11 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
         uint64_t n_tasks_in_round = executor->get_n_live_tasks(round, queue_id);
 
+#ifdef ANDES_STATS
+        if (n_tasks_in_round > 0) {
+            atomicAdd(&round_task_count, (unsigned long long)n_tasks_in_round);
+        }
+#endif
 
         if (n_tasks_in_round == 1 && my_queue_threads_per_task > Executor::ExecutorBlockSize && ANDES_ONE_TASK_KERNEL){
 
@@ -396,14 +409,6 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             uint64_t n_blocks = (n_tasks_in_queue-1)/executor->slots_per_block()+1;
 
-            // printf("Launching cleanup queue %u with %lu tasks, %lu blocks\n", 
-            //        queue_id, n_tasks_in_queue, n_blocks);
-            
-            andes_assert(executor != nullptr, "Executor is empty?");
-            andes_assert(n_blocks != 0, "Bad # of blocks: ", n_blocks, "\n");
-            andes_assert(Executor::ExecutorBlockSize != 0, "Bad executor block size of ", Executor::ExecutorBlockSize, "\n");
-
-
             clean_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
             ANDES_STATS_INC(stats_cdp_launches);
  
@@ -433,6 +438,29 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     __syncthreads();
     //children must be done.
     //__threadfence();
+
+#ifdef ANDES_STATS
+    if (tid == 0) {
+        uint32_t slot = round % ANDES_STATS_MAX_ROUNDS;
+        executor->stats_round_tasks[slot] = round_task_count;
+        executor->stats_round_clock[slot] = (unsigned long long)(clock64() - round_start_clock);
+        atomicAdd(&executor->stats_total_tasks, round_task_count);
+        
+        // Count gallatin segments in use
+        auto* alloc = andes::global_gallatin_singleton::instance();
+        if (alloc != nullptr) {
+            uint64_t n_segs = alloc->table->num_segments;
+            uint64_t active = 0;
+            for (uint64_t s = 0; s < n_segs; s++) {
+                if (alloc->table->active_counts[s] != -1) {
+                    active++;
+                }
+            }
+            executor->stats_round_alloc_segments[slot] = active;
+        }
+    }
+    __syncthreads();
+#endif
 
     if (tid == 0){
 
@@ -514,6 +542,11 @@ public:
 #ifdef ANDES_STATS
     unsigned long long stats_cdp_launches;
     unsigned long long stats_rounds;
+    unsigned long long stats_total_tasks;
+    // Per-round ring buffer
+    unsigned long long stats_round_tasks[ANDES_STATS_MAX_ROUNDS];
+    unsigned long long stats_round_clock[ANDES_STATS_MAX_ROUNDS];
+    unsigned long long stats_round_alloc_segments[ANDES_STATS_MAX_ROUNDS];  // gallatin segments in use
 #endif
 
     __device__ uint32_t max_blocks() const { return num_sms * 32; }
@@ -541,6 +574,10 @@ public:
 #ifdef ANDES_STATS
         host_version->stats_cdp_launches = 0;
         host_version->stats_rounds = 0;
+        host_version->stats_total_tasks = 0;
+        memset(host_version->stats_round_tasks, 0, sizeof(host_version->stats_round_tasks));
+        memset(host_version->stats_round_clock, 0, sizeof(host_version->stats_round_clock));
+        memset(host_version->stats_round_alloc_segments, 0, sizeof(host_version->stats_round_alloc_segments));
 #endif
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
@@ -573,18 +610,77 @@ public:
     __host__ static void print_stats(my_type* device_executor) {
         my_type h;
         cudaMemcpy(&h, device_executor, sizeof(my_type), cudaMemcpyDeviceToHost);
-        printf("=== Andes Stats ===\n");
-        printf("  CDP2 kernel launches : %llu\n", h.stats_cdp_launches);
+        
+        printf("\n=== Andes Stats ===\n");
         printf("  Executor rounds      : %llu\n", h.stats_rounds);
+        printf("  CDP2 kernel launches : %llu\n", h.stats_cdp_launches);
+        printf("  Total tasks issued   : %llu\n", h.stats_total_tasks);
+        
+        if (h.stats_rounds > 0) {
+            printf("\n  Per-round breakdown:\n");
+            uint32_t n_rounds = (uint32_t)h.stats_rounds;
+            if (n_rounds > ANDES_STATS_MAX_ROUNDS) n_rounds = ANDES_STATS_MAX_ROUNDS;
+            
+            unsigned long long total_clocks = 0;
+            for (uint32_t i = 0; i < n_rounds; i++) {
+                total_clocks += h.stats_round_clock[i];
+            }
+            
+            // Print summary
+            unsigned long long max_tasks = 0, max_clock = 0;
+            for (uint32_t i = 0; i < n_rounds; i++) {
+                if (h.stats_round_tasks[i] > max_tasks) max_tasks = h.stats_round_tasks[i];
+                if (h.stats_round_clock[i] > max_clock) max_clock = h.stats_round_clock[i];
+            }
+            printf("    Max tasks in a round : %llu\n", max_tasks);
+            printf("    Max round clocks     : %llu\n", max_clock);
+            printf("    Total round clocks   : %llu\n", total_clocks);
+            
+            // Print all rounds
+            for (uint32_t i = 0; i < n_rounds; i++) {
+                printf("    Round %4u: %8llu tasks, %12llu clocks, %6llu alloc segments\n",
+                       i, h.stats_round_tasks[i], h.stats_round_clock[i], h.stats_round_alloc_segments[i]);
+            }
+        }
+        
         printf("===================\n");
+        
+        // Print Gallatin allocator stats
+        andes::print_global_stats();
+    }
+
+    __host__ static void dump_stats(my_type* device_executor, const char* filename) {
+        my_type h;
+        cudaMemcpy(&h, device_executor, sizeof(my_type), cudaMemcpyDeviceToHost);
+        
+        FILE* f = fopen(filename, "w");
+        if (!f) {
+            printf("ERROR: Could not open %s for writing\n", filename);
+            return;
+        }
+        
+        // Header
+        fprintf(f, "round,tasks,clocks,alloc_segments\n");
+        
+        uint32_t n_rounds = (uint32_t)h.stats_rounds;
+        if (n_rounds > ANDES_STATS_MAX_ROUNDS) n_rounds = ANDES_STATS_MAX_ROUNDS;
+        
+        for (uint32_t i = 0; i < n_rounds; i++) {
+            fprintf(f, "%u,%llu,%llu,%llu\n", i, h.stats_round_tasks[i], h.stats_round_clock[i], h.stats_round_alloc_segments[i]);
+        }
+        
+        fclose(f);
+        printf("Andes stats dumped to %s (%u rounds)\n", filename, n_rounds);
     }
 
     __host__ static void reset_stats(my_type* device_executor) {
         unsigned long long zero = 0;
-        size_t offset_launches = offsetof(my_type, stats_cdp_launches);
-        size_t offset_rounds   = offsetof(my_type, stats_rounds);
-        cudaMemcpy((char*)device_executor + offset_launches, &zero, sizeof(zero), cudaMemcpyHostToDevice);
-        cudaMemcpy((char*)device_executor + offset_rounds,   &zero, sizeof(zero), cudaMemcpyHostToDevice);
+        cudaMemcpy((char*)device_executor + offsetof(my_type, stats_cdp_launches), &zero, sizeof(zero), cudaMemcpyHostToDevice);
+        cudaMemcpy((char*)device_executor + offsetof(my_type, stats_rounds), &zero, sizeof(zero), cudaMemcpyHostToDevice);
+        cudaMemcpy((char*)device_executor + offsetof(my_type, stats_total_tasks), &zero, sizeof(zero), cudaMemcpyHostToDevice);
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_round_tasks), 0, sizeof(((my_type*)0)->stats_round_tasks));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_round_clock), 0, sizeof(((my_type*)0)->stats_round_clock));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_round_alloc_segments), 0, sizeof(((my_type*)0)->stats_round_alloc_segments));
     }
 #endif
 

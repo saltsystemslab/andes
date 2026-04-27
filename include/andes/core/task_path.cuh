@@ -662,4 +662,56 @@ __host__ auto make_task_path(FlowType flow) {
 
 } // namespace andes
 
+// ============================================================================
+// Out-of-line implementations of flow methods that depend on TaskPath
+// and metadata_segments types (not visible inside flow.cuh)
+// ============================================================================
+namespace andes {
+
+// flow::submit() — device-side fire-and-forget with submit-or-defer
+template<typename ExecutorType, typename... Holders>
+template<typename... Args>
+__device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... args) {
+    using FlowType = flow<ExecutorType, Holders...>;
+    using TaskPathType = TaskPath<FlowType, ExecutorType>;
+    using chain_type = decltype(std::declval<FlowType>().to_chain());
+    using injected_type = typename ApplyMetadataInjectionToTuple<chain_type>::type;
+
+    auto injected = ConstructInjectedTuple<chain_type, injected_type>::construct_device(this->to_chain());
+
+    // TaskPath must outlive the tasks that reference it — allocate on device heap
+    void* mem = andes::global_malloc(sizeof(TaskPathType));
+    andes_assert(mem != nullptr, "flow::submit: failed to allocate TaskPath\n");
+    auto* path = new(mem) TaskPathType(injected, executor, round);
+
+    auto* task = path->template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
+    if (task) {
+        __threadfence();
+        if (task->ready()) {
+            executor->submit(task, round);
+        } else {
+            executor->defer(task);
+        }
+    }
+}
+
+// flow::device_finalize() — allocate TaskPath on device, return handle
+template<typename ExecutorType, typename... Holders>
+__device__ auto flow<ExecutorType, Holders...>::device_finalize()
+    -> DeviceFinalizedFlow<flow<ExecutorType, Holders...>, ExecutorType>
+{
+    using FlowType = flow<ExecutorType, Holders...>;
+    using TaskPathType = TaskPath<FlowType, ExecutorType>;
+    using chain_type = decltype(std::declval<FlowType>().to_chain());
+    using injected_type = typename ApplyMetadataInjectionToTuple<chain_type>::type;
+
+    auto injected = ConstructInjectedTuple<chain_type, injected_type>::construct_device(this->to_chain());
+    void* mem = andes::global_malloc(sizeof(TaskPathType));
+    andes_assert(mem != nullptr, "device_finalize: failed to allocate TaskPath\n");
+    auto* tp = new(mem) TaskPathType(injected, executor, 0);
+    return DeviceFinalizedFlow<FlowType, ExecutorType>{tp, executor};
+}
+
+} // namespace andes
+
 #endif // andes_TASK_PATH_CUH

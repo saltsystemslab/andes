@@ -1022,6 +1022,50 @@ public:
                 // Return default-constructed result type for type deduction
                 return make_default_for_type_deduction<subflow_result_type>();
             }
+            else if constexpr (holder.operation == operator_type::DEVICE_SUBFLOW) {
+                // DEVICE_SUBFLOW: Call user functor which returns DeviceFuture*
+                static_assert(Index + 1 >= num_holders,
+                             "DEVICE_SUBFLOW must be the last operation in a fused group");
+                
+                auto* device_future = apply_holder(holder, current_args, ctx);
+                device_future->flow_managed = true;
+                
+                // Attach parent reducer to the future so it decrements pending_defers
+                // when the device flow writes its result (in DeviceFuture::set())
+                if (ctx.current_task->reducer_ptr != nullptr) {
+                    atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                    device_future->parent_reducer = ctx.current_task->reducer_ptr;
+                }
+                
+                // Continuation deferred until future is ready — mirrors SUBFLOW exactly
+                if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
+                    auto continuation_args = make_arg_pack(device_future);
+                    auto* continuation_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        continuation_args,
+                        ctx.current_task->reducer_ptr,
+                        this->future_ptr,
+                        ctx.current_task->carry_ptr,
+                        ctx.current_task->parent_reducer_ptr,
+                        ctx.is_first
+                    );
+                    andes_assert(continuation_task != nullptr, "Bad device_subflow continuation\n");
+                    ctx.executor->defer(continuation_task);
+                } else {
+                    // Last task in flow — chain device_future to output future so
+                    // when the device work completes, the result propagates up
+                    if (this->future_ptr != nullptr) {
+                        device_future->chained_future = this->future_ptr;
+                    }
+                    if (this->parent_reducer_ptr != nullptr) {
+                        atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+                    }
+                }
+                
+                ctx.filter_passed = false;
+                
+                using future_type = decltype(device_future);
+                return make_default_for_type_deduction<CudaTuple<future_type>>();
+            }
             else if constexpr (holder.operation == operator_type::WHILE_CONDITION) {
                 // WHILE_CONDITION: Evaluate condition and decide whether to continue loop
                 // This is its own task, WHILE_BODY is the next task

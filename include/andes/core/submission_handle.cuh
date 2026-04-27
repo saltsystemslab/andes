@@ -16,6 +16,8 @@
 #include <vector>
 
 namespace andes {
+// Forward declaration for DeviceFuture parent reducer tracking
+struct ReducerMetadataBase;
 
 // Forward declarations
 class SubmissionHandleBase;
@@ -114,18 +116,22 @@ struct DeviceFuture {
     CudaTuple<ResultTypes...> result;  ///< Stored result values
     bool ready = false;                ///< Whether result is available
     bool flow_managed = false;         ///< True if flow system manages lifetime
+    ReducerMetadataBase* parent_reducer = nullptr;  ///< If set, decremented when result is written
+    void* chained_future = nullptr;    ///< If set, propagate result to this DeviceFuture on set()
     
     /**
      * @brief Set the result value
-     * 
-     * @param res Result tuple to store
      */
     __device__ void set(const CudaTuple<ResultTypes...>& res) {
-        //printf("DeviceFuture::set() called at %p\n", this);
         result = res;
-        //__threadfence_system();  // Ensure result is visible before setting ready
         ready = true;
-        //printf("DeviceFuture::set() complete, ready=%d\n", ready);
+        if (parent_reducer != nullptr) {
+            atomicSub(&parent_reducer->pending_defers, 1);
+        }
+        if (chained_future != nullptr) {
+            auto* chained = reinterpret_cast<DeviceFuture<ResultTypes...>*>(chained_future);
+            chained->set(res);
+        }
     }
     
     /**

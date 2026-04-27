@@ -547,93 +547,132 @@ struct ConstructInjectedTuple;
 template<typename... OrigHolders, typename... InjectedHolders>
 struct ConstructInjectedTuple<CudaTuple<OrigHolders...>, CudaTuple<InjectedHolders...>> {
     __host__ static CudaTuple<InjectedHolders...> construct(const CudaTuple<OrigHolders...>& orig) {
-        return construct_impl(orig, std::make_index_sequence<sizeof...(InjectedHolders)>{});
+        return host_construct_impl(orig, std::make_index_sequence<sizeof...(InjectedHolders)>{});
+    }
+    
+    __device__ static CudaTuple<InjectedHolders...> construct_device(const CudaTuple<OrigHolders...>& orig) {
+        return device_construct_impl(orig, std::make_index_sequence<sizeof...(InjectedHolders)>{});
     }
     
 private:
     template<size_t... Is>
-    __host__ static CudaTuple<InjectedHolders...> construct_impl(
+    __host__ static CudaTuple<InjectedHolders...> host_construct_impl(
         const CudaTuple<OrigHolders...>& orig,
         std::index_sequence<Is...>)
     {
-        return CudaTuple<InjectedHolders...>{get_holder<Is>(orig)...};
+        return CudaTuple<InjectedHolders...>{get_holder_host<Is>(orig)...};
     }
     
+    template<size_t... Is>
+    __device__ static CudaTuple<InjectedHolders...> device_construct_impl(
+        const CudaTuple<OrigHolders...>& orig,
+        std::index_sequence<Is...>)
+    {
+        return CudaTuple<InjectedHolders...>{get_holder_device<Is>(orig)...};
+    }
+    
+    // Device-side helper: allocate and construct a TaskPath for a subflow via global_malloc
+    template<typename SubFlowType, typename SubFlowExecutor, typename InjHolder>
+    __device__ static auto construct_subflow_taskpath_on_device(const SubFlowType& subflow) {
+        using SubTaskPathType = typename InjHolder::TaskPathType_t;
+        using sub_chain_type = decltype(subflow.to_chain());
+        using sub_injected_type = typename ApplyMetadataInjectionToTuple<sub_chain_type>::type;
+        
+        auto sub_injected = ConstructInjectedTuple<sub_chain_type, sub_injected_type>::construct_device(subflow.to_chain());
+        void* mem = andes::global_malloc(sizeof(SubTaskPathType));
+        andes_assert(mem != nullptr, "device subflow: failed to allocate TaskPath\n");
+        auto* tp = new(mem) SubTaskPathType(sub_injected);
+        return InjHolder{tp};
+    }
+    
+    // Host-side get_holder: SUBFLOW/WHILE_BODY use FinalizedFlow (cudaMalloc)
     template<size_t InjIdx>
-    __host__ static auto get_holder(const CudaTuple<OrigHolders...>& orig) {
+    __host__ static auto get_holder_host(const CudaTuple<OrigHolders...>& orig) {
         using InjHolder = typename TypeAt<InjIdx, InjectedHolders...>::type;
         
-        // If it's BUILD_METADATA, check if it's set_table_size_holder (needs lambda copied)
+        if constexpr (InjHolder::operation == operator_type::SUBFLOW) {
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& holder_data = orig.template get<orig_idx>();
+            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
+            using SubFlowType = typename HolderType::SubFlowType_t;
+            using SubFlowExecutor = typename SubFlowType::executor_type;
+            auto finalized = FinalizedFlow<SubFlowType, SubFlowExecutor>(holder_data.subflow, holder_data.subflow.get_executor());
+            auto* device_taskpath = finalized.get_device_ptr();
+            return InjHolder{device_taskpath};
+        } else if constexpr (InjHolder::operation == operator_type::WHILE_BODY) {
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& holder_data = orig.template get<orig_idx>();
+            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
+            using SubFlowType = typename HolderType::SubFlowType_t;
+            using SubFlowExecutor = typename SubFlowType::executor_type;
+            auto finalized = FinalizedFlow<SubFlowType, SubFlowExecutor>(holder_data.subflow, holder_data.subflow.get_executor());
+            auto* device_taskpath = finalized.get_device_ptr();
+            return InjHolder{device_taskpath};
+        } else {
+            return get_holder_common<InjIdx>(orig);
+        }
+    }
+    
+    // Device-side get_holder: SUBFLOW/WHILE_BODY use global_malloc
+    template<size_t InjIdx>
+    __device__ static auto get_holder_device(const CudaTuple<OrigHolders...>& orig) {
+        using InjHolder = typename TypeAt<InjIdx, InjectedHolders...>::type;
+        
+        if constexpr (InjHolder::operation == operator_type::SUBFLOW) {
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& holder_data = orig.template get<orig_idx>();
+            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
+            using SubFlowType = typename HolderType::SubFlowType_t;
+            using SubFlowExecutor = typename SubFlowType::executor_type;
+            return construct_subflow_taskpath_on_device<SubFlowType, SubFlowExecutor, InjHolder>(holder_data.subflow);
+        } else if constexpr (InjHolder::operation == operator_type::WHILE_BODY) {
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& holder_data = orig.template get<orig_idx>();
+            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
+            using SubFlowType = typename HolderType::SubFlowType_t;
+            using SubFlowExecutor = typename SubFlowType::executor_type;
+            return construct_subflow_taskpath_on_device<SubFlowType, SubFlowExecutor, InjHolder>(holder_data.subflow);
+        } else {
+            return get_holder_common<InjIdx>(orig);
+        }
+    }
+    
+    // Common get_holder logic shared by host and device
+    template<size_t InjIdx>
+    __host__ __device__ static auto get_holder_common(const CudaTuple<OrigHolders...>& orig) {
+        using InjHolder = typename TypeAt<InjIdx, InjectedHolders...>::type;
+        
         if constexpr (InjHolder::operation == operator_type::BUILD_METADATA) {
             if constexpr (has_dims_functor<InjHolder>::value) {
-                // This is set_table_size_holder - copy lambda from original
                 constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
                 auto& orig_holder = orig.template get<orig_idx>();
                 return InjHolder{orig_holder.lambda};
             } else {
-                // Regular BUILD_METADATA - create empty
                 return InjHolder{};
             }
         } else if constexpr (InjHolder::operation == operator_type::EXTRACT_REDUCER_RESULT) {
             return InjHolder{};
-        } else if constexpr (InjHolder::operation == operator_type::SUBFLOW) {
-            // SUBFLOW: finalize subflow and create device TaskPath
-            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
-            auto& holder_data = orig.template get<orig_idx>();
-            
-            // holder_data.subflow is a flow<ExecutorType, ...>
-            // Finalize it and get device TaskPath
-            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
-            using SubFlowType = typename HolderType::SubFlowType_t;
-            using SubFlowExecutor = typename SubFlowType::executor_type;
-            
-            auto finalized = FinalizedFlow<SubFlowType, SubFlowExecutor>(holder_data.subflow, holder_data.subflow.get_executor());
-            auto* device_taskpath = finalized.get_device_ptr();
-            
-            return InjHolder{device_taskpath};
         } else if constexpr (InjHolder::operation == operator_type::WHILE_CONDITION) {
-            // WHILE_CONDITION: just copy the condition functor
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& holder_data = orig.template get<orig_idx>();
             return InjHolder{holder_data.condition};
-        } else if constexpr (InjHolder::operation == operator_type::WHILE_BODY) {
-            // WHILE_BODY: finalize subflow and create device TaskPath (same as SUBFLOW)
-            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
-            auto& holder_data = orig.template get<orig_idx>();
-            
-            using HolderType = std::remove_cvref_t<decltype(holder_data)>;
-            using SubFlowType = typename HolderType::SubFlowType_t;
-            using SubFlowExecutor = typename SubFlowType::executor_type;
-            
-            auto finalized = FinalizedFlow<SubFlowType, SubFlowExecutor>(holder_data.subflow, holder_data.subflow.get_executor());
-            auto* device_taskpath = finalized.get_device_ptr();
-            
-            return InjHolder{device_taskpath};
         } else if constexpr (InjHolder::operation == operator_type::AGGREGATE_PASSTHROUGH) {
-            // Aggregate passthrough is injected, not from original
             return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::CLOSE_PASSTHROUGH) {
-            // Close passthrough is injected, not from original
             return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::CLOSE) {
-            // Close holder has no lambda, just construct it
             return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::SPAWN_TABLE_INIT) {
-            // spawn_table_init_holder is injected, construct with no args
             return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::INIT_AGGREGATE_TABLE) {
-            // init_aggregate_table_holder is injected, construct with no args
             return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::CARRY) {
-            // CARRY is now lambda_holder with a functor
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();
             return InjHolder{orig_holder.lambda};
         } else if constexpr (InjHolder::operation == operator_type::READD) {
-            // readd_holder has no data, just construct it
             return InjHolder{};
         } else {
-            // Copy lambda from original holder
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();
             return InjHolder{orig_holder.lambda};

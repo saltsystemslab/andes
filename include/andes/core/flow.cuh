@@ -453,11 +453,17 @@ namespace andes {
     template<typename... ResultTypes>
     struct FinishFuture;
     
+    template<typename... ResultTypes>
+    struct DeviceFuture;
+
     template<typename FlowType, typename ExecutorType>
     class FinalizedFlow;
     
     template<typename FlowType, typename ExecutorType>
     class FinalizedFlowWithResult;
+
+    template<typename FlowType, typename ExecutorType>
+    struct DeviceFinalizedFlow;
 }
 
 namespace andes {
@@ -488,7 +494,8 @@ enum class operator_type {
   READD,                        ///< Retrieve carried args and prepend to current args
   INIT_AGGREGATE_TABLE,         ///< Initialize aggregate_by_key hash table slots
   SET_TABLE_SIZE,               ///< Set capacity for aggregate_by_key table
-  SPAWN_TABLE_INIT              ///< Spawn tasks to initialize aggregate_by_key table
+  SPAWN_TABLE_INIT,             ///< Spawn tasks to initialize aggregate_by_key table
+  DEVICE_SUBFLOW                ///< User functor returns DeviceFuture* from device-constructed work
 };
 
 /**
@@ -520,6 +527,7 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::INIT_AGGREGATE_TABLE: return "INIT_AGGREGATE_TABLE";
         case operator_type::SET_TABLE_SIZE: return "SET_TABLE_SIZE";
         case operator_type::SPAWN_TABLE_INIT: return "SPAWN_TABLE_INIT";
+        case operator_type::DEVICE_SUBFLOW: return "DEVICE_SUBFLOW";
         default: return "UNKNOWN";
     }
 }
@@ -1236,6 +1244,62 @@ struct subflow_holder_with_taskpath {
     __host__ __device__ subflow_holder_with_taskpath(TaskPathType* tp) : device_taskpath(tp) {}
 };
 
+// Holder for device_subflow - user functor runs on device and returns DeviceFuture*
+// The functor must have an explicit return type (e.g. -> DeviceFuture<int>*),
+// not auto, so the type system can deduce result types without parsing the body.
+template<typename LambdaType>
+struct device_subflow_holder {
+    static constexpr operator_type operation = operator_type::DEVICE_SUBFLOW;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    static constexpr uint32_t tile_size = 1;
+    
+    using lambda_type = LambdaType;
+    
+    LambdaType lambda;
+    
+    __host__ __device__ device_subflow_holder(LambdaType f) : lambda(f) {}
+    
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+    
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<Args>()...));
+    
+    // Validate return type at instantiation — catches 'auto' returns
+    template<typename Ctx, typename... Args>
+    static constexpr void check_return_type() {
+        using R = result_type_with_args<Ctx, Args...>;
+        static_assert(!std::is_void_v<R>,
+            "\n\n"
+            "================================================================================\n"
+            "ERROR: device_subflow functor must not use 'auto' as its return type.\n"
+            "--------------------------------------------------------------------------------\n"
+            "The return type must be explicitly specified so the flow system can deduce\n"
+            "downstream types at compile time without parsing the function body.\n"
+            "\n"
+            "CORRECT:\n"
+            "  struct MyFunctor {\n"
+            "    template<typename Ctx>\n"
+            "    __device__ DeviceFuture<int>* operator()(Ctx& ctx, int x) const {\n"
+            "      ...\n"
+            "      return future;\n"
+            "    }\n"
+            "  };\n"
+            "\n"
+            "WRONG:\n"
+            "  __device__ auto operator()(Ctx& ctx, int x) const { ... }\n"
+            "================================================================================\n"
+        );
+    }
+    
+    template<typename ContextType, typename... Args>
+    __host__ __device__ auto apply(ContextType& ctx, Args&&... args) const {
+        return lambda(ctx, std::forward<Args>(args)...);
+    }
+};
+
 // Holder for while loop condition check
 template<typename ConditionFunctor>
 struct while_condition_holder {
@@ -1387,9 +1451,6 @@ public:
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
             auto new_holders = tuple_cat(holders, make_tuple(holder));
-            #ifdef __CUDA_ARCH__
-            printf("transform: added holder, now have %lu holders\n", new_holders.size());
-            #endif
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -1428,9 +1489,6 @@ public:
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
             auto new_holders = tuple_cat(holders, make_tuple(holder));
-            #ifdef __CUDA_ARCH__
-            printf("transform: added holder, now have %lu holders\n", new_holders.size());
-            #endif
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -1778,6 +1836,41 @@ public:
     }
     
     /**
+     * @brief Execute a user functor on device that returns a DeviceFuture*
+     * 
+     * The functor receives (ctx, args...) and must return a DeviceFuture<ResultTypes...>*.
+     * It can construct arbitrary flows on device, submit them, and return the future.
+     * The continuation receives the unwrapped result types.
+     * 
+     * @tparam F Functor type returning DeviceFuture<...>*
+     * @param func Device functor
+     * @return New flow with device_subflow appended
+     * 
+     * **Example**:
+     * ```cpp
+     * auto my_flow = flow(executor)
+     *     .device_subflow([](auto& ctx, int x) __device__ {
+     *         auto f = flow(ctx.executor).transform(AddOne{});
+     *         auto fin = f.device_finalize();
+     *         auto* future = decltype(fin)::template make_future<int>();
+     *         fin.submit_with_future(ctx.round, future, x);
+     *         return future;
+     *     })
+     *     .transform(UseResult{});  // receives int
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto device_subflow(F func) {
+        auto holder = device_subflow_holder<F>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+    
+    /**
      * @brief Repeat a subflow while a condition is true
      * 
      * Evaluates the condition before each iteration. If true, executes the
@@ -1939,13 +2032,17 @@ public:
     }
     
     // Convert flow to CudaTuple chain
-    __host__ __device__ auto to_chain() {
+    __host__ __device__ auto to_chain() const {
         return holders;
     }
     
     // Submit flow to executor with initial arguments
     template<typename... Args>
     __device__ void submit(uint32_t round, Args... args);
+
+    // Device-side finalize: allocates TaskPath on device via global_malloc
+    // Returns a DeviceFinalizedFlow handle for device-side submission.
+    __device__ auto device_finalize() -> DeviceFinalizedFlow<flow<ExecutorType, Holders...>, ExecutorType>;
     
     // Finalize flow for execution (executor already stored with type)
     auto finalize() {
@@ -2113,18 +2210,76 @@ class FinalizedFlow;
 template<typename FlowType, typename ExecutorType>
 class TaskPath;
 
-// Implementation of submit() method
-template<typename ExecutorType, typename... Holders>
-template<typename... Args>
-__device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... args) {
-    TaskPath<flow<ExecutorType, Holders...>, ExecutorType> path(*this, executor, round);
-    auto* task = path.template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
-    if (task) {
-        executor->submit(task, round);
+/**
+ * @brief Device-side finalized flow handle
+ * 
+ * Lightweight wrapper holding a heap-allocated TaskPath and executor pointer.
+ * Created by flow::device_finalize(). Can submit tasks from device code
+ * with or without result futures.
+ */
+template<typename FlowType, typename ExecutorType>
+struct DeviceFinalizedFlow {
+    using TaskPathType = TaskPath<FlowType, ExecutorType>;
+    
+    TaskPathType* task_path;
+    ExecutorType* executor;
+    
+    /**
+     * @brief Submit flow (fire-and-forget, no result)
+     * 
+     * If input args contain unready futures, the task is deferred
+     * to the holder queue until ready.
+     */
+    template<typename... Args>
+    __device__ void submit(uint32_t round, Args... args) {
+        task_path->set_executor(executor, round);
+        auto* task = task_path->template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
+        if (task) {
+            submit_or_defer(task, round);
+        }
     }
-}
+    
+    /**
+     * @brief Submit flow with a DeviceFuture for output result retrieval
+     * 
+     * The last task in the flow will automatically write its output
+     * to the provided future. If input args contain unready futures,
+     * the task is deferred to the holder queue until ready.
+     */
+    template<typename FutureType, typename... Args>
+    __device__ void submit_with_future(uint32_t round, FutureType* future, Args... args) {
+        task_path->set_executor(executor, round);
+        using InitialArgsTuple = CudaTuple<Args...>;
+        auto* task = task_path->template createNextTask<0, InitialArgsTuple>(
+            make_arg_pack(args...), DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
+        if (task) {
+            submit_or_defer(task, round);
+        }
+    }
+    
+    /**
+     * @brief Allocate a DeviceFuture on device heap
+     */
+    template<typename... ResultTypes>
+    __device__ static DeviceFuture<ResultTypes...>* make_future() {
+        void* mem = andes::global_malloc(sizeof(DeviceFuture<ResultTypes...>));
+        andes_assert(mem != nullptr, "make_future: allocation failed\n");
+        memset(mem, 0, sizeof(DeviceFuture<ResultTypes...>));
+        return reinterpret_cast<DeviceFuture<ResultTypes...>*>(mem);
+    }
 
-// Implementation of finalize() method
+private:
+    template<typename TaskType>
+    __device__ void submit_or_defer(TaskType* task, uint32_t round) {
+        __threadfence();
+        if (task->ready()) {
+            executor->submit(task, round);
+        } else {
+            executor->defer(task);
+        }
+    }
+};
+
 } // namespace andes
 
 #endif // andes_FLOW_CUH

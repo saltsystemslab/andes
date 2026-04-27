@@ -151,3 +151,7 @@ gtest_discover_tests(aggregate_by_key_tests)
 # Add ctx_allocate tests
 ConfigureTestExecutable(ctx_allocate_tests "${CMAKE_CURRENT_SOURCE_DIR}/ctx_allocate_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
 gtest_discover_tests(ctx_allocate_tests)
+
+# Add device flow construction tests
+ConfigureTestExecutable(device_flow_tests "${CMAKE_CURRENT_SOURCE_DIR}/device_flow_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
+gtest_discover_tests(device_flow_tests)

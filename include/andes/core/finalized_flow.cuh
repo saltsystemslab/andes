@@ -263,6 +263,25 @@ struct ComputeIntermediateResultImpl<Context, operator_type::SUBFLOW, Holder, Ar
     using type = typename TraceFlowTypes<Context, InjectedSubFlowType, Args...>::type;
 };
 
+// DEVICE_SUBFLOW: functor returns DeviceFuture<Ts...>*, continuation receives Ts...
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::DEVICE_SUBFLOW, Holder, Args...> {
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+    
+    template<typename... UnwrappedArgs>
+    struct DeduceAndCheck;
+    
+    template<typename... UnwrappedArgs>
+    struct DeduceAndCheck<CudaTuple<UnwrappedArgs...>> {
+        static constexpr auto _check = (Holder::template check_return_type<Context, UnwrappedArgs...>(), 0);
+        using type = typename Holder::template result_type_with_args<Context, UnwrappedArgs...>;
+    };
+    
+    using future_ptr_type = typename DeduceAndCheck<UnwrappedArgsTuple>::type;
+    // Unwrap: DeviceFuture<Ts...>* -> CudaTuple<Ts...>
+    using type = typename SimpleUnwrapTuple<CudaTuple<future_ptr_type>>::type;
+};
+
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::TRANSFORM, Holder, Args...> {
     // Unwrap DeviceFuture types before checking callability
@@ -299,6 +318,9 @@ struct ComputeIntermediateResultImpl<Context, operator_type::TRANSFORM, Holder, 
         "  \033[31m✗\033[0m Wrong number or types of arguments\n"
         "  \033[31m✗\033[0m Missing __device__ qualifier\n"
         "  \033[31m✗\033[0m Missing const qualifier on operator()\n"
+        "  \033[31m✗\033[0m Using 'auto' return type in device_subflow functor\n"
+        "      (device_subflow functors must have an explicit return type,\n"
+        "       e.g. -> DeviceFuture<int>*, not auto)\n"
         "\n"
         "================================================================================\n"
     );

@@ -26,6 +26,8 @@ struct DummyContext {
     bool filter_passed = true;  ///< For standalone test mode
     bool is_first = true;       ///< For guaranteed_first optimization
     bool in_recurse = false;    ///< For recurse guard on subtask()
+    uint32_t round = 0;        ///< For device_subflow type deduction
+    void* executor = nullptr;  ///< For device_subflow type deduction
 
     /// Kill task (no-op for type deduction)
     __device__ void kill_task() {}

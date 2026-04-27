@@ -749,7 +749,7 @@ struct close_passthrough_holder {
     __device__ auto operator()(Context& ctx, Args... args) const {
         // Clean up the close metadata
         if (ctx.current_task->reducer_ptr != nullptr) {
-            andes::global_free(ctx.current_task->reducer_ptr);
+            andes::unified_free(ctx.current_task->reducer_ptr);
             ctx.current_task->reducer_ptr = nullptr;
         }
         // Verify executor survived the free
@@ -886,7 +886,7 @@ struct cleanup_future_holder {
     template<typename Context, typename... Args>
     __device__ auto operator()(Context& ctx, Args&&... args) const {
         // Free the future
-        andes::global_free(future_ptr);
+        andes::unified_free(future_ptr);
         // Forward arguments unchanged
         return make_arg_pack(std::forward<Args>(args)...);
     }

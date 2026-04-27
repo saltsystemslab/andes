@@ -21,7 +21,7 @@ namespace andes {
  * @return Pointer to allocated device memory
  */
 static __device__ inline void* andes_malloc(uint64_t n_bytes) {
-    return andes::global_malloc(n_bytes);
+    return andes::unified_malloc(n_bytes);
 }
 
 /**
@@ -30,7 +30,7 @@ static __device__ inline void* andes_malloc(uint64_t n_bytes) {
  * @param ptr Pointer to free
  */
 static __device__ inline void andes_free(void* ptr) {
-    andes::global_free(ptr);
+    andes::unified_free(ptr);
 }
 
 /**

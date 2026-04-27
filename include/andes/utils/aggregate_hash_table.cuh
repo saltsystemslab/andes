@@ -34,12 +34,12 @@ struct AggregateHashTable {
         // 110% + 1 overhead for hash table efficiency
         uint64_t cap = num_keys + num_keys / 10 + 1;
         
-        void* table_mem = andes::global_malloc(sizeof(AggregateHashTable));
+        void* table_mem = andes::unified_malloc(sizeof(AggregateHashTable));
         AggregateHashTable* ht = new(table_mem) AggregateHashTable();
         ht->capacity = cap;
         ht->seed = seed;
         
-        void* entries_mem = andes::global_malloc(cap * sizeof(Entry));
+        void* entries_mem = andes::unified_malloc(cap * sizeof(Entry));
         ht->table = static_cast<Entry*>(entries_mem);
         
         return ht;
@@ -92,7 +92,7 @@ struct AggregateHashTable {
                 
                 if (old == EmptyKey) {
                     // We claimed it - allocate vector, push, then publish
-                    void* vec_mem = andes::global_malloc(sizeof(ValueVector));
+                    void* vec_mem = andes::unified_malloc(sizeof(ValueVector));
                     ValueVector* vec = new(vec_mem) ValueVector();
                     vec->init();
                     __threadfence();
@@ -148,7 +148,7 @@ struct AggregateHashTable {
 
     __device__ void release(){
 
-        if (table != nullptr) andes::global_free(table);
+        if (table != nullptr) andes::unified_free(table);
     }
 
     template <typename Context>

@@ -268,8 +268,24 @@ public:
                 using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, block_size, F, SubArgs...>;
 
                 void* mem = global_malloc(sizeof(TaskType));
-                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
+                if (mem == nullptr && is_global_host_allocator_init()) {
+                    printf("RecurseTask(1) spilling to host\n");
+                    mem = global_malloc_host(sizeof(TaskType));
+                    andes_assert(mem != nullptr, "Host allocation also failed for RecurseTask\n");
+                    auto* new_task = new (mem) TaskType(
+                        current_task->task_path_ptr, executor, func, arg_pack, DIMS<1>(1));
+                    new_task->reducer_ptr = current_task->reducer_ptr;
+                    new_task->parent_reducer_ptr = current_task->reducer_ptr;
+                    new_task->future_ptr = current_task->future_ptr;
+                    new_task->carry_ptr = current_task->carry_ptr;
+                    // Ensure all stores to host-pinned memory are visible to
+                    // drain_host_queue before the pointer appears in the queue.
+                    __threadfence_system();
+                    executor->host_enqueue(new_task);
+                    return;
+                }
 
+                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
                 auto* new_task = new (mem) TaskType(
                     current_task->task_path_ptr, executor, func, arg_pack, DIMS<1>(1));
                 new_task->reducer_ptr = current_task->reducer_ptr;
@@ -296,8 +312,21 @@ public:
                 using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, block_size, F, SubArgs...>;
 
                 void* mem = global_malloc(sizeof(TaskType));
-                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
+                if (mem == nullptr && is_global_host_allocator_init()) {
+                    mem = global_malloc_host(sizeof(TaskType));
+                    andes_assert(mem != nullptr, "Host allocation also failed for RecurseTask\n");
+                    auto* new_task = new (mem) TaskType(
+                        current_task->task_path_ptr, executor, func, arg_pack, sub_dims);
+                    new_task->reducer_ptr = current_task->reducer_ptr;
+                    new_task->parent_reducer_ptr = current_task->reducer_ptr;
+                    new_task->future_ptr = current_task->future_ptr;
+                    new_task->carry_ptr = current_task->carry_ptr;
+                    __threadfence_system();
+                    executor->host_enqueue(new_task);
+                    return;
+                }
 
+                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
                 auto* new_task = new (mem) TaskType(
                     current_task->task_path_ptr, executor, func, arg_pack, sub_dims);
                 new_task->reducer_ptr = current_task->reducer_ptr;
@@ -584,6 +613,22 @@ public:
 
         void* mem = andes::global_malloc(sizeof(task_type));
 
+        if (mem == nullptr && andes::is_global_host_allocator_init()) {
+            // Device full - allocate on host and enqueue for later
+            //printf("createNextTask spilling to host\n");
+            mem = andes::global_malloc_host(sizeof(task_type));
+            andes_assert(mem != nullptr, "Host allocation also failed\n");
+            auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
+            task->reducer_ptr = reducer;
+            task->future_ptr = future;
+            task->carry_ptr = carry;
+            task->parent_reducer_ptr = parent_reducer;
+            task->is_first = is_first;
+            __threadfence_system();
+            executor_ptr->host_enqueue(task);
+            return nullptr;
+        }
+
         andes_assert(mem != nullptr, "Bad allocation\n");
         auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
         
@@ -623,6 +668,19 @@ public:
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 
         void* mem = andes::global_malloc(sizeof(task_type));
+
+        if (mem == nullptr && andes::is_global_host_allocator_init()) {
+
+            printf("Host allocation needed for getNextTask\n");
+            mem = andes::global_malloc_host(sizeof(task_type));
+            andes_assert(mem != nullptr, "Host allocation also failed\n");
+            auto* task = new(mem) task_type(holder_chain, input_args, this, dims, dims.get_size());
+            task->reducer_ptr = nullptr;
+            task->future_ptr = nullptr;
+            task->is_first = is_first;
+            executor_ptr->host_enqueue(task);
+            return nullptr;
+        }
 
         andes_assert(mem != nullptr, "Bad allocation\n");
         auto* task = new(mem) task_type(holder_chain, input_args, this, dims, dims.get_size());

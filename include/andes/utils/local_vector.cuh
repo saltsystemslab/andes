@@ -30,7 +30,7 @@ private:
     
     __device__ void grow() {
         size_t new_capacity = capacity_ == 0 ? 4 : capacity_ * 2;
-        T* new_data = static_cast<T*>(andes::global_malloc(new_capacity * sizeof(T)));
+        T* new_data = static_cast<T*>(andes::unified_malloc(new_capacity * sizeof(T)));
         
         andes_assert(new_data != nullptr, "Bad vector allocation\n");
         
@@ -41,7 +41,7 @@ private:
         
         // Free old storage
         if (data_ != nullptr) {
-            andes::global_free(data_);
+            andes::unified_free(data_);
         }
         
         data_ = new_data;
@@ -54,7 +54,7 @@ public:
     __device__ LocalVector(size_t default_capacity) : data_(nullptr), size_(0), capacity_(0) {
         capacity_ = default_capacity;
 
-        T * new_data = static_cast<T*>(andes::global_malloc(capacity_ * sizeof(T)));
+        T * new_data = static_cast<T*>(andes::unified_malloc(capacity_ * sizeof(T)));
 
         andes_assert(new_data != nullptr, "Bad vector allocation\n");
         data_ = new_data;
@@ -62,7 +62,7 @@ public:
 
     __device__ void release(){
         if (data_ != nullptr) {
-            andes::global_free(data_);
+            andes::unified_free(data_);
         }
     }
 

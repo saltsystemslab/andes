@@ -16,6 +16,7 @@
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/core/holder_queue.cuh>
+#include <andes/core/host_queue.cuh>
 
 
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
@@ -23,7 +24,7 @@
 #endif
 
 #ifndef ANDES_ONE_TASK_KERNEL
-#define ANDES_ONE_TASK_KERNEL 1
+#define ANDES_ONE_TASK_KERNEL 0
 #endif
 
 #ifndef ANDES_REDUCE_USE_TREE
@@ -189,9 +190,20 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
     //printf("drain_holder_queue: task %p ready=%d\n", task, is_ready);
 
     if (is_ready){
-        //printf("Launching task %p to main queue\n", task);
-        executor->submit(task, round);
-        executor->holder_queue.set_tasks_enqueued();
+        // If task is on host memory, copy back to device before submitting
+        if (andes::is_host_allocation((void*)task)){
+            auto* device_copy = task->copy_to_device();
+            if (device_copy == nullptr) {
+                // Device memory full; keep in holder queue to retry next cycle.
+                executor->holder_queue.enqueue_to_passive_queue(task);
+            } else {
+                executor->submit(device_copy, round);
+                executor->holder_queue.set_tasks_enqueued();
+            }
+        } else {
+            executor->submit(task, round);
+            executor->holder_queue.set_tasks_enqueued();
+        }
     } else {
         //printf("Deferring task %p back to holder queue\n", task);
         executor->holder_queue.enqueue_to_passive_queue(task);
@@ -247,7 +259,7 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 
     void * allocation = (void *) executor->free_queue.read_active_task_by_task_id(tid);
 
-    andes::global_free(allocation);
+    andes::unified_free(allocation);
 
     if (tid == 0) {
         swap_and_drain_free_queues<Executor><<<(active_queue_n_blocks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
@@ -292,6 +304,56 @@ __global__ void process_single_task_kernel(Executor * executor, GpuTaskBase* tas
 
         __syncthreads();
     }
+}
+
+
+// Drain host queue: copy spilled tasks back to device memory and submit them.
+// Budget is 1/3 of device capacity (at 64 bytes per task) to leave room for
+// children and the delayed-free round.
+//
+// drain_head is the head snapshot captured by the launcher *before* this
+// kernel runs.  Every thread uses it directly so no thread can see a head
+// value that was already advanced by tid=0's advance() call.
+template <typename Executor>
+__global__ void drain_host_queue(Executor * executor, uint64_t n_to_drain, uint64_t drain_head, uint32_t round){
+
+    // System-scope fence: ensures this kernel sees all host-pinned-memory writes
+    // from preceding device kernels (process_tasks_kernel runs FireAndForget).
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    if (tid >= n_to_drain) return;
+
+    // Spin until the slot is non-null: handles the out-of-order commit window
+    // where a concurrent enqueuer has incremented tail but not yet written (or
+    // system-fenced) its buffer slot.
+    auto task = executor->host_queue->read_at_spin(drain_head, tid);
+
+    // Clear the slot immediately after reading so it is null before we advance
+    // head.  This prevents a stale non-null value from being mistaken for a
+    // live task in a future drain cycle if the ring ever wraps around.
+    uint64_t slot_pos = (drain_head + tid) % executor->host_queue->capacity;
+    executor->host_queue->buffer[slot_pos] = nullptr;
+    __threadfence_system();
+
+    auto* device_task = task->copy_to_device();
+
+    if (device_task == nullptr) {
+        // Device memory full; re-enqueue the host task for the next drain cycle.
+        // Host memory is still intact (copy_to_device only frees it on success).
+        executor->host_enqueue(task);
+    } else if (device_task->ready()) {
+        executor->submit(device_task, round);
+    } else {
+        executor->defer(device_task);
+    }
+
+    if (tid == 0) {
+        executor->host_queue->advance(n_to_drain);
+    }
+
+    __threadfence();
 }
 
 
@@ -442,6 +504,27 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         } else {
             //global cleanup (if there is any.)
 
+            // First: drain host-spilled tasks back to device
+            uint64_t host_tasks = executor->get_host_tasks_count();
+
+            printf("Checking host status: Tasks enqueued %lu\n", host_tasks);
+
+            if (host_tasks != 0){
+
+                uint64_t budget = andes::global_device_capacity_bytes() / 3 / 256;
+                uint64_t n_to_drain = host_tasks < budget ? host_tasks : budget;
+
+                printf("Host queue draining %lu/%lu tasks (budget %lu) in round %u\n", n_to_drain, host_tasks, budget, round);
+
+                // Snapshot head before launch so drain_host_queue threads all
+                // use the same base index regardless of when they execute.
+                uint64_t drain_head = executor->host_queue->head;
+                drain_host_queue<Executor><<<(n_to_drain-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, n_to_drain, drain_head, round);
+
+                executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
+
+            } else {
+
             uint64_t deferred_tasks = executor->get_deferred_tasks_count();
 
             if (deferred_tasks != 0){
@@ -458,6 +541,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                 andes_assert(executor->verify_clean(), "Cleanup check failed to start\n");
             }
 
+            }
             
         }
 
@@ -491,6 +575,8 @@ public:
 
     using FreeQueueType = HolderQueue<Task, true>;
 
+    using HostQueueType = HostRingQueue<Task>;
+
     static constexpr uint32_t ExecutorBlockSize = executorBlockSize;
 
     static_assert(sizeof(Task) == 8, "Bad task size");
@@ -503,6 +589,8 @@ public:
     HolderQueueType holder_queue;
 
     FreeQueueType free_queue;
+
+    HostQueueType* host_queue;
 
     //number of queues in each multiQueue - used to control parallelism.
     uint32_t n_queues;
@@ -546,6 +634,10 @@ public:
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
 
         host_version->free_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
+
+        host_version->host_queue = andes::host_allocator_initialized()
+            ? HostQueueType::create(tasks_per_queue)
+            : nullptr;
         
         return gpu_error::move_to_device(host_version);
 
@@ -562,6 +654,8 @@ public:
         host_version->holder_queue.free_internally();
 
         host_version->free_queue.free_internally();
+
+        if (host_version->host_queue) HostQueueType::destroy(host_version->host_queue);
 
         andesMemPool<Task>::free_on_device(host_version->memory_pool);
         
@@ -642,6 +736,14 @@ public:
 
     }  
 
+    //place into host spill queue - task is in host memory, will be copied back on drain.
+    __device__ void host_enqueue(Task task){
+
+        //printf("host_enqueue: task %p, pending before: %llu\n", (void*)task, host_queue->pending());
+        host_queue->enqueue(task);
+
+    }
+
     __device__ void defer_free(void * allocation){
 
         free_queue.enqueue_to_active_queue((Task) allocation);
@@ -651,6 +753,14 @@ public:
     __device__ uint64_t get_deferred_tasks_count(){
 
         return holder_queue.get_active_n_tasks();
+
+    }
+
+    __device__ uint64_t get_host_tasks_count(){
+
+        uint64_t count = host_queue ? host_queue->pending() : 0;
+        if (count > 0) printf("get_host_tasks_count: %llu\n", count);
+        return count;
 
     }
 
@@ -712,6 +822,9 @@ public:
     //launching in 0 is always safe and fun.
     __host__ void launch_tasks(){
 
+        // Increase per-thread device stack to handle templated call chains
+        // (RecurseTask -> subtask -> Gallatin::malloc) that exceed the 1KB default.
+        cudaDeviceSetLimit(cudaLimitStackSize, 16384);
 
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
 

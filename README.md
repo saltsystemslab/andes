@@ -11,7 +11,7 @@ Andes enables functional programming patterns on GPU with unprecedented flexibil
 Traditional GPU programming forces you to think in fixed kernel launches. Andes lets you think in **flows** - composable, asynchronous operations that can spawn more work, loop conditionally, and coordinate through futures, all executing entirely on the GPU.
 
 **What makes Andes unique:**
-- **Dynamic parallelism** - Tasks spawn tasks, all on device
+- **Dynamic parallelism** - Tasks spawn tasks, structure is discovered during execution
 - **Arbitrary nesting** - Subflows within loops within subflows
 - **Automatic fusion** - Multiple operations compiled into single kernels
 - **Functional API** - Chain operations with `.transform()`, `.filter()`, `.reduce()`
@@ -51,6 +51,7 @@ executor->launch_tasks();
 - **subflow** - Nested asynchronous flows
 - **while_loop** - Conditional iteration on device
 - **block/tile** - Cooperative thread groups
+- **carry/readd** - save and restore state within a flow
 
 ### Advanced Capabilities
 
@@ -148,6 +149,7 @@ andes/
 
 Andes achieves high performance through:
 
+- **Dynamic Task Spawn** - Task structure does not need to be known a priori, enabling recursive graph structures not possible in other systems.
 - **Task fusion** - Eliminates intermediate memory traffic
 - **Device-side scheduling** - Zero host-device synchronization overhead
 - **Efficient memory management** - Gallatin allocator for fast device allocation

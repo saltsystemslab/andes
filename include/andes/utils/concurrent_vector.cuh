@@ -94,7 +94,7 @@ struct ConcurrentVector {
     __device__ void release(){
         for (uint32_t i = 0; i < n_directory; i++) {
             if (directory[i] != nullptr){
-                global_free(directory[i]);
+                unified_free(directory[i]);
             }
         }
     }
@@ -125,7 +125,7 @@ struct ConcurrentVector {
             new_size = min_items;
         }
         
-        T* new_backing = (T*)global_malloc(sizeof(T) * new_size);
+        T* new_backing = (T*)unified_malloc(sizeof(T) * new_size);
 
         andes_assert(new_backing != nullptr, "Bad allocation on directory\n");
         

@@ -95,6 +95,14 @@ struct RecurseTask : GpuTaskBase {
 
     __device__ void destroy() override {}
 
+    __device__ GpuTaskBase* copy_to_device() override {
+        void* mem = andes::global_malloc(sizeof(RecurseTask));
+        if (mem == nullptr) return nullptr;
+        memcpy(mem, this, sizeof(RecurseTask));
+        andes::global_free_host(this);
+        return static_cast<GpuTaskBase*>(mem);
+    }
+
     __device__ bool ready() const override {
         if (this->reducer_ptr != nullptr) {
             if (this->reducer_ptr->pending_defers != 0) return false;

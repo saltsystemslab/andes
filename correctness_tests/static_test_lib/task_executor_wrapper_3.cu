@@ -57,6 +57,7 @@ struct TestTask : public GpuTaskBase {
     
     __device__ void set_metadata_slot(size_t slot, void* ptr) override {}
     __device__ void* get_metadata_slot(size_t slot) const override { return nullptr; }
+    __device__ GpuTaskBase* copy_to_device() override { return nullptr; }
 };
 
 struct RecursiveTask : public GpuTaskBase {
@@ -91,6 +92,7 @@ struct RecursiveTask : public GpuTaskBase {
     
     __device__ void set_metadata_slot(size_t slot, void* ptr) override {}
     __device__ void* get_metadata_slot(size_t slot) const override { return nullptr; }
+    __device__ GpuTaskBase* copy_to_device() override { return nullptr; }
 };
 
 struct DeferredTask : public GpuTaskBase {
@@ -114,6 +116,7 @@ struct DeferredTask : public GpuTaskBase {
     
     __device__ void set_metadata_slot(size_t slot, void* ptr) override {}
     __device__ void* get_metadata_slot(size_t slot) const override { return nullptr; }
+    __device__ GpuTaskBase* copy_to_device() override { return nullptr; }
 };
 
 using TestExecutor = Executor<GpuTaskBase*, TestContext>;

@@ -206,7 +206,7 @@ class Future : public FutureBase {
 
 #ifdef __CUDA_ARCH__
     // Device code - use GPU allocator
-    void* memory = andes::global_malloc(sizeof(future_type));
+    void* memory = andes::unified_malloc(sizeof(future_type));
     future_type* future = new (memory) future_type();
     return future;
 #else
@@ -286,7 +286,7 @@ class Future<T> : public FutureBase {
 
 #ifdef __CUDA_ARCH__
     // Device code - use GPU allocator
-    void* memory = andes::global_malloc(sizeof(future_type));
+    void* memory = andes::unified_malloc(sizeof(future_type));
     future_type* future = new (memory) future_type();
     return future;
 #else
@@ -347,7 +347,7 @@ class Future<void> : public FutureBase {
 
 #ifdef __CUDA_ARCH__
     // Device code - use GPU allocator
-    void* memory = andes::global_malloc(sizeof(future_type));
+    void* memory = andes::unified_malloc(sizeof(future_type));
     future_type* future = new (memory) future_type();
     return future;
 #else

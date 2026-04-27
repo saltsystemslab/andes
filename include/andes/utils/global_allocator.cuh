@@ -18,8 +18,8 @@
 namespace andes {
 
 using global_allocator_type = BuddyAllocator;
-using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
-using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 0>;
+using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 1>;
 
 __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t /*seed*/, bool print_info=false, bool /*running_calloc*/=false){
 printf("Init Buddy allocator\n");
@@ -37,6 +37,14 @@ __device__ inline void* global_malloc(uint64_t num_bytes){
 }
 
 __device__ inline void global_free(void* ptr){
+
+  #ifdef ANDES_DEBUG
+  if (!global_gallatin_singleton::instance()->owns_allocation(ptr)){
+    printf("Freed allocation not owned by device.\n");
+    asm volatile("trap;");
+  }
+  #endif
+
   global_gallatin_singleton::instance()->free(ptr);
 }
 
@@ -115,6 +123,21 @@ __device__ inline bool is_global_host_allocator_init(){
   return global_host_gallatin_singleton::instance() != nullptr;
 }
 
+__device__ inline bool is_host_allocation(void* ptr){
+  return ptr != nullptr && !global_gallatin_singleton::instance()->owns_allocation(ptr);
+}
+
+__device__ inline void* unified_malloc(uint64_t num_bytes){
+  void* alloc = global_malloc(num_bytes);
+  if (alloc || !is_global_host_allocator_init()) return alloc;
+  return global_malloc_host(num_bytes);
+}
+
+__device__ inline void unified_free(void* ptr){
+  // Buddy allocator has no owns_allocation - assume device
+  global_free(ptr);
+}
+
 }  // namespace andes
 
 #else  // Default: Gallatin allocator
@@ -126,8 +149,13 @@ namespace andes {
 
 using global_allocator_type = gallatin::allocators::Gallatin<16ULL*1024*1024, 16ULL, 4096ULL>;
 
-using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
-using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 0>;
+using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 1>;
+
+inline bool& host_allocator_initialized() {
+  static bool initialized = false;
+  return initialized;
+}
 
 /**
  * @brief Initialize global GPU allocator
@@ -181,6 +209,7 @@ __host__ inline void print_global_stats(){
 __host__ inline void init_global_allocator_host(uint64_t num_bytes, uint64_t seed, bool print_info=true, bool running_calloc=false){
   global_allocator_type* local_copy = global_allocator_type::generate_on_device_host(num_bytes, seed, print_info, running_calloc);
   global_host_gallatin_singleton::write_instance(local_copy);
+  host_allocator_initialized() = true;
 }
 
 __host__ inline void free_global_allocator_host(){
@@ -282,6 +311,25 @@ __device__ inline bool is_global_allocator_init(){
 
 __device__ inline bool is_global_host_allocator_init(){
   return global_host_gallatin_singleton::instance() != nullptr;
+}
+
+__device__ inline bool is_host_allocation(void* ptr){
+  return ptr != nullptr && !global_gallatin_singleton::instance()->owns_allocation(ptr);
+}
+
+__device__ inline uint64_t global_device_capacity_bytes(){
+  return global_gallatin_singleton::instance()->get_capacity_bytes();
+}
+
+__device__ inline void* unified_malloc(uint64_t num_bytes){
+  void* alloc = global_malloc(num_bytes);
+  if (alloc || !is_global_host_allocator_init()) return alloc;
+  return global_malloc_host(num_bytes);
+}
+
+__device__ inline void unified_free(void* ptr){
+  if (global_gallatin_singleton::instance()->owns_allocation(ptr)) global_free(ptr);
+  else if (is_global_host_allocator_init()) global_free_host(ptr);
 }
 
 }  // namespace andes

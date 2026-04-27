@@ -125,6 +125,16 @@ struct GpuTaskBase {
    * @return Pointer to metadata
    */
   virtual __device__ void* get_metadata_slot(size_t slot) const = 0;
+
+  /**
+   * @brief Copy this task from host memory to device memory
+   * 
+   * Allocates device memory, copies the task, and frees the host original.
+   * Used by the host queue drain path to move spilled tasks back to device.
+   * 
+   * @return Pointer to the new device-resident copy
+   */
+  virtual __device__ GpuTaskBase* copy_to_device() = 0;
 };
 
 } // namespace andes

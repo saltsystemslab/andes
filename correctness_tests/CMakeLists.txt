@@ -151,3 +151,7 @@ gtest_discover_tests(aggregate_by_key_tests)
 # Add ctx_allocate tests
 ConfigureTestExecutable(ctx_allocate_tests "${CMAKE_CURRENT_SOURCE_DIR}/ctx_allocate_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
 gtest_discover_tests(ctx_allocate_tests)
+
+# Add host spill tests
+ConfigureTestExecutable(host_spill_tests "${CMAKE_CURRENT_SOURCE_DIR}/host_spill_tests.cpp" "${CMAKE_CURRENT_BINARY_DIR}")
+gtest_discover_tests(host_spill_tests)

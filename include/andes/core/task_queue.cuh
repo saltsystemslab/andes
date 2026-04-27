@@ -147,7 +147,7 @@ public:
             if constexpr(uses_mempool){
                 task_buffer = memory_pool->allocate_from_pool();
             } else {
-                task_buffer = (Task *) andes::global_malloc(sizeof(Task)*memory_pool->slots_per_block);
+                task_buffer = (Task *) andes::unified_malloc(sizeof(Task)*memory_pool->slots_per_block);
             }
             andes_assert(task_buffer != nullptr, "Task buffer is nullptr");
 
@@ -348,7 +348,7 @@ public:
         andes_assert(block_index < memory_pool->size, "Block index ", block_index, " >= pool size ", memory_pool->size, "\n");
 
         if (!uses_mempool){
-            andes::global_free((void *)block_base[block_index]);
+            andes::unified_free((void *)block_base[block_index]);
         }
 
         block_base[block_index] = nullptr;

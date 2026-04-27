@@ -762,6 +762,14 @@ public:
     __device__ void destroy() override {
         // Cleanup if needed
     }
+
+    __device__ GpuTaskBase* copy_to_device() override {
+        void* mem = andes::global_malloc(sizeof(FlowTask));
+        if (mem == nullptr) return nullptr;
+        memcpy(mem, this, sizeof(FlowTask));
+        andes::global_free_host(this);
+        return static_cast<GpuTaskBase*>(mem);
+    }
     
     __device__ bool ready() const override {
         // If this task has a reducer, check if all deferred children have completed
@@ -810,7 +818,7 @@ public:
         if constexpr (is_future_ptr_v<T>) {
             if (arg != nullptr && arg->flow_managed) {
                 //printf("CLEANUP: Freeing flow-managed future %p\n", arg);
-                andes::global_free(arg);
+                andes::unified_free(arg);
             }
         }
     }
@@ -907,8 +915,8 @@ public:
                         ctx.current_task->parent_reducer_ptr,
                         ctx.is_first
                     );
-                    andes_assert(next_task != nullptr, "Bad init continuation task allocation\n");
-                    ctx.executor->defer(next_task);
+                    if (next_task != nullptr)
+                        ctx.executor->defer(next_task);
                 }
                 
                 ctx.filter_passed = false;
@@ -967,7 +975,7 @@ public:
                 // Allocate DeviceFuture for subflow result
                 using FutureType = typename TupleToDeviceFuture<subflow_result_type>::type;
                 using FutureValueType = typename std::remove_pointer<FutureType>::type;
-                void* future_mem = andes::global_malloc(sizeof(FutureValueType));
+                void* future_mem = andes::unified_malloc(sizeof(FutureValueType));
                 auto* subflow_future = reinterpret_cast<FutureValueType*>(future_mem);
                 // Zero out memory and set flow_managed flag
                 // Don't call constructor since CudaTuple may not have default constructor
@@ -987,32 +995,28 @@ public:
                     true  // Subflow starts fresh — its first task is always first
                 );
 
-                andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
-                
-                // If current task has a reducer, increment pending_defers for this subflow
-                if (ctx.current_task->reducer_ptr != nullptr) {
-                    atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                if (subflow_task != nullptr) {
+                    // If current task has a reducer, increment pending_defers for this subflow
+                    if (ctx.current_task->reducer_ptr != nullptr) {
+                        atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                    }
+                    ctx.executor->submit(subflow_task, ctx.round);
                 }
-                
-                // Defer the subflow task
-                ctx.executor->submit(subflow_task, ctx.round);
                 
                 // Create continuation task - it will read from the future when it runs
                 if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
-                    // Pass the future as args - continuation will read from it
                     auto continuation_args = make_arg_pack(subflow_future);
                     auto* continuation_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         continuation_args,
-                        ctx.current_task->reducer_ptr,  // Pass reducer to continuation
+                        ctx.current_task->reducer_ptr,
                         this->future_ptr,
-                        ctx.current_task->carry_ptr,  // Pass carry_ptr to continuation
-                        ctx.current_task->parent_reducer_ptr,  // Pass parent reducer
+                        ctx.current_task->carry_ptr,
+                        ctx.current_task->parent_reducer_ptr,
                         ctx.is_first
                     );
 
-                    andes_assert(continuation_task != nullptr, "Bad continuation task allocation\n");
-                    
-                    ctx.executor->defer(continuation_task);
+                    if (continuation_task != nullptr)
+                        ctx.executor->defer(continuation_task);
 
                 }
                 
@@ -1044,8 +1048,8 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(skip_task != nullptr, "Bad skip task allocation\n");
-                        ctx.executor->submit(skip_task, ctx.round);
+                        if (skip_task != nullptr)
+                            ctx.executor->submit(skip_task, ctx.round);
                     } else if (this->future_ptr != nullptr) {
                         // Loop is last task - manually set the future
                         // Unwrap any DeviceFutures in current_args
@@ -1077,7 +1081,7 @@ public:
                 // Allocate DeviceFuture for subflow result
                 using FutureType = typename TupleToDeviceFuture<subflow_result_type>::type;
                 using FutureValueType = typename std::remove_pointer<FutureType>::type;
-                void* future_mem = andes::global_malloc(sizeof(FutureValueType));
+                void* future_mem = andes::unified_malloc(sizeof(FutureValueType));
                 auto* subflow_future = reinterpret_cast<FutureValueType*>(future_mem);
                 memset(subflow_future, 0, sizeof(FutureValueType));
                 subflow_future->ready = false;
@@ -1100,33 +1104,27 @@ public:
                     ctx.current_task->reducer_ptr,  // Pass current reducer as parent
                     true  // Subflow starts fresh
                 );
-                andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
-                ctx.executor->submit(subflow_task, ctx.round);
+                if (subflow_task != nullptr)
+                    ctx.executor->submit(subflow_task, ctx.round);
                 
-                // Create task to re-check condition (TaskIndex - 1 = WHILE_CONDITION task)
-                // The condition task will read from the subflow future
-                // Use unwrapped type here too - resolve_args will unwrap the future at runtime
                 using ConditionArgsTuple = typename SimpleUnwrapTuple<CudaTuple<FutureType>>::type;
                 auto condition_args = make_arg_pack(subflow_future);
-                // CRITICAL: Use InitialArgsTuple (the flow's original submit args), not ConditionArgsTuple
-                // ConditionArgsTuple is just the runtime args (the future), but InitialArgsTuple is needed
-                // for type determination of the entire flow
                 auto* condition_task = task_path_ptr->template createNextTask<TaskIndex - 1, InitialArgsTuple>(
-                    condition_args,  // ArgPack with future - resolve_args will unwrap
-                    ctx.current_task->reducer_ptr,  // Pass reducer to condition re-check
+                    condition_args,
+                    ctx.current_task->reducer_ptr,
                     this->future_ptr,
-                    ctx.current_task->carry_ptr,  // Pass carry_ptr to loop back
-                    ctx.current_task->parent_reducer_ptr,  // Pass parent reducer
+                    ctx.current_task->carry_ptr,
+                    ctx.current_task->parent_reducer_ptr,
                     ctx.is_first
                 );
-                andes_assert(condition_task != nullptr, "Bad condition task allocation\n");
                 
-                // If this task has a reducer, increment pending_defers
-                if (ctx.current_task->reducer_ptr != nullptr) {
-                    atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                if (condition_task != nullptr) {
+                    // If this task has a reducer, increment pending_defers
+                    if (ctx.current_task->reducer_ptr != nullptr) {
+                        atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                    }
+                    ctx.executor->defer(condition_task);
                 }
-                
-                ctx.executor->defer(condition_task);
                 
                 // Mark filter_passed=false so current task doesn't create continuation
                 ctx.filter_passed = false;
@@ -1151,15 +1149,16 @@ public:
                     // Create next task with the dims (N_DIMS deduced from dims)
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
-                    next_task->n_threads_in_task = total_size;
 
-                    // Ensure task is fully initialized before submitting
-                    __threadfence();
+                    if (next_task != nullptr) {
+                        // Ensure task is fully initialized before submitting
+                        __threadfence();
 
-                    andes_assert(ctx.executor != nullptr, "executor is null before submit in for_each! TaskIndex=", TaskIndex, " this=", (void*)this, " task_path_ptr=", (void*)task_path_ptr, "\n");
+                        andes_assert(ctx.executor != nullptr, "executor is null before submit in for_each! TaskIndex=", TaskIndex, " this=", (void*)this, " task_path_ptr=", (void*)task_path_ptr, "\n");
 
-                    // Submit the task to next round so it gets executed
-                    ctx.executor->submit(next_task, ctx.round);
+                        // Submit the task to next round so it gets executed
+                        ctx.executor->submit(next_task, ctx.round);
+                    }
 
                 }
 
@@ -1181,10 +1180,11 @@ public:
                 if (total_size != 0){
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
-                    next_task->n_threads_in_task = total_size;
 
-                    __threadfence();
-                    ctx.executor->submit(next_task, ctx.round);
+                    if (next_task != nullptr) {
+                        __threadfence();
+                        ctx.executor->submit(next_task, ctx.round);
+                    }
                     ctx.filter_passed = false;
                 }
 
@@ -1198,7 +1198,7 @@ public:
                 printf("SET_TABLE_SIZE: tid=%llu capacity=%llu\n", ctx.get_task_id(), capacity);
                 
                 // Allocate and store capacity metadata
-                void* meta_mem = andes::global_malloc(sizeof(TableCapacityMetadata));
+                void* meta_mem = andes::unified_malloc(sizeof(TableCapacityMetadata));
                 auto* meta = new(meta_mem) TableCapacityMetadata(capacity);
                 ctx.current_task->reducer_ptr = meta;
                 
@@ -1218,7 +1218,7 @@ public:
                 // Store carried data in carry_ptr (only once per task)
                 if (ctx.get_task_id() == 0) {
                     using carry_tuple_type = decltype(carried_data);
-                    void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
+                    void* carry_mem = andes::unified_malloc(sizeof(carry_tuple_type));
                     auto* carry_ptr_typed = new(carry_mem) carry_tuple_type(carried_data);
                     ctx.current_task->carry_ptr = carry_ptr_typed;
                 }
@@ -1231,7 +1231,7 @@ public:
                 auto* carry_data = static_cast<carried_type*>(ctx.current_task->carry_ptr);
                 auto as_argpack = ensure_argpack(current_args);
                 auto next_args = concat_argpack_tuple(as_argpack, *carry_data);
-                andes::global_free(carry_data);
+                andes::unified_free(carry_data);
                 ctx.current_task->carry_ptr = nullptr;
                 return execute_chain<Index + 1>(next_args, ctx);
             }
@@ -1253,7 +1253,7 @@ public:
                     using reducer_type = std::decay_t<decltype(reduce_holder_type::lambda)>;
                     
                     // Allocate and construct reducer
-                    void* mem = andes::global_malloc(sizeof(ReducerMetadata<reducer_type>));
+                    void* mem = andes::unified_malloc(sizeof(ReducerMetadata<reducer_type>));
                     auto* meta = new(mem) ReducerMetadata<reducer_type>(reducer_type{});
                     meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = meta;
@@ -1271,12 +1271,12 @@ public:
                     using result_type = typename ApplyArgsToHolderWithContext<aggregate_holder_type, DummyContext, aggregate_input_args>::type;
                     
                     // Allocate ConcurrentVector
-                    void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<result_type>));
+                    void* vec_mem = andes::unified_malloc(sizeof(ConcurrentVector<result_type>));
                     auto* vec = new(vec_mem) ConcurrentVector<result_type>();
                     vec->init();
                     
                     // Wrap in AggregateMetadata
-                    void* meta_mem = andes::global_malloc(sizeof(AggregateMetadata<result_type>));
+                    void* meta_mem = andes::unified_malloc(sizeof(AggregateMetadata<result_type>));
                     auto* meta = new(meta_mem) AggregateMetadata<result_type>(vec);
                     meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = meta;
@@ -1291,7 +1291,7 @@ public:
                     using close_stored_type = close_input_args;
                     
                     // Allocate CloseMetadata
-                    void* close_meta_mem = andes::global_malloc(sizeof(CloseMetadata<close_stored_type>));
+                    void* close_meta_mem = andes::unified_malloc(sizeof(CloseMetadata<close_stored_type>));
                     auto* close_meta = new(close_meta_mem) CloseMetadata<close_stored_type>();
                     close_meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = close_meta;
@@ -1306,7 +1306,7 @@ public:
                     printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity=%llu\n", ctx.get_task_id(), capacity);
                     
                     // Free the capacity metadata
-                    andes::global_free(capacity_meta);
+                    andes::unified_free(capacity_meta);
                     
                     // Use pre-computed type information from FlowTask
                     constexpr size_t aggregate_by_key_index = holder.source_index;
@@ -1330,7 +1330,7 @@ public:
                     abk_table_type* table = abk_table_type::create(capacity, 42);
                     
                     // Wrap in AggregateByKeyMetadata (table will be initialized by injected flow)
-                    void* abk_meta_mem = andes::global_malloc(sizeof(abk_metadata_type));
+                    void* abk_meta_mem = andes::unified_malloc(sizeof(abk_metadata_type));
                     auto* abk_meta = new(abk_meta_mem) abk_metadata_type(table, table->capacity);
                     abk_meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = abk_meta;
@@ -1398,8 +1398,8 @@ public:
                             this->parent_reducer_ptr,
                             meta->guaranteed_first
                         );
-                        andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
-                        ctx.executor->defer(next_task);
+                        if (next_task != nullptr)
+                            ctx.executor->defer(next_task);
                     }
                 }
                 ctx.filter_passed = false;
@@ -1447,8 +1447,8 @@ public:
                             this->parent_reducer_ptr,
                             meta->guaranteed_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
-                        ctx.executor->defer(next_task);
+                        if (next_task != nullptr)
+                            ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
                     
@@ -1501,8 +1501,8 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
-                        ctx.executor->defer(next_task);
+                        if (next_task != nullptr)
+                            ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
                     
@@ -1524,8 +1524,8 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
-                        ctx.executor->defer(next_task);
+                        if (next_task != nullptr)
+                            ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
                     
@@ -1577,8 +1577,8 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
-                        ctx.executor->defer(next_task);
+                        if (next_task != nullptr)
+                            ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
                     
@@ -1606,8 +1606,8 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
-                        ctx.executor->defer(next_task);
+                        if (next_task != nullptr)
+                            ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
                     
@@ -1646,8 +1646,8 @@ public:
                         this->parent_reducer_ptr,
                         ctx.is_first
                     );
-                    andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
-                    ctx.executor->defer(next_task);
+                    if (next_task != nullptr)
+                        ctx.executor->defer(next_task);
                 }
                 ctx.filter_passed = false;
                 

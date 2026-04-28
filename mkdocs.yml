@@ -1,5 +1,5 @@
 site_name: Andes
-site_description: The first library for arbitrary GPU parallelism with dynamic task graphs
+site_description: A library for recursive, device-side task graph construction on GPUs
 site_author: Salt Systems Lab
 repo_url: https://github.com/SaltSystemsLab/andes
 repo_name: SaltSystemsLab/andes
@@ -32,13 +32,17 @@ nav:
     - Quick Start: getting-started/quickstart.md
   - Core Concepts:
     - Flow System: concepts/flow-system.md
+    - Architecture: concepts/architecture.md
     - Task Execution: concepts/task-execution.md
     - Futures: concepts/futures.md
+    - Device Flows: concepts/device-flows.md
+    - Performance Stats: concepts/stats.md
     - Debugging: concepts/debugging.md
   - API Reference:
     - Overview: api/overview.md
     - Flow Operators: api/operators.md
     - Full API (Doxygen): doxygen/html/index.html
+  - Autotuning: autotuning.md
   - Examples:
     - Basic Flows: examples/basic.md
     - Advanced Patterns: examples/advanced.md

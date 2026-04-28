@@ -347,6 +347,68 @@ auto flow1 = flow(executor)
 
 ---
 
+## block_range<Min, Max>()
+
+Mark an operation as tunable for the [autotuner](../autotuning.md). At compile time, the block size is resolved from an override macro or defaults to `Min`.
+
+**Signature:**
+```cpp
+template<uint32_t Min, uint32_t Max>
+auto block_range()
+```
+
+Both flow-method and op-builder styles work:
+
+```cpp
+// Flow method — applies to the preceding operation
+auto flow1 = flow(executor)
+    .transform(MyOp{}).block_range<1, 256>();
+
+// Op builder — applies to the wrapped operation
+auto flow2 = flow(executor)
+    .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>());
+```
+
+`Max` is capped at `ExecutorBlockSize` (default 256). A `static_assert` fires if exceeded.
+
+---
+
+## device_subflow()
+
+Construct and launch a flow entirely on the device. The functor runs on the GPU, builds a flow, submits it, and returns a `DeviceFuture*`. The next operation receives the unwrapped result.
+
+**Signature:**
+```cpp
+template<typename F>
+auto device_subflow(F func)
+```
+
+**Fusable:** No
+
+**Returns:** The functor must return `DeviceFuture<ResultTypes...>*` with an explicit return type (not `auto`).
+
+**Example:**
+```cpp
+struct SpawnWork {
+    template<typename Context>
+    __device__ DeviceFuture<int>* operator()(Context& ctx, int x) const {
+        auto sub = flow(ctx.executor).transform(AddOne{});
+        auto fin = sub.device_finalize();
+        auto* future = decltype(fin)::template make_future<int>();
+        fin.submit_with_future(ctx.round, future, x);
+        return future;
+    }
+};
+
+auto flow1 = flow(executor)
+    .device_subflow(SpawnWork{})
+    .transform(UseResult{});  // receives int
+```
+
+See [Device Flows](../concepts/device-flows.md) for the full guide.
+
+---
+
 ## tile<N>()
 
 Set tile size for cooperative groups.

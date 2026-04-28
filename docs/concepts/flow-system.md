@@ -28,9 +28,10 @@ Operations are functors that process data. They must:
 - Accept a `Context&` as the first parameter
 - Be marked `__device__`
 - Be `const`
-- Return `CudaTuple` (for multi-arguement functions)
+- Return either a bare value (single output) or `CudaTuple` via `wrap()` (multiple outputs)
 
 ```cpp
+// Single return value — bare type is fine
 struct MyOperation {
     template<typename Context>
     __device__ int operator()(Context& ctx, int x) const {
@@ -38,7 +39,7 @@ struct MyOperation {
     }
 };
 
-
+// Multiple return values — use CudaTuple via wrap()
 struct MultiArgOperation {
     template<typename Context>
     __device__ CudaTuple<int,int> operator()(Context& ctx, int x, int y, int z) const {
@@ -46,14 +47,13 @@ struct MultiArgOperation {
     }
 };
 
-
+// Variadic arguments
 struct VariadicOperation {
     template<typename Context, typename... Args>
     __device__ CudaTuple<uint64_t, Args...> operator()(Context& ctx, Args... my_args) const {
         return wrap((uint64_t)1, my_args...);
     }
 };
-
 ```
 
 ### Task Fusion
@@ -104,9 +104,6 @@ auto result = handle.get();  // Retrieve result
 ```
 
 **Important**: Call `cudaDeviceSynchronize()` before `handle.get()` to ensure GPU execution completes. The future will assert if accessed before the task finishes.
-executor->launch_tasks();
-auto result = handle.get();
-```
 
 ### Context
 

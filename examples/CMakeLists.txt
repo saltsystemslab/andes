@@ -16,3 +16,6 @@ ConfigureExecutableAndes(subflow_basic "${CMAKE_CURRENT_SOURCE_DIR}/subflow_basi
 ConfigureExecutableAndes(while_loop_basic "${CMAKE_CURRENT_SOURCE_DIR}/while_loop_basic.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(assertions_example "${CMAKE_CURRENT_SOURCE_DIR}/assertions_example.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(print_flow_with_subflow "${CMAKE_CURRENT_SOURCE_DIR}/print_flow_with_subflow.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Autotuning example
+ConfigureExecutableAndes(autotune_example "${CMAKE_CURRENT_SOURCE_DIR}/autotune_example.cu" "${CMAKE_CURRENT_BINARY_DIR}")

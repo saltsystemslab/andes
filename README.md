@@ -2,31 +2,29 @@
 
 ![Andes Logo](logo.jpg)
 
-**The first library for arbitrary GPU parallelism with dynamic task graphs.**
+**A library for recursive, device-side task graph construction on GPUs.**
 
-Andes enables functional programming patterns on GPU with unprecedented flexibility - spawn tasks dynamically, nest flows arbitrarily, and compose complex parallel algorithms without leaving the device.
+Andes brings functional programming patterns to GPU computing. Where existing frameworks require the host to build task graphs, Andes constructs and schedules work entirely on the device — tasks spawn tasks, subflows nest arbitrarily, and the entire execution proceeds without returning to the CPU.
 
 ## Why Andes?
 
-Traditional GPU programming forces you to think in fixed kernel launches. Andes lets you think in **flows** - composable, asynchronous operations that can spawn more work, loop conditionally, and coordinate through futures, all executing entirely on the GPU.
+Traditional GPU programming requires the host to orchestrate every kernel launch. Even recent task-graph frameworks (CUDA Graphs, cuDAST/F) build their graphs on the host side. Andes takes a different approach: the task graph is constructed incrementally on the device as work executes.
 
-**What makes Andes unique:**
-- **Dynamic parallelism** - Tasks spawn tasks, all on device
-- **Arbitrary nesting** - Subflows within loops within subflows
-- **Automatic fusion** - Multiple operations compiled into single kernels
-- **Functional API** - Chain operations with `.transform()`, `.filter()`, `.reduce()`
-- **Zero host synchronization** - Entire task graphs execute on GPU
-- **Type-safe composition** - Compile-time verification of flow compatibility
+This means:
+- **Device-side graph construction** — Tasks create new tasks without host involvement
+- **Recursive nesting** — Subflows within loops within subflows, to arbitrary depth
+- **Automatic fusion** — Adjacent operations compile into single kernels
+- **Functional composition** — Chain `.transform()`, `.filter()`, `.reduce()` into pipelines
+- **No host round-trips** — The executor runs rounds on-device until all work drains
 
 ## Quick Example
 
-Compute the sum of 100 million numbers in 4 lines of code:
+Spawn 100 million tasks on the GPU and reduce them to a single value:
 
 ```cpp
 #include <andes/core/flow.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 
-// Spawn 100M parallel tasks and sum their IDs
 auto skynet = flow(executor)
     .for_each([]__device__(auto& ctx, int) { return DIMS<1>(100'000'000); })
     .transform([]__device__(auto& ctx, int) { return wrap(ctx.get_tid()); })
@@ -37,29 +35,30 @@ executor->launch_tasks();
 // Result: 4,999,999,950,000,000 (sum of 0 to 99,999,999)
 ```
 
-**100 million tasks spawned dynamically on GPU, reduced to a single value - all without host synchronization.**
+The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are fused where possible. The executor processes everything in rounds on the GPU — `launch_tasks()` is the only host call.
 
 ## Features
 
 ### Core Operations
 
-- **transform** - Map values through functions
-- **filter** - Keep values matching predicates  
-- **reduce** - Parallel reduction with simplified API
-- **aggregate** - Collect values into vectors
-- **for_each** - Dynamic parallel task spawning
-- **subflow** - Nested asynchronous flows
-- **while_loop** - Conditional iteration on device
-- **block/tile** - Cooperative thread groups
+- **transform** — Map values through device functions
+- **filter** — Keep values matching predicates
+- **reduce** — Parallel reduction with a simplified wrapper API
+- **aggregate** — Collect values into device vectors
+- **for_each** — Dynamic parallel task spawning
+- **subflow** — Nested asynchronous flows
+- **device_subflow** — Construct and launch flows entirely on-device
+- **while_loop** — Conditional iteration on device
+- **block/tile** — Cooperative thread group control
 
-### Advanced Capabilities
+### System Capabilities
 
-- **Multi-value operations** - Functions with multiple inputs/outputs
-- **Automatic unwrapping** - Seamless tuple handling
-- **Task fusion** - Multiple operations → single kernel
-- **DeviceFutures** - Asynchronous result coordination
-- **Memory management** - Integrated Gallatin allocator
-- **Type deduction** - Automatic result type inference
+- **Task fusion** — Adjacent transforms and filters compile into single kernels
+- **DeviceFutures** — Asynchronous result coordination across tasks
+- **Gallatin allocator** — Fast device-side memory management
+- **Compile-time type deduction** — Result types inferred through the flow chain
+- **Autotuning** — External tool for finding optimal block sizes per operation
+- **Performance stats** — Per-round task counts, timing, and allocator metrics
 
 ## Getting Started
 
@@ -82,53 +81,59 @@ make
 ### Run Examples
 
 ```bash
-# Build examples
 cmake .. -DANDES_EXAMPLES=ON
 make
 
-# Run
 ./examples/simple_transform_chain
 ./examples/reduce_sum
 ./examples/while_loop_basic
 ```
 
-See `examples/` directory for 8 complete working examples.
+The `examples/` directory contains 12 working examples covering transforms, filters, reductions, subflows, while loops, aggregation, assertions, and autotuning.
 
 ### Run Tests
 
 ```bash
-# Build tests
 cmake .. -DANN_CORRECTNESS=ON
 make
 
-# Run all tests
 ./correctness_tests/flow_chain_tests
 ./correctness_tests/reducer_tests
 ./correctness_tests/while_loop_tests
+./correctness_tests/device_flow_tests
 ```
+
+### Autotuning
+
+Andes includes an autotuner that searches for optimal block sizes:
+
+```cpp
+auto pipeline = flow(executor)
+    .for_each(SpawnTasks{})
+    .transform(HeavyCompute{}).block_range<1, 256>()
+    .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>()));
+```
+
+```bash
+python3 scripts/autotune.py \
+    --source-dir . --target my_app --run ./my_app
+```
+
+See [docs/autotuning.md](docs/autotuning.md) for the full guide.
 
 ## Documentation
 
-Comprehensive documentation with tutorials, API reference, and examples:
-
 ```bash
-# Install dependencies
 pip install mkdocs mkdocs-cinder
-
-# Build Doxygen API docs
-doxygen Doxyfile
-
-# Build and serve documentation
-mkdocs build
-mkdocs serve  # View at http://127.0.0.1:8000
+mkdocs serve  # http://127.0.0.1:8000
 ```
 
-**Documentation includes:**
-- Getting started guide
-- Core concepts (flows, tasks, futures)
-- Complete API reference
-- Working examples with source code
-- Advanced patterns (nested loops, subflows)
+The documentation covers:
+- Installation and quick start
+- Core concepts: flows, task execution, futures, device flows, architecture
+- API reference with all operators
+- Performance stats and debugging
+- Working examples with source
 
 ## Project Structure
 
@@ -138,36 +143,26 @@ andes/
 │   ├── core/              # Flow system, tasks, executors
 │   ├── operations/        # Reducers, aggregators
 │   └── utils/             # Tuples, allocators, assertions
-├── examples/              # 8 compilable examples
-├── correctness_tests/     # Comprehensive test suite
+├── examples/              # 12 compilable examples
+├── correctness_tests/     # Test suite
+├── scripts/               # Autotuner
 ├── docs/                  # MkDocs documentation
 └── demos/                 # Performance demonstrations
 ```
 
-## Performance
-
-Andes achieves high performance through:
-
-- **Task fusion** - Eliminates intermediate memory traffic
-- **Device-side scheduling** - Zero host-device synchronization overhead
-- **Efficient memory management** - Gallatin allocator for fast device allocation
-- **Cooperative groups** - Tile-based parallelism for data sharing
-
 ## Use Cases
 
-Andes excels at algorithms requiring:
+Andes is designed for algorithms with irregular or data-dependent parallelism:
 
-- **Dynamic work generation** - BFS, DFS, tree traversal
-- **Irregular parallelism** - Adaptive mesh refinement, sparse operations
-- **Nested parallelism** - Recursive algorithms, divide-and-conquer
-- **Complex control flow** - State machines, iterative solvers
-- **Pipeline composition** - Multi-stage data processing
+- **Graph traversal** — BFS, DFS, shortest paths
+- **Adaptive refinement** — Mesh refinement, sparse operations
+- **Recursive algorithms** — Divide-and-conquer, tree construction
+- **Iterative solvers** — Convergence loops with dynamic work
+- **Multi-stage pipelines** — Producer-consumer chains on device
 
 ## Contributing
 
-Andes is currently under active development and not accepting external contributions at this time.
-
-For questions or bug reports, please open an issue on GitHub.
+Andes is under active development and not accepting external contributions at this time. For questions or bug reports, please open an issue on GitHub.
 
 ## License
 
@@ -185,7 +180,7 @@ If you use Andes in your research, please cite:
 
 Developed at the Salt Systems Lab.
 
-Built on top of:
-- CUDA Dynamic Parallelism
+Built on:
+- CUDA Dynamic Parallelism (CDP2)
 - [Gallatin GPU memory allocator](https://github.com/saltsystemslab/gallatin)
 - Cooperative Groups API

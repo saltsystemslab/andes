@@ -24,7 +24,7 @@ cmake ..
 make
 ```
 
-### 4. Build with Documentation (Optional)
+### 3. Build with Documentation (Optional)
 
 ```bash
 cmake .. -DBUILD_DOCS=ON

@@ -4,16 +4,14 @@ Futures enable asynchronous task execution and result retrieval in Andes.
 
 ## DeviceFuture
 
-A `DeviceFuture` represents a value that will be available in the future:
+A `DeviceFuture<ResultTypes...>` represents a value that will be available after an asynchronous operation completes. It lives in device memory and is used internally by subflows, while loops, and device-constructed flows.
 
-```cpp
-template<typename... ResultTypes>
-struct DeviceFuture {
-    CudaTuple<ResultTypes...> result;
-    bool ready;
-    bool flow_managed;
-};
-```
+Key fields:
+
+- **result** — A `CudaTuple<ResultTypes...>` holding the output once ready
+- **ready** — Whether the result has been written
+- **parent_reducer** — If set, the parent reducer's pending count is decremented when the result arrives (used for `for_each` + subflow coordination)
+- **chained_future** — If set, the result is automatically propagated to another future (used when a device_subflow is the last operation in a chain)
 
 ## Getting Results
 

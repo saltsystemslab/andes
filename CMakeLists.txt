@@ -111,6 +111,22 @@ if(ANDES_STATS)
     target_compile_definitions(andes INTERFACE ANDES_STATS)
 endif()
 
+option(ANDES_AUTOTUNE "Enable autotune metadata emission" OFF)
+if(ANDES_AUTOTUNE)
+    target_compile_definitions(andes INTERFACE ANDES_AUTOTUNE)
+endif()
+
+# Autotune step block size overrides (set by scripts/autotune.py)
+foreach(i RANGE 0 15)
+    if(DEFINED ANDES_TUNE_STEP_${i}_BLOCK)
+        target_compile_definitions(andes INTERFACE ANDES_TUNE_STEP_${i}_BLOCK=${ANDES_TUNE_STEP_${i}_BLOCK})
+    endif()
+endforeach()
+
+if(DEFINED ANDES_TUNE_STOP_AFTER_STEP)
+    target_compile_definitions(andes INTERFACE ANDES_TUNE_STOP_AFTER_STEP=${ANDES_TUNE_STOP_AFTER_STEP})
+endif()
+
 option(ANDES_USE_BUDDY_ALLOCATOR "Use toy buddy allocator instead of Gallatin (for benchmarking)" OFF)
 if(ANDES_USE_BUDDY_ALLOCATOR)
     target_compile_definitions(andes INTERFACE ANDES_USE_BUDDY_ALLOCATOR)

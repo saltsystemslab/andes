@@ -223,21 +223,21 @@ struct ComputeHolderOutput<for_each_holder<Lambda, SourceIndex, BlockSize, TileS
 };
 
 // Specialization for FILTER: forwards arguments unchanged
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, TileSize>, Context, Args...> {
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for RECURSE: forwards arguments unchanged
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, TileSize>, Context, Args...> {
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for AGGREGATE: returns ConcurrentVector*
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize>, Context, Args...> {
-    using holder_type = lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize>;
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
+    using holder_type = lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>;
     
     // Unwrap DeviceFuture types before computing element type
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
@@ -268,8 +268,8 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsy
 };
 
 // Specialization for CARRY (lambda_holder): output is the passthrough tuple (second element)
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize>, Context, Args...> {
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
     
     template<typename UnwrappedTuple>
@@ -277,7 +277,7 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, 
     
     template<typename... UnwrappedArgs>
     struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
-        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize>::template result_type_with_args<Context, UnwrappedArgs...>;
+        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>::template result_type_with_args<Context, UnwrappedArgs...>;
         // nested is CudaTuple<CudaTuple<Carried...>, CudaTuple<Passthrough...>>
         // Extract second element (passthrough)
         using type = std::decay_t<decltype(std::declval<nested>().template get<1>())>;

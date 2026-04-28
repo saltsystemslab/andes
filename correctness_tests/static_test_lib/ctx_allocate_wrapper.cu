@@ -1,5 +1,6 @@
 #include "ctx_allocate_wrapper.h"
 #include <andes/andes.cuh>
+#include "gallatin_allocator_inst.h"
 #include <cuda_runtime.h>
 
 using namespace andes;
@@ -8,7 +9,7 @@ using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
 static bool ctx_alloc_initialized = false;
 void ensure_ctx_alloc_init() {
     if (!ctx_alloc_initialized) {
-        andes::init_global_allocator(512ULL * 1024 * 1024, 42);
+        andes_test_init_global_allocator(512ULL * 1024 * 1024, 42);
         cudaDeviceSynchronize();
         ctx_alloc_initialized = true;
     }

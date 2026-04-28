@@ -158,22 +158,6 @@ struct TaskMetadata<void> {
     __device__ const void* get() const { return nullptr; }
 };
 
-// Constexpr helper to get num_metadata_slots
-template<typename T>
-constexpr size_t get_num_metadata_slots() {
-    if constexpr (std::is_void_v<T>) {
-        return 0;
-    } else {
-        return std::remove_reference_t<T>::num_metadata_slots;
-    }
-}
-
-// Legacy type-based wrapper for compatibility
-template<typename T>
-struct GetNumMetadataSlots {
-    static constexpr size_t value = get_num_metadata_slots<T>();
-};
-
 // Helper to get flow_type_pairs, handling void TaskPathType
 template<typename TaskPathType, typename InitialArgsTuple, bool IsVoid = std::is_void_v<std::remove_reference_t<TaskPathType>>>
 struct GetFlowTypePairs {
@@ -448,7 +432,6 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
 
 template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
 struct FlowTask : public GpuTaskBase {
-    static constexpr size_t NUM_METADATA_SLOTS = GetNumMetadataSlots<TaskPathType>::value;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
     static constexpr size_t task_index = TaskIndex;
@@ -484,7 +467,6 @@ struct FlowTask : public GpuTaskBase {
     HolderChainType holder_chain;
     ArgPack<Args...> args;
     std::remove_reference_t<TaskPathType>* task_path_ptr;
-    void* metadata_slots[NUM_METADATA_SLOTS > 0 ? NUM_METADATA_SLOTS : 1];  // Array of metadata pointers
     DIMS<N_DIMS> dims;  // Dimension object for this task
     
     __host__ __device__ FlowTask(HolderChainType h, ArgPack<Args...> a, std::remove_reference_t<TaskPathType>* tp, DIMS<N_DIMS> d, uint32_t n_threads = 1) 
@@ -497,13 +479,6 @@ struct FlowTask : public GpuTaskBase {
         // but not for FOR_EACH or other spawning operations
         if constexpr (has_fast_reduce || has_close_ending) {
             fast_reduce = true;
-        }
-
-        // Initialize metadata slots to nullptr
-        if constexpr (NUM_METADATA_SLOTS > 0) {
-            for (size_t i = 0; i < NUM_METADATA_SLOTS; ++i) {
-                metadata_slots[i] = nullptr;
-            }
         }
     }
 
@@ -612,24 +587,6 @@ public:
         } else {
             return internal_tid % BlockSize;
         }
-    }
-    
-    // Implement virtual metadata accessors
-    __device__ void set_metadata_slot(size_t slot, void* ptr) override {
-        andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds: slot=", slot, " max=", NUM_METADATA_SLOTS, "\n");
-        if constexpr (NUM_METADATA_SLOTS > 0) {
-            metadata_slots[slot] = ptr;
-        }
-    }
-    
-    __device__ void* get_metadata_slot(size_t slot) const override {
-        andes_assert(slot < NUM_METADATA_SLOTS, "Metadata slot index out of bounds: slot=", slot, " max=", NUM_METADATA_SLOTS, "\n");
-        if constexpr (NUM_METADATA_SLOTS > 0) {
-            void* ptr = metadata_slots[slot];
-            andes_assert(ptr != nullptr, "Metadata slot is null\n");
-            return ptr;
-        }
-        return nullptr;
     }
     
     // Explicit copy constructors

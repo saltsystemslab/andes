@@ -3,7 +3,7 @@
 #SBATCH --nodelist=d4067
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=24
+#SBATCH --cpus-per-task=64
 #SBATCH --gres=gpu:1
 #SBATCH --job-name=andes_debug_tests
 #SBATCH --output=andes_debug_tests_%j.log

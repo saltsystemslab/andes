@@ -3,7 +3,7 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/testing/testContext.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <stdio.h>
 
 using namespace andes;
@@ -14,7 +14,7 @@ static bool allocator_initialized = false;
 void ensure_allocator_while_loop() {
     if (!allocator_initialized) {
         printf("Initializing allocator...\n");
-        andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         cudaDeviceSynchronize();
         
         cudaError_t err = cudaGetLastError();

@@ -4,6 +4,7 @@
 #include <andes/testing/testContext.cuh>
 #include <cuda_runtime.h>
 #include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <andes/utils/tuple.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_path.cuh>
@@ -22,7 +23,7 @@ extern "C" void ensure_allocator_initialized_executor_2() {
     if (!allocator_initialized) {
         printf("Initializing allocator...\n");
         // Removed - using andes_assert now
-        andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         cudaDeviceSynchronize();
         
         cudaError_t err = cudaGetLastError();
@@ -54,8 +55,7 @@ struct TestTask : public GpuTaskBase {
     __device__ void destroy() override {}
     __device__ bool ready() const override { return true; }
     
-    __device__ void set_metadata_slot(size_t slot, void* ptr) override {}
-    __device__ void* get_metadata_slot(size_t slot) const override { return nullptr; }
+
 };
 
 struct RecursiveTask : public GpuTaskBase {
@@ -88,8 +88,7 @@ struct RecursiveTask : public GpuTaskBase {
     __device__ void destroy() override {}
     __device__ bool ready() const override { return true; }
     
-    __device__ void set_metadata_slot(size_t slot, void* ptr) override {}
-    __device__ void* get_metadata_slot(size_t slot) const override { return nullptr; }
+
 };
 
 struct DeferredTask : public GpuTaskBase {
@@ -111,8 +110,7 @@ struct DeferredTask : public GpuTaskBase {
         return true;  // Always ready - deferred tasks should make progress
     }
     
-    __device__ void set_metadata_slot(size_t slot, void* ptr) override {}
-    __device__ void* get_metadata_slot(size_t slot) const override { return nullptr; }
+
 };
 
 using TestExecutor = Executor<GpuTaskBase*, TestContext>;

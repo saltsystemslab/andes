@@ -1,5 +1,6 @@
 #include "local_vector_wrapper.h"
 #include <andes/andes.cuh>
+#include "gallatin_allocator_inst.h"
 #include <cuda_runtime.h>
 
 using namespace andes;
@@ -80,7 +81,7 @@ struct GetTid {
 static bool allocator_initialized = false;
 __host__ void ensure_allocator_local_vector() {
     if (!allocator_initialized) {
-        andes::init_global_allocator(8ULL*1024*1024*1024, 42);
+        andes_test_init_global_allocator(8ULL*1024*1024*1024, 42);
         allocator_initialized = true;
     }
 }

@@ -200,15 +200,6 @@ public:
         static constexpr uint32_t block_size = FlowTaskType::block_size;
         static constexpr uint32_t tile_size = FlowTaskType::tile_size;
         
-        
-        __device__ void set_metadata_slot(size_t slot, void* ptr) {
-            current_task->metadata_slots[slot] = ptr;
-        }
-        
-        __device__ void* get_metadata_slot(size_t slot) const {
-            return current_task->metadata_slots[slot];
-        }
-
         __device__ void* allocate(uint32_t n_bytes) {
             return shared_allocator.allocate(n_bytes);
         }

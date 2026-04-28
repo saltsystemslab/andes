@@ -3,11 +3,16 @@
 #include <andes/utils/andes_assert.cuh>
 #include <cuda_runtime.h>
 #include <gpu_error/loads.cuh>
+#include "gallatin_allocator_inst.h"
 
-extern "C" void ensure_allocator_initialized();
+static bool allocator_initialized = false;
 
 bool andes_init() {
-    ensure_allocator_initialized();
+    if (!allocator_initialized) {
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        cudaDeviceSynchronize();
+        allocator_initialized = true;
+    }
     return true;
 }
 

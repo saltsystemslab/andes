@@ -1,5 +1,6 @@
 #include "recurse_wrapper.h"
 #include <andes/andes.cuh>
+#include "gallatin_allocator_inst.h"
 #include <cuda_runtime.h>
 
 using namespace andes;
@@ -10,7 +11,7 @@ static bool recurse_allocator_initialized = false;
 
 void ensure_recurse_allocator() {
     if (!recurse_allocator_initialized) {
-        andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         recurse_allocator_initialized = true;
     }
 }

@@ -1,7 +1,7 @@
 #include "for_each_wrapper.h"
 #include <andes/utils/dims.cuh>
 #include <andes/operations/for_each.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <gpu_error/log.cuh>
 #include <gpu_error/global_alloc_singleton.cuh>
 #include <cuda_runtime.h>
@@ -13,7 +13,7 @@ static bool allocator_initialized = false;
 
 void ensure_foreach_allocator() {
     if (!allocator_initialized) {
-        andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         //gpu_error::init_log_allocator(1ULL * 1024 * 1024*1024);  // Just allocator, no managed memory
         allocator_initialized = true;
     }

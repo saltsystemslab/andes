@@ -5,7 +5,7 @@
 #include <andes/utils/andes_assert.cuh>
 #include <andes/core/task_path.cuh>
 #include <andes/utils/andes_assert.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <andes/utils/andes_assert.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/testing/testContext.cuh>
@@ -19,7 +19,7 @@ void init_flow_allocator() {
     if (flow_allocator_initialized) return;
     
     printf("Flow: Initializing allocator...\n");
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
     
     cudaError_t err = cudaGetLastError();
@@ -38,7 +38,7 @@ void init_flow_allocator() {
 void cleanup_flow_allocator() {
     if (flow_allocator_initialized) {
         printf("Flow: Cleaning up allocator...\n");
-        andes::free_global_allocator();
+        andes_test_free_global_allocator();
         cudaDeviceSynchronize();
         flow_allocator_initialized = false;
         printf("Flow: Allocator cleaned up\n");

@@ -74,13 +74,12 @@ TEST_TARGETS=(
     "device_flow_tests"
 )
 
-for target in "${TEST_TARGETS[@]}"; do
-    echo "Building $target..." | tee -a "$RESULTS_FILE"
-    if ! make -j$(nproc) "$target" 2>&1 | tee -a "$RESULTS_FILE"; then
-        echo -e "${RED}Build failed for $target!${NC}" | tee -a "$RESULTS_FILE"
-        exit 1
-    fi
-done
+# Build all test targets in parallel via umbrella target
+echo "Building all test targets in parallel..." | tee -a "$RESULTS_FILE"
+if ! cmake --build . --parallel "$(nproc)" --target all_tests 2>&1 | tee -a "$RESULTS_FILE"; then
+    echo -e "${RED}Build failed!${NC}" | tee -a "$RESULTS_FILE"
+    exit 1
+fi
 
 echo -e "${GREEN}All tests built successfully${NC}" | tee -a "$RESULTS_FILE"
 echo "" | tee -a "$RESULTS_FILE"

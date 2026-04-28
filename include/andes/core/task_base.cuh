@@ -110,21 +110,7 @@ struct GpuTaskBase {
     return (block_size == 1) ? 0 : (internal_tid % block_size); 
   }
   
-  /**
-   * @brief Set metadata pointer for a specific slot
-   * 
-   * @param slot Metadata slot index
-   * @param ptr Pointer to metadata
-   */
-  virtual __device__ void set_metadata_slot(size_t slot, void* ptr) = 0;
-  
-  /**
-   * @brief Get metadata pointer from a specific slot
-   * 
-   * @param slot Metadata slot index
-   * @return Pointer to metadata
-   */
-  virtual __device__ void* get_metadata_slot(size_t slot) const = 0;
+
 };
 
 } // namespace andes

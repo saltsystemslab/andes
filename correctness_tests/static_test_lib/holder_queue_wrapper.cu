@@ -1,7 +1,7 @@
 #include "holder_queue_wrapper.h"
 #include <andes/core/holder_queue.cuh>
 #include <andes/utils/mem_pool.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <cuda_runtime.h>
 #include <vector>
 
@@ -56,7 +56,7 @@ __global__ void get_n_tasks_kernel(HolderQueue<SimpleTask>* queue, uint64_t* act
 void ensure_gallatin_allocator() {
     static bool initialized = false;
     if (!initialized) {
-        init_global_allocator(8ULL * 1024 * 1024 * 1024, 42); // 8GB
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42); // 8GB
         initialized = true;
     }
 }

@@ -38,11 +38,14 @@ struct RecurseTask : GpuTaskBase {
     Lambda func;
     ArgPack<Args...> args;
     DIMS<N_DIMS> dims;
-    void* metadata_slots[1];
 
     __device__ RecurseTask(CleanTaskPathType* tp, ExecutorType* exec, Lambda f, ArgPack<Args...> a, DIMS<N_DIMS> d)
         : GpuTaskBase(d.get_size(), BlockSize, 1), task_path_ptr(tp), executor(exec), func(f), args(a), dims(d) {
-        metadata_slots[0] = nullptr;
+        run_direct = &RecurseTask::run_trampoline;
+    }
+
+    __device__ static bool run_trampoline(GpuTaskBase* base, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id) {
+        return static_cast<RecurseTask*>(base)->run(allocator, round, tid, block_id);
     }
 
     __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
@@ -102,8 +105,6 @@ struct RecurseTask : GpuTaskBase {
         return true;
     }
 
-    __device__ void set_metadata_slot(size_t, void*) override {}
-    __device__ void* get_metadata_slot(size_t) const override { return nullptr; }
 };
 
 } // namespace andes

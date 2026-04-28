@@ -2,7 +2,7 @@
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <andes/testing/testContext.cuh>
 #include <stdio.h>
 
@@ -12,7 +12,7 @@ using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
 static void ensure_device_flow_allocator_initialized() {
     static bool initialized = false;
     if (!initialized) {
-        andes::init_global_allocator(8ULL*1024*1024*1024, 42);
+        andes_test_init_global_allocator(8ULL*1024*1024*1024, 42);
         #ifndef NDEBUG
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
         #endif

@@ -50,8 +50,6 @@ struct DummyContext {
     }
     
     /// Metadata access (no-op)
-    __device__ void set_metadata_slot(size_t slot, void* ptr) {}
-    __device__ void* get_metadata_slot(size_t slot) const { return nullptr; }
     __device__ void* metadata() const { return nullptr; }
     
     /// Task submission (no-op)

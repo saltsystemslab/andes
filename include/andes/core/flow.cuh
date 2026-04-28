@@ -1469,15 +1469,23 @@ public:
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
             "block_range max exceeds ExecutorBlockSize — reduce the max or increase the executor's block size");
         constexpr uint32_t step_index = sizeof...(Holders);
-        constexpr uint32_t resolved = (MinBlock > 0 && MaxBlock > 0)
-            ? ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value
-            : BlockSize;
-        auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
-        if constexpr (sizeof...(Holders) == 0) {
-            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        if constexpr (MinBlock > 0 && MaxBlock > 0) {
+            constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
+            auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
-            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, BlockSize, TileSize, MinBlock, MaxBlock>(builder.func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         }
     }
     
@@ -1527,15 +1535,23 @@ public:
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
             "block_range max exceeds ExecutorBlockSize");
         constexpr uint32_t step_index = sizeof...(Holders);
-        constexpr uint32_t resolved = (MinBlock > 0 && MaxBlock > 0)
-            ? ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value
-            : BlockSize;
-        auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
-        if constexpr (sizeof...(Holders) == 0) {
-            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        if constexpr (MinBlock > 0 && MaxBlock > 0) {
+            constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
+            auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
-            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, BlockSize, TileSize, MinBlock, MaxBlock>(builder.func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         }
     }
     
@@ -1627,15 +1643,23 @@ public:
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
             "block_range max exceeds ExecutorBlockSize — reduce the max or increase the executor's block size");
         constexpr uint32_t step_index = sizeof...(Holders);
-        constexpr uint32_t resolved = (MinBlock > 0 && MaxBlock > 0)
-            ? ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value
-            : BlockSize;
-        auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
-        if constexpr (sizeof...(Holders) == 0) {
-            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        if constexpr (MinBlock > 0 && MaxBlock > 0) {
+            constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
+            auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
-            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, BlockSize, TileSize, MinBlock, MaxBlock>(builder.func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         }
     }
     

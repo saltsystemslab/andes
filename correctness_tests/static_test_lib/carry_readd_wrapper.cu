@@ -2,7 +2,7 @@
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <andes/testing/testContext.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 #include <stdio.h>
@@ -173,7 +173,7 @@ struct VerifyFinalComplex {
 };
 
 extern "C" int test_carry_readd_basic() {
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -192,13 +192,13 @@ extern "C" int test_carry_readd_basic() {
     int success = result.get().template get<0>();
     TestExecutor::free_on_device(executor);
     
-    andes::free_global_allocator();
+    andes_test_free_global_allocator();
     cudaDeviceSynchronize();
     return success;
 }
 
 extern "C" int test_carry_readd_with_for_each() {
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -219,13 +219,13 @@ extern "C" int test_carry_readd_with_for_each() {
     int success = result.get().template get<0>();
     TestExecutor::free_on_device(executor);
     
-    andes::free_global_allocator();
+    andes_test_free_global_allocator();
     cudaDeviceSynchronize();
     return success;
 }
 
 extern "C" int test_carry_readd_with_reduce() {
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -246,14 +246,14 @@ extern "C" int test_carry_readd_with_reduce() {
     int success = result.get().template get<0>();
     TestExecutor::free_on_device(executor);
     
-    andes::free_global_allocator();
+    andes_test_free_global_allocator();
     cudaDeviceSynchronize();
     return success;
 }
 
 // Multiple carry/readd: carry1 -> transform -> readd1 -> carry2 -> transform -> readd2
 extern "C" int test_multiple_carry_readd() {
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -275,14 +275,14 @@ extern "C" int test_multiple_carry_readd() {
     int success = result.get().template get<0>();
     TestExecutor::free_on_device(executor);
     
-    andes::free_global_allocator();
+    andes_test_free_global_allocator();
     cudaDeviceSynchronize();
     return success;
 }
 
 // Complex: carry -> for_each -> reduce -> readd -> carry -> for_each -> close -> readd
 extern "C" int test_carry_for_each_reduce_readd_carry_for_each_close_readd() {
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -308,7 +308,7 @@ extern "C" int test_carry_for_each_reduce_readd_carry_for_each_close_readd() {
     int success = result.get().template get<0>();
     TestExecutor::free_on_device(executor);
     
-    andes::free_global_allocator();
+    andes_test_free_global_allocator();
     cudaDeviceSynchronize();
     return success;
 }

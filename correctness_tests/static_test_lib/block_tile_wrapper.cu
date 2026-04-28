@@ -3,7 +3,7 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/testing/testContext.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <cuda_runtime.h>
 #include <stdio.h>
 
@@ -17,7 +17,7 @@ void ensure_block_tile_allocator() {
     if (!block_tile_allocator_initialized) {
         printf("Block/Tile: Initializing GPU log and allocator...\n");
         // Removed - using andes_assert now
-        andes::init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
         cudaDeviceSynchronize();
         
         cudaError_t err = cudaGetLastError();

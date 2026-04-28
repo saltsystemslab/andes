@@ -1,6 +1,6 @@
 #include <andes/core/flow.cuh>
 #include <andes/utils/andes_assert.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <andes/utils/dummy_context.cuh>
 
 using namespace andes;
@@ -12,7 +12,7 @@ void init_flow_allocator_2() {
     if (flow_allocator_initialized) return;
     
     printf("Flow: Initializing allocator...\n");
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
     
     cudaError_t err = cudaGetLastError();

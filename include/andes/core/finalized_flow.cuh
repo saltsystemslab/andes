@@ -515,8 +515,11 @@ __global__ void submit_with_future_kernel(
         // Pass future pointer so task can write results directly
         auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
         if (first_task != nullptr) {
-            //printf("Deferring task %p (will check ready() before execution)\n", first_task);
-            executor->defer(first_task);
+            if (first_task->ready()) {
+                executor->submit(first_task, 2);
+            } else {
+                executor->defer(first_task);
+            }
         }
     }
 }

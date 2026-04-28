@@ -1,7 +1,7 @@
 #include "concurrent_vector_wrapper.h"
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/andes_assert.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include "gallatin_allocator_inst.h"
 #include <andes/utils/andes_assert.cuh>
 #include <gpu_error/log.cuh>
 #include <cuda_runtime.h>
@@ -14,7 +14,7 @@ static bool cv_allocator_initialized = false;
 void ensure_cv_allocator() {
     if (!cv_allocator_initialized) {
         printf("ConcurrentVector: Initializing allocator...\n");
-        andes::init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
         // Removed - using andes_assert now
         cudaDeviceSynchronize();
         cv_allocator_initialized = true;

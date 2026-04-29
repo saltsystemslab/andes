@@ -1,15 +1,16 @@
 /**
  * @file wave.cuh
- * @brief Self-relaunching wavefront operation for serial dependency chains
+ * @brief Self-relaunching wavefront with light and sync selector modes
  *
- * Implements the wave() flow operator for patterns where each round of work
- * spawns exactly one next round (wavefront/anti-diagonal patterns). The kernel
- * tail-launches itself via CDP2 cudaStreamTailLaunch, eliminating executor
- * round-trip overhead. A single WaveControlBlock is reused across all waves.
+ * Two selector modes:
+ * - Light (default): selector runs at block 0 thread 0 after functor.
+ *   No threadfence, no atomic counter. For selectors that only read args.
+ * - Sync (wrap with wave_sync()): selector runs on the last block to finish
+ *   after __threadfence. For selectors that read functor-written global state.
  *
- * Ideal for: Smith-Waterman, wavefront DP, iterative solvers with fixed structure.
- *
- * @see frontier.cuh for the fan-out variant with double-buffered queues
+ * Usage:
+ *   flow(executor).wave(func, selector)              // light
+ *   flow(executor).wave(func, wave_sync(selector))   // sync
  */
 #ifndef ANDES_WAVE_CUH
 #define ANDES_WAVE_CUH
@@ -24,23 +25,28 @@
 
 namespace andes {
 
-// Forward declaration
 struct ReducerMetadataBase;
 
-/**
- * @brief Control block for wave self-relaunch.
- *
- * Allocated once, reused across all waves. One thread per wave writes
- * the next wave's dimensions and args; the kernel tail-launches itself.
- * When the chain terminates, the continuation task is created and submitted.
- */
+/// Tag wrapper: marks a selector as needing full block synchronization
+template<typename S>
+struct WaveSyncSelector {
+    S selector;
+    static constexpr bool needs_sync = true;
+};
+
+template<typename S>
+__host__ __device__ WaveSyncSelector<S> wave_sync(S s) { return {s}; }
+
+/// Trait to detect sync selectors
+template<typename T> struct is_wave_sync : std::false_type {};
+template<typename S> struct is_wave_sync<WaveSyncSelector<S>> : std::true_type {};
+
 template<typename ArgPackType>
 struct WaveControlBlock {
     ArgPackType args;
     uint32_t n_threads;
-    bool has_next;
+    uint32_t blocks_done;    // only used in sync mode
 
-    // Continuation metadata — inherited from the parent FlowTask
     void* task_path;
     void* executor;
     void* reducer_ptr;
@@ -49,20 +55,14 @@ struct WaveControlBlock {
     void* parent_reducer_ptr;
     uint32_t smem_bytes;
     uint32_t max_blocks;
-
-    __device__ void reset() { has_next = false; }
 };
 
-/**
- * @brief Lightweight context for wave functors.
- */
 template<uint32_t BlockSize, typename ArgPackType>
 struct WaveContext {
     smem_allocator shared_allocator;
     uint64_t my_tid;
     uint32_t block_id;
     bool filter_passed;
-    WaveControlBlock<ArgPackType>* control;
 
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = 1;
@@ -94,45 +94,93 @@ struct WaveContext {
         ptr = team.shfl(ptr, 0);
         return ptr;
     }
-
-    template<uint32_t M, typename... NewArgs>
-    __device__ void next_wave(DIMS<M> dims, NewArgs... new_args) {
-        control->args = make_arg_pack(new_args...);
-        control->n_threads = dims.get_size();
-        control->has_next = true;
-    }
 };
 
-/**
- * @brief Self-relaunching wave kernel.
- *
- * On termination (no next_wave), creates the continuation task at
- * ContinuationIndex and submits it to the executor.
- *
- * @tparam Lambda         Functor type
- * @tparam BlockSize      Cooperative block size
- * @tparam ArgPackType    ArgPack type for functor args
- * @tparam ExecBlockSize  Executor's block size for kernel launches
- * @tparam TaskPathType   TaskPath type for continuation creation
- * @tparam ExecutorType   Executor type
- * @tparam ContinuationIndex  Index of next fused group in the flow
- * @tparam InitialArgsTuple   Initial args tuple for type deduction
- */
-template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
+/// Helper: unwrap sync selector to get the actual selector functor
+template<typename S>
+__device__ auto& unwrap_selector(S& s) {
+    if constexpr (is_wave_sync<S>::value) {
+        return s.selector;
+    } else {
+        return s;
+    }
+}
+
+/// Forward declaration
+template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
          uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
 __global__ void wave_kernel(
-    Lambda func,
+    Lambda func, Selector selector,
     WaveControlBlock<ArgPackType>* control,
-    uint32_t n_logical_tasks
+    uint32_t n_logical_tasks,
+    uint32_t n_blocks_launched
+);
+
+/// Helper: run selector and handle relaunch or termination
+template<typename Selector, typename ArgPackType,
+         typename Lambda, uint32_t BlockSize, uint32_t ExecBlockSize,
+         typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__device__ void wave_handle_selector(
+    Lambda& func, Selector& selector,
+    WaveControlBlock<ArgPackType>* control,
+    uint32_t n_blocks_launched
+) {
+    auto& real_selector = unwrap_selector(selector);
+    uint32_t next_n = control->args.apply_mut(real_selector);
+
+    if (next_n > 0) {
+        control->n_threads = next_n;
+        constexpr uint32_t bs = BlockSize;
+        uint32_t tpb = ExecBlockSize / bs;
+        if (tpb == 0) tpb = 1;
+        uint64_t blocks_needed = ((uint64_t)next_n + tpb - 1) / tpb;
+        uint32_t n_blocks = blocks_needed < control->max_blocks
+            ? (uint32_t)blocks_needed : control->max_blocks;
+
+        wave_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                    TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+            <<<n_blocks, ExecBlockSize, control->smem_bytes,
+               cudaStreamTailLaunch>>>(func, selector, control, next_n, n_blocks);
+    } else {
+        auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
+        auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
+
+        if constexpr (ContinuationIndex < TaskPathType::task_count) {
+            auto* next = tp->template createNextTask<
+                ContinuationIndex, InitialArgsTuple>(
+                control->args,
+                reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
+                control->future_ptr,
+                control->carry_ptr,
+                reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr),
+                true);
+            if (next != nullptr) {
+                exec->submit(next, 0);
+            }
+        } else {
+            if (control->parent_reducer_ptr != nullptr) {
+                atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
+                    control->parent_reducer_ptr)->pending_defers, 1);
+            }
+        }
+
+        andes::global_free(control);
+    }
+}
+
+template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void wave_kernel(
+    Lambda func, Selector selector,
+    WaveControlBlock<ArgPackType>* control,
+    uint32_t n_logical_tasks,
+    uint32_t n_blocks_launched
 ) {
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], control->smem_bytes);
-
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        control->reset();
-    }
-    __threadfence();
 
     constexpr uint32_t bs = BlockSize;
     uint32_t tasks_per_block = blockDim.x / bs;
@@ -140,7 +188,7 @@ __global__ void wave_kernel(
     uint32_t block_rank = threadIdx.x % bs;
 
     WaveContext<BlockSize, ArgPackType> ctx{
-        allocator, 0, block_rank, true, control
+        allocator, 0, block_rank, true
     };
 
     for (uint64_t base = blockIdx.x * tasks_per_block;
@@ -159,62 +207,36 @@ __global__ void wave_kernel(
         __syncthreads();
     }
 
-    __threadfence();
-
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        if (control->has_next) {
-            // Tail-launch next wave
-            uint32_t next_n = control->n_threads;
-            uint32_t tpb = ExecBlockSize / bs;
-            if (tpb == 0) tpb = 1;
-            uint64_t blocks_needed = ((uint64_t)next_n + tpb - 1) / tpb;
-            uint32_t n_blocks = blocks_needed < control->max_blocks
-                ? (uint32_t)blocks_needed : control->max_blocks;
-
-            wave_kernel<Lambda, BlockSize, ArgPackType, ExecBlockSize,
-                        TaskPathType, ExecutorType, ContinuationIndex,
-                        InitialArgsTuple>
-                <<<n_blocks, ExecBlockSize, control->smem_bytes,
-                   cudaStreamTailLaunch>>>(func, control, next_n);
-        } else {
-            // Wave chain done — create continuation if one exists
-            auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
-            auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
-
-            if constexpr (ContinuationIndex < TaskPathType::task_count) {
-                auto* next = tp->template createNextTask<
-                    ContinuationIndex, InitialArgsTuple>(
-                    control->args,
-                    reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
-                    control->future_ptr,
-                    control->carry_ptr,
-                    reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr),
-                    true);
-                if (next != nullptr) {
-                    exec->submit(next, 0);
-                }
-            } else {
-                // No continuation — decrement parent reducer if present
-                if (control->parent_reducer_ptr != nullptr) {
-                    atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
-                        control->parent_reducer_ptr)->pending_defers, 1);
-                }
-            }
-
-            // Free the control block
-            andes::global_free(control);
+    if constexpr (is_wave_sync<Selector>::value) {
+        // Sync mode: last block runs selector after threadfence
+        __threadfence();
+        __shared__ bool is_last_block;
+        if (threadIdx.x == 0) {
+            uint32_t finished = atomicAdd(&control->blocks_done, 1) + 1;
+            is_last_block = (finished == n_blocks_launched);
+        }
+        __syncthreads();
+        if (is_last_block && threadIdx.x == 0) {
+            control->blocks_done = 0;
+            wave_handle_selector<Selector, ArgPackType, Lambda, BlockSize, ExecBlockSize,
+                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                func, selector, control, n_blocks_launched);
+        }
+    } else {
+        // Light mode: block 0 thread 0 runs selector, no sync
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            wave_handle_selector<Selector, ArgPackType, Lambda, BlockSize, ExecBlockSize,
+                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                func, selector, control, n_blocks_launched);
         }
     }
 }
 
-/**
- * @brief Launch a wave chain from device code (called from FlowTask execute_chain).
- */
 template<size_t ContinuationIndex, typename InitialArgsTuple,
-         typename Lambda, uint32_t BlockSize,
+         typename Lambda, typename Selector, uint32_t BlockSize,
          typename TaskPathType, typename ExecutorType, typename... Args>
 __device__ void launch_wave(
-    Lambda func,
+    Lambda func, Selector selector,
     TaskPathType* task_path,
     ExecutorType* executor,
     uint32_t n_threads,
@@ -232,7 +254,7 @@ __device__ void launch_wave(
     auto* control = new (mem) WCB();
     control->args = initial_args;
     control->n_threads = n_threads;
-    control->has_next = false;
+    control->blocks_done = 0;
     control->task_path = task_path;
     control->executor = executor;
     control->reducer_ptr = reducer_ptr;
@@ -250,11 +272,11 @@ __device__ void launch_wave(
     uint32_t n_blocks = blocks_needed < control->max_blocks
         ? (uint32_t)blocks_needed : control->max_blocks;
 
-    wave_kernel<Lambda, BlockSize, AP, ebs,
+    wave_kernel<Lambda, Selector, BlockSize, AP, ebs,
                 TaskPathType, ExecutorType,
                 ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ebs, smem_bytes, cudaStreamFireAndForget>>>(
-            func, control, n_threads);
+            func, selector, control, n_threads, n_blocks);
 }
 
 } // namespace andes

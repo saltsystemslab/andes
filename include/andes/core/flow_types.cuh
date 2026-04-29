@@ -235,8 +235,8 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync
 };
 
 // Specialization for WAVE: forwards arguments unchanged (same as RECURSE)
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::WAVE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
+template<typename Lambda, typename Selector, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize, TileSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 

@@ -922,9 +922,11 @@ public:
                         constexpr size_t continuation = TaskIndex + 1;
 
                         launch_wave<continuation, InitialArgsTuple,
-                                    decltype(holder.lambda), holder.block_size,
+                                    decltype(holder.lambda), decltype(holder.selector),
+                                    holder.block_size,
                                     TP, ET>(
                             holder.lambda,
+                            holder.selector,
                             task_path_ptr,
                             ctx.executor,
                             this->n_threads_in_task,

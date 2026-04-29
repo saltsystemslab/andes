@@ -835,6 +835,33 @@ struct frontier_holder {
     __host__ __device__ frontier_holder(Lambda f, CapacityFunctor cf) : lambda(f), capacity_func(cf) {}
 };
 
+// Holder for WAVE — stores the wave functor and a selector functor
+template<typename Lambda, typename Selector, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct wave_holder {
+    static constexpr operator_type operation = operator_type::WAVE;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+
+    using lambda_type = Lambda;
+    using selector_type = Selector;
+
+    Lambda lambda;
+    Selector selector;
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+
+    __host__ __device__ wave_holder(Lambda f, Selector s) : lambda(f), selector(s) {}
+};
+
 // Holder to set table size for aggregate_by_key
 template<typename DimsFunctor, uint32_t BlockSize = 1, uint32_t TileSize = 1>
 struct set_table_size_holder {
@@ -2130,6 +2157,8 @@ private:
         if constexpr (Idx == LastIdx) {
             if constexpr (H::operation == operator_type::FRONTIER) {
                 return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, NewBlockSize, H::tile_size>(holder.lambda, holder.capacity_func);
+            } else if constexpr (H::operation == operator_type::WAVE) {
+                return wave_holder<typename H::lambda_type, typename H::selector_type, NewBlockSize, H::tile_size>(holder.lambda, holder.selector);
             } else if constexpr (requires { holder.lambda; }) {
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, H::tile_size, 0, 0>(holder.lambda);
             } else if constexpr (H::operation == operator_type::CLOSE) {
@@ -2165,6 +2194,9 @@ private:
             if constexpr (H::operation == operator_type::FRONTIER) {
                 constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
                 return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, resolved, H::tile_size>(holder.lambda, holder.capacity_func);
+            } else if constexpr (H::operation == operator_type::WAVE) {
+                constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
+                return wave_holder<typename H::lambda_type, typename H::selector_type, resolved, H::tile_size>(holder.lambda, holder.selector);
             } else if constexpr (requires { holder.lambda; }) {
                 constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, resolved, H::tile_size, Min, Max>(holder.lambda);
@@ -2195,6 +2227,8 @@ private:
         if constexpr (Idx == LastIdx) {
             if constexpr (H::operation == operator_type::FRONTIER) {
                 return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, H::block_size, NewTileSize>(holder.lambda, holder.capacity_func);
+            } else if constexpr (H::operation == operator_type::WAVE) {
+                return wave_holder<typename H::lambda_type, typename H::selector_type, H::block_size, NewTileSize>(holder.lambda, holder.selector);
             } else if constexpr (requires { holder.lambda; }) {
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, H::block_size, NewTileSize, 0, 0>(holder.lambda);
             } else if constexpr (H::operation == operator_type::CLOSE) {
@@ -2223,9 +2257,9 @@ public:
         }
     }
 
-    template<typename F>
-    __host__ __device__ auto wave(F func) {
-        auto holder = lambda_holder<F, operator_type::WAVE, false>(func);
+    template<typename F, typename S>
+    __host__ __device__ auto wave(F func, S selector) {
+        auto holder = wave_holder<F, S>(func, selector);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {

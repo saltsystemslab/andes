@@ -197,6 +197,14 @@ struct ArgPackImpl<std::index_sequence<Is...>, Args...>
   }
 
   /**
+   * Apply function to all arguments by mutable reference (selector pattern)
+   */
+  template <typename F>
+  __device__ auto apply_mut(F&& func) {
+    return func(static_cast<ArgHolder<Is, std::decay_t<Args>>&>(*this).value...);
+  }
+
+  /**
    * Apply function with context to all arguments
    */
   template <typename F, typename Context>

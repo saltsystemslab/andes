@@ -286,6 +286,7 @@ struct SegmentHasThreadKillingOps<HolderChain<H, Rest...>> {
         H::operation == operator_type::RECURSE ||
         H::operation == operator_type::WAVE ||
         H::operation == operator_type::FRONTIER ||
+        H::operation == operator_type::MULTI_WAVE ||
         H::operation == operator_type::SUBFLOW ||
         H::operation == operator_type::WHILE_CONDITION ||
         H::operation == operator_type::WHILE_BODY ||
@@ -682,6 +683,10 @@ private:
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();
             return InjHolder{orig_holder.lambda, orig_holder.selector};
+        } else if constexpr (InjHolder::operation == operator_type::MULTI_WAVE) {
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& orig_holder = orig.template get<orig_idx>();
+            return InjHolder{orig_holder.phases};
         } else {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();

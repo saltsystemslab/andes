@@ -472,6 +472,57 @@ bfs.submit(v0_start, v0_end, 1U);
 
 ---
 
+## multi_wave()
+
+Multi-phase self-relaunching wave for pipeline patterns. Each phase is a separate typed kernel with its own functor and selector. Phases chain via CDP2 tail-launch — no executor round-trip between phases.
+
+**Signature:**
+```cpp
+template<typename... Phases>
+auto multi_wave(Phases... phases)
+```
+
+Each phase is created with `wave_phase(functor, selector)`. The selector returns the thread count for its own phase (0 = terminate the chain).
+
+**Fusable:** No
+
+**Selector modes:**
+
+- Light (default): runs at block 0 thread 0. For selectors that return constants.
+- Sync (`wave_sync(selector)`): runs on the last block to finish. For selectors that read global state written by the current phase's functor.
+
+**Example (Borůvka MST — 4-phase iteration):**
+```cpp
+auto mst = flow(executor).multi_wave(
+    wave_phase(ResetFunc{},    wave_sync(ResetSize{})),
+    wave_phase(FindMinFunc{},  FindMinSize{}),
+    wave_phase(MergeFunc{},    MergeSize{}),
+    wave_phase(CompressFunc{}, wave_sync(CompressSize{}))
+).finalize();
+```
+
+Each selector returns its own phase's thread count. `CompressSize` uses `wave_sync` because it reads the `changed` flag written by `MergeFunc`. When it returns 0, the chain terminates. Otherwise it wraps around to phase 0.
+
+**Example (miniWeather — 24-phase timestep):**
+```cpp
+auto flow_xz = flow(executor).multi_wave(
+    wave_phase(WaveHaloX{}, wave_sync(SelHaloX{0,0,1,3})),
+    wave_phase(WaveFluxX{}, SelFluxX{}),
+    wave_phase(WaveTendX{}, SelTend{}),
+    wave_phase(WaveApply{}, wave_sync(SelApply{})),
+    // ... more sub-steps ...
+    wave_phase(WaveNoop{},  wave_sync(SelDone{}))
+).finalize();
+```
+
+!!! tip "Use `wave_sync` conservatively"
+    Only phases whose selectors read global state written by the current phase need `wave_sync`. Phases with constant-returning selectors can use light selectors.
+
+!!! tip "Grid-stride loops"
+    The framework automatically uses grid-stride loops when the task count exceeds `max_blocks * blockDim`, capping the grid size for efficient CDP2 launches.
+
+---
+
 ## block_range<Min, Max>()
 
 Mark an operation as tunable for the [autotuner](../autotuning.md). At compile time, the block size is resolved from an override macro or defaults to `Min`.

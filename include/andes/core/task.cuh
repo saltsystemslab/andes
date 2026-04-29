@@ -29,6 +29,7 @@
 #include <andes/operations/reduce.cuh>
 #include <andes/core/wave.cuh>
 #include <andes/core/frontier.cuh>
+#include <andes/core/multi_wave.cuh>
 
 namespace andes {
 
@@ -961,6 +962,33 @@ public:
                                         TP, ET>(
                             holder.lambda,
                             holder.capacity_func,
+                            task_path_ptr,
+                            ctx.executor,
+                            current_args,
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr,
+                            ctx.executor->smem_bytes);
+                    }
+                }
+
+                ctx.filter_passed = false;
+                return current_args;
+            }
+            else if constexpr (holder.operation == operator_type::MULTI_WAVE) {
+                static_assert(Index + 1 >= num_holders,
+                             "MULTI_WAVE must be the last operation in a fused group");
+
+                if constexpr (has_valid_executor<TaskPathType>::value) {
+                    if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                        using TP = std::remove_reference_t<TaskPathType>;
+                        using ET = typename TP::executor_type;
+                        constexpr size_t continuation = TaskIndex + 1;
+
+                        launch_multi_wave<continuation, InitialArgsTuple,
+                                          ET::ExecutorBlockSize, TP, ET>(
+                            holder.phases,
                             task_path_ptr,
                             ctx.executor,
                             current_args,

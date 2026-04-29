@@ -498,7 +498,8 @@ enum class operator_type {
   SPAWN_TABLE_INIT,             ///< Spawn tasks to initialize aggregate_by_key table
   DEVICE_SUBFLOW,               ///< User functor returns DeviceFuture* from device-constructed work
   WAVE,                          ///< Self-relaunching wavefront operation (bypasses executor rounds)
-  FRONTIER                       ///< Double-buffered frontier operation (bypasses executor rounds)
+  FRONTIER,                      ///< Double-buffered frontier operation (bypasses executor rounds)
+  MULTI_WAVE                     ///< Multi-phase self-relaunching wave
 };
 
 /**
@@ -533,6 +534,7 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::DEVICE_SUBFLOW: return "DEVICE_SUBFLOW";
         case operator_type::WAVE: return "WAVE";
         case operator_type::FRONTIER: return "FRONTIER";
+        case operator_type::MULTI_WAVE: return "MULTI_WAVE";
         default: return "UNKNOWN";
     }
 }
@@ -860,6 +862,31 @@ struct wave_holder {
     using result_type_with_args = CudaTuple<Args...>;
 
     __host__ __device__ wave_holder(Lambda f, Selector s) : lambda(f), selector(s) {}
+};
+
+// Holder for MULTI_WAVE — stores a tuple of wave_phase objects
+template<typename PhasesTuple, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct multi_wave_holder {
+    static constexpr operator_type operation = operator_type::MULTI_WAVE;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+
+    using phases_type = PhasesTuple;
+
+    PhasesTuple phases;
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+
+    __host__ __device__ multi_wave_holder(PhasesTuple p) : phases(p) {}
 };
 
 // Holder to set table size for aggregate_by_key
@@ -2260,6 +2287,18 @@ public:
     template<typename F, typename S>
     __host__ __device__ auto wave(F func, S selector) {
         auto holder = wave_holder<F, S>(func, selector);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    template<typename... Phases>
+    __host__ __device__ auto multi_wave(Phases... phases) {
+        auto phases_tuple = make_tuple(phases...);
+        auto holder = multi_wave_holder<decltype(phases_tuple)>(phases_tuple);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {

@@ -246,6 +246,12 @@ struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize, T
     using type = CudaTuple<Args...>;
 };
 
+// Specialization for MULTI_WAVE: forwards arguments unchanged
+template<typename PhasesTuple, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+struct ComputeHolderOutput<multi_wave_holder<PhasesTuple, BlockSize, TileSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 // Specialization for AGGREGATE: returns ConcurrentVector*
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {

@@ -420,6 +420,11 @@ struct ComputeIntermediateResultImpl<Context, operator_type::FRONTIER, Holder, A
 };
 
 template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::MULTI_WAVE, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::SET_TABLE_SIZE, Holder, Args...> {
     using type = CudaTuple<Args...>;
 };

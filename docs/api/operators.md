@@ -347,6 +347,131 @@ auto flow1 = flow(executor)
 
 ---
 
+## wave()
+
+Self-relaunching wavefront operation. Each round, one thread calls `ctx.next_wave()` to set up the next round's dimensions and arguments. The kernel tail-launches itself via CDP2 — no executor round-trip between waves.
+
+**Signature:**
+```cpp
+template<typename Func>
+auto wave(Func func)
+```
+
+**Fusable:** No
+
+**Context methods:**
+
+- `ctx.next_wave(DIMS<N>(size), args...)` — set up the next wave
+- `ctx.get_task_id()` — logical task index within the wave
+- `ctx.get_block_rank()` — thread rank within cooperative block
+- `ctx.get_block_team()` — cooperative group handle
+- `ctx.allocate(n_bytes)` / `ctx.allocate(n_bytes, team)` — shared memory
+- `ctx.kill_task()` — prevent continuation
+
+**Example (Smith-Waterman tiled wavefront):**
+```cpp
+struct WavefrontTile {
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, float* seq1, float* seq2,
+                                       int* matrix, uint32_t n_tiles, uint32_t waveId) {
+        auto team = ctx.get_block_team();
+        uint32_t tile_idx = ctx.get_task_id();
+        // ... process tile ...
+
+        // One thread spawns the next wave
+        if (ctx.get_block_rank() == 0 && tile_idx == 0) {
+            uint32_t nextWave = waveId + 1;
+            if (nextWave < 2 * n_tiles - 1) {
+                uint32_t waveLen = /* compute tiles in next wave */;
+                ctx.next_wave(DIMS<1>(waveLen), seq1, seq2, matrix, n_tiles, nextWave);
+            }
+        }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+auto sw = flow(executor)
+    .wave(WavefrontTile{}).block<32>()
+    .finalize();
+sw.submit(seq1, seq2, matrix, n_tiles, 0U);
+```
+
+---
+
+## frontier()
+
+Double-buffered frontier operation for recursive fan-out patterns. Each round, threads process entries from the current buffer and write new entries into the next buffer via `ctx.spawn()` or `ctx.reserve()`/`ctx.write()`. A controller kernel swaps buffers and relaunches — no executor round-trip, no per-task allocation.
+
+**Signature:**
+```cpp
+template<typename Func, typename CapacityFunc>
+auto frontier(Func func, CapacityFunc capacity_func)
+```
+
+**Fusable:** No
+
+The capacity functor receives the same arguments as the main functor and returns a `uint32_t` buffer size.
+
+**Context methods:**
+
+- `ctx.spawn(args...)` — write one entry to the next frontier
+- `ctx.reserve(n)` — atomically reserve `n` slots, returns base index
+- `ctx.write(idx, args...)` — write entry at a reserved index
+- `ctx.get_task_id()` — entry index in the current buffer
+- `ctx.get_block_rank()` — thread rank within cooperative block
+- `ctx.kill_task()` — prevent continuation into the next flow stage
+
+Entries that do **not** call `ctx.kill_task()` produce continuation tasks that flow into the next operation (e.g., reduce, transform).
+
+**Example (BFS/SSSP):**
+```cpp
+__device__ GraphCSR d_graph;
+
+struct BFSFrontier {
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t start, uint32_t end, uint32_t round) {
+        for (uint32_t i = start; i < end; i++) {
+            uint32_t neighbor = d_graph.col_indices[i];
+            if (atomicCAS(&d_graph.round_found[neighbor], ~0U, round) == ~0U) {
+                uint32_t nstart = d_graph.row_offsets[neighbor];
+                uint32_t nend = d_graph.row_offsets[neighbor + 1];
+                if (nend != nstart) {
+                    // Batch-reserve slots, then write per-thread entries
+                    uint32_t n = (nend - nstart + GRAIN - 1) / GRAIN;
+                    uint32_t base = ctx.reserve(n);
+                    for (uint32_t t = 0; t < n; t++) {
+                        uint32_t ts = nstart + t * GRAIN;
+                        ctx.write(base + t, ts, min(ts + GRAIN, nend), round + 1);
+                    }
+                }
+            }
+        }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+struct BFSCapacity {
+    __device__ uint32_t operator()(uint32_t start, uint32_t end, uint32_t round) {
+        return (d_graph.n_edges + GRAIN - 1) / GRAIN;
+    }
+};
+
+auto bfs = flow(executor)
+    .frontier(BFSFrontier{}, BFSCapacity{})
+    .finalize();
+bfs.submit(v0_start, v0_end, 1U);
+```
+
+!!! tip "Performance: use `reserve()` + `write()` for batched spawns"
+    When spawning multiple children per entry, use `ctx.reserve(n)` to do one atomic operation for all `n` slots, then `ctx.write()` for each. This is significantly faster than calling `ctx.spawn()` in a loop.
+
+!!! tip "Keep frontier entries small"
+    Each entry is stored as an `ArgPack` in the buffer. Constant data (e.g., graph pointers) should be stored in `__device__` globals rather than passed per-entry.
+
+---
+
 ## block_range<Min, Max>()
 
 Mark an operation as tunable for the [autotuner](../autotuning.md). At compile time, the block size is resolved from an override macro or defaults to `Min`.

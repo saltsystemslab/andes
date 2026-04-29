@@ -496,7 +496,9 @@ enum class operator_type {
   INIT_AGGREGATE_TABLE,         ///< Initialize aggregate_by_key hash table slots
   SET_TABLE_SIZE,               ///< Set capacity for aggregate_by_key table
   SPAWN_TABLE_INIT,             ///< Spawn tasks to initialize aggregate_by_key table
-  DEVICE_SUBFLOW                ///< User functor returns DeviceFuture* from device-constructed work
+  DEVICE_SUBFLOW,               ///< User functor returns DeviceFuture* from device-constructed work
+  WAVE,                          ///< Self-relaunching wavefront operation (bypasses executor rounds)
+  FRONTIER                       ///< Double-buffered frontier operation (bypasses executor rounds)
 };
 
 /**
@@ -529,6 +531,8 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::SET_TABLE_SIZE: return "SET_TABLE_SIZE";
         case operator_type::SPAWN_TABLE_INIT: return "SPAWN_TABLE_INIT";
         case operator_type::DEVICE_SUBFLOW: return "DEVICE_SUBFLOW";
+        case operator_type::WAVE: return "WAVE";
+        case operator_type::FRONTIER: return "FRONTIER";
         default: return "UNKNOWN";
     }
 }
@@ -802,6 +806,33 @@ struct readd_holder {
     using result_type_with_args = CudaTuple<Args...>;
     
     constexpr readd_holder() = default;
+};
+
+// Holder for FRONTIER — stores the recurse functor and a capacity functor
+template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+struct frontier_holder {
+    static constexpr operator_type operation = operator_type::FRONTIER;
+    static constexpr bool fusable = false;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t tile_size = TileSize;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+
+    using lambda_type = Lambda;
+    using capacity_functor_type = CapacityFunctor;
+
+    Lambda lambda;
+    CapacityFunctor capacity_func;
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = CudaTuple<Args...>;
+
+    __host__ __device__ frontier_holder(Lambda f, CapacityFunctor cf) : lambda(f), capacity_func(cf) {}
 };
 
 // Holder to set table size for aggregate_by_key
@@ -2097,8 +2128,9 @@ private:
     template<uint32_t NewBlockSize, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_block(H holder) {
         if constexpr (Idx == LastIdx) {
-            // Check if holder has a lambda member
-            if constexpr (requires { holder.lambda; }) {
+            if constexpr (H::operation == operator_type::FRONTIER) {
+                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, NewBlockSize, H::tile_size>(holder.lambda, holder.capacity_func);
+            } else if constexpr (requires { holder.lambda; }) {
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, H::tile_size, 0, 0>(holder.lambda);
             } else if constexpr (H::operation == operator_type::CLOSE) {
                 return close_holder<NewBlockSize, H::tile_size>{};
@@ -2130,7 +2162,10 @@ private:
     template<uint32_t Min, uint32_t Max, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_block_range(H holder) {
         if constexpr (Idx == LastIdx) {
-            if constexpr (requires { holder.lambda; }) {
+            if constexpr (H::operation == operator_type::FRONTIER) {
+                constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
+                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, resolved, H::tile_size>(holder.lambda, holder.capacity_func);
+            } else if constexpr (requires { holder.lambda; }) {
                 constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, resolved, H::tile_size, Min, Max>(holder.lambda);
             } else {
@@ -2158,8 +2193,9 @@ private:
     template<uint32_t NewTileSize, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_tile(H holder) {
         if constexpr (Idx == LastIdx) {
-            // Check if holder has a lambda member
-            if constexpr (requires { holder.lambda; }) {
+            if constexpr (H::operation == operator_type::FRONTIER) {
+                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, H::block_size, NewTileSize>(holder.lambda, holder.capacity_func);
+            } else if constexpr (requires { holder.lambda; }) {
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, H::block_size, NewTileSize, 0, 0>(holder.lambda);
             } else if constexpr (H::operation == operator_type::CLOSE) {
                 return close_holder<H::block_size, NewTileSize>{};
@@ -2186,7 +2222,29 @@ public:
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
+
+    template<typename F>
+    __host__ __device__ auto wave(F func) {
+        auto holder = lambda_holder<F, operator_type::WAVE, false>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
     
+    template<typename F, typename CF>
+    __host__ __device__ auto frontier(F func, CF capacity_func) {
+        auto holder = frontier_holder<F, CF>(func, capacity_func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
     // Convert flow to CudaTuple chain
     __host__ __device__ auto to_chain() const {
         return holders;

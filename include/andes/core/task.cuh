@@ -27,6 +27,8 @@
 #include <andes/utils/local_vector.cuh>
 #include <andes/operations/for_each.cuh>
 #include <andes/operations/reduce.cuh>
+#include <andes/core/wave.cuh>
+#include <andes/core/frontier.cuh>
 
 namespace andes {
 
@@ -905,6 +907,71 @@ public:
                     auto wrapped_result = make_arg_pack(result);
                     return execute_chain<Index + 1>(wrapped_result, ctx);
                 }
+            }
+            else if constexpr (holder.operation == operator_type::WAVE) {
+                // WAVE: self-relaunching CDP2 kernel chain, bypasses executor rounds.
+                // Must be the last operation in its fused group.
+                static_assert(Index + 1 >= num_holders,
+                             "WAVE must be the last operation in a fused group");
+
+                if constexpr (has_valid_executor<TaskPathType>::value) {
+                    // Only block_id 0, tid 0 launches the wave
+                    if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                        using TP = std::remove_reference_t<TaskPathType>;
+                        using ET = typename TP::executor_type;
+                        constexpr size_t continuation = TaskIndex + 1;
+
+                        launch_wave<continuation, InitialArgsTuple,
+                                    decltype(holder.lambda), holder.block_size,
+                                    TP, ET>(
+                            holder.lambda,
+                            task_path_ptr,
+                            ctx.executor,
+                            this->n_threads_in_task,
+                            current_args,
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr,
+                            ctx.executor->smem_bytes);
+                    }
+                }
+
+                ctx.filter_passed = false;
+                return current_args;
+            }
+            else if constexpr (holder.operation == operator_type::FRONTIER) {
+                // FRONTIER: double-buffered self-relaunching kernel chain.
+                // Must be the last operation in its fused group.
+                static_assert(Index + 1 >= num_holders,
+                             "FRONTIER must be the last operation in a fused group");
+
+                if constexpr (has_valid_executor<TaskPathType>::value) {
+                    if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                        using TP = std::remove_reference_t<TaskPathType>;
+                        using ET = typename TP::executor_type;
+                        constexpr size_t continuation = TaskIndex + 1;
+
+                        launch_frontier<continuation, InitialArgsTuple,
+                                        decltype(holder.lambda),
+                                        decltype(holder.capacity_func),
+                                        holder.block_size,
+                                        TP, ET>(
+                            holder.lambda,
+                            holder.capacity_func,
+                            task_path_ptr,
+                            ctx.executor,
+                            current_args,
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr,
+                            ctx.executor->smem_bytes);
+                    }
+                }
+
+                ctx.filter_passed = false;
+                return current_args;
             }
             else if constexpr (holder.operation == operator_type::SUBFLOW) {
                 // SUBFLOW: Like REDUCE/AGGREGATE, this breaks fusion and spawns a task

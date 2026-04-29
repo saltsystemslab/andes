@@ -284,6 +284,8 @@ struct SegmentHasThreadKillingOps<HolderChain<H, Rest...>> {
     static constexpr bool this_kills =
         H::operation == operator_type::FILTER ||
         H::operation == operator_type::RECURSE ||
+        H::operation == operator_type::WAVE ||
+        H::operation == operator_type::FRONTIER ||
         H::operation == operator_type::SUBFLOW ||
         H::operation == operator_type::WHILE_CONDITION ||
         H::operation == operator_type::WHILE_BODY ||
@@ -672,6 +674,10 @@ private:
             return InjHolder{orig_holder.lambda};
         } else if constexpr (InjHolder::operation == operator_type::READD) {
             return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::FRONTIER) {
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& orig_holder = orig.template get<orig_idx>();
+            return InjHolder{orig_holder.lambda, orig_holder.capacity_func};
         } else {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();

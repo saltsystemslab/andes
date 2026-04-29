@@ -72,6 +72,7 @@ TEST_TARGETS=(
     "ctx_allocate_tests"
     "recurse_tests"
     "device_flow_tests"
+    "frontier_tests"
 )
 
 # Build all test targets in parallel via umbrella target

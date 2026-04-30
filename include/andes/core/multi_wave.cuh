@@ -88,8 +88,6 @@ struct RunPhases {
         WaveContext<1, ArgPackType> ctx{
             smem_allocator(nullptr, 0), 0, 0, true};
         uint32_t nt = ctrl->n_tasks;
-        if (blockIdx.x == 0 && threadIdx.x == 0 && I < 6)
-            printf("Phase %d: n_tasks=%u done=%u\n", (int)I, nt, ctrl->done);
         for (uint64_t tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
              tid < nt;
              tid += gridDim.x * (uint64_t)blockDim.x) {
@@ -138,7 +136,6 @@ __global__ void multi_wave_mega_kernel(
     // Reset state for this iteration
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         ctrl->done = 0;
-        printf("MEGA-KERNEL ENTRY: n_tasks=%u gridDim=%u\n", ctrl->n_tasks, gridDim.x);
     }
     __syncthreads();
 
@@ -257,8 +254,8 @@ __device__ void launch_multi_wave(
     ctrl->n_tasks = n_tasks;
     __threadfence();
 
-    // Cap grid at 2× max_blocks (which is num_SMs from executor)
-    uint32_t n_blocks = ctrl->max_blocks * 2;
+    // Cap grid at 2× num_SMs for safe spin-wait barrier
+    uint32_t n_blocks = executor->num_sms * 2;
 
     multi_wave_mega_kernel<N, PhasesTuple, AP, ExecBlockSize,
                            TaskPathType, ExecutorType,

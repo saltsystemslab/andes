@@ -88,12 +88,16 @@ struct RunPhases {
         WaveContext<1, ArgPackType> ctx{
             smem_allocator(nullptr, 0), 0, 0, true};
         uint32_t nt = ctrl->n_tasks;
+        uint64_t count = 0;
         for (uint64_t tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
              tid < nt;
              tid += gridDim.x * (uint64_t)blockDim.x) {
             ctx.my_tid = tid;
             ctrl->args.apply_with_context(phase.func, ctx);
+            count++;
         }
+        if (blockIdx.x == 0 && threadIdx.x == 0 && I < 5)
+            printf("Phase %d: n_tasks=%u iters=%llu\n", (int)I, nt, (unsigned long long)count);
 
         // Barrier — all blocks must finish this phase
         mw_grid_barrier(ctrl);

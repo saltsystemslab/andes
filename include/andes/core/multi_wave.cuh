@@ -51,8 +51,8 @@ struct wave_phase {
 template<typename F, typename S>
 __host__ __device__ wave_phase<F, S> make_wave_phase(F f, S s) { return {f, s}; }
 
-/// Control block for multi-phase wave
-template<typename ArgPackType, size_t N>
+/// Control block for multi-phase wave — stores phases to avoid passing by value
+template<typename ArgPackType, size_t N, typename PhasesTupleType = void>
 struct MultiWaveControlBlock {
     ArgPackType args;
     uint32_t blocks_done;
@@ -65,6 +65,7 @@ struct MultiWaveControlBlock {
     void* parent_reducer_ptr;
     uint32_t smem_bytes;
     uint32_t max_blocks;
+    PhasesTupleType phases;
 };
 
 /// Forward declaration of the phase kernel
@@ -73,8 +74,7 @@ template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
          typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
 __global__ void multi_wave_phase_kernel(
-    PhasesTuple phases,
-    MultiWaveControlBlock<ArgPackType, NumPhases>* ctrl,
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks,
     uint32_t n_blocks_launched
 );
@@ -85,8 +85,7 @@ template<size_t NextPhase, size_t NumPhases, typename PhasesTuple,
          typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
 __device__ void launch_phase(
-    PhasesTuple& phases,
-    MultiWaveControlBlock<ArgPackType, NumPhases>* ctrl,
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks
 ) {
     uint32_t tpb = ExecBlockSize;
@@ -98,15 +97,15 @@ __device__ void launch_phase(
                             TaskPathType, ExecutorType,
                             ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ExecBlockSize, ctrl->smem_bytes, cudaStreamTailLaunch>>>(
-            phases, ctrl, n_tasks, n_blocks);
+            ctrl, n_tasks, n_blocks);
 }
 
 /// Handle termination — create continuation or free
-template<typename ArgPackType, size_t NumPhases,
+template<typename ArgPackType, size_t NumPhases, typename PhasesTuple,
          typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
 __device__ void multi_wave_terminate(
-    MultiWaveControlBlock<ArgPackType, NumPhases>* ctrl
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl
 ) {
     if constexpr (!std::is_void_v<TaskPathType>) {
         auto* tp = reinterpret_cast<TaskPathType*>(ctrl->task_path);
@@ -140,18 +139,17 @@ template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
          typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
 __global__ void multi_wave_phase_kernel(
-    PhasesTuple phases,
-    MultiWaveControlBlock<ArgPackType, NumPhases>* ctrl,
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks,
     uint32_t n_blocks_launched
 ) {
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], ctrl->smem_bytes);
 
-    auto& phase = phases.template get<PhaseIdx>();
+    auto& phase = ctrl->phases.template get<PhaseIdx>();
 
     constexpr size_t next_phase = (PhaseIdx + 1) % NumPhases;
-    auto& next = phases.template get<next_phase>();
+    auto& next = ctrl->phases.template get<next_phase>();
     using NextSelectorType = decltype(next.selector);
 
     __threadfence();  // ensure previous phase's writes are visible
@@ -163,9 +161,9 @@ __global__ void multi_wave_phase_kernel(
             if (next_n > 0) {
                 launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
                              TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
-                    phases, ctrl, next_n);
+                    ctrl, next_n);
             } else {
-                multi_wave_terminate<ArgPackType, NumPhases, TaskPathType, ExecutorType,
+                multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
                                      ContinuationIndex, InitialArgsTuple>(ctrl);
             }
         }
@@ -197,9 +195,9 @@ __global__ void multi_wave_phase_kernel(
             if (next_n > 0) {
                 launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
                              TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
-                    phases, ctrl, next_n);
+                    ctrl, next_n);
             } else {
-                multi_wave_terminate<ArgPackType, NumPhases, TaskPathType, ExecutorType,
+                multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
                                      ContinuationIndex, InitialArgsTuple>(ctrl);
             }
         }
@@ -222,7 +220,7 @@ __device__ void launch_multi_wave(
 ) {
     using AP = ArgPack<Args...>;
     constexpr size_t N = PhasesTuple::size();
-    using Ctrl = MultiWaveControlBlock<AP, N>;
+    using Ctrl = MultiWaveControlBlock<AP, N, PhasesTuple>;
 
     auto* ctrl = (Ctrl*)andes::global_malloc(sizeof(Ctrl));
     ctrl->args = initial_args;
@@ -235,6 +233,7 @@ __device__ void launch_multi_wave(
     ctrl->parent_reducer_ptr = parent_reducer_ptr;
     ctrl->smem_bytes = smem_bytes;
     ctrl->max_blocks = executor->max_blocks();
+    ctrl->phases = phases;
 
     // Call phase 0's selector to get the initial thread count
     auto& phase0 = phases.template get<0>();
@@ -252,7 +251,7 @@ __device__ void launch_multi_wave(
                             TaskPathType, ExecutorType,
                             ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ExecBlockSize, smem_bytes, cudaStreamFireAndForget>>>(
-            phases, ctrl, n_tasks, n_blocks);
+            ctrl, n_tasks, n_blocks);
 }
 
 } // namespace andes

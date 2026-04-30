@@ -82,14 +82,13 @@ template<size_t I, size_t N>
 struct RunPhases {
     template<typename Ctrl, typename ArgPackType>
     __device__ static void run(Ctrl* ctrl) {
+        extern __shared__ uint32_t smem[];
         auto& phase = ctrl->phases.template get<I>();
 
         // Run functor with grid-stride loop
         WaveContext<1, ArgPackType> ctx{
-            smem_allocator(nullptr, 0), 0, 0, true};
+            smem_allocator(&smem[0], ctrl->smem_bytes), 0, 0, true};
         uint32_t nt = ctrl->n_tasks;
-        if (blockIdx.x == 0 && threadIdx.x == 0 && I < 5)
-            printf("P%d nt=%u\n", (int)I, nt);
         for (uint64_t tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
              tid < nt;
              tid += gridDim.x * (uint64_t)blockDim.x) {

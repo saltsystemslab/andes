@@ -1,13 +1,11 @@
 /**
  * @file multi_wave.cuh
- * @brief Multi-phase mega-kernel wave for pipeline patterns
+ * @brief Multi-phase self-relaunching wave for pipeline patterns
  *
- * All phases run in a single kernel with sense-reversing atomic grid barriers
- * between them. Grid is capped at 2× num_SMs for safe spin-wait. Each phase
- * uses grid-stride loops. Selectors run on block 0 thread 0 between barriers.
- *
- * When the last phase's selector returns >0, the kernel tail-launches itself
- * for the next iteration. When it returns 0, the chain terminates.
+ * All phases chain via CDP2 tail-launch. Each phase is its own kernel
+ * instantiation. Phases stored in the control block to minimize kernel
+ * parameter overhead. Light selectors run before the functor (early-launch).
+ * Sync selectors run after all blocks complete (last-block pattern).
  *
  * @see wave.cuh for single-phase waves
  * @see frontier.cuh for double-buffered fan-out patterns
@@ -30,10 +28,11 @@ struct wave_phase {
 template<typename F, typename S>
 __host__ __device__ wave_phase<F, S> make_wave_phase(F f, S s) { return {f, s}; }
 
-/// Control block stored in global memory
+/// Control block — stores phases in global memory to reduce register pressure
 template<typename ArgPackType, size_t N, typename PhasesTupleType = void>
 struct MultiWaveControlBlock {
     ArgPackType args;
+    uint32_t blocks_done;
     PhasesTupleType phases;
 
     void* task_path;
@@ -44,174 +43,140 @@ struct MultiWaveControlBlock {
     void* parent_reducer_ptr;
     uint32_t smem_bytes;
     uint32_t max_blocks;
-
-    // Barrier state: [0]=count, [1]=sense
-    unsigned int barrier[2];
-    // Task count for current phase, written by selector, read by all blocks
-    uint32_t n_tasks;
-    // Termination flag
-    uint32_t done;
 };
 
-// ============================================================================
-// Sense-reversing grid barrier
-// ============================================================================
-template<typename Ctrl>
-__device__ void mw_grid_barrier(Ctrl* ctrl) {
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned int sense = atomicAdd(&ctrl->barrier[1], 0);  // read current sense
-        unsigned int arrived = atomicAdd(&ctrl->barrier[0], 1) + 1;
-        if (arrived == gridDim.x) {
-            ctrl->barrier[0] = 0;
-            __threadfence();
-            atomicExch(&ctrl->barrier[1], 1 - sense);  // flip sense atomically
-        } else {
-            while (atomicAdd(&ctrl->barrier[1], 0) == sense) {}
-        }
-    }
-    __syncthreads();
-}
-
-// ============================================================================
-// Recursive phase runner: runs phase I, barrier, selector, then phase I+1
-// Uses if constexpr to terminate at the last phase.
-// ============================================================================
-template<size_t I, size_t N>
-struct RunPhases {
-    template<typename Ctrl, typename ArgPackType>
-    __device__ static void run(Ctrl* ctrl) {
-        extern __shared__ uint32_t smem[];
-        auto& phase = ctrl->phases.template get<I>();
-
-        // Run functor with grid-stride loop
-        WaveContext<1, ArgPackType> ctx{
-            smem_allocator(&smem[0], ctrl->smem_bytes), 0, 0, true};
-        uint32_t nt = ctrl->n_tasks;
-        for (uint64_t tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
-             tid < nt;
-             tid += gridDim.x * (uint64_t)blockDim.x) {
-            ctx.my_tid = tid;
-            ctrl->args.apply_with_context(phase.func, ctx);
-        }
-
-        // Barrier — all blocks must finish this phase
-        mw_grid_barrier(ctrl);
-
-        if constexpr (I + 1 < N) {
-            // Selector for next phase
-            auto& next_phase = ctrl->phases.template get<I + 1>();
-            auto& sel = unwrap_selector(next_phase.selector);
-
-            if (blockIdx.x == 0 && threadIdx.x == 0) {
-                uint32_t next_n = ctrl->args.apply_mut(sel);
-                ctrl->n_tasks = next_n;
-                if (next_n == 0) ctrl->done = 1;
-                __threadfence();
-            }
-
-            mw_grid_barrier(ctrl);
-            if (ctrl->done) return;
-
-            // Recurse to next phase
-            RunPhases<I + 1, N>::template run<Ctrl, ArgPackType>(ctrl);
-        } else {
-            // Last phase done — selector for phase 0 (wrap-around) runs in mega_kernel
-        }
-    }
-};
-
-// ============================================================================
-// The mega-kernel: runs all phases, then tail-launches itself if not done
-// ============================================================================
-template<size_t NumPhases, typename PhasesTuple,
+/// Forward declaration
+template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
          typename ArgPackType, uint32_t ExecBlockSize,
          typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
-__global__ void multi_wave_mega_kernel(
+__global__ void multi_wave_phase_kernel(
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
+    uint32_t n_tasks,
+    uint32_t n_blocks_launched
+);
+
+/// Tail-launch the next phase
+template<size_t NextPhase, size_t NumPhases, typename PhasesTuple,
+         typename ArgPackType, uint32_t ExecBlockSize,
+         typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__device__ void launch_phase(
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
+    uint32_t n_tasks
+) {
+    uint32_t tpb = ExecBlockSize;
+    uint32_t n_blocks = (n_tasks + tpb - 1) / tpb;
+    if (n_blocks > ctrl->max_blocks) n_blocks = ctrl->max_blocks;
+
+    multi_wave_phase_kernel<NextPhase, NumPhases, PhasesTuple,
+                            ArgPackType, ExecBlockSize,
+                            TaskPathType, ExecutorType,
+                            ContinuationIndex, InitialArgsTuple>
+        <<<n_blocks, ExecBlockSize, ctrl->smem_bytes, cudaStreamTailLaunch>>>(
+            ctrl, n_tasks, n_blocks);
+}
+
+/// Handle termination
+template<typename ArgPackType, size_t NumPhases, typename PhasesTuple,
+         typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__device__ void multi_wave_terminate(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl
 ) {
-    using Ctrl = MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>;
+    if constexpr (!std::is_void_v<TaskPathType>) {
+        auto* tp = reinterpret_cast<TaskPathType*>(ctrl->task_path);
+        auto* exec = reinterpret_cast<ExecutorType*>(ctrl->executor);
 
-    // Reset state for this iteration
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        ctrl->done = 0;
-    }
-    __syncthreads();
-
-    // Run all N phases with barriers between them
-    RunPhases<0, NumPhases>::template run<Ctrl, ArgPackType>(ctrl);
-
-    // If terminated mid-chain, exit
-    if (ctrl->done) {
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            if constexpr (!std::is_void_v<TaskPathType>) {
-                auto* tp = reinterpret_cast<TaskPathType*>(ctrl->task_path);
-                auto* exec = reinterpret_cast<ExecutorType*>(ctrl->executor);
-                if constexpr (ContinuationIndex < TaskPathType::task_count) {
-                    auto* next = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
-                        ctrl->args,
-                        reinterpret_cast<ReducerMetadataBase*>(ctrl->reducer_ptr),
-                        ctrl->future_ptr, ctrl->carry_ptr,
-                        reinterpret_cast<ReducerMetadataBase*>(ctrl->parent_reducer_ptr), true);
-                    if (next) exec->submit(next, 0);
-                } else {
-                    if (ctrl->parent_reducer_ptr)
-                        atomicSub(&reinterpret_cast<ReducerMetadataBase*>(ctrl->parent_reducer_ptr)->pending_defers, 1);
-                }
-            }
-            andes::global_free(ctrl);
+        if constexpr (ContinuationIndex < TaskPathType::task_count) {
+            auto* next = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                ctrl->args,
+                reinterpret_cast<ReducerMetadataBase*>(ctrl->reducer_ptr),
+                ctrl->future_ptr, ctrl->carry_ptr,
+                reinterpret_cast<ReducerMetadataBase*>(ctrl->parent_reducer_ptr), true);
+            if (next) exec->submit(next, 0);
+        } else {
+            if (ctrl->parent_reducer_ptr)
+                atomicSub(&reinterpret_cast<ReducerMetadataBase*>(ctrl->parent_reducer_ptr)->pending_defers, 1);
         }
-        return;
     }
+    andes::global_free(ctrl);
+}
 
-    // Last phase completed — run phase 0's selector for wrap-around
-    auto& phase0 = ctrl->phases.template get<0>();
-    auto& sel0 = unwrap_selector(phase0.selector);
+/// Phase kernel: runs functor, then next phase's selector to determine continuation.
+/// Light selectors: early-launch before functor.
+/// Sync selectors: last-block pattern after functor.
+template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
+         typename ArgPackType, uint32_t ExecBlockSize,
+         typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void multi_wave_phase_kernel(
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
+    uint32_t n_tasks,
+    uint32_t n_blocks_launched
+) {
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator(&smem[0], ctrl->smem_bytes);
 
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        uint32_t next_n = ctrl->args.apply_mut(sel0);
-        ctrl->n_tasks = next_n;
-        if (next_n == 0) ctrl->done = 1;
-        __threadfence();
-    }
+    auto& phase = ctrl->phases.template get<PhaseIdx>();
 
-    mw_grid_barrier(ctrl);
+    constexpr size_t next_phase = (PhaseIdx + 1) % NumPhases;
+    auto& next = ctrl->phases.template get<next_phase>();
+    using NextSelectorType = decltype(next.selector);
 
-    if (ctrl->done) {
-        // Terminate: create continuation or free
+    __threadfence();
+
+    // Early-launch for light selectors
+    if constexpr (!is_wave_sync<NextSelectorType>::value) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            if constexpr (!std::is_void_v<TaskPathType>) {
-                auto* tp = reinterpret_cast<TaskPathType*>(ctrl->task_path);
-                auto* exec = reinterpret_cast<ExecutorType*>(ctrl->executor);
-                if constexpr (ContinuationIndex < TaskPathType::task_count) {
-                    auto* next = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
-                        ctrl->args,
-                        reinterpret_cast<ReducerMetadataBase*>(ctrl->reducer_ptr),
-                        ctrl->future_ptr, ctrl->carry_ptr,
-                        reinterpret_cast<ReducerMetadataBase*>(ctrl->parent_reducer_ptr), true);
-                    if (next) exec->submit(next, 0);
-                } else {
-                    if (ctrl->parent_reducer_ptr)
-                        atomicSub(&reinterpret_cast<ReducerMetadataBase*>(ctrl->parent_reducer_ptr)->pending_defers, 1);
-                }
+            uint32_t next_n = ctrl->args.apply_mut(next.selector);
+            if (next_n > 0) {
+                launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                             TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                    ctrl, next_n);
+            } else {
+                multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
+                                     ContinuationIndex, InitialArgsTuple>(ctrl);
             }
-            andes::global_free(ctrl);
         }
-    } else {
-        // Tail-launch self for next iteration
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            multi_wave_mega_kernel<NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                                   TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
-                <<<gridDim.x, ExecBlockSize, ctrl->smem_bytes, cudaStreamTailLaunch>>>(ctrl);
+    }
+
+    // Run functor with grid-stride loop
+    WaveContext<1, ArgPackType> ctx{allocator, 0, 0, true};
+    for (uint64_t global_tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+         global_tid < n_tasks;
+         global_tid += gridDim.x * (uint64_t)blockDim.x) {
+        ctx.my_tid = global_tid;
+        ctrl->args.apply_with_context(phase.func, ctx);
+    }
+
+    __threadfence();
+
+    // Sync selectors: last block runs selector
+    if constexpr (is_wave_sync<NextSelectorType>::value) {
+        __shared__ bool is_last;
+        if (threadIdx.x == 0) {
+            uint32_t finished = atomicAdd(&ctrl->blocks_done, 1) + 1;
+            is_last = (finished == n_blocks_launched);
+        }
+        __syncthreads();
+        if (is_last && threadIdx.x == 0) {
+            ctrl->blocks_done = 0;
+            auto& real_sel = next.selector.selector;
+            uint32_t next_n = ctrl->args.apply_mut(real_sel);
+            if (next_n > 0) {
+                launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                             TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                    ctrl, next_n);
+            } else {
+                multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
+                                     ContinuationIndex, InitialArgsTuple>(ctrl);
+            }
         }
     }
 }
 
-// ============================================================================
-// Launch entry point (called from device code by the executor)
-// ============================================================================
+/// Launch entry point (called from device code)
 template<size_t ContinuationIndex, typename InitialArgsTuple,
          uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
          typename PhasesTuple, typename... Args>
@@ -231,6 +196,7 @@ __device__ void launch_multi_wave(
 
     auto* ctrl = (Ctrl*)andes::global_malloc(sizeof(Ctrl));
     ctrl->args = initial_args;
+    ctrl->blocks_done = 0;
     ctrl->phases = phases;
     ctrl->task_path = task_path;
     ctrl->executor = executor;
@@ -240,11 +206,7 @@ __device__ void launch_multi_wave(
     ctrl->parent_reducer_ptr = parent_reducer_ptr;
     ctrl->smem_bytes = smem_bytes;
     ctrl->max_blocks = executor->max_blocks();
-    ctrl->barrier[0] = 0;
-    ctrl->barrier[1] = 0;
-    ctrl->done = 0;
 
-    // Call phase 0's selector for initial task count
     auto& phase0 = phases.template get<0>();
     auto& sel0 = unwrap_selector(phase0.selector);
     uint32_t n_tasks = ctrl->args.apply_mut(sel0);
@@ -252,16 +214,15 @@ __device__ void launch_multi_wave(
         andes::global_free(ctrl);
         return;
     }
-    ctrl->n_tasks = n_tasks;
-    __threadfence();
 
-    // Cap grid at 2× num_SMs for safe spin-wait barrier
-    uint32_t n_blocks = executor->num_sms * 2;
+    uint32_t n_blocks = (n_tasks + ExecBlockSize - 1) / ExecBlockSize;
+    if (n_blocks > ctrl->max_blocks) n_blocks = ctrl->max_blocks;
 
-    multi_wave_mega_kernel<N, PhasesTuple, AP, ExecBlockSize,
-                           TaskPathType, ExecutorType,
-                           ContinuationIndex, InitialArgsTuple>
-        <<<n_blocks, ExecBlockSize, smem_bytes, cudaStreamFireAndForget>>>(ctrl);
+    multi_wave_phase_kernel<0, N, PhasesTuple, AP, ExecBlockSize,
+                            TaskPathType, ExecutorType,
+                            ContinuationIndex, InitialArgsTuple>
+        <<<n_blocks, ExecBlockSize, smem_bytes, cudaStreamFireAndForget>>>(
+            ctrl, n_tasks, n_blocks);
 }
 
 } // namespace andes

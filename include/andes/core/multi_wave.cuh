@@ -128,8 +128,13 @@ __device__ void multi_wave_terminate(
 }
 
 /// The phase kernel — runs phase I's functor, then calls phase (I+1)'s selector
-/// to determine phase (I+1)'s thread count. User writes selectors that return
-/// their own phase's size. The last phase's selector returns 0 to stop.
+/// to determine phase (I+1)'s thread count.
+///
+/// Light selectors: run selector + tail-launch BEFORE the functor so the CDP2
+/// runtime can prepare the next kernel while the current functor executes.
+/// This is safe because light selectors only read args (not functor output).
+///
+/// Sync selectors: run after all blocks complete the functor (last-block pattern).
 template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
          typename ArgPackType, uint32_t ExecBlockSize,
          typename TaskPathType, typename ExecutorType,
@@ -145,7 +150,26 @@ __global__ void multi_wave_phase_kernel(
 
     auto& phase = phases.template get<PhaseIdx>();
 
+    constexpr size_t next_phase = (PhaseIdx + 1) % NumPhases;
+    auto& next = phases.template get<next_phase>();
+    using NextSelectorType = decltype(next.selector);
+
     __threadfence();  // ensure previous phase's writes are visible
+
+    // Early-launch: for light selectors, issue tail-launch before functor
+    if constexpr (!is_wave_sync<NextSelectorType>::value) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            uint32_t next_n = ctrl->args.apply_mut(next.selector);
+            if (next_n > 0) {
+                launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                             TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                    phases, ctrl, next_n);
+            } else {
+                multi_wave_terminate<ArgPackType, NumPhases, TaskPathType, ExecutorType,
+                                     ContinuationIndex, InitialArgsTuple>(ctrl);
+            }
+        }
+    }
 
     // Run this phase's functor with grid-stride loop
     WaveContext<1, ArgPackType> ctx{allocator, 0, 0, true};
@@ -158,14 +182,8 @@ __global__ void multi_wave_phase_kernel(
 
     __threadfence();  // ensure this phase's writes are visible
 
-    // Get the NEXT phase's selector to determine its thread count
-    constexpr size_t next_phase = (PhaseIdx + 1) % NumPhases;
-    auto& next = phases.template get<next_phase>();
-    using NextSelectorType = decltype(next.selector);
-
+    // Sync selectors: last block runs selector after all blocks complete
     if constexpr (is_wave_sync<NextSelectorType>::value) {
-        // Sync: last block runs next phase's selector
-        __threadfence();
         __shared__ bool is_last;
         if (threadIdx.x == 0) {
             uint32_t finished = atomicAdd(&ctrl->blocks_done, 1) + 1;
@@ -176,20 +194,6 @@ __global__ void multi_wave_phase_kernel(
             ctrl->blocks_done = 0;
             auto& real_sel = next.selector.selector;
             uint32_t next_n = ctrl->args.apply_mut(real_sel);
-            if (next_n > 0) {
-                launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                             TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
-                    phases, ctrl, next_n);
-            } else {
-                multi_wave_terminate<ArgPackType, NumPhases, TaskPathType, ExecutorType,
-                                     ContinuationIndex, InitialArgsTuple>(ctrl);
-            }
-        }
-    } else {
-        // Light: all blocks threadfence, block 0 thread 0 tail-launches
-        __threadfence();
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            uint32_t next_n = ctrl->args.apply_mut(next.selector);
             if (next_n > 0) {
                 launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
                              TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(

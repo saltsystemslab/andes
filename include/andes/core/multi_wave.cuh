@@ -138,6 +138,7 @@ __global__ void multi_wave_mega_kernel(
     // Reset state for this iteration
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         ctrl->done = 0;
+        printf("MEGA-KERNEL ENTRY: n_tasks=%u gridDim=%u\n", ctrl->n_tasks, gridDim.x);
     }
     __syncthreads();
 

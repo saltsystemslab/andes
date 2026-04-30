@@ -61,12 +61,12 @@ __device__ void mw_grid_barrier(Ctrl* ctrl) {
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        unsigned int sense = ctrl->barrier[1];
+        unsigned int sense = atomicAdd(&ctrl->barrier[1], 0);  // read current sense
         unsigned int arrived = atomicAdd(&ctrl->barrier[0], 1) + 1;
         if (arrived == gridDim.x) {
             ctrl->barrier[0] = 0;
-            ctrl->barrier[1] = 1 - sense;
             __threadfence();
+            atomicExch(&ctrl->barrier[1], 1 - sense);  // flip sense atomically
         } else {
             while (atomicAdd(&ctrl->barrier[1], 0) == sense) {}
         }
@@ -132,6 +132,12 @@ __global__ void multi_wave_mega_kernel(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl
 ) {
     using Ctrl = MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>;
+
+    // Reset state for this iteration
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        ctrl->done = 0;
+    }
+    __syncthreads();
 
     // Run all N phases with barriers between them
     RunPhases<0, NumPhases>::template run<Ctrl, ArgPackType>(ctrl);
@@ -246,6 +252,7 @@ __device__ void launch_multi_wave(
         return;
     }
     ctrl->n_tasks = n_tasks;
+    __threadfence();
 
     // Cap grid at 2× max_blocks (which is num_SMs from executor)
     uint32_t n_blocks = ctrl->max_blocks * 2;

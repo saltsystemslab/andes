@@ -176,7 +176,6 @@ __global__ void multi_wave_phase_kernel(
             }
         }
     }
-    }
 
     // Run functor with grid-stride loop
     WaveContext<1, ArgPackType> ctx{allocator, 0, 0, true};

@@ -986,17 +986,29 @@ public:
                         using ET = typename TP::executor_type;
                         constexpr size_t continuation = TaskIndex + 1;
 
-                        launch_multi_wave<continuation, InitialArgsTuple,
-                                          ET::ExecutorBlockSize, TP, ET>(
-                            holder.phases,
-                            task_path_ptr,
-                            ctx.executor,
-                            current_args,
+                        if (holder.graph_exec != nullptr) {
+                            // Graph mode: update args in control block, launch graph
+                            using AP = decltype(current_args);
+                            using PhasesT = typename std::decay_t<decltype(holder)>::phases_type;
+                            constexpr size_t NP = PhasesT::size();
+                            auto* ctrl = reinterpret_cast<
+                                MultiWaveControlBlock<AP, NP, PhasesT>*>(holder.graph_ctrl);
+                            ctrl->args = current_args;
+                            __threadfence();
+                            cudaGraphLaunch(holder.graph_exec, cudaStreamGraphFireAndForget);
+                        } else {
+                            launch_multi_wave<continuation, InitialArgsTuple,
+                                              ET::ExecutorBlockSize, TP, ET>(
+                                holder.phases,
+                                task_path_ptr,
+                                ctx.executor,
+                                current_args,
                             this->reducer_ptr,
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
                             ctx.executor->smem_bytes);
+                        }
                     }
                 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 // Core Andes Framework
+#include <andes/core/andes_system.cuh>
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>

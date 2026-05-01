@@ -212,6 +212,16 @@ __global__ void multi_wave_phase_kernel(
     }
 }
 
+/// Graph-mode setup kernel — runs a selector's side effects (e.g., writing d_mw pointers)
+template<size_t PhaseIdx, typename PhasesTuple, typename ArgPackType>
+__global__ void multi_wave_setup_kernel(
+    MultiWaveControlBlock<ArgPackType, PhasesTuple::size(), PhasesTuple>* ctrl
+) {
+    auto& phase = ctrl->phases.template get<PhaseIdx>();
+    auto& sel = unwrap_selector(phase.selector);
+    ctrl->args.apply_mut(sel);
+}
+
 /// Graph-mode phase kernel — just runs the functor, no selector/tail-launch.
 /// Used when the phase sequence is captured into a CUDA graph.
 template<size_t PhaseIdx, typename PhasesTuple, typename ArgPackType>
@@ -243,6 +253,13 @@ struct CapturePhases {
         uint32_t smem_bytes,
         cudaStream_t stream
     ) {
+        // If this phase's selector has side effects (wave_sync), run a setup kernel
+        using SelectorType = decltype(ctrl->phases.template get<I>().selector);
+        if constexpr (is_wave_sync<SelectorType>::value) {
+            multi_wave_setup_kernel<I, PhasesTuple, ArgPackType>
+                <<<1, 1, 0, stream>>>(ctrl);
+        }
+
         multi_wave_graph_kernel<I, PhasesTuple, ArgPackType>
             <<<max_blocks, BlockSize, smem_bytes, stream>>>(ctrl, UINT32_MAX);
 
@@ -294,7 +311,9 @@ capture_multi_wave_graph(
     cudaStreamEndCapture(stream, &graph);
 
     cudaGraphExec_t exec;
-    cudaGraphInstantiate(&exec, graph, 0);
+    cudaGraphInstantiate(&exec, graph, cudaGraphInstantiateFlagDeviceLaunch);
+    cudaGraphUpload(exec, stream);
+    cudaStreamSynchronize(stream);
     cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
 

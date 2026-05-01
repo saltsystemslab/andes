@@ -879,6 +879,8 @@ struct multi_wave_holder {
     using phases_type = PhasesTuple;
 
     PhasesTuple phases;
+    cudaGraphExec_t graph_exec = nullptr;
+    void* graph_ctrl = nullptr;
 
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
@@ -2320,6 +2322,9 @@ public:
 
     // Convert flow to CudaTuple chain
     __host__ __device__ auto to_chain() const {
+        return holders;
+    }
+    __host__ __device__ auto& get_holders() {
         return holders;
     }
     

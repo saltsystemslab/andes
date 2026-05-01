@@ -188,6 +188,76 @@ __device__ void wave_handle_selector(
     }
 }
 
+/// Static wave kernel — args in kernel params, no per-wave alloc.
+template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void wave_static_kernel(
+    Lambda func, Selector selector,
+    WaveControlBlock<ArgPackType>* control,
+    ArgPackType args,
+    uint32_t n_logical_tasks,
+    uint32_t n_blocks_launched,
+    bool is_batch_tail
+) {
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator(&smem[0], control->smem_bytes);
+    constexpr uint32_t bs = BlockSize;
+    uint32_t tasks_per_block = blockDim.x / bs;
+    uint32_t block_rank = threadIdx.x % bs;
+    uint32_t local_task = threadIdx.x / bs;
+
+    WaveContext<BlockSize, ArgPackType> ctx{allocator, 0, block_rank, true};
+    for (uint64_t base = blockIdx.x * tasks_per_block;
+         base < n_logical_tasks;
+         base += gridDim.x * tasks_per_block) {
+        uint64_t lt = base + local_task;
+        if (lt < n_logical_tasks && local_task < tasks_per_block) {
+            ctx.my_tid = lt;
+            ctx.filter_passed = true;
+            args.apply_with_context(func, ctx);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) allocator.reset();
+        __syncthreads();
+    }
+
+    if (is_batch_tail && blockIdx.x == 0 && threadIdx.x == 0) {
+        control->args = args;
+        auto batch_args = args;
+        constexpr int MAX_BATCH = 64;
+        bool terminated = false;
+        for (int b = 0; b < MAX_BATCH; b++) {
+            auto& real_sel = unwrap_selector(selector);
+            uint32_t next_n = batch_args.apply_mut(real_sel);
+            if (next_n == 0) {
+                auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
+                auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
+                if constexpr (ContinuationIndex < TaskPathType::task_count) {
+                    auto* nt = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                        args, reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
+                        control->future_ptr, control->carry_ptr,
+                        reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
+                    if (nt) exec->submit(nt, 0);
+                } else {
+                    if (control->parent_reducer_ptr)
+                        atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
+                }
+                terminated = true;
+                break;
+            }
+            uint32_t tpb2 = ExecBlockSize / bs;
+            if (tpb2 == 0) tpb2 = 1;
+            uint64_t bn = ((uint64_t)next_n + tpb2 - 1) / tpb2;
+            uint32_t nb = bn < control->max_blocks ? (uint32_t)bn : control->max_blocks;
+            bool last = (b == MAX_BATCH - 1);
+            wave_static_kernel<<<nb, ExecBlockSize, control->smem_bytes, cudaStreamTailLaunch>>>(
+                func, selector, control, batch_args, next_n, nb, last);
+        }
+        if (terminated) andes::global_free(control);
+    }
+}
+
 template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
          uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
@@ -226,13 +296,12 @@ __global__ void wave_kernel(
     }
 
     if constexpr (is_wave_static<Selector>::value) {
-        // Static: only batch tail re-batches; others just free
+        // Static: batch tail spawns next waves with args baked into kernel params
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             if (control->is_batch_tail) {
                 auto batch_args = control->args;
-                constexpr int MAX_BATCH = 32;
+                constexpr int MAX_BATCH = 64;
                 bool terminated = false;
-                WaveControlBlock<ArgPackType>* last_nc = nullptr;
                 for (int b = 0; b < MAX_BATCH; b++) {
                     auto& real_sel = unwrap_selector(selector);
                     uint32_t next_n = batch_args.apply_mut(real_sel);
@@ -253,27 +322,27 @@ __global__ void wave_kernel(
                         terminated = true;
                         break;
                     }
-                    using WCB = WaveControlBlock<ArgPackType>;
-                    auto* nc = (WCB*)andes::global_malloc(sizeof(WCB));
-                    *nc = *control;
-                    nc->args = batch_args;
-                    nc->blocks_done = 0;
-                    nc->is_batch_tail = false;
-                    last_nc = nc;
 
                     constexpr uint32_t bs = BlockSize;
                     uint32_t tpb = ExecBlockSize / bs;
                     if (tpb == 0) tpb = 1;
                     uint64_t bn = ((uint64_t)next_n + tpb - 1) / tpb;
-                    uint32_t nb = bn < nc->max_blocks ? (uint32_t)bn : nc->max_blocks;
-                    wave_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
-                                TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
-                        <<<nb, ExecBlockSize, nc->smem_bytes,
-                           cudaStreamTailLaunch>>>(func, selector, nc, next_n, nb);
+                    uint32_t nb = bn < control->max_blocks ? (uint32_t)bn : control->max_blocks;
+
+                    // Last in batch gets is_batch_tail=true via control
+                    // All batched waves share the same control block pointer
+                    // but read their own args from kernel params
+                    bool is_last = (b == MAX_BATCH - 1);
+                    wave_static_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                                       TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+                        <<<nb, ExecBlockSize, control->smem_bytes,
+                           cudaStreamTailLaunch>>>(func, selector, control, batch_args, next_n, nb, is_last);
                 }
-                if (!terminated && last_nc) last_nc->is_batch_tail = true;
+                if (terminated) {
+                    control->is_batch_tail = false;
+                    andes::global_free(control);
+                }
             }
-            andes::global_free(control);
         }
     } else if constexpr (is_wave_sync<Selector>::value) {
         // Sync mode: last block runs selector after threadfence

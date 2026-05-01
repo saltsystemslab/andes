@@ -208,12 +208,46 @@ __global__ void wave_kernel(
         allocator, 0, block_rank, true
     };
 
-    // Static selectors: early-launch next wave before running functor
+    // Static selectors: batch-launch future waves before running functor.
+    // Each future wave gets its own control block with snapshotted args.
     if constexpr (is_wave_static<Selector>::value) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            wave_handle_selector<Selector, ArgPackType, Lambda, BlockSize, ExecBlockSize,
-                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
-                func, selector, control, n_blocks_launched);
+            // Snapshot current args for this wave's functor
+            auto saved_args = control->args;
+
+            // Run selector repeatedly, queuing tail-launches
+            auto batch_args = control->args;
+            for (;;) {
+                auto& real_sel = unwrap_selector(selector);
+                uint32_t next_n = batch_args.apply_mut(real_sel);
+                if (next_n == 0) {
+                    // Terminal — handle continuation
+                    // (deferred to after functor via the normal path)
+                    break;
+                }
+                // Allocate a new control block for this future wave
+                using WCB = WaveControlBlock<ArgPackType>;
+                void* mem = andes::global_malloc(sizeof(WCB));
+                auto* next_ctrl = new (mem) WCB();
+                *next_ctrl = *control;
+                next_ctrl->args = batch_args;
+                next_ctrl->blocks_done = 0;
+
+                constexpr uint32_t bs = BlockSize;
+                uint32_t tpb = ExecBlockSize / bs;
+                if (tpb == 0) tpb = 1;
+                uint64_t blocks_needed = ((uint64_t)next_n + tpb - 1) / tpb;
+                uint32_t nb = blocks_needed < next_ctrl->max_blocks
+                    ? (uint32_t)blocks_needed : next_ctrl->max_blocks;
+
+                wave_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                            TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+                    <<<nb, ExecBlockSize, next_ctrl->smem_bytes,
+                       cudaStreamTailLaunch>>>(func, selector, next_ctrl, next_n, nb);
+            }
+
+            // Restore args for this wave's functor
+            control->args = saved_args;
         }
     }
 
@@ -234,7 +268,32 @@ __global__ void wave_kernel(
     }
 
     if constexpr (is_wave_static<Selector>::value) {
-        // Already handled by early-launch above — nothing to do
+        // Batched waves: each has its own control block.
+        // The batch already queued all future waves. This wave just needs to
+        // free its control block (unless it's the original, which is freed by
+        // the last wave). Check if selector returns 0 = we're the last wave.
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            auto args_copy = control->args;
+            auto& real_sel = unwrap_selector(selector);
+            uint32_t next_n = args_copy.apply_mut(real_sel);
+            if (next_n == 0) {
+                // Last wave — handle continuation
+                auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
+                auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
+                if constexpr (ContinuationIndex < TaskPathType::task_count) {
+                    auto* next_task = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                        control->args,
+                        reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
+                        control->future_ptr, control->carry_ptr,
+                        reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
+                    if (next_task) exec->submit(next_task, 0);
+                } else {
+                    if (control->parent_reducer_ptr)
+                        atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
+                }
+            }
+            andes::global_free(control);
+        }
     } else if constexpr (is_wave_sync<Selector>::value) {
         // Sync mode: last block runs selector after threadfence
         __threadfence();

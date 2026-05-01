@@ -174,8 +174,8 @@ __global__ void multi_wave_phase_kernel(
                 multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
                                      ContinuationIndex, InitialArgsTuple>(ctrl);
             }
-            }
         }
+    }
     }
 
     // Run functor with grid-stride loop

@@ -210,15 +210,6 @@ __global__ void multi_wave_phase_kernel(
                 launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
                              TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
                     ctrl, next_n);
-                // After launching next phase, batch any consecutive static selectors
-                constexpr size_t after_next = (next_phase + 1) % NumPhases;
-                if constexpr (after_next != 0) {
-                    using AfterNextSelType = decltype(ctrl->phases.template get<after_next>().selector);
-                    if constexpr (is_wave_static<AfterNextSelType>::value) {
-                        batch_launch_static<after_next, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                                            TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
-                    }
-                }
             } else {
                 multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
                                      ContinuationIndex, InitialArgsTuple>(ctrl);

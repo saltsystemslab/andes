@@ -370,7 +370,7 @@ __device__ void launch_multi_wave(
     multi_wave_phase_kernel<0, N, PhasesTuple, AP, ExecBlockSize,
                             TaskPathType, ExecutorType,
                             ContinuationIndex, InitialArgsTuple>
-        <<<n_blocks, ExecBlockSize, smem_bytes, cudaStreamFireAndForget>>>(
+        <<<n_blocks, ExecBlockSize, smem_bytes, cudaStreamTailLaunch>>>(
             ctrl, n_tasks, n_blocks);
 }
 

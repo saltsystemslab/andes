@@ -836,6 +836,12 @@ public:
 #endif
     }
 
+    /// Async variant — launches executor but doesn't wait for completion.
+    /// Use for pipelining multiple submits. Call cudaDeviceSynchronize() when done.
+    __host__ void launch_tasks_async(){
+        executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
+    }
+
     __device__ bool verify_clean(){
         printf("Debug assertions on, executor beginning cleanup check\n");
 

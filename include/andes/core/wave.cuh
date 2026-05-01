@@ -225,7 +225,7 @@ __global__ void wave_static_kernel(
     if (is_batch_tail && blockIdx.x == 0 && threadIdx.x == 0) {
         control->args = args;
         auto batch_args = args;
-        constexpr int MAX_BATCH = 64;
+        constexpr int MAX_BATCH = 1024;
         bool terminated = false;
         for (int b = 0; b < MAX_BATCH; b++) {
             auto& real_sel = unwrap_selector(selector);
@@ -300,7 +300,7 @@ __global__ void wave_kernel(
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             if (control->is_batch_tail) {
                 auto batch_args = control->args;
-                constexpr int MAX_BATCH = 64;
+                constexpr int MAX_BATCH = 1024;
                 bool terminated = false;
                 for (int b = 0; b < MAX_BATCH; b++) {
                     auto& real_sel = unwrap_selector(selector);

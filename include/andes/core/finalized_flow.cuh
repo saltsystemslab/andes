@@ -777,20 +777,29 @@ public:
     // Submit without future (fire-and-forget)
     template<typename... Args>
     void submit(Args... args) {
-        submit_on_stream(0, args...);
-    }
-
-    template<typename... Args>
-    void submit_on_stream(cudaStream_t stream, Args... args) {
         (store_if_handle(args), ...);
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
-        submit_with_future_kernel<<<1, 1, 0, stream>>>(
+        submit_with_future_kernel<<<1, 1>>>(
             device_task_path.get(), 
             executor, 
             initial_args,
             (DeviceFuture<>*)nullptr
         );
-        if (stream == 0) cudaDeviceSynchronize();
+        cudaDeviceSynchronize();
+    }
+
+    /// Async submit — no sync, caller must ensure ordering
+    template<typename... Args>
+    void submit_async(Args... args) {
+        (store_if_handle(args), ...);
+        auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
+        submit_with_future_kernel<<<1, 1>>>(
+            device_task_path.get(), 
+            executor, 
+            initial_args,
+            (DeviceFuture<>*)nullptr
+        );
+    }
     }
     
 private:

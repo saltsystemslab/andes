@@ -54,8 +54,7 @@ template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
 __global__ void multi_wave_phase_kernel(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks,
-    uint32_t n_blocks_launched,
-    bool skip_selector = false
+    uint32_t n_blocks_launched
 );
 
 /// Tail-launch the next phase
@@ -65,8 +64,7 @@ template<size_t NextPhase, size_t NumPhases, typename PhasesTuple,
          size_t ContinuationIndex, typename InitialArgsTuple>
 __device__ void launch_phase(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
-    uint32_t n_tasks,
-    bool skip_selector = false
+    uint32_t n_tasks
 ) {
     uint32_t tpb = ExecBlockSize;
     uint32_t n_blocks = (n_tasks + tpb - 1) / tpb;
@@ -77,7 +75,7 @@ __device__ void launch_phase(
                             TaskPathType, ExecutorType,
                             ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ExecBlockSize, ctrl->smem_bytes, cudaStreamTailLaunch>>>(
-            ctrl, n_tasks, n_blocks, skip_selector);
+            ctrl, n_tasks, n_blocks);
 }
 
 /// Handle termination
@@ -150,8 +148,7 @@ template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
 __global__ void multi_wave_phase_kernel(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks,
-    uint32_t n_blocks_launched,
-    bool skip_selector
+    uint32_t n_blocks_launched
 ) {
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], ctrl->smem_bytes);
@@ -164,30 +161,22 @@ __global__ void multi_wave_phase_kernel(
 
     __threadfence();
 
-    // Skip selector logic if this phase was pre-launched by batch_launch_static
-    if (!skip_selector) {
-
-    // Early-launch: static selectors batch multiple phases, light selectors launch one
+    // Early-launch: light and static selectors launch one phase before functor
     if constexpr (!is_wave_sync<NextSelectorType>::value) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            if constexpr (is_wave_static<NextSelectorType>::value) {
-                batch_launch_static<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                                    TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
+            auto& sel = unwrap_selector(next.selector);
+            uint32_t next_n = ctrl->args.apply_mut(sel);
+            if (next_n > 0) {
+                launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                             TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                    ctrl, next_n);
             } else {
-                uint32_t next_n = ctrl->args.apply_mut(next.selector);
-                if (next_n > 0) {
-                    launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
-                        ctrl, next_n);
-                } else {
-                    multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
-                                         ContinuationIndex, InitialArgsTuple>(ctrl);
-                }
+                multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
+                                     ContinuationIndex, InitialArgsTuple>(ctrl);
+            }
             }
         }
     }
-
-    } // end skip_selector
 
     // Run functor with grid-stride loop
     WaveContext<1, ArgPackType> ctx{allocator, 0, 0, true};
@@ -201,7 +190,6 @@ __global__ void multi_wave_phase_kernel(
     __threadfence();
 
     // Sync selectors: last block runs selector
-    if (!skip_selector) {
     if constexpr (is_wave_sync<NextSelectorType>::value) {
         __shared__ bool is_last;
         if (threadIdx.x == 0) {
@@ -223,7 +211,6 @@ __global__ void multi_wave_phase_kernel(
             }
         }
     }
-    } // end skip_selector
 }
 
 /// Graph-mode phase kernel — just runs the functor, no selector/tail-launch.

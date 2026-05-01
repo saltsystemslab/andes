@@ -14,6 +14,7 @@
 #define ANDES_MULTI_WAVE_CUH
 
 #include <andes/core/wave.cuh>
+#include <utility>
 
 namespace andes {
 
@@ -103,7 +104,41 @@ __device__ void multi_wave_terminate(
     andes::global_free(ctrl);
 }
 
+/// Recursively batch-launch consecutive static-selector phases.
+/// Queues tail-launches for each static phase until hitting a non-static selector.
+template<size_t Phase, size_t NumPhases, typename PhasesTuple,
+         typename ArgPackType, uint32_t ExecBlockSize,
+         typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__device__ void batch_launch_static(
+    MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl
+) {
+    auto& phase = ctrl->phases.template get<Phase>();
+    auto& sel = unwrap_selector(phase.selector);
+    uint32_t n = ctrl->args.apply_mut(sel);
+
+    if (n == 0) {
+        multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
+                             ContinuationIndex, InitialArgsTuple>(ctrl);
+        return;
+    }
+
+    launch_phase<Phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl, n);
+
+    // Continue batching if the phase after this one also has a static selector
+    constexpr size_t after = (Phase + 1) % NumPhases;
+    if constexpr (after != 0) {  // don't wrap around
+        using AfterSelType = decltype(ctrl->phases.template get<after>().selector);
+        if constexpr (is_wave_static<AfterSelType>::value) {
+            batch_launch_static<after, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                                TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
+        }
+    }
+}
+
 /// Phase kernel: runs functor, then next phase's selector to determine continuation.
+/// Static selectors: batch-launch multiple consecutive phases from block 0.
 /// Light selectors: early-launch before functor.
 /// Sync selectors: last-block pattern after functor.
 template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
@@ -126,17 +161,24 @@ __global__ void multi_wave_phase_kernel(
 
     __threadfence();
 
-    // Early-launch for light selectors
+    // Early-launch: static selectors batch multiple phases, light selectors launch one
     if constexpr (!is_wave_sync<NextSelectorType>::value) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            uint32_t next_n = ctrl->args.apply_mut(next.selector);
-            if (next_n > 0) {
-                launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                             TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
-                    ctrl, next_n);
+            if constexpr (is_wave_static<NextSelectorType>::value) {
+                // Batch-launch this and all consecutive static phases
+                batch_launch_static<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                                    TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
             } else {
-                multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
-                                     ContinuationIndex, InitialArgsTuple>(ctrl);
+                // Light selector: launch one phase
+                uint32_t next_n = ctrl->args.apply_mut(next.selector);
+                if (next_n > 0) {
+                    launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                        ctrl, next_n);
+                } else {
+                    multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
+                                         ContinuationIndex, InitialArgsTuple>(ctrl);
+                }
             }
         }
     }
@@ -168,6 +210,15 @@ __global__ void multi_wave_phase_kernel(
                 launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
                              TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
                     ctrl, next_n);
+                // After launching next phase, batch any consecutive static selectors
+                constexpr size_t after_next = (next_phase + 1) % NumPhases;
+                if constexpr (after_next != 0) {
+                    using AfterNextSelType = decltype(ctrl->phases.template get<after_next>().selector);
+                    if constexpr (is_wave_static<AfterNextSelType>::value) {
+                        batch_launch_static<after_next, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                                            TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
+                    }
+                }
             } else {
                 multi_wave_terminate<ArgPackType, NumPhases, PhasesTuple, TaskPathType, ExecutorType,
                                      ContinuationIndex, InitialArgsTuple>(ctrl);
@@ -176,7 +227,114 @@ __global__ void multi_wave_phase_kernel(
     }
 }
 
-/// Launch entry point (called from device code)
+/// Graph-mode phase kernel — just runs the functor, no selector/tail-launch.
+/// Used when the phase sequence is captured into a CUDA graph.
+template<size_t PhaseIdx, typename PhasesTuple, typename ArgPackType>
+__global__ void multi_wave_graph_kernel(
+    MultiWaveControlBlock<ArgPackType, PhasesTuple::size(), PhasesTuple>* ctrl,
+    uint32_t n_tasks
+) {
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator(&smem[0], ctrl->smem_bytes);
+    auto& phase = ctrl->phases.template get<PhaseIdx>();
+
+    WaveContext<1, ArgPackType> ctx{allocator, 0, 0, true};
+    for (uint64_t global_tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+         global_tid < n_tasks;
+         global_tid += gridDim.x * (uint64_t)blockDim.x) {
+        ctx.my_tid = global_tid;
+        ctrl->args.apply_with_context(phase.func, ctx);
+    }
+}
+
+/// Recursive helper to capture all phases into a stream for graph capture.
+/// Uses max_blocks for all phases — functors bounds-check via kill_task/early return.
+template<size_t I, size_t N>
+struct CapturePhases {
+    template<typename PhasesTuple, typename ArgPackType, uint32_t BlockSize>
+    static void capture(
+        MultiWaveControlBlock<ArgPackType, N, PhasesTuple>* ctrl,
+        uint32_t max_blocks,
+        uint32_t smem_bytes,
+        cudaStream_t stream
+    ) {
+        multi_wave_graph_kernel<I, PhasesTuple, ArgPackType>
+            <<<max_blocks, BlockSize, smem_bytes, stream>>>(ctrl, UINT32_MAX);
+
+        CapturePhases<I + 1, N>::template capture<PhasesTuple, ArgPackType, BlockSize>(
+            ctrl, max_blocks, smem_bytes, stream);
+    }
+};
+
+template<size_t N>
+struct CapturePhases<N, N> {
+    template<typename PhasesTuple, typename ArgPackType, uint32_t BlockSize>
+    static void capture(
+        MultiWaveControlBlock<ArgPackType, N, PhasesTuple>*,
+        uint32_t, uint32_t, cudaStream_t
+    ) {}
+};
+
+/// Host-side: capture all multi_wave phases into a CUDA graph.
+/// Returns the graph exec handle and the device control block pointer.
+template<uint32_t BlockSize, typename PhasesTuple, typename... Args>
+std::pair<cudaGraphExec_t, MultiWaveControlBlock<ArgPack<Args...>, PhasesTuple::size(), PhasesTuple>*>
+capture_multi_wave_graph(
+    PhasesTuple phases,
+    ArgPack<Args...> initial_args,
+    uint32_t max_blocks,
+    uint32_t smem_bytes
+) {
+    using AP = ArgPack<Args...>;
+    constexpr size_t N = PhasesTuple::size();
+    using Ctrl = MultiWaveControlBlock<AP, N, PhasesTuple>;
+
+    Ctrl* ctrl;
+    cudaMalloc(&ctrl, sizeof(Ctrl));
+    Ctrl h_ctrl{};
+    h_ctrl.args = initial_args;
+    h_ctrl.blocks_done = 0;
+    h_ctrl.phases = phases;
+    h_ctrl.smem_bytes = smem_bytes;
+    h_ctrl.max_blocks = max_blocks;
+    cudaMemcpy(ctrl, &h_ctrl, sizeof(Ctrl), cudaMemcpyHostToDevice);
+
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+
+    cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+    CapturePhases<0, N>::template capture<PhasesTuple, AP, BlockSize>(
+        ctrl, max_blocks, smem_bytes, stream);
+    cudaGraph_t graph;
+    cudaStreamEndCapture(stream, &graph);
+
+    cudaGraphExec_t exec;
+    cudaGraphInstantiate(&exec, graph, 0);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+
+    return {exec, ctrl};
+}
+
+/// Kernel to update control block args before graph replay
+template<typename Ctrl, typename ArgPackType>
+__global__ void multi_wave_update_args(Ctrl* ctrl, ArgPackType args) {
+    ctrl->args = args;
+}
+
+/// Host-side: replay a captured multi_wave graph with new args
+template<typename Ctrl, typename... Args>
+void replay_multi_wave_graph(
+    cudaGraphExec_t exec,
+    Ctrl* ctrl,
+    ArgPack<Args...> args,
+    cudaStream_t stream = 0
+) {
+    multi_wave_update_args<<<1, 1, 0, stream>>>(ctrl, args);
+    cudaGraphLaunch(exec, stream);
+}
+
+/// Launch entry point (called from device code) — CDP2 tail-launch version
 template<size_t ContinuationIndex, typename InitialArgsTuple,
          uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
          typename PhasesTuple, typename... Args>

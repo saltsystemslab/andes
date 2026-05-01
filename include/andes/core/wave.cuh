@@ -37,9 +37,24 @@ struct WaveSyncSelector {
 template<typename S>
 __host__ __device__ WaveSyncSelector<S> wave_sync(S s) { return {s}; }
 
+/// Tag wrapper: marks a selector as not depending on the current phase's output.
+/// Static selectors can be pre-evaluated, enabling batched CDP2 tail-launches.
+template<typename S>
+struct WaveStaticSelector {
+    S selector;
+    static constexpr bool is_static = true;
+};
+
+template<typename S>
+__host__ __device__ WaveStaticSelector<S> wave_static(S s) { return {s}; }
+
 /// Trait to detect sync selectors
 template<typename T> struct is_wave_sync : std::false_type {};
 template<typename S> struct is_wave_sync<WaveSyncSelector<S>> : std::true_type {};
+
+/// Trait to detect static selectors
+template<typename T> struct is_wave_static : std::false_type {};
+template<typename S> struct is_wave_static<WaveStaticSelector<S>> : std::true_type {};
 
 template<typename ArgPackType>
 struct WaveControlBlock {
@@ -98,8 +113,10 @@ struct WaveContext {
 
 /// Helper: unwrap sync selector to get the actual selector functor
 template<typename S>
-__device__ auto& unwrap_selector(S& s) {
+__host__ __device__ auto& unwrap_selector(S& s) {
     if constexpr (is_wave_sync<S>::value) {
+        return s.selector;
+    } else if constexpr (is_wave_static<S>::value) {
         return s.selector;
     } else {
         return s;
@@ -191,6 +208,15 @@ __global__ void wave_kernel(
         allocator, 0, block_rank, true
     };
 
+    // Static selectors: early-launch next wave before running functor
+    if constexpr (is_wave_static<Selector>::value) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            wave_handle_selector<Selector, ArgPackType, Lambda, BlockSize, ExecBlockSize,
+                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                func, selector, control, n_blocks_launched);
+        }
+    }
+
     for (uint64_t base = blockIdx.x * tasks_per_block;
          base < n_logical_tasks;
          base += gridDim.x * tasks_per_block) {
@@ -207,7 +233,9 @@ __global__ void wave_kernel(
         __syncthreads();
     }
 
-    if constexpr (is_wave_sync<Selector>::value) {
+    if constexpr (is_wave_static<Selector>::value) {
+        // Already handled by early-launch above — nothing to do
+    } else if constexpr (is_wave_sync<Selector>::value) {
         // Sync mode: last block runs selector after threadfence
         __threadfence();
         __shared__ bool is_last_block;
@@ -223,7 +251,7 @@ __global__ void wave_kernel(
                 func, selector, control, n_blocks_launched);
         }
     } else {
-        // Light mode: block 0 thread 0 runs selector, no sync
+        // Light/static mode: block 0 thread 0 runs selector, no sync
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             wave_handle_selector<Selector, ArgPackType, Lambda, BlockSize, ExecBlockSize,
                                  TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(

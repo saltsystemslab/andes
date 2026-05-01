@@ -800,7 +800,6 @@ public:
             (DeviceFuture<>*)nullptr
         );
     }
-    }
     
 private:
     template<typename T>

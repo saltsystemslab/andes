@@ -230,7 +230,7 @@ __global__ void wave_kernel(
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             if (control->is_batch_tail) {
                 auto batch_args = control->args;
-                constexpr int MAX_BATCH = 128;
+                constexpr int MAX_BATCH = 64;
                 bool terminated = false;
                 WaveControlBlock<ArgPackType>* last_nc = nullptr;
                 for (int b = 0; b < MAX_BATCH; b++) {
@@ -266,6 +266,8 @@ __global__ void wave_kernel(
                     if (tpb == 0) tpb = 1;
                     uint64_t bn = ((uint64_t)next_n + tpb - 1) / tpb;
                     uint32_t nb = bn < nc->max_blocks ? (uint32_t)bn : nc->max_blocks;
+
+                    // All children tail-launch to preserve ordering
                     wave_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
                         <<<nb, ExecBlockSize, nc->smem_bytes,

@@ -54,7 +54,8 @@ template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
 __global__ void multi_wave_phase_kernel(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks,
-    uint32_t n_blocks_launched
+    uint32_t n_blocks_launched,
+    bool skip_selector = false
 );
 
 /// Tail-launch the next phase
@@ -64,7 +65,8 @@ template<size_t NextPhase, size_t NumPhases, typename PhasesTuple,
          size_t ContinuationIndex, typename InitialArgsTuple>
 __device__ void launch_phase(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
-    uint32_t n_tasks
+    uint32_t n_tasks,
+    bool skip_selector = false
 ) {
     uint32_t tpb = ExecBlockSize;
     uint32_t n_blocks = (n_tasks + tpb - 1) / tpb;
@@ -75,7 +77,7 @@ __device__ void launch_phase(
                             TaskPathType, ExecutorType,
                             ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ExecBlockSize, ctrl->smem_bytes, cudaStreamTailLaunch>>>(
-            ctrl, n_tasks, n_blocks);
+            ctrl, n_tasks, n_blocks, skip_selector);
 }
 
 /// Handle termination
@@ -123,17 +125,17 @@ __device__ void batch_launch_static(
         return;
     }
 
-    launch_phase<Phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl, n);
-
-    // Continue batching if the phase after this one also has a static selector
+    // Check if the phase after this one also has a static selector
     constexpr size_t after = (Phase + 1) % NumPhases;
-    if constexpr (after != 0) {  // don't wrap around
-        using AfterSelType = decltype(ctrl->phases.template get<after>().selector);
-        if constexpr (is_wave_static<AfterSelType>::value) {
-            batch_launch_static<after, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
-                                TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
-        }
+    constexpr bool batch_continues = (after != 0) && is_wave_static<decltype(ctrl->phases.template get<after>().selector)>::value;
+
+    // skip_selector=true only if the batch continues (next phase also handled)
+    launch_phase<Phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl, n, batch_continues);
+
+    if constexpr (batch_continues) {
+        batch_launch_static<after, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
+                            TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
     }
 }
 
@@ -148,7 +150,8 @@ template<size_t PhaseIdx, size_t NumPhases, typename PhasesTuple,
 __global__ void multi_wave_phase_kernel(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks,
-    uint32_t n_blocks_launched
+    uint32_t n_blocks_launched,
+    bool skip_selector = false
 ) {
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], ctrl->smem_bytes);
@@ -161,15 +164,16 @@ __global__ void multi_wave_phase_kernel(
 
     __threadfence();
 
+    // Skip selector logic if this phase was pre-launched by batch_launch_static
+    if (!skip_selector) {
+
     // Early-launch: static selectors batch multiple phases, light selectors launch one
     if constexpr (!is_wave_sync<NextSelectorType>::value) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             if constexpr (is_wave_static<NextSelectorType>::value) {
-                // Batch-launch this and all consecutive static phases
                 batch_launch_static<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
                                     TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(ctrl);
             } else {
-                // Light selector: launch one phase
                 uint32_t next_n = ctrl->args.apply_mut(next.selector);
                 if (next_n > 0) {
                     launch_phase<next_phase, NumPhases, PhasesTuple, ArgPackType, ExecBlockSize,
@@ -183,6 +187,8 @@ __global__ void multi_wave_phase_kernel(
         }
     }
 
+    } // end skip_selector
+
     // Run functor with grid-stride loop
     WaveContext<1, ArgPackType> ctx{allocator, 0, 0, true};
     for (uint64_t global_tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
@@ -195,6 +201,7 @@ __global__ void multi_wave_phase_kernel(
     __threadfence();
 
     // Sync selectors: last block runs selector
+    if (!skip_selector) {
     if constexpr (is_wave_sync<NextSelectorType>::value) {
         __shared__ bool is_last;
         if (threadIdx.x == 0) {
@@ -216,6 +223,7 @@ __global__ void multi_wave_phase_kernel(
             }
         }
     }
+    } // end skip_selector
 }
 
 /// Graph-mode phase kernel — just runs the functor, no selector/tail-launch.

@@ -70,6 +70,7 @@ struct WaveControlBlock {
     void* parent_reducer_ptr;
     uint32_t smem_bytes;
     uint32_t max_blocks;
+    bool is_batch_tail;  // true = last wave in a static batch, should re-batch
 };
 
 template<uint32_t BlockSize, typename ArgPackType>
@@ -225,52 +226,52 @@ __global__ void wave_kernel(
     }
 
     if constexpr (is_wave_static<Selector>::value) {
-        // Static: batch-launch next N waves from block 0 thread 0
+        // Static: only batch tail re-batches; others just free
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            auto batch_args = control->args;
-            constexpr int MAX_BATCH = 128;
-            bool terminated = false;
-            for (int b = 0; b < MAX_BATCH; b++) {
-                auto& real_sel = unwrap_selector(selector);
-                uint32_t next_n = batch_args.apply_mut(real_sel);
-                if (next_n == 0) {
-                    // Done — handle continuation
-                    auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
-                    auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
-                    if constexpr (ContinuationIndex < TaskPathType::task_count) {
-                        auto* nt = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
-                            control->args,
-                            reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
-                            control->future_ptr, control->carry_ptr,
-                            reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
-                        if (nt) exec->submit(nt, 0);
-                    } else {
-                        if (control->parent_reducer_ptr)
-                            atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
+            if (control->is_batch_tail) {
+                auto batch_args = control->args;
+                constexpr int MAX_BATCH = 128;
+                bool terminated = false;
+                WaveControlBlock<ArgPackType>* last_nc = nullptr;
+                for (int b = 0; b < MAX_BATCH; b++) {
+                    auto& real_sel = unwrap_selector(selector);
+                    uint32_t next_n = batch_args.apply_mut(real_sel);
+                    if (next_n == 0) {
+                        auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
+                        auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
+                        if constexpr (ContinuationIndex < TaskPathType::task_count) {
+                            auto* nt = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                                control->args,
+                                reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
+                                control->future_ptr, control->carry_ptr,
+                                reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
+                            if (nt) exec->submit(nt, 0);
+                        } else {
+                            if (control->parent_reducer_ptr)
+                                atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
+                        }
+                        terminated = true;
+                        break;
                     }
-                    terminated = true;
-                    break;
+                    using WCB = WaveControlBlock<ArgPackType>;
+                    auto* nc = (WCB*)andes::global_malloc(sizeof(WCB));
+                    *nc = *control;
+                    nc->args = batch_args;
+                    nc->blocks_done = 0;
+                    nc->is_batch_tail = false;
+                    last_nc = nc;
+
+                    constexpr uint32_t bs = BlockSize;
+                    uint32_t tpb = ExecBlockSize / bs;
+                    if (tpb == 0) tpb = 1;
+                    uint64_t bn = ((uint64_t)next_n + tpb - 1) / tpb;
+                    uint32_t nb = bn < nc->max_blocks ? (uint32_t)bn : nc->max_blocks;
+                    wave_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                                TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+                        <<<nb, ExecBlockSize, nc->smem_bytes,
+                           cudaStreamTailLaunch>>>(func, selector, nc, next_n, nb);
                 }
-
-                using WCB = WaveControlBlock<ArgPackType>;
-                auto* nc = (WCB*)andes::global_malloc(sizeof(WCB));
-                *nc = *control;
-                nc->args = batch_args;
-                nc->blocks_done = 0;
-
-                constexpr uint32_t bs = BlockSize;
-                uint32_t tpb = ExecBlockSize / bs;
-                if (tpb == 0) tpb = 1;
-                uint64_t bn = ((uint64_t)next_n + tpb - 1) / tpb;
-                uint32_t nb = bn < nc->max_blocks ? (uint32_t)bn : nc->max_blocks;
-
-                wave_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
-                            TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
-                    <<<nb, ExecBlockSize, nc->smem_bytes,
-                       cudaStreamTailLaunch>>>(func, selector, nc, next_n, nb);
-            }
-            if (!terminated) {
-                // Didn't reach end — last batched wave will continue
+                if (!terminated && last_nc) last_nc->is_batch_tail = true;
             }
             andes::global_free(control);
         }
@@ -330,6 +331,7 @@ __device__ void launch_wave(
     control->parent_reducer_ptr = parent_reducer_ptr;
     control->smem_bytes = smem_bytes;
     control->max_blocks = executor->max_blocks();
+    control->is_batch_tail = true;  // first wave always re-batches
 
     constexpr uint32_t bs = BlockSize;
     constexpr uint32_t ebs = ExecutorType::ExecutorBlockSize;

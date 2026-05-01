@@ -151,7 +151,7 @@ __global__ void multi_wave_phase_kernel(
     MultiWaveControlBlock<ArgPackType, NumPhases, PhasesTuple>* ctrl,
     uint32_t n_tasks,
     uint32_t n_blocks_launched,
-    bool skip_selector = false
+    bool skip_selector
 ) {
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], ctrl->smem_bytes);

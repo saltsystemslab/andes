@@ -251,20 +251,23 @@ struct CapturePhases {
         MultiWaveControlBlock<ArgPackType, N, PhasesTuple>* ctrl,
         uint32_t max_blocks,
         uint32_t smem_bytes,
-        cudaStream_t stream
+        cudaStream_t stream,
+        uint32_t max_tasks = UINT32_MAX
     ) {
-        // If this phase's selector has side effects (wave_sync), run a setup kernel
         using SelectorType = decltype(ctrl->phases.template get<I>().selector);
         if constexpr (is_wave_sync<SelectorType>::value) {
             multi_wave_setup_kernel<I, PhasesTuple, ArgPackType>
                 <<<1, 1, 0, stream>>>(ctrl);
         }
 
+        uint32_t n_blocks = (max_tasks + BlockSize - 1) / BlockSize;
+        if (n_blocks > max_blocks) n_blocks = max_blocks;
+
         multi_wave_graph_kernel<I, PhasesTuple, ArgPackType>
-            <<<max_blocks, BlockSize, smem_bytes, stream>>>(ctrl, UINT32_MAX);
+            <<<n_blocks, BlockSize, smem_bytes, stream>>>(ctrl, max_tasks);
 
         CapturePhases<I + 1, N>::template capture<PhasesTuple, ArgPackType, BlockSize>(
-            ctrl, max_blocks, smem_bytes, stream);
+            ctrl, max_blocks, smem_bytes, stream, max_tasks);
     }
 };
 
@@ -273,7 +276,7 @@ struct CapturePhases<N, N> {
     template<typename PhasesTuple, typename ArgPackType, uint32_t BlockSize>
     static void capture(
         MultiWaveControlBlock<ArgPackType, N, PhasesTuple>*,
-        uint32_t, uint32_t, cudaStream_t
+        uint32_t, uint32_t, cudaStream_t, uint32_t = UINT32_MAX
     ) {}
 };
 
@@ -285,7 +288,8 @@ capture_multi_wave_graph(
     PhasesTuple phases,
     ArgPack<Args...> initial_args,
     uint32_t max_blocks,
-    uint32_t smem_bytes
+    uint32_t smem_bytes,
+    uint32_t max_tasks = 16000000
 ) {
     using AP = ArgPack<Args...>;
     constexpr size_t N = PhasesTuple::size();
@@ -310,7 +314,7 @@ capture_multi_wave_graph(
 
     cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
     CapturePhases<0, N>::template capture<PhasesTuple, AP, BlockSize>(
-        ctrl, max_blocks, smem_bytes, stream);
+        ctrl, max_blocks, smem_bytes, stream, max_tasks);
     cudaGraph_t graph;
     cudaStreamEndCapture(stream, &graph);
 

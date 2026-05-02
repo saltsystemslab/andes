@@ -293,13 +293,17 @@ capture_multi_wave_graph(
 
     Ctrl* ctrl;
     cudaMalloc(&ctrl, sizeof(Ctrl));
-    cudaMemset(ctrl, 0, sizeof(Ctrl));
-    // Copy fields individually using offsets
-    char* base = (char*)ctrl;
-    cudaMemcpy(base + offsetof(Ctrl, args), &initial_args, sizeof(AP), cudaMemcpyHostToDevice);
-    cudaMemcpy(base + offsetof(Ctrl, phases), &phases, sizeof(PhasesTuple), cudaMemcpyHostToDevice);
-    cudaMemcpy(base + offsetof(Ctrl, smem_bytes), &smem_bytes, sizeof(uint32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(base + offsetof(Ctrl, max_blocks), &max_blocks, sizeof(uint32_t), cudaMemcpyHostToDevice);
+    // Allocate host-side ctrl, initialize, copy to device
+    void* h_mem = malloc(sizeof(Ctrl));
+    memset(h_mem, 0, sizeof(Ctrl));
+    Ctrl* h_ctrl = reinterpret_cast<Ctrl*>(h_mem);
+    h_ctrl->args = initial_args;
+    h_ctrl->blocks_done = 0;
+    h_ctrl->phases = phases;
+    h_ctrl->smem_bytes = smem_bytes;
+    h_ctrl->max_blocks = max_blocks;
+    cudaMemcpy(ctrl, h_ctrl, sizeof(Ctrl), cudaMemcpyHostToDevice);
+    free(h_mem);
 
     cudaStream_t stream;
     cudaStreamCreate(&stream);

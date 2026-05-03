@@ -420,11 +420,6 @@ struct ComputeIntermediateResultImpl<Context, operator_type::FRONTIER, Holder, A
 };
 
 template<typename Context, typename Holder, typename... Args>
-struct ComputeIntermediateResultImpl<Context, operator_type::MULTI_WAVE, Holder, Args...> {
-    using type = CudaTuple<Args...>;
-};
-
-template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::SET_TABLE_SIZE, Holder, Args...> {
     using type = CudaTuple<Args...>;
 };
@@ -760,11 +755,9 @@ public:
 private:
     std::shared_ptr<TaskPathType> device_task_path;
     ExecutorType* executor;
-    FlowType stored_flow_;
-    bool graph_captured_ = false;
     
 public:
-    FinalizedFlow(FlowType flow, ExecutorType* exec) : executor(exec), stored_flow_(flow) {
+    FinalizedFlow(FlowType flow, ExecutorType* exec) : executor(exec) {
         TaskPathType* d_ptr = TaskPathType::copy_to_device(flow);
         device_task_path = std::shared_ptr<TaskPathType>(
             d_ptr, [](TaskPathType* ptr) { (void)ptr; }
@@ -776,13 +769,6 @@ public:
     void submit(Args... args) {
         (store_if_handle(args), ...);
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
-
-        if (!graph_captured_) {
-            using AP = decltype(initial_args);
-            capture_graph_for_multi_wave<AP>(initial_args);
-            graph_captured_ = true;
-        }
-
         submit_with_future_kernel<<<1, 1>>>(
             device_task_path.get(),
             executor,
@@ -793,58 +779,11 @@ public:
     }
 
     /// Async submit — no sync, caller must ensure ordering
-    template<typename... Args>
-    void submit_async(Args... args) {
-        (store_if_handle(args), ...);
-        auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
-        submit_with_future_kernel<<<1, 1>>>(
-            device_task_path.get(), 
-            executor, 
-            initial_args,
-            (DeviceFuture<>*)nullptr
-        );
-    }
-    
 private:
     template<typename T>
     void store_if_handle(T&& arg) {
         if constexpr (is_submission_handle<std::decay_t<T>>::value) {
             ActiveHandleManager::instance().add(std::make_shared<std::decay_t<T>>(arg));
-        }
-    }
-
-    template<typename AP>
-    void capture_graph_for_multi_wave(AP& args) {
-        scan_and_capture<AP, 0>(args);
-    }
-
-    template<typename AP, size_t I>
-    void scan_and_capture(AP& args) {
-        if constexpr (I < FlowType::holder_tuple_type::size()) {
-            auto& h = stored_flow_.get_holders().template get<I>();
-            using H = std::decay_t<decltype(h)>;
-            if constexpr (H::operation == operator_type::MULTI_WAVE) {
-                constexpr uint32_t ebs = ExecutorType::ExecutorBlockSize;
-                int dev; cudaGetDevice(&dev);
-                cudaDeviceProp prop; cudaGetDeviceProperties(&prop, dev);
-                uint32_t max_blocks = prop.multiProcessorCount * 2;
-                uint32_t smem;
-                cudaMemcpy(&smem, &executor->smem_bytes, sizeof(uint32_t), cudaMemcpyDeviceToHost);
-
-                auto [exec, ctrl] = capture_multi_wave_graph<ebs>(
-                    h.phases, args, max_blocks, smem);
-
-                stored_flow_.get_holders().template get<I>().graph_exec = exec;
-                stored_flow_.get_holders().template get<I>().graph_ctrl = ctrl;
-
-                // Re-copy to device with graph handles
-                TaskPathType* d_ptr = TaskPathType::copy_to_device(stored_flow_);
-                device_task_path = std::shared_ptr<TaskPathType>(
-                    d_ptr, [](TaskPathType* ptr) { (void)ptr; }
-                );
-            } else {
-                scan_and_capture<AP, I + 1>(args);
-            }
         }
     }
     

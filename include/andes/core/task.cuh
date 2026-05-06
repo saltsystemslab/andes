@@ -1014,15 +1014,26 @@ public:
                 );
 
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
-                
+
                 // If current task has a reducer, increment pending_defers for this subflow
                 if (ctx.current_task->reducer_ptr != nullptr) {
                     atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
                 }
-                
-                // Defer the subflow task
-                ctx.executor->submit(subflow_task, ctx.round);
-                
+
+                // Run subflow Group 0 inline when its first holder has block_size == 1.
+                // block_size > 1 means Group 0 needs cooperative threads; in that case fall
+                // back to normal queue submission so the executor launches the right width.
+                using SubflowTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
+                using SubflowGroup0 = std::decay_t<decltype(
+                    std::declval<typename SubflowTP::fused_groups_type>().template get<0>())>;
+                using SubflowG0First = std::decay_t<decltype(std::declval<SubflowGroup0>().template get<0>())>;
+                if constexpr (SubflowG0First::block_size == 1) {
+                    subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
+                    andes::global_free(subflow_task);
+                } else {
+                    ctx.executor->submit(subflow_task, ctx.round);
+                }
+
                 // Create continuation task - it will read from the future when it runs
                 if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
                     // Pass the future as args - continuation will read from it
@@ -1171,8 +1182,20 @@ public:
                     true  // Subflow starts fresh
                 );
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
-                ctx.executor->submit(subflow_task, ctx.round);
-                
+
+                // Run while-body subflow Group 0 inline when its first holder has block_size == 1.
+                // Falls back to queue submission if Group 0 needs thread cooperation (block_size > 1).
+                using WhileBodyTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
+                using WhileBodyGroup0 = std::decay_t<decltype(
+                    std::declval<typename WhileBodyTP::fused_groups_type>().template get<0>())>;
+                using WhileBodyG0First = std::decay_t<decltype(std::declval<WhileBodyGroup0>().template get<0>())>;
+                if constexpr (WhileBodyG0First::block_size == 1) {
+                    subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
+                    andes::global_free(subflow_task);
+                } else {
+                    ctx.executor->submit(subflow_task, ctx.round);
+                }
+
                 // Create task to re-check condition (TaskIndex - 1 = WHILE_CONDITION task)
                 // The condition task will read from the subflow future
                 // Use unwrapped type here too - resolve_args will unwrap the future at runtime

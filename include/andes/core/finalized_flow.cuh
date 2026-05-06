@@ -514,21 +514,33 @@ __global__ void submit_with_future_kernel(
     ArgPackType initial_args,
     FutureType* future
 ) {
+    // Shared memory usable by an inline Group 0 execution when first_group_ends_with_for_each.
+    // 64 bytes is enough for the smem_allocator header; Group 0 (1-thread for_each) never
+    // allocates from it, so the size does not need to match executor->smem_bytes.
+    __shared__ uint32_t submit_inline_smem[16];
+
     if (threadIdx.x == 0 && blockIdx.x == 0) {
-        //printf("submit_with_future_kernel: future=%p\n", future);
         task_path->set_executor(executor, 2);
-        
+
         // Extract initial args types as CudaTuple, unwrapping DeviceFuture pointers
         using RawArgsTuple = typename ArgPackType::as_tuple_type;
         using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
-        
-        // Pass future pointer so task can write results directly
+
         auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
         if (first_task != nullptr) {
-            if (first_task->ready()) {
-                executor->submit(first_task, 2);
+            if constexpr (TaskPathType::first_group_ends_with_for_each) {
+                // Group 0 is a 1-thread for_each — run it inline here instead of going
+                // through a full kernel round.  The for_each handler will submit Group 1
+                // directly to queues[2] with the correct n_threads_in_task.
+                smem_allocator inline_alloc(submit_inline_smem, sizeof(submit_inline_smem));
+                first_task->run(inline_alloc, 2, 0, 0);
+                andes::global_free(first_task);
             } else {
-                executor->defer(first_task);
+                if (first_task->ready()) {
+                    executor->submit(first_task, 2);
+                } else {
+                    executor->defer(first_task);
+                }
             }
         }
     }

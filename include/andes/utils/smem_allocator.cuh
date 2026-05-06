@@ -75,7 +75,7 @@ namespace andes {
       if (threadIdx.x == 0){
 
 
-        //main memory controller. 
+        //main memory controller.
 
         //first 16 bytes reserved - after thah we have scratch for n_tasks_reserved.
         memory[0] = 16;
@@ -87,7 +87,7 @@ namespace andes {
 
 
       //all threads must participate in sync.
-      __syncthreads(); 
+      __syncthreads();
 
     }
 

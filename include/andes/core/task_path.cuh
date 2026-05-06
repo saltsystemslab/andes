@@ -106,6 +106,22 @@ public:
     using fused_groups_type = decltype(fusion(std::declval<injected_chain_type>()));
     static constexpr size_t task_count = fused_groups_type::size();
     static constexpr size_t num_metadata_slots = ApplyMetadataInjectionToTuple<flow_chain_type>::num_metadata_slots;
+
+    // True when Group 0 can be safely executed by a single thread inline at submission
+    // time.  Both conditions must hold:
+    //   1. The first holder's block_size == 1 — Group 0 requires no thread cooperation,
+    //      so running it with (tid=0, block_id=0) is correct.
+    //   2. The last holder is FOR_EACH — the inline run is meaningful because it will
+    //      directly enqueue Group 1 with the correct n_threads_in_task, eliminating
+    //      the round-0 dispatch kernel entirely.
+    static constexpr bool first_group_ends_with_for_each = [] {
+        using Group0 = std::decay_t<decltype(std::declval<fused_groups_type>().template get<0>())>;
+        using FirstHolder = std::decay_t<decltype(std::declval<Group0>().template get<0>())>;
+        if constexpr (FirstHolder::block_size != 1) return false;
+        constexpr size_t last_idx = Group0::size() - 1;
+        using LastHolder = std::decay_t<decltype(std::declval<Group0>().template get<last_idx>())>;
+        return LastHolder::operation == operator_type::FOR_EACH;
+    }();
     
     // Store the original flow's holder chain type for type computation
     using original_holder_chain_type = typename FlowType::holder_chain_type;

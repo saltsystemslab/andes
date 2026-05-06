@@ -33,7 +33,7 @@
 
 ## TODO
 
-- [ ] **Compile + run on GPU** — code has never been compiled or executed; additional template/CUDA errors are likely
+- [x] **Compile + run on GPU** — verified on H200 (sbatch job 6598346, 2026-05-06): both DHT tests pass under compute-sanitizer with no DHT-specific errors
 
 - [ ] **Load factor resize trigger** — currently resizes only when fully full (100% load), which causes O(capacity) probe sequences for the last few inserts. Standard practice is ~75%. Requires an atomic occupancy counter (`uint64_t n_occupied`) in `DynamicHashTable`, incremented on successful CAS in `try_insert`/`insert_into`, and a new `is_full()` predicate checked in `InsertFunctor` before `try_insert` returns false.
 
@@ -44,3 +44,60 @@
 - [ ] **Deletion** — no `remove()` operation. Implementing it requires tombstone keys and a separate sentinel distinct from `EmptyKey`, plus handling tombstones in the probe loop and during resize copy.
 
 - [ ] **Benchmarks** — no performance data collected. Unknown whether the task-parallel resize overhead is acceptable compared to a pre-sized table for the target workload.
+
+---
+
+## Implementation Summary
+
+The DynamicHashTable was already implemented in commit `cdf4891`; this branch's outstanding
+work was to verify it compiles and runs end-to-end on a real GPU. That has now been done.
+
+### What ran
+- H200 sbatch job 6598346 on 2026-05-06.
+- Suite-wide build (`all_tests`) compiled cleanly; no template / CUDA errors emerged.
+- Compute-sanitizer (memcheck) `dynamic_hash_table_tests`:
+  - `DynamicHashTableTest.Insert1MFrom1024` — `inserted=1,000,000 / 1,000,000` (201 s)
+  - `DynamicHashTableTest.InsertAndQuery1M` — `inserted=1,000,000 / 1,000,000`, `found=1,000,000 / 1,000,000` (223 s)
+- Full project tally: 22/22 suites, 222/222 test methods PASSED.
+- The 45 sanitizer "errors" reported on the run are the pre-existing
+  `CUDA API Error: Duplicate entry kernels named …gallatin…` warnings emitted on
+  every Gallatin-using suite (frontier_tests, device_flow_tests, etc.). They are
+  not specific to the DHT and were present on `main` before this branch.
+
+### Design recap
+- **Probe scheme**: open-addressing double hashing. `h1` = Murmur3 finalizer mod
+  capacity; `h2` = same finalizer mapped to an *odd* stride in `[1, cap-1]` so
+  `gcd(stride, 2^k) = 1` and every slot is reachable.
+- **Concurrency**: per-slot CAS (`gpu_error::typed_atomic_cas`) on the key; value
+  written after the key claim, followed by `__threadfence()`.
+- **On-device resize protocol** (no host involvement, driven entirely by Andes
+  recurse subtasks):
+  1. `InsertFunctor::try_insert` returns false → CAS-race on `resize_state` (0→1).
+  2. Winner spawns `AllocAndSpawnFunctor`; losers each spawn `WaitFunctor`.
+  3. `AllocAndSpawnFunctor` allocates a `ResizeBuffer` + new key/value arrays of
+     2× capacity, then fans out `DIMS<1>(new_cap)` `InitSlotFunctor` tasks.
+  4. `InitSlotFunctor` writes `EmptyKey` to its slot; the last completer (atomic
+     `init_done` counter) fans out `DIMS<1>(old_cap)` `CopySlotFunctor` tasks.
+  5. `CopySlotFunctor` copies its old entry via `insert_into` into the new
+     arrays. The last completer commits: swaps pointers/capacity on the table,
+     `__threadfence() + atomicExch(resize_state, 0)` to release, frees old
+     arrays + the `ResizeBuffer`, then re-queues the original pending insert.
+  6. `WaitFunctor` polls `resize_state` via `gpu_error::load_acquire`; while
+     RESIZING it re-queues itself, and once IDLE the acquire pairs with the
+     finalizer's release so the new pointers are guaranteed visible — it spawns
+     a fresh `InsertFunctor` for its (key, value).
+- **Memory ordering**: writer side is `__threadfence` + `atomicExch` (release);
+  reader side is `load_acquire` (acquire). This pair is what makes the
+  pointer/capacity hand-off safe across the resize boundary.
+- **Type tracking workaround**: `RECURSE` is a pass-through in
+  `ComputeIntermediateResultImpl`, so when the flow's input list is empty the
+  reduce step hits `is_callable_with_context<…, Args=<>>` and fails the
+  `static_assert`. The wrappers therefore `submit(0u)` and every functor
+  (`SpawnN`, `BulkInsertFunctor`, `LookupVerifyFunctor`) accepts and ignores a
+  dummy `uint32_t = 0u` so `Args=<uint32_t>` flows all the way through
+  `for_each → recurse → reduce`.
+
+### Test executor sizing (for future readers)
+- 64 queues × 100K slots = 6.4M task slots; 1M concurrent `WaitFunctor`s at
+  ~96 B each fits inside the 8 GB Gallatin pool with plenty of headroom for
+  the new key/value arrays (final size ~32 MB after ~10 doublings from 1024).

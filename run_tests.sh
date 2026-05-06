@@ -74,6 +74,7 @@ TEST_TARGETS=(
     "device_flow_tests"
     "frontier_tests"
     "dynamic_hash_table_tests"
+    "singleton_multi_tu_tests"
 )
 
 # Build all test targets in parallel via umbrella target

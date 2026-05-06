@@ -3,6 +3,16 @@
 
 namespace gpu_error {
 
+// Anonymous namespace gives each TU a uniquely-mangled internal-linkage copy
+// of these template kernels. Without it, multiple TUs that include this header
+// and instantiate the same gpu_singleton<T> end up calling
+// __cudaRegisterFunction with the same mangled name, producing
+// "Duplicate entry kernels named ..." warnings under compute-sanitizer.
+// The singleton storage itself (static T s inside gpu_singleton<T>::instance())
+// is in the named namespace and merged across TUs by nvlink under RDC, so all
+// TUs' kernels still read/write the same instance.
+namespace {
+
 template <typename singleton, typename T>
 __global__ void write_singleton_kernel(T *device_version) {
   singleton::instance() = device_version[0];
@@ -12,6 +22,8 @@ template <typename singleton, typename T>
 __global__ void read_singleton_kernel(T *device_version) {
   device_version[0] = singleton::instance();
 }
+
+}  // namespace
 
 template <typename T>
 struct gpu_singleton {

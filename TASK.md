@@ -53,16 +53,23 @@ The DynamicHashTable was already implemented in commit `cdf4891`; this branch's 
 work was to verify it compiles and runs end-to-end on a real GPU. That has now been done.
 
 ### What ran
-- H200 sbatch job 6598346 on 2026-05-06.
+- H200 sbatch job 6601162 on 2026-05-06 (after merging `main` 3a8f4f4 + 1ab007d
+  to pick up the `gpu_singleton` namespace guard and the `singleton_multi_tu_tests`
+  regression suite).
 - Suite-wide build (`all_tests`) compiled cleanly; no template / CUDA errors emerged.
 - Compute-sanitizer (memcheck) `dynamic_hash_table_tests`:
   - `DynamicHashTableTest.Insert1MFrom1024` — `inserted=1,000,000 / 1,000,000` (201 s)
-  - `DynamicHashTableTest.InsertAndQuery1M` — `inserted=1,000,000 / 1,000,000`, `found=1,000,000 / 1,000,000` (223 s)
-- Full project tally: 22/22 suites, 222/222 test methods PASSED.
-- The 45 sanitizer "errors" reported on the run are the pre-existing
-  `CUDA API Error: Duplicate entry kernels named …gallatin…` warnings emitted on
-  every Gallatin-using suite (frontier_tests, device_flow_tests, etc.). They are
-  not specific to the DHT and were present on `main` before this branch.
+  - `DynamicHashTableTest.InsertAndQuery1M` — `inserted=1,000,000 / 1,000,000`,
+    `found=1,000,000 / 1,000,000` (225 s)
+- Full project tally: **23/23 suites, 225/225 test methods PASSED**.
+- `singleton_multi_tu_tests` (the new regression suite) reports **0 sanitizer
+  errors**, confirming the `gpu_singleton<T>` namespace guard from main removes
+  the duplicate-kernel warning for that template.
+- 23 residual `CUDA API Error: Duplicate entry kernels named ...` warnings
+  remain — they all reference `gallatin::allocators::boot_shared_block_container`
+  (a Gallatin-internal kernel, distinct from `gpu_singleton`). They are not
+  introduced by this branch, are not specific to the DHT, and are out of scope
+  for this PR.
 
 ### Design recap
 - **Probe scheme**: open-addressing double hashing. `h1` = Murmur3 finalizer mod

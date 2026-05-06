@@ -77,6 +77,7 @@ ConfigureTestExecutable(task_executor_tests
     ${WRAPPER_DIR}/task_executor_wrapper_1.cu
     ${WRAPPER_DIR}/task_executor_wrapper_2.cu
     ${WRAPPER_DIR}/task_executor_wrapper_3.cu
+    ${WRAPPER_DIR}/task_executor_wrapper_4.cu
     ${GALLATIN_SRC})
 target_compile_options(task_executor_tests PRIVATE "-fno-lto")
 

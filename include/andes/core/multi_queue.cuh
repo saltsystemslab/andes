@@ -141,14 +141,14 @@ public:
     }
     
     //called by a single thread to enplace a prepared task in the queue.
-    __device__ void enqueue(Task my_task, uint64_t n_threads_in_task){
+    __device__ void enqueue(Task my_task, uint64_t n_threads_in_task, HostOverflowQueue<Task> * overflow = nullptr){
 
 
         uint32_t queue_id = gpu_error::next_pow2_bit(n_threads_in_task);
 
         andes_assert(queue_id < n_queues, "Request for more threads than queues support, requesting queue_id ", queue_id, " but # of queues is ", n_queues, "\n");
 
-        queues[queue_id].add_task(my_task);
+        queues[queue_id].add_task(my_task, overflow);
 
 
     }

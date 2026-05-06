@@ -12,6 +12,7 @@
 #include <andes/core/task_base.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/global_allocator.cuh>
+#include <andes/core/host_overflow_queue.cuh>
 
 namespace andes {
 
@@ -116,10 +117,22 @@ public:
 
     }
 
-    __device__ void add_task(Task my_task){
+    __device__ void add_task(Task my_task, HostOverflowQueue<Task> * overflow = nullptr){
 
         uint64_t pos = atomicAdd((unsigned long long*)&n_tasks, 1ULL);
-        uint32_t block = pos / memory_pool->slots_per_block;
+        uint64_t block_u64 = pos / memory_pool->slots_per_block;
+
+        // Spill to host overflow queue when the per-queue block index would
+        // exceed the shared mem-pool capacity. block_state[]/block_base[] are
+        // sized to memory_pool->size; without this guard the access is OOB.
+        if (block_u64 >= (uint64_t)memory_pool->size){
+            andes_assert(overflow != nullptr,
+                "Device queue exhausted at pos ", pos, " but no host overflow queue is configured\n");
+            overflow->add_task(my_task);
+            return;
+        }
+
+        uint32_t block = (uint32_t)block_u64;
         uint32_t slot  = pos % memory_pool->slots_per_block;
 
         // Fast path: block already allocated
@@ -333,14 +346,18 @@ public:
 
     __device__ uint64_t count_allocated_blocks() {
         uint64_t total_blocks = (n_tasks + memory_pool->slots_per_block - 1) / memory_pool->slots_per_block;
-        return total_blocks;
+        return total_blocks < (uint64_t)memory_pool->size ? total_blocks : (uint64_t)memory_pool->size;
     }
 
     __device__ uint64_t reset_queue() {
 
         uint64_t stored_n_tasks = n_tasks;
         n_tasks = 0;
-        return stored_n_tasks;
+        // Clamp to device-resident capacity. When tasks have spilled to the
+        // host overflow queue, the raw n_tasks counts those phantom slots
+        // too — but only the in-pool prefix has real entries to clean up.
+        uint64_t cap = (uint64_t)memory_pool->size * (uint64_t)memory_pool->slots_per_block;
+        return stored_n_tasks < cap ? stored_n_tasks : cap;
     }
 
     __device__ void reset_block(uint64_t block_index) {
@@ -359,8 +376,11 @@ public:
 
     __device__ uint64_t get_n_tasks(){
 
-        return n_tasks;
-        //return atomicAdd((unsigned long long int *)&n_tasks, 0ULL);
+        uint64_t n = n_tasks;
+        // See reset_queue: clamp to device-resident capacity. Spilled tasks
+        // live in the host overflow queue, not in block_base[].
+        uint64_t cap = (uint64_t)memory_pool->size * (uint64_t)memory_pool->slots_per_block;
+        return n < cap ? n : cap;
     }
     
     

@@ -17,6 +17,7 @@
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/core/holder_queue.cuh>
+#include <andes/core/host_overflow_queue.cuh>
 
 
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
@@ -264,6 +265,52 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 
 
 
+// Reset the now-passive host-overflow buffer after drain finishes.
+// Frees each block (returning host-gallatin storage) and zeros the counter.
+template <typename Executor>
+__global__ void swap_and_drain_host_overflow(Executor * executor, uint64_t passive_n_blocks){
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    if (tid >= passive_n_blocks) return;
+
+    uint32_t passive = executor->host_overflow->get_passive_queue();
+
+    if (tid == 0){
+        executor->host_overflow->reset_queue(passive);
+    }
+
+    executor->host_overflow->reset_block(passive, tid);
+
+    __threadfence_system();
+}
+
+
+// Drain the host-overflow queue. The active buffer was switched to passive
+// before this kernel was launched, so reads come from the passive buffer and
+// any re-spills (from executor->submit hitting full device queues again) land
+// in the new active buffer without racing the readers.
+template <typename Executor>
+__global__ void drain_host_overflow(Executor * executor, uint64_t passive_n_tasks, uint64_t passive_n_blocks, uint32_t round){
+
+    __threadfence_system();
+
+    uint64_t tid = gpu_error::get_tid();
+
+    if (tid >= passive_n_tasks) return;
+
+    auto task = executor->host_overflow->read_passive_task(tid);
+
+    executor->submit(task, round);
+
+    if (tid == 0){
+        swap_and_drain_host_overflow<Executor><<<(passive_n_blocks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, passive_n_blocks);
+    }
+}
+
+
 // Grid-stride kernel for single-task queues (fallback path).
 // Task pointer passed directly to avoid queue re-derivation.
 template <typename Executor>
@@ -471,26 +518,45 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         } else {
             //global cleanup (if there is any.)
 
-            uint64_t deferred_tasks = executor->get_deferred_tasks_count();
+            // Drain the host overflow queue BEFORE the holder queue, per design.
+            // Switching active before launch keeps re-spills off the readers.
+            uint64_t spilled_tasks = executor->get_host_overflow_count();
 
-            if (deferred_tasks != 0){
+            if (spilled_tasks != 0){
 
-                //printf("Holder Queue processing %lu deferred_tasks\n", deferred_tasks);
+                executor->host_overflow->switch_active_queue();
 
-                uint64_t n_deferred_blocks = (deferred_tasks-1)/executor->slots_per_block()+1;
+                uint64_t spill_spb = executor->host_overflow->slots_per_block;
+                uint64_t n_spilled_blocks = (spilled_tasks-1)/spill_spb+1;
 
-                drain_holder_queue<Executor><<<(deferred_tasks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, deferred_tasks, n_deferred_blocks, round);
+                drain_host_overflow<Executor><<<(spilled_tasks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, spilled_tasks, n_spilled_blocks, round);
 
                 executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
 
             } else {
-                andes_assert(executor->verify_clean(), "Cleanup check failed to start\n");
+
+                uint64_t deferred_tasks = executor->get_deferred_tasks_count();
+
+                if (deferred_tasks != 0){
+
+                    //printf("Holder Queue processing %lu deferred_tasks\n", deferred_tasks);
+
+                    uint64_t n_deferred_blocks = (deferred_tasks-1)/executor->slots_per_block()+1;
+
+                    drain_holder_queue<Executor><<<(deferred_tasks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, deferred_tasks, n_deferred_blocks, round);
+
+                    executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
+
+                } else {
+                    andes_assert(executor->verify_clean(), "Cleanup check failed to start\n");
+                }
+
             }
 
-            
+
         }
 
-    } 
+    }
 
 
 
@@ -520,6 +586,8 @@ public:
 
     using FreeQueueType = HolderQueue<Task, true>;
 
+    using HostOverflowQueueType = HostOverflowQueue<Task>;
+
     static constexpr uint32_t ExecutorBlockSize = executorBlockSize;
 
     static_assert(sizeof(Task) == 8, "Bad task size");
@@ -532,6 +600,10 @@ public:
     HolderQueueType holder_queue;
 
     FreeQueueType free_queue;
+
+    // Optional host-gallatin-backed overflow queue. Non-null when the user
+    // configured host overflow capacity at boot. Drained before holder_queue.
+    HostOverflowQueueType * host_overflow;
 
     //number of queues in each multiQueue - used to control parallelism.
     uint32_t n_queues;
@@ -552,7 +624,7 @@ public:
 
     __device__ uint32_t max_blocks() const { return num_sms * 32; }
 
-    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
+    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT, uint64_t host_overflow_blocks = 0, uint64_t host_overflow_slots_per_block = 0){
 
         my_type * host_version = gpu_error::get_host_version();
 
@@ -565,6 +637,13 @@ public:
         host_version->n_queues = ext_n_queues;
 
         host_version->smem_bytes = ext_smem_bytes;
+
+        // Host overflow queue is opt-in: allocated only when capacity is non-zero.
+        if (host_overflow_blocks > 0 && host_overflow_slots_per_block > 0){
+            host_version->host_overflow = HostOverflowQueueType::generate_on_device(host_overflow_blocks, host_overflow_slots_per_block);
+        } else {
+            host_version->host_overflow = nullptr;
+        }
 
         int device = 0;
         cudaGetDevice(&device);
@@ -601,8 +680,12 @@ public:
 
         host_version->free_queue.free_internally();
 
+        if (host_version->host_overflow != nullptr){
+            HostOverflowQueueType::free_on_device(host_version->host_overflow);
+        }
+
         andesMemPool<Task>::free_on_device(host_version->memory_pool);
-        
+
         cudaFreeHost(host_version);
 
     }
@@ -725,10 +808,10 @@ public:
         assert(task != nullptr);
 
         uint32_t submission_queue = round % 3;
-        
+
         // Account for block_size when selecting queue
         uint64_t total_threads = (uint64_t)task->n_threads_in_task * task->block_size;
-        queues[submission_queue].enqueue(task, total_threads);
+        queues[submission_queue].enqueue(task, total_threads, host_overflow);
 
     }
 
@@ -748,6 +831,12 @@ public:
     __device__ uint64_t get_deferred_tasks_count(){
 
         return holder_queue.get_active_n_tasks();
+
+    }
+
+    __device__ uint64_t get_host_overflow_count(){
+
+        return (host_overflow != nullptr) ? host_overflow->get_active_n_tasks() : 0ULL;
 
     }
 

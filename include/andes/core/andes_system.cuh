@@ -21,6 +21,10 @@ struct AndesParams {
     // are allocated from this pool at runtime.
     uint64_t gallatin_bytes  = 8ULL * 1024 * 1024 * 1024;
 
+    // Host pinned memory pool size in bytes. 0 disables the host allocator.
+    // When non-zero, global_malloc falls back to host memory if device returns nullptr.
+    uint64_t gallatin_host_bytes = 0;
+
     // RNG seed for Gallatin initialization.
     uint64_t seed            = 42;
 
@@ -42,6 +46,15 @@ struct AndesParams {
 
     // Shared memory per executor block in bytes.
     uint32_t smem_bytes      = EXECUTOR_SMEM_SIZE_DEFAULT;
+
+    // Host overflow queue capacity. When the per-queue device pool fills up,
+    // new task pointers spill into a host-gallatin-backed queue and are
+    // re-submitted at the start of the next round (before the holder queue
+    // is drained). Both fields must be > 0 to enable; requires
+    // gallatin_host_bytes > 0 since spill blocks are allocated from the host
+    // gallatin pool.
+    uint64_t host_overflow_blocks          = 0;
+    uint64_t host_overflow_slots_per_block = 0;
 };
 
 /**
@@ -65,20 +78,32 @@ template <typename ExecutorType>
 struct AndesSystem {
 
     ExecutorType* executor;
+    bool host_allocator_initialized = false;
 
     explicit AndesSystem(AndesParams params = {}) {
+        // Host pool must be initialized first: generate_on_device_host calls
+        // cudaSetDeviceFlags(cudaDeviceMapHost) which must fire before the CUDA
+        // context is created by init_global_allocator.
+        if (params.gallatin_host_bytes > 0) {
+            init_global_allocator_host(params.gallatin_host_bytes, params.seed);
+            host_allocator_initialized = true;
+        }
         init_global_allocator(params.gallatin_bytes, params.seed);
         executor = ExecutorType::generate_on_device(
             params.n_queues,
             params.tasks_per_queue,
             params.blocks_in_pool,
             params.slots_per_block,
-            params.smem_bytes
+            params.smem_bytes,
+            params.host_overflow_blocks,
+            params.host_overflow_slots_per_block
         );
     }
 
     ~AndesSystem() {
         ExecutorType::free_on_device(executor);
+        if (host_allocator_initialized)
+            free_global_allocator_host();
         free_global_allocator();
     }
 

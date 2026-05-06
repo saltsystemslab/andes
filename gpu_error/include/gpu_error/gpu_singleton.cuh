@@ -13,11 +13,11 @@ __global__ void read_singleton_kernel(T *device_version) {
   device_version[0] = singleton::instance();
 }
 
-template <typename T>
+template <typename T, uint counter = 0>
 struct gpu_singleton {
   using internal_type = T;
 
-  using my_type = gpu_singleton<T>;
+  using my_type = gpu_singleton<T, counter>;
 
   __device__ static T &instance() {
     static T s;

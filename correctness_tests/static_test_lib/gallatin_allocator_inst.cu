@@ -11,3 +11,11 @@ void andes_test_init_global_allocator(uint64_t num_bytes, uint64_t seed, bool pr
 void andes_test_free_global_allocator() {
     andes::free_global_allocator();
 }
+
+void andes_test_init_global_allocator_host(uint64_t num_bytes, uint64_t seed, bool print_info, bool running_calloc) {
+    andes::init_global_allocator_host(num_bytes, seed, print_info, running_calloc);
+}
+
+void andes_test_free_global_allocator_host() {
+    andes::free_global_allocator_host();
+}

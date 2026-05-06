@@ -18,8 +18,8 @@
 namespace andes {
 
 using global_allocator_type = BuddyAllocator;
-using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
-using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 0>;
+using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 1>;
 
 __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t /*seed*/, bool print_info=false, bool /*running_calloc*/=false){
 printf("Init Buddy allocator\n");
@@ -126,8 +126,16 @@ namespace andes {
 
 using global_allocator_type = gallatin::allocators::Gallatin<16ULL*1024*1024, 16ULL, 4096ULL>;
 
-using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
-using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 0>;
+using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 1>;
+
+__device__ inline bool is_global_allocator_init(){
+  return global_gallatin_singleton::instance() != nullptr;
+}
+
+__device__ inline bool is_global_host_allocator_init(){
+  return global_host_gallatin_singleton::instance() != nullptr;
+}
 
 /**
  * @brief Initialize global GPU allocator
@@ -158,16 +166,22 @@ __host__ inline void free_global_allocator(){
  * @return Pointer to allocated memory, or nullptr on failure
  */
 __device__ inline void* global_malloc(uint64_t num_bytes){
-  return global_gallatin_singleton::instance()->malloc(num_bytes);
+  void* ptr = global_gallatin_singleton::instance()->malloc(num_bytes);
+  if (ptr == nullptr && is_global_host_allocator_init())
+    ptr = global_host_gallatin_singleton::instance()->malloc(num_bytes);
+  return ptr;
 }
 
 /**
  * @brief Free memory on GPU
- * 
+ *
  * @param ptr Pointer to free
  */
 __device__ inline void global_free(void* ptr){
-  global_gallatin_singleton::instance()->free(ptr);
+  if (is_global_host_allocator_init() && !global_gallatin_singleton::instance()->owns_allocation(ptr))
+    global_host_gallatin_singleton::instance()->free(ptr);
+  else
+    global_gallatin_singleton::instance()->free(ptr);
 }
 
 /**
@@ -202,8 +216,11 @@ __host__ inline void print_global_stats_host(){
 }
 
 __host__ inline void init_global_allocator_combined(uint64_t num_bytes, uint64_t host_bytes, uint64_t seed, bool print_info=true, bool running_calloc=false){
-  init_global_allocator(num_bytes, seed, print_info, running_calloc);
+  // Host must be initialized first: generate_on_device_host calls
+  // cudaSetDeviceFlags(cudaDeviceMapHost) which must fire before the CUDA
+  // context is created by init_global_allocator.
   init_global_allocator_host(host_bytes, seed, print_info, running_calloc);
+  init_global_allocator(num_bytes, seed, print_info, running_calloc);
 }
 
 __host__ inline void free_global_allocator_combined(){
@@ -221,13 +238,11 @@ __device__ inline void global_free_combined(void* ptr, bool on_host=false){
 }
 
 __device__ inline void* global_malloc_fused(uint64_t num_bytes){
-  void* alloc = global_malloc(num_bytes);
-  return alloc ? alloc : global_malloc_host(num_bytes);
+  return global_malloc(num_bytes);
 }
 
 __device__ inline void global_free_fused(void* ptr){
-  if (global_gallatin_singleton::instance()->owns_allocation(ptr)) global_free(ptr);
-  else global_free_host(ptr);
+  global_free(ptr);
 }
 
 __host__ inline void print_global_stats_combined(){
@@ -274,14 +289,6 @@ __device__ inline void global_free_poison(void* allocation){
   uint64_t alloc_as_bytes = (uint64_t) allocation;
   uint64_t* poison_start = (uint64_t*) (alloc_as_bytes-16);
   global_free((void*) poison_start);
-}
-
-__device__ inline bool is_global_allocator_init(){
-  return global_gallatin_singleton::instance() != nullptr;
-}
-
-__device__ inline bool is_global_host_allocator_init(){
-  return global_host_gallatin_singleton::instance() != nullptr;
 }
 
 }  // namespace andes

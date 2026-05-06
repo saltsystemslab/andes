@@ -60,6 +60,9 @@ fi
 git checkout "$BRANCH"
 git pull origin "$BRANCH" --ff-only 2>/dev/null || true
 
+# Overlay scripts/ci/ from main so old branches always have the latest agent scripts
+git checkout origin/main -- scripts/ci/
+
 # Verify TASK.md exists
 if [[ ! -f TASK.md ]]; then
   echo "ERROR: No TASK.md on branch $BRANCH — skipping."

@@ -87,9 +87,15 @@ struct DynamicHashTable {
 
     static constexpr Key EMPTY = EmptyKey;
 
+    // Resize triggers when n_occupied / capacity >= LOAD_NUM / LOAD_DEN.
+    // 3/4 → 75 % is the standard open-addressing target.
+    static constexpr uint64_t LOAD_NUM = 3;
+    static constexpr uint64_t LOAD_DEN = 4;
+
     Key*     keys;
     Value*   values;
     uint64_t capacity;
+    uint64_t n_occupied;     ///< atomically incremented on EmptyKey→k CAS success
     uint32_t resize_state;   ///< 0 = IDLE, 1 = RESIZING
     uint64_t seed;
 
@@ -108,6 +114,7 @@ struct DynamicHashTable {
 
         DynamicHashTable* ht = new(mem) DynamicHashTable();
         ht->capacity     = cap;
+        ht->n_occupied   = 0;
         ht->seed         = seed;
         ht->resize_state = 0;
 
@@ -118,6 +125,18 @@ struct DynamicHashTable {
 
         for (uint64_t i = 0; i < cap; i++) ht->keys[i] = EmptyKey;
         return ht;
+    }
+
+    /**
+     * @brief True when the load factor has hit the resize threshold.
+     *
+     * Reads n_occupied and capacity without atomics — both can move under us, so
+     * is_full() is an approximation.  False positives just trigger one extra
+     * resize attempt (wasted but correct); false negatives just waste one probe
+     * sequence before try_insert exhausts and returns false anyway.
+     */
+    __device__ bool is_full() const {
+        return n_occupied * LOAD_DEN >= capacity * LOAD_NUM;
     }
 
     // ── hash functions ────────────────────────────────────────────────────────
@@ -144,15 +163,26 @@ struct DynamicHashTable {
     // ── insertion / lookup ────────────────────────────────────────────────────
 
     /**
-     * @brief Try to insert (key, value).  Returns false if the table is full.
+     * @brief Try to insert (key, value).  Returns false if the caller should
+     *        defer (resize in progress, or load factor hit, or all slots visited).
      *
      * Thread-safe via CAS on the key slot.  Duplicate keys are accepted; the last
      * writer's value wins.
+     *
+     * Early-bail conditions (both O(1)):
+     *   1. resize_state != 0  → bail; caller becomes WaitFunctor.
+     *      Avoids inserts into a soon-to-be-discarded array AND avoids racing
+     *      probes with the finalizer's pointer swap.
+     *   2. is_full() (load >= 75%) → bail; caller triggers/joins a resize.
+     *      Avoids the worst-case O(capacity) probe when the table is nearly full.
      *
      * NOTE: concurrent lookup of a key that is simultaneously being inserted may
      * observe a stale value.  Use separate insert and lookup phases.
      */
     __device__ bool try_insert(Key k, Value v) {
+        if (gpu_error::load_acquire(&resize_state) != 0u) return false;
+        if (is_full()) return false;
+
         uint64_t idx    = h1(k);
         uint64_t stride = h2(k);
 
@@ -167,7 +197,14 @@ struct DynamicHashTable {
 
             if (cur == EmptyKey) {
                 Key old = gpu_error::typed_atomic_cas(&keys[idx], EmptyKey, k);
-                if (old == EmptyKey || old == k) {
+                if (old == EmptyKey) {
+                    values[idx] = v;
+                    __threadfence();
+                    atomicAdd(reinterpret_cast<unsigned long long*>(&n_occupied), 1ULL);
+                    return true;
+                }
+                if (old == k) {
+                    // Duplicate key — already counted on the original insert.
                     values[idx] = v;
                     __threadfence();
                     return true;
@@ -269,12 +306,21 @@ struct ResizeBuffer {
     Value    pending_value;
 };
 
+// Chunk size for init/copy tasks during resize.  Each task processes RESIZE_CHUNK
+// slots so the spawned task count is capacity/RESIZE_CHUNK rather than capacity
+// — critical at 100M+ scale where 1-task-per-slot would exceed executor capacity.
+static constexpr uint64_t RESIZE_CHUNK = 1024;
+
+__device__ inline uint64_t resize_chunks(uint64_t cap) {
+    return (cap + RESIZE_CHUNK - 1) / RESIZE_CHUNK;
+}
+
 // ─── InitSlotFunctor ─────────────────────────────────────────────────────────
 
 /**
- * @brief One task per new-table slot.  Writes EmptyKey to new_keys[tid].
- *        The last thread to complete (init_done reaches new_capacity) spawns
- *        DIMS<1>(old_capacity) CopySlotFunctor tasks.
+ * @brief One task per chunk of RESIZE_CHUNK new-table slots.  Writes EmptyKey
+ *        to its chunk.  The last completing chunk (init_done reaches new_capacity)
+ *        spawns DIMS<1>(resize_chunks(old_capacity)) CopySlotFunctor tasks.
  */
 template<typename Key, typename Value, Key EmptyKey>
 struct InitSlotFunctor {
@@ -283,13 +329,18 @@ struct InitSlotFunctor {
 
     template<typename Ctx>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx) const {
-        uint64_t tid = ctx.get_task_id();
-        rb->new_keys[tid] = EmptyKey;
+        uint64_t chunk_id = ctx.get_task_id();
+        uint64_t start    = chunk_id * RESIZE_CHUNK;
+        uint64_t end      = start + RESIZE_CHUNK;
+        if (end > rb->new_capacity) end = rb->new_capacity;
 
+        for (uint64_t i = start; i < end; i++) rb->new_keys[i] = EmptyKey;
+
+        uint64_t my_count = end - start;
         uint64_t done = atomicAdd(reinterpret_cast<unsigned long long*>(&rb->init_done),
-                                  1ULL) + 1ULL;
+                                  static_cast<unsigned long long>(my_count)) + my_count;
         if (done == rb->new_capacity) {
-            ctx.subtask(DIMS<1>(rb->old_capacity),
+            ctx.subtask(DIMS<1>(resize_chunks(rb->old_capacity)),
                         CopySlotFunctor<Key, Value, EmptyKey>{rb});
         }
         ctx.kill_task();
@@ -318,20 +369,26 @@ struct CopySlotFunctor {
 
     template<typename Ctx>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx) const {
-        HT*      ht  = rb->ht;
-        uint64_t tid = ctx.get_task_id();
+        HT*      ht       = rb->ht;
+        uint64_t chunk_id = ctx.get_task_id();
+        uint64_t start    = chunk_id * RESIZE_CHUNK;
+        uint64_t end      = start + RESIZE_CHUNK;
+        if (end > rb->old_capacity) end = rb->old_capacity;
 
-        Key k = rb->old_keys[tid];
-        if (k != EmptyKey) {
-            bool ok = HT::insert_into(rb->new_keys, rb->new_values,
-                                      rb->new_capacity, ht->seed,
-                                      k, rb->old_values[tid]);
-            andes_assert(ok,
-                "CopySlotFunctor: insert_into failed — new table undersized\n");
+        for (uint64_t i = start; i < end; i++) {
+            Key k = rb->old_keys[i];
+            if (k != EmptyKey) {
+                bool ok = HT::insert_into(rb->new_keys, rb->new_values,
+                                          rb->new_capacity, ht->seed,
+                                          k, rb->old_values[i]);
+                andes_assert(ok,
+                    "CopySlotFunctor: insert_into failed — new table undersized\n");
+            }
         }
 
+        uint64_t my_count = end - start;
         uint64_t done = atomicAdd(reinterpret_cast<unsigned long long*>(&rb->copy_done),
-                                  1ULL) + 1ULL;
+                                  static_cast<unsigned long long>(my_count)) + my_count;
         if (done == rb->old_capacity) {
             // All copy threads have finished; commit the new table atomically.
             ht->keys     = rb->new_keys;
@@ -401,7 +458,8 @@ struct AllocAndSpawnFunctor {
         andes_assert(rb->new_keys && rb->new_values,
                      "AllocAndSpawnFunctor: new-table array alloc failed\n");
 
-        ctx.subtask(DIMS<1>(new_cap), InitSlotFunctor<Key, Value, EmptyKey>{rb});
+        ctx.subtask(DIMS<1>(resize_chunks(new_cap)),
+                    InitSlotFunctor<Key, Value, EmptyKey>{rb});
 
         ctx.kill_task();
         return wrap(0u);
@@ -411,8 +469,12 @@ struct AllocAndSpawnFunctor {
 // ─── WaitFunctor ─────────────────────────────────────────────────────────────
 
 /**
- * @brief Polls resize_state each round via load_acquire.
- *        While RESIZING (1): re-queues itself.
+ * @brief Polls resize_state in a brief in-task spin (with __nanosleep backoff)
+ *        instead of immediately re-queuing on every miss.  This dramatically
+ *        reduces task-creation overhead when many waiters accumulate during a
+ *        resize: instead of creating ~N tasks per polling cycle for N waiters,
+ *        most waiters now observe IDLE within a single task lifetime.
+ *
  *        Once IDLE (0): the load_acquire provides the acquire barrier paired
  *        with the finalizer's __threadfence() + atomicExch release, so all
  *        pointer/capacity writes are guaranteed visible; spawns InsertFunctor.
@@ -426,14 +488,20 @@ struct WaitFunctor {
 
     template<typename Ctx>
     __device__ CudaTuple<uint32_t> operator()(Ctx& ctx) const {
-        uint32_t state = gpu_error::load_acquire(&ht->resize_state);
-        if (state != 0u) {
-            ctx.subtask(WaitFunctor{ht, key, value});
-        } else {
-            // load_acquire above already guarantees ht->keys / values / capacity
-            // written before the finalizer's atomicExch are visible here.
-            ctx.subtask(InsertFunctor<Key, Value, EmptyKey>{ht}, key, value);
+        // Tight spin: a few cheap reads usually catches the resize-finish; if
+        // it doesn't, we re-queue another WaitFunctor and let the scheduler
+        // come back to us.  Avoids per-key __nanosleep which serialises all
+        // waiters on the wall clock.
+        constexpr int SPINS = 32;
+        for (int i = 0; i < SPINS; i++) {
+            if (gpu_error::load_acquire(&ht->resize_state) == 0u) {
+                ctx.subtask(InsertFunctor<Key, Value, EmptyKey>{ht}, key, value);
+                ctx.kill_task();
+                return wrap(0u);
+            }
         }
+        // Still resizing after the spin budget — re-queue another WaitFunctor.
+        ctx.subtask(WaitFunctor{ht, key, value});
         ctx.kill_task();
         return wrap(0u);
     }

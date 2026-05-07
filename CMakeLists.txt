@@ -61,6 +61,43 @@ CPMAddPackage(
   GIT_TAG origin/inlined_commands
 )
 
+# ── Patch upstream gallatin to silence "Duplicate entry kernels named
+#    gallatin::allocators::boot_shared_block_container..." warnings under
+#    compute-sanitizer.  Same root cause as the gpu_singleton fix in main:
+#    a __global__ template kernel in a header gets registered once per TU
+#    when multiple TUs include the header and instantiate the same
+#    Gallatin<…> type.  Wrapping the boot kernels in an anonymous
+#    namespace gives each TU its own internal-linkage copy and the
+#    duplicate-name warning goes away.
+#
+#    Done as an idempotent in-place edit of the cached gallatin source
+#    rather than a fork/PR so the build doesn't depend on an upstream
+#    merge.  Should be removed once gallatin upstream lands the fix.
+if (DEFINED gallatin_SOURCE_DIR)
+  set(GALLATIN_HDR "${gallatin_SOURCE_DIR}/include/gallatin/allocators/gallatin.cuh")
+  if (EXISTS "${GALLATIN_HDR}")
+    file(READ "${GALLATIN_HDR}" _GALLATIN_SRC)
+    string(FIND "${_GALLATIN_SRC}" "ANDES_BOOT_KERNEL_ANON_NS" _gallatin_already_patched)
+    if (_gallatin_already_patched EQUAL -1)
+      # Insert `namespace { ... }` around the two boot_shared_block_container
+      # template kernels.  Anchors are unique block-comment lines so the patch
+      # is robust against minor whitespace drift.
+      string(REPLACE
+        "//boot the allocator memory blocks during initialization"
+        "// ANDES_BOOT_KERNEL_ANON_NS — wrapped to give each TU its own boot kernel\nnamespace {\n//boot the allocator memory blocks during initialization"
+        _GALLATIN_SRC "${_GALLATIN_SRC}")
+      string(REPLACE
+        "template <typename allocator>\n__global__ void print_overhead_kernel("
+        "}  // ANDES_BOOT_KERNEL_ANON_NS\n\ntemplate <typename allocator>\n__global__ void print_overhead_kernel("
+        _GALLATIN_SRC "${_GALLATIN_SRC}")
+      file(WRITE "${GALLATIN_HDR}" "${_GALLATIN_SRC}")
+      message(STATUS "Patched ${GALLATIN_HDR} to wrap boot_shared_block_container in anonymous namespace")
+    else()
+      message(STATUS "gallatin.cuh already patched (ANDES_BOOT_KERNEL_ANON_NS found)")
+    endif()
+  endif()
+endif()
+
 CPMAddPackage (
   NAME argparse
   GITHUB_REPOSITORY p-ranav/argparse

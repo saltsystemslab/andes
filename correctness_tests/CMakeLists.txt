@@ -198,6 +198,22 @@ ConfigureTestExecutable(dynamic_hash_table_tests
     ${WRAPPER_DIR}/dynamic_hash_table_wrapper.cu
     ${GALLATIN_SRC})
 
+# Standalone benchmark binary (no GTest, intentionally NOT registered with
+# gtest_discover_tests so it isn't picked up by run_tests.sh / sanitizer
+# pipeline).  Runs the parametric insert benchmark; intended for
+# `compute-sanitizer`-free perf runs.  Reuses the test's culib.
+add_executable(dynamic_hash_table_benchmark
+    "${CMAKE_CURRENT_SOURCE_DIR}/dynamic_hash_table_benchmark.cpp")
+set_target_properties(dynamic_hash_table_benchmark PROPERTIES
+    CUDA_ARCHITECTURES ${GTEST_GPU_ARCHS}
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    LINKER_LANGUAGE CUDA
+)
+target_include_directories(dynamic_hash_table_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(dynamic_hash_table_benchmark PRIVATE dynamic_hash_table_tests_culib cudadevrt)
+
 # Regression test for "Duplicate entry kernels named ..." compute-sanitizer
 # warnings. Two .cu wrappers each instantiate the same gpu_singleton<T> kernel,
 # forcing the multi-TU registration path that exposed the bug.
@@ -273,5 +289,6 @@ add_dependencies(all_tests
     device_flow_tests
     frontier_tests
     dynamic_hash_table_tests
+    dynamic_hash_table_benchmark
     singleton_multi_tu_tests
 )

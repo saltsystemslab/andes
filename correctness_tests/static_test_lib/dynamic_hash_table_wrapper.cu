@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include <stdio.h>
+#include <chrono>
 
 using namespace andes;
 
@@ -24,6 +25,16 @@ static void ensure_dht_allocator() {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         dht_allocator_initialized = true;
     }
+}
+
+// Init the global allocator once with the requested pool size.  Subsequent
+// calls are no-ops — gallatin's init/free is not safely reentrant across the
+// same process, so the caller (benchmark binary) must size the pool for the
+// largest workload it intends to run.
+static void reset_dht_allocator(uint64_t pool_bytes) {
+    if (dht_allocator_initialized) return;
+    andes_test_init_global_allocator(pool_bytes, 42);
+    dht_allocator_initialized = true;
 }
 
 // ─── Device helper: allocate / release the hash table ────────────────────────
@@ -243,4 +254,63 @@ int test_dht_insert_and_query_1m() {
 
         return (found == (uint32_t)N_KEYS) ? TEST_SUCCESS : TEST_FAILURE;
     }
+}
+
+// ─── Benchmark entry point ───────────────────────────────────────────────────
+//
+// Parametric insert benchmark used by dynamic_hash_table_benchmark (no sanitizer).
+// Caller is responsible for sizing the gallatin pool + executor for n_keys.
+//
+// For N = 100M starting at cap = 1024 and load factor 75 %, the table goes
+// through ~17 doublings and ends at ~134M slots.  Memory use during the
+// benchmark (peak):
+//   • new keys+values during the largest resize  ≈ 4.3 GB
+//   • old keys+values still live during that resize ≈ 2.1 GB
+//   • final table after benchmark settles to ≈ 2.1 GB
+// Pool of 16-24 GB recommended.
+int test_dht_benchmark_inserts(uint64_t n_keys,
+                               uint64_t initial_cap,
+                               uint64_t pool_bytes,
+                               uint32_t n_queues,
+                               uint32_t tasks_per_queue,
+                               uint64_t blocks_in_pool,
+                               uint64_t slots_per_block) {
+    reset_dht_allocator(pool_bytes);
+
+    DHT* ht = make_dht(initial_cap);
+    if (!ht) return TEST_FAILURE;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(
+        n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (!executor) { free_dht(ht); return TEST_FAILURE; }
+
+    auto ins_flow = flow(executor)
+        .for_each(SpawnN{n_keys})
+        .recurse(BulkInsertFunctor{ht})
+        .reduce(SumReduceU32{});
+    auto handle = ins_flow.finalize_with_result().submit(0u);
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double secs = std::chrono::duration<double>(t1 - t0).count();
+
+    uint32_t inserted = handle.get().template get<0>();
+    double mops = (double)n_keys / secs / 1e6;
+
+    printf("\n=== DHT benchmark ===\n");
+    printf("  n_keys             : %llu\n", (unsigned long long)n_keys);
+    printf("  initial_cap        : %llu\n", (unsigned long long)initial_cap);
+    printf("  load factor target : %.0f%%\n",
+           100.0 * (double)DHT::LOAD_NUM / (double)DHT::LOAD_DEN);
+    printf("  inserted (counted) : %u\n", inserted);
+    printf("  insert wall time   : %.3f s\n", secs);
+    printf("  insert throughput  : %.2f Mops/s\n", mops);
+    printf("=====================\n\n");
+
+    TestExecutor::free_on_device(executor);
+    free_dht(ht);
+
+    return (inserted == (uint32_t)n_keys) ? TEST_SUCCESS : TEST_FAILURE;
 }

@@ -53,7 +53,7 @@ struct AndesParams {
  *
  * Usage:
  *
- *   using MyExecutor = andes::Executor<MyTask*, andes::TestContext>;
+ *   using MyExecutor = andes::Executor<MyTask*>;
  *
  *   AndesSystem<MyExecutor> sys;                 // boot with defaults
  *   AndesSystem<MyExecutor> sys{custom_params};  // boot with custom params

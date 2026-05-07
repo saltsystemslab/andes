@@ -5,7 +5,7 @@
 
 using namespace andes;
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 static bool recurse_allocator_initialized = false;
 

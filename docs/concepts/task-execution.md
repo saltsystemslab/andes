@@ -7,7 +7,7 @@ Understanding how Andes executes flows on the GPU.
 The executor manages task queues and launches GPU kernels:
 
 ```cpp
-using TestExecutor = Executor<GpuTaskBase*, TestContext>;
+using TestExecutor = Executor<GpuTaskBase*>;
 
 TestExecutor* executor = TestExecutor::generate_on_device(
     3,      // n_queues: number of task queues

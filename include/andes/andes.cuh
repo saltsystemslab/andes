@@ -17,6 +17,3 @@
 // Operations
 #include <andes/operations/reducer_wrapper.cuh>
 #include <andes/utils/local_vector.cuh>
-
-// Testing
-#include <andes/testing/testContext.cuh>

@@ -1,7 +1,6 @@
 #include "task_executor_wrapper.h"
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/andes_assert.cuh>
-#include <andes/testing/testContext.cuh>
 #include <cuda_runtime.h>
 #include <andes/utils/global_allocator.cuh>
 #include "gallatin_allocator_inst.h"
@@ -114,8 +113,8 @@ struct DeferredTask : public GpuTaskBase {
 
 };
 
-using TestExecutor = Executor<GpuTaskBase*, TestContext>;
-using RecursiveExecutor = Executor<GpuTaskBase*, TestContext>;
+using TestExecutor = Executor<GpuTaskBase*>;
+using RecursiveExecutor = Executor<GpuTaskBase*>;
 
 struct AddOne {
     template<typename Context>

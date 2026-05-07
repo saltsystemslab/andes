@@ -5,7 +5,6 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/global_allocator.cuh>
-#include <andes/testing/testContext.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 
 // CUDA includes

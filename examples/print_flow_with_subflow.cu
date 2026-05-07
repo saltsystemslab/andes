@@ -8,7 +8,7 @@ int main() {
     andes::init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
     
     // Create executor
-    using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+    using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
     TestExecutor* executor = TestExecutor::generate_on_device(32, 100'000, 1'000, 1024);
     
     // Create a subflow

@@ -2,7 +2,7 @@
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 // Transform that takes int and returns (int, int)
 struct MakePair {

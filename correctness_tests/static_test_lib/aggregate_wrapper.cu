@@ -1,14 +1,13 @@
 #include "aggregate_wrapper.h"
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
-#include <andes/testing/testContext.cuh>
 #include <andes/core/task_executor.cuh>
 #include "gallatin_allocator_inst.h"
 #include <gpu_error/log.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 static bool allocator_initialized = false;
 

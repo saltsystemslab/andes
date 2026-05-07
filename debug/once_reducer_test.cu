@@ -6,7 +6,7 @@
 
 using namespace andes;
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 
 // Baseline reducer - copy of SumReduce from for_each_tests

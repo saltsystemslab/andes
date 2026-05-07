@@ -506,11 +506,11 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
  *  - one queue accumulates new tasks
  *  - one queue releases tasks.
  */
-template <typename Task, template<typename, typename, typename> class Context, uint32_t executorBlockSize=256>
+template <typename Task, uint32_t executorBlockSize=256>
 class Executor {
 public:
 
-    using my_type = Executor<Task, Context, executorBlockSize>;
+    using my_type = Executor<Task, executorBlockSize>;
 
     using MultiQueueType = MultiQueue<Task>;
 
@@ -699,25 +699,6 @@ public:
         return queues[(round + 2) % 3].read_task_by_task_id(queue_id, task_id);
 
     }
-
-    //context is per-thread
-    // but points to shared resources
-    // and manages allocation of internal resources.
-    // template<typename TaskType>
-    // auto __device__ get_context(uint64_t threads_per_task, TaskType * task, uint32_t round){
-
-    //     return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task);
-
-    // }
-
-    // //context with smem annotation
-    // template<typename TaskType>
-    // auto __device__ get_context_smem(uint64_t threads_per_task, TaskType * task, uint32_t round, smemAllocType * allocator){
-
-    //     return Context<my_type, TaskType, smemAllocType>(this, task, round, threads_per_task, allocator);
-
-    // }
-
 
     //place into the next queue.
     __device__ void submit(Task task, uint32_t round){

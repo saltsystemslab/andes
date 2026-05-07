@@ -9,10 +9,9 @@ This guide walks you through creating your first Andes flow step-by-step.
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/global_allocator.cuh>
-#include <andes/testing/testContext.cuh>
 
 using namespace andes;
-using TestExecutor = Executor<GpuTaskBase*, TestContext>;
+using TestExecutor = Executor<GpuTaskBase*>;
 ```
 
 ## Step 2: Define Operations
@@ -136,10 +135,9 @@ Free executor resources:
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/global_allocator.cuh>
-#include <andes/testing/testContext.cuh>
 
 using namespace andes;
-using TestExecutor = Executor<GpuTaskBase*, TestContext>;
+using TestExecutor = Executor<GpuTaskBase*>;
 
 struct AddOne {
     template<typename Context>

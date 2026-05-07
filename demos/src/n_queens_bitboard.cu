@@ -2,7 +2,6 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/global_allocator.cuh>
-#include <andes/testing/testContext.cuh>
 #include <cuda_runtime.h>
 #include <stdio.h>
 
@@ -237,7 +236,7 @@ void run_bitboard_n_queens(FILE* csv_file = nullptr) {
     
     init_global_allocator(55ULL * 1024 * 1024 * 1024, 42);
     
-    using ExecutorType = Executor<GpuTaskBase*, TestContext>;
+    using ExecutorType = Executor<GpuTaskBase*>;
     const uint32_t n_queues = 20;
     const uint32_t tasks_per_queue = 4'000'000'000ULL;
     const uint64_t blocks_in_pool = 2'000'000ULL;

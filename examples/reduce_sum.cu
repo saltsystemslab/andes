@@ -2,12 +2,11 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/global_allocator.cuh>
-#include <andes/testing/testContext.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 struct GenerateRange {
     template<typename Context>

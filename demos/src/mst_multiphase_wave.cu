@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
     try{prog.parse_args(argc,argv);}catch(const std::exception&e){std::cerr<<e.what()<<"\n"<<prog;return 1;}
 
     andes::init_global_allocator(30ULL*1024*1024*1024,42);
-    using Exec = Executor<GpuTaskBase*,TestContext>;
+    using Exec = Executor<GpuTaskBase*>;
     auto* executor = Exec::generate_on_device(32,100'000'000,25'000ULL,16384,128);
     cudaDeviceSynchronize();
 

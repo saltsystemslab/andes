@@ -109,7 +109,7 @@ void run_n_queens_frontier() {
 
     init_global_allocator(30ULL * 1024 * 1024 * 1024, 42);
 
-    using ExecutorType = Executor<GpuTaskBase*, TestContext>;
+    using ExecutorType = Executor<GpuTaskBase*>;
     auto* executor = ExecutorType::generate_on_device(32, 100'000'000, 500'000ULL, 1024, 128);
     cudaDeviceSynchronize();
 

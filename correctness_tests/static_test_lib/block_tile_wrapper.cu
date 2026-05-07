@@ -2,14 +2,13 @@
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/testing/testContext.cuh>
 #include "gallatin_allocator_inst.h"
 #include <cuda_runtime.h>
 #include <stdio.h>
 
 using namespace andes;
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 static bool block_tile_allocator_initialized = false;
 

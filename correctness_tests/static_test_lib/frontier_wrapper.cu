@@ -4,7 +4,7 @@
 #include <cuda_runtime.h>
 
 using namespace andes;
-using TestExecutor = Executor<GpuTaskBase*, TestContext, 256>;
+using TestExecutor = Executor<GpuTaskBase*, 256>;
 
 static bool frontier_allocator_initialized = false;
 

@@ -1,14 +1,13 @@
 #include "aggregate_by_key_wrapper.h"
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
-#include <andes/testing/testContext.cuh>
 #include <andes/core/task_executor.cuh>
 #include "gallatin_allocator_inst.h"
 #include <andes/operations/reducer_wrapper.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 constexpr int TEST_SUCCESS = 0;
 constexpr int TEST_FAILURE = 1;

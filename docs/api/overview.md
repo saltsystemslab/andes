@@ -22,7 +22,7 @@ See [Flow Operators](operators.md) for all available operations.
 Manages task queues and GPU execution:
 
 ```cpp
-using TestExecutor = Executor<GpuTaskBase*, TestContext>;
+using TestExecutor = Executor<GpuTaskBase*>;
 TestExecutor* executor = TestExecutor::generate_on_device(
     n_queues, tasks_per_queue, blocks_in_pool, slots_per_block
 );

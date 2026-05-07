@@ -3,12 +3,11 @@
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
-#include <andes/testing/testContext.cuh>
 #include <stdio.h>
 
 using namespace andes;
 
-using TestExecutor = Executor<GpuTaskBase*, TestContext>;
+using TestExecutor = Executor<GpuTaskBase*>;
 
 struct GenerateRange {
     template<typename Ctx>

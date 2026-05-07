@@ -22,7 +22,7 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 | Component | Role |
 |---|---|
 | `GpuTaskBase` | Abstract base for any unit of GPU work |
-| `Executor<Task, Context, BlockSize>` | On-device scheduler; owns queues and memory pool |
+| `Executor<Task, BlockSize>` | On-device scheduler; owns queues and memory pool |
 | `AndesSystem<ExecutorType>` | RAII host wrapper: boots Gallatin + Executor, tears both down |
 | `AndesParams` | Configuration struct with sensible defaults |
 | `flow(executor)` | Entry point for building declarative pipelines |
@@ -40,8 +40,7 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 #include <andes/andes.cuh>
 using namespace andes;
 
-// Choose your executor type (TestContext is the standard context)
-using MyExecutor = Executor<GpuTaskBase*, TestContext>;
+using MyExecutor = Executor<GpuTaskBase*>;
 
 int main() {
     // Boots Gallatin + Executor with defaults sized for H200-class GPUs.
@@ -392,9 +391,6 @@ executor->defer_free(ptr);   // freed after the current round completes
 ### Functor restrictions
 - **No host-side captures** — functors stored in tasks must be GPU-copyable. Use struct fields instead of lambda captures.
 - **No virtual calls in functors** — the flow system uses devirtualized function pointers for performance.
-
-### Context template parameter
-`Executor` is templated as `Executor<Task, Context, BlockSize=256>`. `TestContext` is the standard context and works for all current use cases. Custom contexts must match the `template<Executor, TaskType, smem_allocator>` signature.
 
 ### Fusion rules
 Only `transform` and `filter` fuse. Any `for_each`, `reduce`, `aggregate`, `subflow`, or `while_loop` breaks the fusion chain, creating an explicit task boundary.

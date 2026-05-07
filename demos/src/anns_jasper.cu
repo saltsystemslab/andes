@@ -334,7 +334,7 @@ void run_query_benchmark(const std::string& index_file,
     cudaMemcpyToSymbol(g_graph, &h_graph_data, sizeof(GraphData));
     
     // Create executor
-    using ExecutorType = Executor<GpuTaskBase*, TestContext>;
+    using ExecutorType = Executor<GpuTaskBase*>;
     const uint32_t n_queues = 32;
     const uint32_t tasks_per_queue = 1'000'000;
     const uint64_t blocks_in_pool = 100'000;

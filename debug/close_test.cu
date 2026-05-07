@@ -4,7 +4,7 @@
 
 using namespace andes;
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 struct GenerateRange {
     template<typename Ctx>

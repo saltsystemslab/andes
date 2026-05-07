@@ -6,7 +6,6 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/global_allocator.cuh>
-#include <andes/testing/testContext.cuh>
 #include <cuda_runtime.h>
 #include <stdio.h>
 
@@ -204,7 +203,7 @@ void run(FILE* csv = nullptr) {
     printf("\nSolving %d-queens (wavefront)...\n", N);
     init_global_allocator(55ULL * 1024 * 1024 * 1024, 42);
 
-    using Exec = Executor<GpuTaskBase*, TestContext>;
+    using Exec = Executor<GpuTaskBase*>;
     auto* executor = Exec::generate_on_device(32, 4'000'000'000ULL, 2'000'000ULL, 1024);
     if (!executor) { printf("Failed\n"); return; }
 

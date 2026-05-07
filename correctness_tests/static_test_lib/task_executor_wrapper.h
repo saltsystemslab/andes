@@ -9,15 +9,12 @@
 // Forward declaration
 namespace andes {
     struct GpuTaskBase;
-    
-    template <typename Task, template<typename, typename, typename> class Context, uint32_t BLOCK_SIZE>
+
+    template <typename Task, uint32_t BLOCK_SIZE>
     class Executor;
-    
-    template <typename Executor, typename TaskType, typename smem_allocator>
-    class TestContext;
 }
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext, 256>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*, 256>;
 
 void launch_executor(TestExecutor* executor, uint32_t round);
 

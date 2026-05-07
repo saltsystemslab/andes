@@ -5,7 +5,7 @@
 
 using namespace andes;
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 // Reducer that tracks both min and max
 struct MinMaxReducer {

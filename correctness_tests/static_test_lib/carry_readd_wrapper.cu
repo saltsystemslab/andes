@@ -3,12 +3,11 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include "gallatin_allocator_inst.h"
-#include <andes/testing/testContext.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 // Functors for basic carry/readd test
 struct SplitArgs {

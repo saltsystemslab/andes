@@ -8,9 +8,8 @@
 #include "gallatin_allocator_inst.h"
 #include <andes/utils/andes_assert.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/testing/testContext.cuh>
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*, andes::TestContext>;
+using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 static bool flow_allocator_initialized = false;
 

@@ -514,9 +514,11 @@ __global__ void submit_with_future_kernel(
     ArgPackType initial_args,
     FutureType* future
 ) {
-    // Shared memory usable by an inline Group 0 execution when first_group_ends_with_for_each.
-    // 64 bytes is enough for the smem_allocator header; Group 0 (1-thread for_each) never
-    // allocates from it, so the size does not need to match executor->smem_bytes.
+    // Shared memory usable by an inline Group 0 execution when first_group_inline_safe.
+    // 64 bytes is enough for the smem_allocator header; Group 0 holders are limited
+    // to BUILD_METADATA + FOR_EACH (see TaskPathType::first_group_inline_safe), neither
+    // of which allocates from this buffer, so the size does not need to match
+    // executor->smem_bytes.
     __shared__ uint32_t submit_inline_smem[16];
 
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -528,10 +530,13 @@ __global__ void submit_with_future_kernel(
 
         auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
         if (first_task != nullptr) {
-            if constexpr (TaskPathType::first_group_ends_with_for_each) {
+            if constexpr (TaskPathType::first_group_inline_safe) {
                 // Group 0 is a 1-thread for_each — run it inline here instead of going
                 // through a full kernel round.  The for_each handler will submit Group 1
                 // directly to queues[2] with the correct n_threads_in_task.
+                // The kernel is <<<1,1>>> so the smem_allocator's __syncthreads is a
+                // no-op; we still use the default ctor here for symmetry with the
+                // executor path.
                 smem_allocator inline_alloc(submit_inline_smem, sizeof(submit_inline_smem));
                 first_task->run(inline_alloc, 2, 0, 0);
                 andes::global_free(first_task);

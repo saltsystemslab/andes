@@ -439,6 +439,7 @@
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/autotune.cuh>
+#include <andes/utils/smem_allocator.cuh>
 #include <andes/operations/reduce.cuh>
 #include <andes/core/holder_chain.cuh>
 
@@ -2495,7 +2496,7 @@ struct DeviceFinalizedFlow {
     
     /**
      * @brief Submit flow (fire-and-forget, no result)
-     * 
+     *
      * If input args contain unready futures, the task is deferred
      * to the holder queue until ready.
      */
@@ -2504,13 +2505,13 @@ struct DeviceFinalizedFlow {
         task_path->set_executor(executor, round);
         auto* task = task_path->template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
         if (task) {
-            submit_or_defer(task, round);
+            submit_or_defer_or_inline(task, round);
         }
     }
-    
+
     /**
      * @brief Submit flow with a DeviceFuture for output result retrieval
-     * 
+     *
      * The last task in the flow will automatically write its output
      * to the provided future. If input args contain unready futures,
      * the task is deferred to the holder queue until ready.
@@ -2522,7 +2523,7 @@ struct DeviceFinalizedFlow {
         auto* task = task_path->template createNextTask<0, InitialArgsTuple>(
             make_arg_pack(args...), DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
         if (task) {
-            submit_or_defer(task, round);
+            submit_or_defer_or_inline(task, round);
         }
     }
     
@@ -2539,12 +2540,34 @@ struct DeviceFinalizedFlow {
 
 private:
     template<typename TaskType>
-    __device__ void submit_or_defer(TaskType* task, uint32_t round) {
+    __device__ void submit_or_defer_or_inline(TaskType* task, uint32_t round) {
         __threadfence();
-        if (task->ready()) {
-            executor->submit(task, round);
+        if constexpr (TaskPathType::first_group_inline_safe) {
+            // Group 0 is a 1-thread BUILD_METADATA + FOR_EACH chain.  Run it inline
+            // and let its FOR_EACH handler enqueue Group 1 directly when the task
+            // is ready now.  When inputs include unresolved DeviceFutures we still
+            // defer — running early would dereference them.
+            //
+            // The submit / submit_with_future entry points are conventionally
+            // called by a single thread (one TaskPath / one future per submit), so
+            // we use the no-sync smem_allocator constructor to avoid a block-wide
+            // barrier that would deadlock when this code is reached by only one
+            // thread of a wider parent task.
+            if (task->ready()) {
+                __shared__ uint32_t inline_smem[16];
+                smem_allocator inline_alloc(inline_smem, sizeof(inline_smem),
+                                            smem_allocator_no_sync);
+                task->run(inline_alloc, round, 0, 0);
+                andes::global_free(task);
+            } else {
+                executor->defer(task);
+            }
         } else {
-            executor->defer(task);
+            if (task->ready()) {
+                executor->submit(task, round);
+            } else {
+                executor->defer(task);
+            }
         }
     }
 };

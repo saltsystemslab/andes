@@ -73,6 +73,7 @@ TEST_TARGETS=(
     "recurse_tests"
     "device_flow_tests"
     "frontier_tests"
+    "inline_optimization_tests"
 )
 
 # Build all test targets in parallel via umbrella target

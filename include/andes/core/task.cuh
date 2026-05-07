@@ -1020,14 +1020,17 @@ public:
                     atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
                 }
 
-                // Run subflow Group 0 inline when its first holder has block_size == 1.
-                // block_size > 1 means Group 0 needs cooperative threads; in that case fall
-                // back to normal queue submission so the executor launches the right width.
+                // Run subflow Group 0 inline only when both:
+                //   1. Its first holder has block_size == 1 (no thread cooperation), and
+                //   2. Group 0 contains only inline-safe holders (BUILD_METADATA / FOR_EACH)
+                //      so it cannot call ctx.allocate() on the parent's smem_allocator.
+                // The inline run reuses ctx.shared_allocator: this is safe because SUBFLOW
+                // sets ctx.filter_passed = false below (terminal position in this fused
+                // group), so no further parent holder will allocate after the inline child
+                // returns and possibly advances the bump pointer.  Do NOT remove that
+                // filter_passed=false without re-auditing this invariant.
                 using SubflowTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
-                using SubflowGroup0 = std::decay_t<decltype(
-                    std::declval<typename SubflowTP::fused_groups_type>().template get<0>())>;
-                using SubflowG0First = std::decay_t<decltype(std::declval<SubflowGroup0>().template get<0>())>;
-                if constexpr (SubflowG0First::block_size == 1) {
+                if constexpr (SubflowTP::first_group_inline_safe) {
                     subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
                     andes::global_free(subflow_task);
                 } else {
@@ -1183,13 +1186,14 @@ public:
                 );
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
 
-                // Run while-body subflow Group 0 inline when its first holder has block_size == 1.
-                // Falls back to queue submission if Group 0 needs thread cooperation (block_size > 1).
+                // Run while-body Group 0 inline when it is single-thread AND only
+                // contains inline-safe holders (BUILD_METADATA / FOR_EACH).  Same
+                // ctx.shared_allocator reuse pattern as SUBFLOW; the
+                // ctx.filter_passed = false below this block keeps that reuse safe by
+                // ensuring no parent holder allocates after the inline child runs.  Do
+                // NOT remove that filter_passed=false without re-auditing this invariant.
                 using WhileBodyTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
-                using WhileBodyGroup0 = std::decay_t<decltype(
-                    std::declval<typename WhileBodyTP::fused_groups_type>().template get<0>())>;
-                using WhileBodyG0First = std::decay_t<decltype(std::declval<WhileBodyGroup0>().template get<0>())>;
-                if constexpr (WhileBodyG0First::block_size == 1) {
+                if constexpr (WhileBodyTP::first_group_inline_safe) {
                     subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
                     andes::global_free(subflow_task);
                 } else {

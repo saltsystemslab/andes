@@ -33,6 +33,14 @@ namespace andes {
    * void* ptr = alloc.malloc(128);  // Allocate 128 bytes
    * @endcode
    */
+  // Tag type selecting the no-__syncthreads constructor variant of smem_allocator.
+  // The default constructor calls __syncthreads() in its body, which deadlocks if
+  // it is reached by only some threads of a multi-thread block (e.g. by a
+  // single-thread inline path inside a wider task).  Callers that know they are
+  // single-thread and can NOT issue a block-wide sync use this tag instead.
+  struct smem_allocator_no_sync_t {};
+  inline constexpr smem_allocator_no_sync_t smem_allocator_no_sync{};
+
   struct smem_allocator {
 
     uint32_t * memory;  ///< Pointer to shared memory
@@ -40,7 +48,7 @@ namespace andes {
 
     /**
      * @brief Round bytes up to 16-byte alignment
-     * 
+     *
      * @param n_bytes Number of bytes
      * @return Aligned byte count
      */
@@ -51,7 +59,7 @@ namespace andes {
 
     /**
      * @brief Get raw memory as uint64_t pointer
-     * 
+     *
      * @return Pointer to shared memory as uint64_t*
      */
     __device__ uint64_t * get_raw_memory_uint64(){
@@ -62,7 +70,7 @@ namespace andes {
 
     /**
      * @brief Construct shared memory allocator
-     * 
+     *
      * @param shared_memory Pointer to shared memory
      * @param n_bytes_smem Total shared memory size in bytes
      * @param n_tasks_reserved Number of tasks to reserve space for
@@ -89,6 +97,21 @@ namespace andes {
       //all threads must participate in sync.
       __syncthreads();
 
+    }
+
+
+    // Single-thread inline-path constructor: caller guarantees only one thread is
+    // executing this code path, so the header init does not need a __syncthreads.
+    // Used by inline Group 0 fast paths invoked from the middle of a wider task
+    // where issuing a block-wide barrier would deadlock.
+    __device__ smem_allocator(uint32_t * shared_memory, uint32_t n_bytes_smem,
+                              smem_allocator_no_sync_t){
+      memory = shared_memory;
+      memory[0] = 16;
+      memory[1] = n_bytes_smem;
+      andes_assert(memory[0] <= memory[1],
+                   "Too many bytes requested: space needed is ", memory[0],
+                   " space reserved is ", memory[1], "\n");
     }
 
 

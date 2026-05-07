@@ -122,6 +122,52 @@ public:
         using LastHolder = std::decay_t<decltype(std::declval<Group0>().template get<last_idx>())>;
         return LastHolder::operation == operator_type::FOR_EACH;
     }();
+
+private:
+    // Helper: returns true iff every holder in Group 0 has both
+    //   (a) an operation in the inline-safe whitelist (BUILD_METADATA or
+    //       FOR_EACH), so it will not call ctx.allocate() and overflow the
+    //       64-byte inline smem buffer, and
+    //   (b) block_size == 1, so running the whole group with a single thread
+    //       (tid=0, block_id=0) is correct.
+    // The first_group_ends_with_for_each trait only checks the *first* holder's
+    // block_size, but since BUILD_METADATA is always injected with the default
+    // block_size = 1 a downstream FOR_EACH with .block<N>() would slip through
+    // without this stricter per-holder check.
+    template<typename Group, size_t... Is>
+    static constexpr bool group_holders_inline_safe(std::index_sequence<Is...>) {
+        return (((std::decay_t<decltype(std::declval<Group>().template get<Is>())>::operation
+                      == operator_type::BUILD_METADATA ||
+                  std::decay_t<decltype(std::declval<Group>().template get<Is>())>::operation
+                      == operator_type::FOR_EACH)
+                 && std::decay_t<decltype(std::declval<Group>().template get<Is>())>::block_size == 1
+                ) && ...);
+    }
+
+public:
+    // Stricter trait used at the inline call sites: Group 0 is safe to execute
+    // by a single thread inline only when none of its holders may call
+    // ctx.allocate() and every holder runs at block_size == 1.  We can't
+    // introspect user lambdas, so we whitelist the operations known not to
+    // allocate from ctx.shared_allocator:
+    //   - BUILD_METADATA: injected, only computes metadata for FOR_EACH.
+    //   - FOR_EACH: terminal — its lambda returns DIMS<N> and conventionally
+    //     does not allocate.
+    // The inline buffer used by submit_with_future_kernel and flow::submit is
+    // 64 bytes (48 usable); allowing TRANSFORM/FILTER/etc. in Group 0 would
+    // risk a smem_allocator overflow if the user's functor calls
+    // ctx.allocate().  When this trait is false we fall back to the original
+    // submit-or-defer path, which uses the full executor-sized smem and the
+    // executor-launched block width.
+    static constexpr bool first_group_inline_safe = [] {
+        if constexpr (!first_group_ends_with_for_each) {
+            return false;
+        } else {
+            using Group0 = std::decay_t<decltype(std::declval<fused_groups_type>().template get<0>())>;
+            return group_holders_inline_safe<Group0>(
+                std::make_index_sequence<Group0::size()>{});
+        }
+    }();
     
     // Store the original flow's holder chain type for type computation
     using original_holder_chain_type = typename FlowType::holder_chain_type;
@@ -694,10 +740,35 @@ __device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... a
     auto* task = path->template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
     if (task) {
         __threadfence();
-        if (task->ready()) {
-            executor->submit(task, round);
+        if constexpr (TaskPathType::first_group_inline_safe) {
+            // Group 0 is a 1-thread BUILD_METADATA + FOR_EACH chain — run it inline
+            // here instead of going through a queue round when the task is ready
+            // now.  The for_each handler will submit Group 1 directly with the
+            // correct n_threads_in_task.  When the task has unresolved future
+            // inputs we still defer it — running early would dereference them.
+            //
+            // flow::submit() is fire-and-forget and is conventionally invoked by a
+            // single thread (e.g. inside `if (is_first)`); allocating one TaskPath
+            // via global_malloc above only makes sense in that context.  We use the
+            // no-sync smem_allocator constructor so the inline run does not issue a
+            // block-wide barrier that would deadlock when this site is reached by
+            // only one thread of a wider parent task.
+            if (task->ready()) {
+                __shared__ uint32_t flow_submit_inline_smem[16];
+                smem_allocator inline_alloc(flow_submit_inline_smem,
+                                            sizeof(flow_submit_inline_smem),
+                                            smem_allocator_no_sync);
+                task->run(inline_alloc, round, 0, 0);
+                andes::global_free(task);
+            } else {
+                executor->defer(task);
+            }
         } else {
-            executor->defer(task);
+            if (task->ready()) {
+                executor->submit(task, round);
+            } else {
+                executor->defer(task);
+            }
         }
     }
 }

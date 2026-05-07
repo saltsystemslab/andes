@@ -192,6 +192,12 @@ ConfigureTestExecutable(frontier_tests
     ${WRAPPER_DIR}/frontier_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(inline_optimization_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/inline_optimization_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/inline_optimization_wrapper.cu
+    ${GALLATIN_SRC})
+
 # ── allTests (monolithic, links full static_test_lib) ────────────────
 file(GLOB_RECURSE sources ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
 
@@ -232,6 +238,7 @@ gtest_discover_tests(aggregate_by_key_tests)
 gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
+gtest_discover_tests(inline_optimization_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -255,4 +262,5 @@ add_dependencies(all_tests
     ctx_allocate_tests
     device_flow_tests
     frontier_tests
+    inline_optimization_tests
 )

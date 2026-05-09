@@ -768,7 +768,10 @@ public:
         // Check if arg is a Future pointer
         if constexpr (is_future_ptr_v<T>) {
             if (arg != nullptr && arg->flow_managed) {
-                //printf("CLEANUP: Freeing flow-managed future %p\n", arg);
+                // Future<> (the host class) is not in the framework registry,
+                // so a direct free is safe. DeviceFuture<> is registered and
+                // is freed by drain_framework_registry — and is_future_ptr_v
+                // does not match it, so this branch never sees DeviceFutures.
                 andes::global_free(arg);
             }
         }
@@ -1000,11 +1003,12 @@ public:
                 memset(subflow_future, 0, sizeof(FutureValueType));
                 subflow_future->ready = false;
                 subflow_future->flow_managed = true;
-                
+                subflow_future->fw_slot = andes::register_framework_alloc(future_mem);
+
                 // Create the first task with current args and the future
                 using ArgsTuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
                 auto* subflow_task = subflow_taskpath->template createNextTask<0, ArgsTuple>(
-                    current_args, 
+                    current_args,
                     DIMS<1>(1),
                     nullptr,
                     subflow_future,  // Pass future so subflow writes result
@@ -1152,7 +1156,8 @@ public:
                 memset(subflow_future, 0, sizeof(FutureValueType));
                 subflow_future->ready = false;
                 subflow_future->flow_managed = true;
-                
+                subflow_future->fw_slot = andes::register_framework_alloc(future_mem);
+
                 // Create the subflow task
                 using ArgsTuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
                 

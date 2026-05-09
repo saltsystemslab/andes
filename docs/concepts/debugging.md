@@ -108,6 +108,12 @@ This gives you:
 
 ## See Also
 
+- [Memory Safety](memory-safety.md) — Red zones (`ANDES_POISON`) and a
+  valgrind-style leak tracker (`ANDES_TRACK_ALLOCS`) for catching
+  out-of-bounds writes, use-after-free, double-free, and leaks that
+  ordinary `compute-sanitizer` misses inside Gallatin's pool.
 - [Example: assertions_example.cu](../../examples/assertions_example.cu)
+- [Demo: memory_safety_demo.cu](../../debug/memory_safety_demo.cu) —
+  exercises every memory-safety detection path with intentional bugs.
 - [Installation Guide](../getting-started/installation.md) — Debug build instructions
 - [Performance Stats](stats.md) — Non-intrusive execution monitoring

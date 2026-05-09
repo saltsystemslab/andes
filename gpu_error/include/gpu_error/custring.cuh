@@ -274,7 +274,11 @@ struct custring {
 
     custring mixed = above + decimal_str + below;
 
-    custring(mixed.chars);
+    // Was: `custring(mixed.chars);` — a stray no-op temporary that nvcc 12.8+
+    // rejects (cascades into "redefinition" errors at line 317+). Match the
+    // double-ctor's last two lines (321-322) instead.
+    set_str(mixed.data());
+    set_len(mixed.get_len());
   }
 
   __device__ custring(double number, int precision = 5) {

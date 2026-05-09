@@ -74,6 +74,7 @@ TEST_TARGETS=(
     "device_flow_tests"
     "frontier_tests"
     "singleton_multi_tu_tests"
+    "memory_safety_tests"
 )
 
 # Build all test targets in parallel via umbrella target

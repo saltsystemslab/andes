@@ -41,6 +41,16 @@ sbatch run_tests_h200.sbatch
 - `-DANDES_STATS=ON` — enables per-round task count / timing stats
 - `-DLINFO=ON` — adds `-lineinfo` for NSight Compute profiling
 - `-DPTXAS_VERBOSE=ON` — prints register/smem usage per kernel
+- `-DANDES_POISON=ON` — wraps every allocation with red zones; traps on
+  out-of-bounds writes and use-after-free. See [Memory
+  Safety](docs/concepts/memory-safety.md).
+- `-DANDES_TRACK_ALLOCS=ON` — managed-memory leak tracker. Reports
+  leaks (grouped by `__FILE__:__LINE__`), peak/live stats, and offers a
+  `take_snapshot() / diff_against(snap)` API for bracketing tests.
+  Traps on double-free / unknown-pointer-free.
+- `-DGPU_ARCHS=90` — overrides the autodetect (which probes the local
+  GPU). Useful when the build node has no visible GPU, e.g. an HPC
+  login node. Same flag also applies to `-DGTEST_GPU_ARCHS`.
 
 ## Architecture
 
@@ -86,6 +96,19 @@ All device-side allocation goes through **Gallatin** (a fast segregated-fit GPU 
 - `include/andes/utils/smem_allocator.cuh` — per-block shared-memory bump allocator passed into kernels as `smem_bytes`
 - `include/andes/utils/concurrent_vector.cuh` — lock-free append-only device vector (used by aggregate)
 - `include/andes/utils/local_vector.cuh` — per-task scratch vector
+- `include/andes/utils/alloc_tracker.cuh` — opt-in leak tracker (`ANDES_TRACK_ALLOCS`); managed-memory hash table keyed by pointer, stamps each allocation with file/line/seq. Provides `report_leaks()`, `take_snapshot()`, `diff_against()`.
+- `include/andes/utils/framework_registry.cuh` — managed-memory list that the executor's long-lived allocations (`TaskPath`, `SubTaskPath`, `DeviceFuture`) register into. Drained at host-side flow boundaries (`TaskPath::copy_to_device`, `free_global_allocator`, atexit) so by-design "leaks" are reclaimed without per-task hot-path cost.
+
+### Memory safety modes
+
+Two opt-in debug-only systems for catching memory bugs `compute-sanitizer` cannot see (because Gallatin's pool keeps everything mapped):
+
+- `-DANDES_POISON=ON` — red zones around every allocation, `0xDF` use-after-free fill, traps on OOB / corruption.
+- `-DANDES_TRACK_ALLOCS=ON` — valgrind-style leak tracker with file:line capture, peak/live stats, atexit safety net, snapshot/diff API, double-free traps.
+
+`__builtin_FILE() / __builtin_LINE()` defaults on `global_malloc` / `global_free` capture the call site without any preprocessor macros, so they don't collide with Gallatin's own `global_malloc(uint64_t)` symbol.
+
+Documented in [docs/concepts/memory-safety.md](docs/concepts/memory-safety.md). A runnable demo that exercises every detection path is at [debug/memory_safety_demo.cu](debug/memory_safety_demo.cu).
 
 ### Futures
 

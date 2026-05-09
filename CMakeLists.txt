@@ -24,9 +24,13 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 
 endif()
 
-set(GPU_ARCHS "")
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EvalGpuArchs.cmake)
+# Honor a user-supplied -DGPU_ARCHS=... (e.g. when configuring on a node that
+# cannot see the target GPU). Otherwise probe the local device.
+if(NOT DEFINED GPU_ARCHS OR GPU_ARCHS STREQUAL "")
+  set(GPU_ARCHS "")
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EvalGpuArchs.cmake)
   evaluate_gpu_archs(GPU_ARCHS)
+endif()
 
 #set(CUDA_TOOLKIT_ROOT_DIR /usr/local/cuda-12.1)
 
@@ -131,6 +135,31 @@ option(ANDES_USE_BUDDY_ALLOCATOR "Use toy buddy allocator instead of Gallatin (f
 if(ANDES_USE_BUDDY_ALLOCATOR)
     target_compile_definitions(andes INTERFACE ANDES_USE_BUDDY_ALLOCATOR)
 endif()
+
+# Memory-safety debug modes. Both are opt-in, independent, and intended for
+# debugging only. Do not enable for performance runs.
+option(ANDES_POISON "Wrap every allocation with red zones and trap on OOB/use-after-free" OFF)
+if(ANDES_POISON)
+    target_compile_definitions(andes INTERFACE ANDES_POISON)
+endif()
+
+option(ANDES_TRACK_ALLOCS "Track every allocation in a managed-memory hash table; report leaks at shutdown" OFF)
+if(ANDES_TRACK_ALLOCS)
+    target_compile_definitions(andes INTERFACE ANDES_TRACK_ALLOCS)
+endif()
+
+# Tracker capacity controls (only meaningful when ANDES_TRACK_ALLOCS=ON).
+# Tracker slots = (pool_bytes / ANDES_TRACK_MIN_ALLOC) * ANDES_TRACK_LOAD_FACTOR.
+# At 16 B per slot, an 8 GiB pool with min=32, load=2 needs ~8 GiB managed RAM.
+if(NOT DEFINED ANDES_TRACK_MIN_ALLOC)
+    set(ANDES_TRACK_MIN_ALLOC 32)
+endif()
+if(NOT DEFINED ANDES_TRACK_LOAD_FACTOR)
+    set(ANDES_TRACK_LOAD_FACTOR 2)
+endif()
+target_compile_definitions(andes INTERFACE
+    ANDES_TRACK_MIN_ALLOC=${ANDES_TRACK_MIN_ALLOC}
+    ANDES_TRACK_LOAD_FACTOR=${ANDES_TRACK_LOAD_FACTOR})
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

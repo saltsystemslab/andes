@@ -43,6 +43,7 @@ The `for_each` spawns 100 million tasks dynamically on the GPU. The `transform` 
     - [Device Flows](concepts/device-flows.md) — Constructing flows on-device
     - [Performance Stats](concepts/stats.md) — Measuring execution behavior
     - [Debugging](concepts/debugging.md) — Assertions and cuda-gdb
+    - [Memory Safety](concepts/memory-safety.md) — Poison, leak tracking, snapshot/diff
 - **[API Reference](api/overview.md)** — All operators and configuration
 - **[Examples](examples/basic.md)** — Code examples and patterns
 - **[Autotuning](autotuning.md)** — Finding optimal block sizes

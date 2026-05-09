@@ -41,8 +41,10 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
 # ── GPU architecture detection ───────────────────────────────────────
-set(GTEST_GPU_ARCHS "")
-evaluate_gpu_archs(GTEST_GPU_ARCHS)
+if(NOT DEFINED GTEST_GPU_ARCHS OR GTEST_GPU_ARCHS STREQUAL "")
+  set(GTEST_GPU_ARCHS "")
+  evaluate_gpu_archs(GTEST_GPU_ARCHS)
+endif()
 
 set_target_properties(static_test_lib PROPERTIES 
     CUDA_ARCHITECTURES ${GTEST_GPU_ARCHS}
@@ -201,6 +203,15 @@ ConfigureTestExecutable(singleton_multi_tu_tests
     ${WRAPPER_DIR}/singleton_multi_tu_wrapper_a.cu
     ${WRAPPER_DIR}/singleton_multi_tu_wrapper_b.cu)
 
+# Memory-safety smoke tests. Most assertions are gated on ANDES_POISON /
+# ANDES_TRACK_ALLOCS at runtime via GTEST_SKIP, so this binary is safe to
+# build and run in every configuration.
+ConfigureTestExecutable(memory_safety_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/memory_safety_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/memory_safety_wrapper.cu
+    ${GALLATIN_SRC})
+
 # ── allTests (monolithic, links full static_test_lib) ────────────────
 file(GLOB_RECURSE sources ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
 
@@ -242,6 +253,7 @@ gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
+gtest_discover_tests(memory_safety_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -266,4 +278,5 @@ add_dependencies(all_tests
     device_flow_tests
     frontier_tests
     singleton_multi_tu_tests
+    memory_safety_tests
 )

@@ -118,6 +118,10 @@ struct DeviceFuture {
     bool flow_managed = false;         ///< True if flow system manages lifetime
     ReducerMetadataBase* parent_reducer = nullptr;  ///< If set, decremented when result is written
     void* chained_future = nullptr;    ///< If set, propagate result to this DeviceFuture on set()
+    // Index in the framework allocation registry. cleanup_single_arg /
+    // cleanup_future_holder use it to claim the slot before freeing so the
+    // registry drain doesn't double-free. ~0 means "not registered".
+    unsigned long long fw_slot = ~0ULL;
     
     /**
      * @brief Set the result value

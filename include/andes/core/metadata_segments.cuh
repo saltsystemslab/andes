@@ -584,6 +584,7 @@ private:
         void* mem = andes::global_malloc(sizeof(SubTaskPathType));
         andes_assert(mem != nullptr, "device subflow: failed to allocate TaskPath\n");
         auto* tp = new(mem) SubTaskPathType(sub_injected);
+        andes::register_framework_alloc(mem);
         return InjHolder{tp};
     }
     

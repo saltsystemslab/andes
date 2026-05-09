@@ -90,6 +90,7 @@ __global__ void allocate_and_construct_taskpath_kernel(TaskPathType** out_ptr, I
         void* mem = andes::global_malloc(sizeof(TaskPathType));
         if (mem != nullptr) {
             *out_ptr = new(mem) TaskPathType(injected);
+            andes::register_framework_alloc(mem);
         } else {
             *out_ptr = nullptr;
         }
@@ -453,15 +454,22 @@ public:
     // Static method to construct TaskPath on device with proper vtable
     // Returns TaskPath with transformed holder types (subflows become TaskPath pointers)
     __host__ static auto copy_to_device(FlowType flow_obj) {
+        // Drain any framework allocations from prior flows BEFORE we add new
+        // ones. This is the natural cleanup boundary — the user has just
+        // finished a previous flow's launch_tasks() (which is the timed
+        // region) and is now host-side building the next flow. The drain
+        // therefore lives between timed regions, never inside one.
+        andes::drain_framework_registry();
+
         // Construct injected tuple on host (now includes transformed subflow holders)
         auto injected = ConstructInjectedTuple<flow_chain_type, injected_chain_type>::construct(flow_obj.to_chain());
-        
+
         // Allocate device memory for the output pointer
         TaskPath** d_out_ptr;
         cudaMalloc(&d_out_ptr, sizeof(TaskPath*));
 
         assert(d_out_ptr != nullptr);
-        
+
         // Allocate and construct in a single kernel using global allocator
         allocate_and_construct_taskpath_kernel<TaskPath, injected_chain_type><<<1, 1>>>(d_out_ptr, injected);
         cudaDeviceSynchronize();
@@ -674,6 +682,7 @@ __device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... a
     void* mem = andes::global_malloc(sizeof(TaskPathType));
     andes_assert(mem != nullptr, "flow::submit: failed to allocate TaskPath\n");
     auto* path = new(mem) TaskPathType(injected, executor, round);
+    andes::register_framework_alloc(mem);
 
     auto* task = path->template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
     if (task) {
@@ -700,6 +709,7 @@ __device__ auto flow<ExecutorType, Holders...>::device_finalize()
     void* mem = andes::global_malloc(sizeof(TaskPathType));
     andes_assert(mem != nullptr, "device_finalize: failed to allocate TaskPath\n");
     auto* tp = new(mem) TaskPathType(injected, executor, 0);
+    andes::register_framework_alloc(mem);
     return DeviceFinalizedFlow<FlowType, ExecutorType>{tp, executor};
 }
 

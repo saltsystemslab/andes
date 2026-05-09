@@ -690,7 +690,13 @@ struct extract_reducer_result_holder {
     __device__ auto operator()(Context& ctx) const {
         auto* meta = static_cast<ReducerMetadata<ReducerType>*>(ctx.current_task->reducer_ptr);
         auto result = meta->reducer.get_result();
-        
+
+        // The reducer is done — free its metadata. `result` is a local copy
+        // so it remains valid; any reducer that returns references into
+        // `meta` would already break at this scope boundary anyway.
+        ctx.current_task->reducer_ptr = nullptr;
+        andes::global_free(meta);
+
         // If result is already a CudaTuple, return as-is; otherwise wrap it
         if constexpr (is_cuda_tuple<decltype(result)>::value) {
             return result;
@@ -698,7 +704,7 @@ struct extract_reducer_result_holder {
             return wrap(result);
         }
     }
-    
+
     constexpr extract_reducer_result_holder() = default;
 };
 
@@ -952,8 +958,18 @@ struct cleanup_future_holder {
     
     template<typename Context, typename... Args>
     __device__ auto operator()(Context& ctx, Args&&... args) const {
-        // Free the future
-        andes::global_free(future_ptr);
+        // Free the future. If FutureType is a DeviceFuture (which is
+        // registered with the framework registry), claim the slot first so
+        // drain doesn't double-free.
+        if (future_ptr != nullptr) {
+            if constexpr (requires { future_ptr->fw_slot; }) {
+                if (andes::claim_framework_slot(future_ptr, future_ptr->fw_slot)) {
+                    andes::global_free(future_ptr);
+                }
+            } else {
+                andes::global_free(future_ptr);
+            }
+        }
         // Forward arguments unchanged
         return make_arg_pack(std::forward<Args>(args)...);
     }
@@ -2534,7 +2550,10 @@ struct DeviceFinalizedFlow {
         void* mem = andes::global_malloc(sizeof(DeviceFuture<ResultTypes...>));
         andes_assert(mem != nullptr, "make_future: allocation failed\n");
         memset(mem, 0, sizeof(DeviceFuture<ResultTypes...>));
-        return reinterpret_cast<DeviceFuture<ResultTypes...>*>(mem);
+        auto* f = reinterpret_cast<DeviceFuture<ResultTypes...>*>(mem);
+        f->flow_managed = true;
+        f->fw_slot = andes::register_framework_alloc(mem);
+        return f;
     }
 
 private:

@@ -70,6 +70,7 @@ __host__ inline void free_global_allocator(){
 #endif
   global_allocator_type* local_copy = global_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy);
+  global_gallatin_singleton::write_instance(nullptr);
 }
 
 __device__ inline void* global_malloc(uint64_t num_bytes,
@@ -515,6 +516,10 @@ __host__ inline void free_global_allocator(){
 #endif
   global_allocator_type* local_copy = global_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy);
+  // Clear the singleton so the idempotency guard in init_global_allocator
+  // lets the next call (e.g. next GTest) reinitialize rather than reusing
+  // the now-freed pointer.
+  global_gallatin_singleton::write_instance(nullptr);
 }
 
 // =========================================================================

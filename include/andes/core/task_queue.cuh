@@ -57,7 +57,7 @@ public:
 
         andesMemPool<Task> * host_pool = gpu_error::copy_to_host(ext_pool);
 
-        host_version->block_base = gpu_error::get_device_version<Task*>(host_pool->size);
+        host_version->block_base = gpu_error::get_device_version(host_pool->size);
 
         host_version->n_tasks = 0;
 
@@ -90,7 +90,7 @@ public:
 
         andesMemPool<Task> * host_pool = gpu_error::copy_to_host(ext_pool);
 
-        host_version->block_base = gpu_error::get_device_version<Task*>(host_pool->size);
+        host_version->block_base = gpu_error::get_device_version(host_pool->size);
         host_version->n_tasks = 0;
 
         cudaFreeHost(host_pool);
@@ -109,27 +109,11 @@ public:
 
     __device__ void add_task(Task my_task){
 
-        // Warp-coalesced bump of n_tasks. Threads in the same warp that target
-        // this same queue (matched by `this`) collectively do one atomicAdd
-        // and partition the returned base by intra-warp rank. Threads that
-        // happen to target a different queue (different `this`) still get
-        // their own atomic, but at least lanes hitting the same queue serialize
-        // through a single L2 atomic instead of 32.
-        const unsigned active = __activemask();
-        const unsigned long long key = reinterpret_cast<unsigned long long>(this);
-        const unsigned match = __match_any_sync(active, key);
-        const unsigned my_lane = threadIdx.x & 31u;
-        const unsigned predecessors = match & ((1u << my_lane) - 1u);
-        const unsigned rank = __popc(predecessors);
-        const unsigned count = __popc(match);
-        const int leader_lane = __ffs(match) - 1;
-
-        uint64_t base;
-        if ((int)my_lane == leader_lane){
-            base = atomicAdd((unsigned long long*)&n_tasks, (unsigned long long)count);
-        }
-        base = __shfl_sync(match, base, leader_lane);
-        const uint64_t pos = base + rank;
+        // Per-thread atomic bump. (A warp-coalesced variant using
+        // __match_any_sync was tested but interacts badly with
+        // compute-sanitizer instrumentation; revisit once that's
+        // characterised.)
+        const uint64_t pos = atomicAdd((unsigned long long*)&n_tasks, 1ULL);
 
         const uint32_t log2 = memory_pool->slots_per_block_log2;
         const uint32_t mask = memory_pool->slots_per_block_mask;

@@ -1,0 +1,22 @@
+#!/bin/bash
+#SBATCH --partition=SaltSystemsLab
+#SBATCH --nodelist=d4067
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=24
+#SBATCH --gres=gpu:1
+#SBATCH --job-name=check_perf
+#SBATCH --output=check_perf_%j.log
+#SBATCH --error=check_perf_%j.err
+#SBATCH --time=01:00:00
+
+set -euo pipefail
+module load cuda
+module load cmake
+cd /projects/SaltSystemsLab/hunter/andes
+rm -rf build_release
+mkdir build_release && cd build_release
+cmake .. -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3
+echo "----- BUILD -----"
+cmake --build . --parallel $(nproc) --target task_executor_tests 2>&1 | tail -80
+echo "----- BUILD DONE -----"

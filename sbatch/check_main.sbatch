@@ -17,6 +17,6 @@ cd /projects/SaltSystemsLab/hunter/andes
 rm -rf build_release
 mkdir build_release && cd build_release
 cmake .. -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3
-echo "----- BUILD -----"
-cmake --build . --parallel $(nproc) --target task_executor_tests 2>&1 | tail -80
-echo "----- BUILD DONE -----"
+cmake --build . --parallel $(nproc) --target task_executor_tests 2>&1 | tail -3
+echo "----- task_executor_tests under compute-sanitizer -----"
+compute-sanitizer --tool memcheck --error-exitcode 0 ./correctness_tests/task_executor_tests --gtest_filter='*Future*' 2>&1 | grep -E "RUN|OK|FAILED|cudaError|ERROR SUMMARY"

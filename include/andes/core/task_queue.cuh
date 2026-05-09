@@ -200,10 +200,8 @@ public:
 
     __device__ Task read_task(uint64_t my_task_id){
 
-        // Cross-kernel ordering: the writer kernel ended (and so did its
-        // tail-launched cleanup) before this kernel was launched, so the
-        // pointer and slot stores are already visible. No explicit fence
-        // needed.
+        __threadfence();
+
         const uint32_t log2 = memory_pool->slots_per_block_log2;
         const uint32_t mask = memory_pool->slots_per_block_mask;
         uint64_t my_task_buffer = my_task_id >> log2;
@@ -239,9 +237,8 @@ public:
             andes::global_free((void *)block_base[block_index]);
         }
 
-        // Re-arm for the next round. A release-store paired with the
-        // load-acquire in add_task closes the round-to-round ordering.
         gpu_error::store_release(&block_base[block_index], (Task*)nullptr);
+        __threadfence();
     }
 
     __device__ uint64_t get_n_tasks(){

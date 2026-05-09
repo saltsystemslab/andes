@@ -99,6 +99,7 @@ TOTAL_SANITIZER_ERRORS=0
 TOTAL_TEST_METHODS=0
 PASSED_TEST_METHODS=0
 FAILED_TEST_METHODS=0
+SKIPPED_TEST_METHODS=0
 
 for test in "${TESTS[@]}"; do
     if [ -f "correctness_tests/$test" ]; then
@@ -108,15 +109,14 @@ for test in "${TESTS[@]}"; do
         echo "========================================" | tee -a "$RESULTS_FILE"
         
         TEST_OUTPUT=$(mktemp)
-        
+
         if [ "$USE_SANITIZER" = true ]; then
-            # Run with compute-sanitizer and capture output
-            if compute-sanitizer --tool memcheck "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"; then
-                TEST_PASSED=true
-            else
-                TEST_PASSED=false
-            fi
-            
+            # Run with compute-sanitizer. Use PIPESTATUS[0] — evaluating the
+            # `if` on the pipeline checks tee's exit (always 0), not the
+            # test binary's exit.
+            compute-sanitizer --tool memcheck "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"
+            BINARY_EXIT=${PIPESTATUS[0]}
+
             # Count sanitizer errors
             SANITIZER_ERRORS=$(grep -c "========= ERROR SUMMARY:" "$TEST_OUTPUT" 2>/dev/null || echo "0")
             SANITIZER_ERRORS=$(echo "$SANITIZER_ERRORS" | tr -d '[:space:]')
@@ -128,37 +128,54 @@ for test in "${TESTS[@]}"; do
             fi
         else
             # Run without sanitizer
-            if "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"; then
-                TEST_PASSED=true
-            else
-                TEST_PASSED=false
-            fi
+            "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"
+            BINARY_EXIT=${PIPESTATUS[0]}
         fi
-        
-        # Check for test failures in output
-        FAILED_COUNT=$(grep -c "\[  FAILED  \]" "$TEST_OUTPUT" 2>/dev/null || echo "0")
-        PASSED_COUNT=$(grep -c "\[       OK \]" "$TEST_OUTPUT" 2>/dev/null || echo "0")
-        # Strip whitespace and ensure numeric
-        FAILED_COUNT=$(echo "$FAILED_COUNT" | tr -d '[:space:]')
-        PASSED_COUNT=$(echo "$PASSED_COUNT" | tr -d '[:space:]')
-        TEST_COUNT=$((FAILED_COUNT + PASSED_COUNT))
-        
+
+        # Count test outcomes — include SKIPPED so the total reflects what GTest ran.
+        # Use || true (not || echo "0") because grep -c always prints the count
+        # (including "0") and exits 1 on zero matches; || echo "0" would
+        # concatenate a second "0" producing "00".
+        # Match only per-test result lines (they include timing "(N ms)").
+        # The GTest summary block reuses [  FAILED  ] / [  SKIPPED ] without
+        # timing, so filtering on "([0-9]* ms)" avoids double-counting.
+        FAILED_COUNT=$(grep -cP "\[  FAILED  \].*\(\d+ ms\)" "$TEST_OUTPUT" 2>/dev/null || true)
+        PASSED_COUNT=$(grep -cP "\[       OK \].*\(\d+ ms\)" "$TEST_OUTPUT" 2>/dev/null || true)
+        SKIPPED_COUNT=$(grep -cP "\[  SKIPPED \].*\(\d+ ms\)" "$TEST_OUTPUT" 2>/dev/null || true)
+        FAILED_COUNT="${FAILED_COUNT:-0}"; FAILED_COUNT=$(echo "$FAILED_COUNT" | tr -d '[:space:]')
+        PASSED_COUNT="${PASSED_COUNT:-0}"; PASSED_COUNT=$(echo "$PASSED_COUNT" | tr -d '[:space:]')
+        SKIPPED_COUNT="${SKIPPED_COUNT:-0}"; SKIPPED_COUNT=$(echo "$SKIPPED_COUNT" | tr -d '[:space:]')
+        TEST_COUNT=$((FAILED_COUNT + PASSED_COUNT + SKIPPED_COUNT))
+
         # Accumulate totals
         TOTAL_TEST_METHODS=$((TOTAL_TEST_METHODS + TEST_COUNT))
         PASSED_TEST_METHODS=$((PASSED_TEST_METHODS + PASSED_COUNT))
         FAILED_TEST_METHODS=$((FAILED_TEST_METHODS + FAILED_COUNT))
-        
+        SKIPPED_TEST_METHODS=$((SKIPPED_TEST_METHODS + SKIPPED_COUNT))
+
+        # A suite fails if the binary exited non-zero OR any GTest method failed.
+        # Checking both catches: (a) crashes before GTest output, (b) GTest
+        # failures where compute-sanitizer swallows the exit code.
+        if [ "$BINARY_EXIT" -ne 0 ] || [ "$FAILED_COUNT" -gt 0 ]; then
+            TEST_PASSED=false
+        else
+            TEST_PASSED=true
+        fi
+
         if [ "$TEST_PASSED" = true ]; then
-            echo -e "${GREEN}✓ $test PASSED${NC} ($TEST_COUNT tests)" | tee -a "$RESULTS_FILE"
+            echo -e "${GREEN}✓ $test PASSED${NC} ($PASSED_COUNT passed, $SKIPPED_COUNT skipped)" | tee -a "$RESULTS_FILE"
             PASSED=$((PASSED + 1))
         else
-            echo -e "${RED}✗ $test FAILED${NC} ($FAILED_COUNT failed, $PASSED_COUNT passed)" | tee -a "$RESULTS_FILE"
+            echo -e "${RED}✗ $test FAILED${NC} ($FAILED_COUNT failed, $PASSED_COUNT passed, $SKIPPED_COUNT skipped)" | tee -a "$RESULTS_FILE"
             FAILED=$((FAILED + 1))
             FAILED_TESTS+=("$test")
-            
-            # Extract failed test names
-            echo "  Failed tests:" | tee -a "$RESULTS_FILE"
-            grep "\[  FAILED  \]" "$TEST_OUTPUT" | sed 's/^/    /' | tee -a "$RESULTS_FILE"
+
+            if [ "$TEST_COUNT" -eq 0 ] && [ "$BINARY_EXIT" -ne 0 ]; then
+                echo "  (binary crashed before producing any GTest output)" | tee -a "$RESULTS_FILE"
+            else
+                echo "  Failed tests:" | tee -a "$RESULTS_FILE"
+                grep "\[  FAILED  \]" "$TEST_OUTPUT" | sed 's/^/    /' | tee -a "$RESULTS_FILE"
+            fi
         fi
         
         rm -f "$TEST_OUTPUT"
@@ -188,6 +205,9 @@ if [ $FAILED_TEST_METHODS -gt 0 ]; then
     echo -e "  ${RED}Failed: $FAILED_TEST_METHODS${NC}" | tee -a "$RESULTS_FILE"
 else
     echo "  Failed: $FAILED_TEST_METHODS" | tee -a "$RESULTS_FILE"
+fi
+if [ $SKIPPED_TEST_METHODS -gt 0 ]; then
+    echo "  Skipped: $SKIPPED_TEST_METHODS" | tee -a "$RESULTS_FILE"
 fi
 
 if [ $FAILED -gt 0 ]; then

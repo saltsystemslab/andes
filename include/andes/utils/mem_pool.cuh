@@ -25,16 +25,26 @@ public:
     volatile uint32_t allocate_index;
     uint32_t size;
     uint32_t slots_per_block;
+    uint32_t slots_per_block_log2;
+    uint32_t slots_per_block_mask;
     T * pool;
-    
+
 
     static __host__ my_type * generate_on_device(uint64_t blocks_in_pool, uint64_t slots_per_block){
+
+        if (slots_per_block == 0 || (slots_per_block & (slots_per_block - 1)) != 0) {
+            throw std::invalid_argument("andesMemPool: slots_per_block must be a power of two");
+        }
 
         my_type * host_version = gallatin::utils::get_host_version<my_type>();
 
         host_version->allocate_index = 0;
         host_version->size = blocks_in_pool;
         host_version->slots_per_block = slots_per_block;
+        host_version->slots_per_block_mask = (uint32_t)slots_per_block - 1u;
+        uint32_t log2 = 0;
+        for (uint64_t v = slots_per_block; v > 1; v >>= 1) ++log2;
+        host_version->slots_per_block_log2 = log2;
 
 
         //raw bytes needed to sustain the bool.
@@ -75,20 +85,6 @@ public:
 
     }
 
-    __device__ void allocate_bulk_from_pool(T** buffers, uint64_t n_buffers){
-
-        if (threadIdx.x == 0) {
-            uint32_t* addr = (uint32_t*)&allocate_index;
-            uint32_t my_pool_slot = atomicAdd(addr, (uint32_t)n_buffers);
-            
-            for (uint64_t i = 0; i < n_buffers; i++){
-                gpu_error::store_release(&buffers[i], pool + (slots_per_block * ((my_pool_slot + i) % size)));
-            }
-        }
-        __syncthreads();
-
-    }
-    
 };
 
 } // namespace andes

@@ -49,6 +49,9 @@ __host__ inline void drain_framework_registry();
 __host__ inline void destroy_framework_registry();
 
 __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t /*seed*/, bool print_info=false, bool /*running_calloc*/=false){
+  // See note on the gallatin variant: must be idempotent because each test
+  // TU calls it through its own static guard.
+  if (global_gallatin_singleton::read_instance() != nullptr) return;
 printf("Init Buddy allocator\n");
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
@@ -274,6 +277,14 @@ struct AndesPoisonHeader {
 };
 
 __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t seed, bool print_info=false, bool running_calloc=false){
+  // Idempotent: every TU that owns an executor wrapper calls this through
+  // its own per-TU `ensure_allocator_initialized_*` guard, so without an
+  // early-return we'd reinit Gallatin once per TU, leaking the prior
+  // instance AND orphaning every entry in the framework registry (which
+  // is keyed by pointers into the previous Gallatin's pool). The first
+  // call wins; later calls are no-ops.
+  if (global_gallatin_singleton::read_instance() != nullptr) return;
+
   printf("Init Gallatin\n");
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, seed, print_info, running_calloc);
   global_gallatin_singleton::write_instance(local_copy);

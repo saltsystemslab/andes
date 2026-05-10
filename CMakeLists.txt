@@ -65,6 +65,41 @@ CPMAddPackage(
   GIT_TAG origin/inlined_commands
 )
 
+# Patch boot_shared_block_container and boot_shared_block_container_one_thread
+# into an anonymous namespace so compute-sanitizer doesn't flag them as
+# "Duplicate entry kernels" when multiple TUs include gallatin.cuh.
+# The marker comment lets us skip the patch on re-configure.
+if(gallatin_SOURCE_DIR)
+  set(_gallatin_cuh "${gallatin_SOURCE_DIR}/include/gallatin/allocators/gallatin.cuh")
+  if(EXISTS "${_gallatin_cuh}")
+    file(READ "${_gallatin_cuh}" _gallatin_content)
+    if(NOT _gallatin_content MATCHES "andes-anon-patch")
+      execute_process(
+        COMMAND python3 -c
+          "import sys
+path = sys.argv[1]
+with open(path) as f:
+    t = f.read()
+# Open anon namespace before first boot kernel, close it before print_overhead_kernel
+t = t.replace(
+    'template <typename allocator>\\n__global__ void boot_shared_block_container(',
+    'namespace { // andes-anon-patch\\ntemplate <typename allocator>\\n__global__ void boot_shared_block_container(')
+t = t.replace(
+    'template <typename allocator>\\n__global__ void print_overhead_kernel(',
+    '} // end andes-anon-patch\\ntemplate <typename allocator>\\n__global__ void print_overhead_kernel(')
+with open(path, 'w') as f:
+    f.write(t)
+print('Patched ' + path)"
+        "${_gallatin_cuh}"
+        RESULT_VARIABLE _patch_result
+      )
+      if(NOT _patch_result EQUAL 0)
+        message(WARNING "Failed to patch Gallatin boot_shared_block_container")
+      endif()
+    endif()
+  endif()
+endif()
+
 CPMAddPackage (
   NAME argparse
   GITHUB_REPOSITORY p-ranav/argparse

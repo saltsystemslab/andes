@@ -201,7 +201,7 @@ __device__ inline bool is_global_host_allocator_init(){
   return global_host_gallatin_singleton::instance() != nullptr;
 }
 
-namespace _framework_drain_detail_buddy {
+namespace {
 __global__ inline void framework_drain_kernel() {
   FrameworkAllocRegistry* reg = framework_registry_singleton::instance();
   if (reg == nullptr) return;
@@ -217,12 +217,12 @@ __global__ inline void framework_drain_kernel() {
   }
   if (tid == 0) reg->count = 0;
 }
-}  // namespace _framework_drain_detail_buddy
+}  // anonymous namespace
 
 __host__ inline void drain_framework_registry() {
   FrameworkAllocRegistry* reg = framework_registry_singleton::read_instance();
   if (reg == nullptr || reg->count == 0) return;
-  _framework_drain_detail_buddy::framework_drain_kernel<<<32, 256>>>();
+  framework_drain_kernel<<<32, 256>>>();
   cudaDeviceSynchronize();
 }
 
@@ -465,7 +465,7 @@ __device__ inline void _andes_poison_free_on(Alloc* alloc, void* user_ptr){
 // Framework registry drain (defined after poison helpers, which it uses
 // when ANDES_POISON is enabled).
 // =========================================================================
-namespace _framework_drain_detail {
+namespace {
 __global__ inline void framework_drain_kernel() {
   FrameworkAllocRegistry* reg = framework_registry_singleton::instance();
   if (reg == nullptr) return;
@@ -488,12 +488,12 @@ __global__ inline void framework_drain_kernel() {
   }
   if (tid == 0) reg->count = 0;
 }
-}  // namespace _framework_drain_detail
+}  // anonymous namespace
 
 __host__ inline void drain_framework_registry() {
   FrameworkAllocRegistry* reg = framework_registry_singleton::read_instance();
   if (reg == nullptr || reg->count == 0) return;
-  _framework_drain_detail::framework_drain_kernel<<<32, 256>>>();
+  framework_drain_kernel<<<32, 256>>>();
   cudaDeviceSynchronize();
 }
 

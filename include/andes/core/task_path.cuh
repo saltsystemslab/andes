@@ -83,6 +83,10 @@ struct ComputeTaskNDims {
     static constexpr uint32_t value = Helper<TaskIndex>::value;
 };
 
+// Anonymous namespace: gives each TU a unique kernel symbol so
+// compute-sanitizer doesn't flag "Duplicate entry kernels".
+namespace {
+
 // Helper kernel to allocate and construct TaskPath using global allocator
 template<typename TaskPathType, typename InjectedChainType>
 __global__ void allocate_and_construct_taskpath_kernel(TaskPathType** out_ptr, InjectedChainType injected) {
@@ -96,6 +100,8 @@ __global__ void allocate_and_construct_taskpath_kernel(TaskPathType** out_ptr, I
         }
     }
 }
+
+} // anonymous namespace
 
 template<typename FlowType, typename ExecutorType>
 class TaskPath : public TaskPathBase {

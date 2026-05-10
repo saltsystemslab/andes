@@ -39,6 +39,10 @@ namespace andes {
 
 
 
+// Anonymous namespace: gives each TU a unique kernel symbol so
+// compute-sanitizer doesn't flag "Duplicate entry kernels".
+namespace {
+
 // Kernel that runs tasks.
 // Handles task execution.
 template <typename Executor>
@@ -490,11 +494,13 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             
         }
 
-    } 
+    }
 
 
 
 }
+
+} // anonymous namespace
 
 
 /**

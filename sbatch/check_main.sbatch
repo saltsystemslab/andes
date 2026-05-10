@@ -3,7 +3,7 @@
 #SBATCH --nodelist=d4067
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=24
+#SBATCH --cpus-per-task=128
 #SBATCH --gres=gpu:1
 #SBATCH --job-name=check_perf
 #SBATCH --output=check_perf_%j.log

@@ -2,7 +2,7 @@
 #SBATCH --partition=gpu-interactive
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=24
+#SBATCH --cpus-per-task=128
 #SBATCH --gres=gpu:h200
 #SBATCH --job-name=andes_memsafe
 #SBATCH --output=andes_memsafe_%j.log

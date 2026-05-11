@@ -1259,7 +1259,8 @@ struct lambda_holder {
     }
 };
 
-// Specialized holder for for_each - functor provides dims via get_dims()
+// Holder for for_each — the lambda's operator()(ctx, args...) returns DIMS<N>(...).
+// Lambdas are supported natively; no get_dims() member is required on the functor.
 //
 // may_smem_alloc: opt-out tag for the inline Group 0 optimization.  When
 // false (the default) the inline path in TaskPath::first_group_inline_safe
@@ -1281,10 +1282,6 @@ struct for_each_holder {
     LambdaType lambda;
 
     __host__ __device__ for_each_holder(LambdaType lam) : lambda(lam) {}
-
-    __device__ auto get_dims() const {
-        return lambda.get_dims();
-    }
 
     template<typename ContextType, typename... Args>
     __host__ __device__ auto apply(ContextType& ctx, Args&&... args) const {
@@ -1684,35 +1681,39 @@ public:
     
     /**
      * @brief Add a parallel reduction operation to the flow
-     * 
+     *
      * Combines multiple values into a single result using parallel reduction.
-     * The reducer must inherit from ReducerBase and implement aggregate(),
-     * get_result(), and default_value() methods.
-     * 
-     * @tparam F Reducer type (must inherit from ReducerBase)
+     * The easiest way to build a reducer is `andes::make_reducer(...)` or one
+     * of the convenience helpers `sum_reducer<T>()`, `max_reducer<T>()`,
+     * `min_reducer<T>()` (see `andes/operations/lambda_reducer.cuh`). A
+     * struct-based reducer (inheriting `ReducerBase` or matching the
+     * identity/combine/commit interface) also works.
+     *
+     * @tparam F Reducer type
      * @param func Reducer instance
      * @return New flow with reduction appended
-     * 
+     *
      * @note Not fusable - creates task boundary
-     * @note Uses atomic operations for thread-safe aggregation
      * @note Result is automatically extracted after reduction completes
-     * 
-     * **Example**:
+     *
+     * **Example** (lambda — recommended):
      * ```cpp
-     * struct SumReducer : ReducerBase<SumReducer, int> {
-     *     __device__ void aggregate(int* acc, int value) {
-     *         atomicAdd(acc, value);
-     *     }
-     *     __device__ int get_result() const { return accumulator; }
-     *     __device__ static int default_value() { return 0; }
-     * };
-     * 
-     * auto flow = flow()
-     *     .transform([](auto& ctx, int x) { return x * 2; })
-     *     .reduce(SumReducer{});  // Sum all values
+     * #include <andes/operations/lambda_reducer.cuh>
+     *
+     * auto flow = flow(executor)
+     *     .transform([] __device__ (auto& ctx, int x) { return wrap(x * 2); })
+     *     .reduce(andes::sum_reducer<int>());
+     *
+     * // Or, build a custom reducer from three lambdas:
+     * auto flow2 = flow(executor)
+     *     .transform([] __device__ (auto& ctx, int x) { return wrap(x); })
+     *     .reduce(andes::make_reducer(
+     *         [] __host__ __device__ ()              { return 0; },
+     *         [] __host__ __device__ (int a, int b)  { return a + b; },
+     *         [] __device__         (int* p, int v)  { atomicAdd(p, v); }));
      * ```
-     * 
-     * @see ReducerBase
+     *
+     * @see make_reducer, sum_reducer, max_reducer, min_reducer
      */
     template<typename F>
     __host__ __device__ auto reduce(F func) {
@@ -1755,38 +1756,23 @@ public:
     
     /**
      * @brief Add a parallel iteration operation to the flow
-     * 
-     * Executes a functor for each element in a multi-dimensional range.
-     * The functor must provide a get_dims() method that returns the iteration
-     * dimensions.
-     * 
-     * @tparam F Functor type with get_dims() method
+     *
+     * The functor's `operator()(ctx, args...)` returns a `DIMS<N>(...)`
+     * value describing how many child tasks to spawn. Lambdas work
+     * natively — no `get_dims()` member needed.
+     *
+     * @tparam F Lambda or functor type. operator() must return DIMS<N>.
      * @param func Iteration functor
      * @return New flow with for_each appended
-     * 
+     *
      * @note Not fusable - creates task boundary
      * @note Executes in parallel across all indices
-     * 
-     * **Example**:
+     *
+     * **Example** (lambda):
      * ```cpp
-     * struct Process2D {
-     *     int width, height;
-     *     
-     *     __device__ Dims get_dims() const { 
-     *         return Dims{width, height}; 
-     *     }
-     *     
-     *     template<typename Context>
-     *     __device__ void operator()(Context& ctx, int input) const {
-     *         int x = ctx.index.x;
-     *         int y = ctx.index.y;
-     *         // Process element at (x, y) with input value
-     *     }
-     * };
-     * 
-     * auto flow = flow()
-     *     .transform([](auto& ctx, int x) { return x + 1; })
-     *     .for_each(Process2D{1024, 768});
+     * auto flow = flow(executor)
+     *     .for_each([] __device__ (auto& ctx, int n) { return DIMS<1>(n); })
+     *     .transform([] __device__ (auto& ctx, int x) { return wrap(x + 1); });
      * ```
      */
     template<typename F>

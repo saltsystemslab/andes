@@ -375,6 +375,13 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, KArgs::tile_size>;
 
+    // Detect the standalone-reduce case: the holder chain contains only the
+    // reducer (no upstream transform fused in). This happens when an upstream
+    // op (e.g. transform with mismatched block_size, or filter) creates a task
+    // boundary, so the reduce kernel runs against per-task args directly.
+    constexpr bool first_is_reducer =
+        HCT::template holder_at<0>::operation == operator_type::REDUCE;
+
     extern __shared__ uint32_t smem[];
 #if ANDES_REDUCE_USE_TREE
     value_type* reduce_buf = reinterpret_cast<value_type*>(smem);
@@ -389,16 +396,26 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     uint32_t tasks_per_cuda_block = blockDim.x / BS;
     uint32_t local_task_id = threadIdx.x / BS;
     uint32_t block_rank = threadIdx.x % BS;
-    auto& transform_lambda = kargs.holder_chain.holders.template get<0>().lambda;
 
     for (uint64_t base = blockIdx.x * tasks_per_cuda_block; base < n_logical_tasks; base += gridDim.x * tasks_per_cuda_block) {
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
         if (valid) {
             LCtx ctx{allocator, logical_tid, block_rank};
-            auto result = local_args.apply_with_context(transform_lambda, ctx);
-            if (block_rank == 0)
-                local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+            if constexpr (first_is_reducer) {
+                // Standalone reduce: args already hold the per-task value(s).
+                // Pull the value out directly and combine, without invoking the
+                // reducer's operator() (which would atomically commit too early).
+                if (block_rank == 0) {
+                    auto val = local_args.template get<0>();
+                    local_accum = reducer_wrapper_type::combine(local_accum, val);
+                }
+            } else {
+                auto& transform_lambda = kargs.holder_chain.holders.template get<0>().lambda;
+                auto result = local_args.apply_with_context(transform_lambda, ctx);
+                if (block_rank == 0)
+                    local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+            }
         }
     }
 

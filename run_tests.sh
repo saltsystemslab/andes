@@ -65,6 +65,7 @@ TEST_TARGETS=(
     "subflow_tests"
     "while_loop_tests"
     "reducer_tests"
+    "lambda_reducer_tests"
     "close_tests"
     "local_vector_tests"
     "carry_readd_tests"

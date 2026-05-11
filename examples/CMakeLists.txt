@@ -8,6 +8,8 @@ ConfigureExecutableAndes(filter_example "${CMAKE_CURRENT_SOURCE_DIR}/filter_exam
 ConfigureExecutableAndes(multi_value_operations "${CMAKE_CURRENT_SOURCE_DIR}/multi_value_operations.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(for_each_parallel "${CMAKE_CURRENT_SOURCE_DIR}/for_each_parallel.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(reduce_sum "${CMAKE_CURRENT_SOURCE_DIR}/reduce_sum.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(lambda_pipeline "${CMAKE_CURRENT_SOURCE_DIR}/lambda_pipeline.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(lambda_custom_reducer "${CMAKE_CURRENT_SOURCE_DIR}/lambda_custom_reducer.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(aggregate_collect "${CMAKE_CURRENT_SOURCE_DIR}/aggregate_collect.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(print_flow_structure "${CMAKE_CURRENT_SOURCE_DIR}/print_flow_structure.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 

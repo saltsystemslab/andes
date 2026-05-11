@@ -24,7 +24,11 @@ struct MultiplyTwo {
 int main() {
     andes::init_global_allocator(8ULL*1024*1024*1024, 42);
     
-    TestExecutor* executor = TestExecutor::generate_on_device(3, 100, 10, 64);
+    TestExecutor* executor = TestExecutor::builder()
+        .max_threads_per_task(4)
+        .tasks_per_queue(100)
+        .pool_capacity(640)
+        .build();
     
     auto my_flow = flow(executor)
         .transform(AddOne{})

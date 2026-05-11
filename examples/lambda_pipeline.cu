@@ -19,7 +19,11 @@ using Exec = Executor<GpuTaskBase*>;
 
 int main() {
     andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
-    Exec* exec = Exec::generate_on_device(10, 1000, 100, 64);
+    Exec* exec = Exec::builder()
+        .max_threads_per_task(128)
+        .tasks_per_queue(1000)
+        .pool_capacity(6400)
+        .build();
 
     auto handle = flow(exec)
         .for_each ([] __device__ (auto& ctx, int n)        { return DIMS<1>(n); })

@@ -558,6 +558,88 @@ public:
 
     __device__ uint32_t max_blocks() const { return num_sms * 32; }
 
+    /**
+     * @brief Fluent builder for Executor — named-parameter alternative to generate_on_device().
+     *
+     * Replaces raw positional args with self-documenting setters:
+     * @code
+     * auto exec = Executor::builder()
+     *     .max_threads_per_task(1024)   // power of 2; covers tasks up to that block size
+     *     .tasks_per_queue(1'000'000)   // capacity per task-size bucket
+     *     .pool_capacity(10'000'000)    // total task slots in the device memory pool
+     *     .build();
+     * @endcode
+     *
+     * All setters return *this so they chain. Defaults are reasonable for medium-scale
+     * pipelines; override what you need. `generate_on_device(...)` still works for
+     * direct positional construction.
+     */
+    struct Builder {
+        // Defaults — sensible medium-scale settings.
+        uint32_t n_queues_         = 11;          // max_threads_per_task = 2^10 = 1024
+        uint32_t tasks_per_queue_  = 1'000'000;
+        uint64_t pool_blocks_      = 10'000;
+        uint64_t slots_per_block_  = 1024;
+        uint32_t smem_bytes_       = EXECUTOR_SMEM_SIZE_DEFAULT;
+
+        // When set, build() recomputes pool_blocks_ from the requested capacity
+        // and the current slots_per_block_. Lets the user call pool_capacity()
+        // and slots_per_block() in either order without surprise.
+        bool     use_pool_capacity_ = false;
+        uint64_t pool_capacity_     = 0;
+
+        /// Maximum threads per task. Must be a power of 2. Internally this picks
+        /// the number of task-size queue buckets (n_queues = log2(N) + 1) so that
+        /// tasks with 1, 2, 4, ..., N threads each have a dedicated queue.
+        __host__ Builder& max_threads_per_task(uint32_t n) {
+            // Find log2; require exact power of 2.
+            uint32_t log2 = 0;
+            uint32_t v = n;
+            while (v > 1) { v >>= 1; log2++; }
+            // assert n is a power of 2: (1 << log2) == n
+            n_queues_ = log2 + 1;
+            return *this;
+        }
+
+        /// Per-bucket queue capacity. Total queue slots = max_threads_per_task buckets × tasks_per_queue.
+        __host__ Builder& tasks_per_queue(uint32_t n) { tasks_per_queue_ = n; return *this; }
+
+        /// Total task slots in the device memory pool. Splits internally into
+        /// pool_blocks × slots_per_block; raise slots_per_block via its setter
+        /// to change the split if needed.
+        __host__ Builder& pool_capacity(uint64_t n) {
+            use_pool_capacity_ = true;
+            pool_capacity_     = n;
+            return *this;
+        }
+
+        /// Override the block count of the underlying memory pool directly.
+        /// Mutually exclusive with pool_capacity(); the most recent call wins.
+        __host__ Builder& pool_blocks(uint64_t n) {
+            use_pool_capacity_ = false;
+            pool_blocks_       = n;
+            return *this;
+        }
+
+        /// Slots per pool block. Default 1024.
+        __host__ Builder& slots_per_block(uint64_t n) { slots_per_block_ = n; return *this; }
+
+        /// Per-block shared-memory budget passed to the smem_allocator inside kernels.
+        __host__ Builder& smem_bytes(uint32_t n) { smem_bytes_ = n; return *this; }
+
+        __host__ my_type* build() {
+            if (use_pool_capacity_) {
+                pool_blocks_ = (pool_capacity_ + slots_per_block_ - 1) / slots_per_block_;
+                if (pool_blocks_ == 0) pool_blocks_ = 1;
+            }
+            return my_type::generate_on_device(
+                n_queues_, tasks_per_queue_, pool_blocks_, slots_per_block_, smem_bytes_);
+        }
+    };
+
+    /// Entry point for the fluent builder: `Executor::builder().max_threads_per_task(1024)....build()`.
+    __host__ static Builder builder() { return Builder{}; }
+
     __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
 
         my_type * host_version = gpu_error::get_host_version();

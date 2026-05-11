@@ -29,7 +29,11 @@ struct OrCommit     { __device__         void     operator()(uint32_t* p, uint32
 
 int main() {
     andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
-    Exec* exec = Exec::generate_on_device(10, 1000, 100, 64);
+    Exec* exec = Exec::builder()
+        .max_threads_per_task(128)
+        .tasks_per_queue(1000)
+        .pool_capacity(6400)
+        .build();
 
     auto bit_or = make_reducer(ZeroIdentity{}, OrCombine{}, OrCommit{});
 

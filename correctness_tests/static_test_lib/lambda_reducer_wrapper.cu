@@ -239,3 +239,50 @@ int test_lambda_full_pipeline() {
     // evens in 1..10: 2+4+6+8+10 = 30
     return (value == 30) ? TEST_SUCCESS : TEST_FAILURE;
 }
+
+// ─── Auto-wrap: transforms can return raw scalars ─────────────────────────
+int test_transform_returns_raw_scalar() {
+    // Transform returns `int` (NOT wrapped in CudaTuple). The lambda_holder's
+    // result_type_with_args promotes it to CudaTuple<int> automatically,
+    // matching apply()'s runtime auto-wrap.
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 1000, 100, 64);
+    if (!executor) return TEST_FAILURE;
+
+    auto pipeline = flow(executor)
+        .for_each ([] __device__ (auto& ctx, int) { return DIMS<1>(10); })
+        .transform([] __device__ (auto& ctx, int) {
+            return static_cast<int>(ctx.get_task_id()) + 1;   // raw int — no wrap()
+        })
+        .reduce(sum_reducer<int>());
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    auto result = handle.get();
+    int value = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (value == 55) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_transform_returns_explicit_tuple_still_works() {
+    // Backwards-compat: explicit wrap() must continue to work alongside auto-wrap.
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 1000, 100, 64);
+    if (!executor) return TEST_FAILURE;
+
+    auto pipeline = flow(executor)
+        .for_each ([] __device__ (auto& ctx, int) { return DIMS<1>(10); })
+        .transform([] __device__ (auto& ctx, int) {
+            return wrap(static_cast<int>(ctx.get_task_id()) + 1);
+        })
+        .reduce(sum_reducer<int>());
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    auto result = handle.get();
+    int value = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+    return (value == 55) ? TEST_SUCCESS : TEST_FAILURE;
+}

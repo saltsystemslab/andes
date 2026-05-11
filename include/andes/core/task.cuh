@@ -413,8 +413,15 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
             } else {
                 auto& transform_lambda = kargs.holder_chain.holders.template get<0>().lambda;
                 auto result = local_args.apply_with_context(transform_lambda, ctx);
-                if (block_rank == 0)
-                    local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+                if (block_rank == 0) {
+                    // With auto-wrap on the transform return type, the lambda may
+                    // return either CudaTuple<T> (legacy) or a raw scalar T (new).
+                    if constexpr (is_cuda_tuple<decltype(result)>::value) {
+                        local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+                    } else {
+                        local_accum = reducer_wrapper_type::combine(local_accum, result);
+                    }
+                }
             }
         }
     }

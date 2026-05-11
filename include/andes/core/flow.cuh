@@ -1176,12 +1176,25 @@ struct lambda_holder {
     
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = is_callable_with_context_impl<Ctx, Args...>::value;
-    
+
+    // Auto-wrap helper: TRANSFORM ops promote a raw scalar return into
+    // CudaTuple<T> so users can write `return x + 1;` without `wrap()`.
+    // Matches the runtime auto-wrap in apply() below.
+    template<typename Raw, bool IsTransform>
+    struct maybe_wrap_result { using type = Raw; };
+    template<typename Raw>
+    struct maybe_wrap_result<Raw, true> {
+        using type = std::conditional_t<is_cuda_tuple_v<Raw>, Raw, CudaTuple<Raw>>;
+    };
+
     // Use decltype to deduce return type with better error message
     template<typename Ctx, typename... Args>
     using result_type_with_args = typename std::conditional<
         is_callable_with_context<Ctx, Args...>,
-        decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<Args>()...)),
+        typename maybe_wrap_result<
+            decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<Args>()...)),
+            op == operator_type::TRANSFORM
+        >::type,
         void  // Placeholder - will trigger static_assert below
     >::type;
     

@@ -30,4 +30,8 @@ int test_lambda_reducer_with_block_range();
 // Mix lambda reducer with lambda transforms — proves end-to-end pipeline
 int test_lambda_full_pipeline();
 
+// Auto-wrap: transforms can return raw scalars without wrap()
+int test_transform_returns_raw_scalar();
+int test_transform_returns_explicit_tuple_still_works();
+
 #endif // LAMBDA_REDUCER_WRAPPER_H

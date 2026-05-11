@@ -25,6 +25,10 @@ TEST(LambdaReducerTest, LargeN)        { EXPECT_EQ(test_lambda_reducer_large_n()
 TEST(LambdaReducerTest, WithBlockRange) { EXPECT_EQ(test_lambda_reducer_with_block_range(), TEST_SUCCESS); }
 TEST(LambdaReducerTest, FullPipeline)   { EXPECT_EQ(test_lambda_full_pipeline(),            TEST_SUCCESS); }
 
+// Auto-wrap: transforms can return raw scalars without wrap()
+TEST(LambdaReducerTest, TransformReturnsRawScalar)               { EXPECT_EQ(test_transform_returns_raw_scalar(),               TEST_SUCCESS); }
+TEST(LambdaReducerTest, TransformReturnsExplicitTupleStillWorks) { EXPECT_EQ(test_transform_returns_explicit_tuple_still_works(),TEST_SUCCESS); }
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

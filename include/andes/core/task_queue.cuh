@@ -122,6 +122,11 @@ public:
         uint32_t block = pos / memory_pool->slots_per_block;
         uint32_t slot  = pos % memory_pool->slots_per_block;
 
+        andes_assert(block < memory_pool->size,
+            "Queue overflow in add_task: block ", block, " >= pool size ", memory_pool->size,
+            " (n_tasks=", pos, ", slots_per_block=", memory_pool->slots_per_block,
+            "). Increase pool_capacity or tasks_per_queue.\n");
+
         // Fast path: block already allocated
         if (atomicAdd((uint32_t*)&block_state[block], 0) == READY) {
 
@@ -187,6 +192,16 @@ public:
 
         uint64_t my_task_position = atomicAdd((unsigned long long int *)&n_tasks, (unsigned long long int)incoming_n_tasks);
 
+        // Bounds check: last block touched must fit in the pool.
+        if (incoming_n_tasks > 0) {
+            uint64_t last_block = (my_task_position + incoming_n_tasks - 1) / memory_pool->slots_per_block;
+            andes_assert(last_block < memory_pool->size,
+                "Queue overflow in add_bulk_tasks: last block ", last_block, " >= pool size ", memory_pool->size,
+                " (n_tasks=", my_task_position, "+", incoming_n_tasks,
+                ", slots_per_block=", memory_pool->slots_per_block,
+                "). Increase pool_capacity or tasks_per_queue.\n");
+        }
+
         uint64_t n_tasks_processed = 0;
 
         // Fill remaining slots in current block if not aligned
@@ -247,6 +262,15 @@ public:
 
         starting_task_position = smem[0];
 
+        // Bounds check: last block touched must fit in the pool.
+        if (threadIdx.x == 0 && incoming_n_tasks > 0) {
+            uint64_t last_block = (starting_task_position + incoming_n_tasks - 1) / memory_pool->slots_per_block;
+            andes_assert(last_block < memory_pool->size,
+                "Queue overflow in add_bulk_tasks_parallel: last block ", last_block, " >= pool size ", memory_pool->size,
+                " (n_tasks=", starting_task_position, "+", incoming_n_tasks,
+                ", slots_per_block=", memory_pool->slots_per_block,
+                "). Increase pool_capacity or tasks_per_queue.\n");
+        }
 
         //how far into the current block are we?
         uint64_t overflow = starting_task_position % memory_pool->slots_per_block;
@@ -316,10 +340,14 @@ public:
 
     __device__ Task read_task(uint64_t my_task_id){
 
-        __threadfence(); 
+        __threadfence();
 
         uint64_t my_task_buffer = my_task_id/memory_pool->slots_per_block;
         uint64_t my_internal_index = my_task_id % memory_pool->slots_per_block;
+
+        andes_assert(my_task_buffer < memory_pool->size,
+            "Out-of-bounds read in read_task: block ", my_task_buffer, " >= pool size ", memory_pool->size,
+            " (my_task_id=", my_task_id, ", slots_per_block=", memory_pool->slots_per_block, ")\n");
 
         Task* block_ptr = (Task *) block_base[my_task_buffer];
         

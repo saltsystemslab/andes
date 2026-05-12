@@ -12,7 +12,7 @@ template<typename Func>
 auto transform(Func func)
 ```
 
-**Returns:** A bare value (single output) or `CudaTuple` via `wrap(...)` (multi-value output). The flow system auto-wraps bare returns into a one-element `CudaTuple`.
+**Returns:** A bare value (single output) or `CudaTuple` via `wrap(...)` (multi-value output). `transform` is the only operator that auto-wraps a bare return — for `filter` you return `bool`, for `for_each` `DIMS<N>(...)`, for `reduce` whatever your reducer expects, and so on.
 
 **Fusable:** Yes
 
@@ -82,28 +82,65 @@ auto reduce(ReducerType reducer)
 
 **Fusable:** No
 
-A reducer is a user-defined struct that supplies an identity element and a way to combine values. Wrap it in `ReducerWrapper<...>` and the flow system handles the rest (tree reduction in shared memory, atomic commit to global, future propagation).
+### Built-in reducers (most users)
 
-### Fast-path interface (recommended)
+Andes ships canned reducers for the common cases — no struct boilerplate, no wrapper:
 
-Implement three `static` methods. The wrapper does a shared-memory tree reduction across each block, then one atomic write per block:
+```cpp
+#include <andes/operations/lambda_reducer.cuh>
+
+auto flow1 = flow(executor)
+    .for_each(GenerateNumbers{})
+    .reduce(andes::sum_reducer<int>());
+```
+
+The helpers cover the everyday workloads:
+
+| Helper | Identity | Combine | Commit |
+|---|---|---|---|
+| `andes::sum_reducer<T>()` | `T{0}` | `a + b` | `atomicAdd` |
+| `andes::max_reducer<T>()` | `numeric_limits<T>::lowest()` | `max(a, b)` | `atomicMax` |
+| `andes::min_reducer<T>()` | `numeric_limits<T>::max()` | `min(a, b)` | `atomicMin` |
+| `andes::bitwise_or_reducer<T>()` | `T{0}` | `a \| b` | `atomicOr` |
+| `andes::bitwise_and_reducer<T>()` | `~T{0}` | `a & b` | `atomicAnd` |
+
+Supported element types: `int32_t`, `uint32_t`, `int64_t`, `uint64_t`, `float`, `double` for sum; integer types for the bitwise/min/max variants. The two 64-bit variants of `sum_reducer` use the appropriate atomic shape internally (CAS-based on signed 64-bit, where there's no native atomic).
+
+### Custom reducers from three lambdas
+
+If your reduction isn't one of the canned ones but is still expressible as `identity` + `combine` + `commit`, hand them to `make_reducer`:
+
+```cpp
+auto flow2 = flow(executor)
+    .for_each(GenerateNumbers{})
+    .reduce(andes::make_reducer(
+        []__host__ __device__()              { return 0.0f; },
+        []__host__ __device__(float a, float b) { return a * b; },     // product
+        []__device__         (float* p, float v) { atomicAdd(p, v); }  // approximate; product needs CAS in practice
+    ));
+```
+
+All three callables must be captureless (default-constructible).
+
+### Custom reducers as a struct
+
+For more complex reducers (e.g., compound state, non-trivial finalization), implement three `static` methods and wrap in `ReducerWrapper<>`. The wrapper does a shared-memory tree reduction across each block, then one atomic commit per block:
 
 ```cpp
 #include <andes/operations/reducer_wrapper.cuh>
 
-struct SumReducer {
-    using value_type = int;
-
-    __host__ __device__ static int identity() { return 0; }
-
-    __device__ static int combine(int a, int b) { return a + b; }
-
-    __device__ static void commit(int* acc, int value) { atomicAdd(acc, value); }
+struct SumOfSquares {
+    using value_type = uint64_t;
+    __host__ __device__ static uint64_t identity() { return 0; }
+    __device__ static uint64_t combine(uint64_t a, uint64_t b) { return a + b; }
+    __device__ static void commit(uint64_t* acc, uint64_t v) {
+        atomicAdd((unsigned long long*)acc, (unsigned long long)v);
+    }
 };
 
-auto flow1 = flow(executor)
-    .for_each(GenerateNumbers{})
-    .reduce(ReducerWrapper<SumReducer>{});
+auto flow3 = flow(executor)
+    .transform([]__device__(auto& ctx, int x) { return wrap((uint64_t)(x * x)); })
+    .reduce(ReducerWrapper<SumOfSquares>{});
 ```
 
 The three methods are:
@@ -112,42 +149,18 @@ The three methods are:
 - `combine(a, b)` — non-atomic binary combine; called pairwise during the in-block tree reduction.
 - `commit(acc, value)` — atomic write into the destination accumulator. Called once per block with that block's partial reduction.
 
-**Min/Max variants** are direct analogues:
+### Legacy interface (atomic-per-thread fallback)
 
-```cpp
-struct MinReducer {
-    using value_type = int;
-    __host__ __device__ static int identity() { return INT_MAX; }
-    __device__ static int combine(int a, int b) { return min(a, b); }
-    __device__ static void commit(int* acc, int value) { atomicMin(acc, value); }
-};
-
-struct MaxReducer {
-    using value_type = int;
-    __host__ __device__ static int identity() { return INT_MIN; }
-    __device__ static int combine(int a, int b) { return max(a, b); }
-    __device__ static void commit(int* acc, int value) { atomicMax(acc, value); }
-};
-```
-
-### Legacy interface (atomic-per-thread)
-
-If `combine` or `commit` is missing, the wrapper falls back to a one-atomic-per-thread path. Two methods suffice — useful when you can't write a non-atomic `combine` (e.g., the reduction is intrinsically associative-but-not-commutative under atomic semantics):
+If a reducer struct is missing `combine` or `commit`, the wrapper falls back to a one-atomic-per-thread path. Two methods suffice — useful when you can't write a non-atomic `combine` cleanly:
 
 ```cpp
 struct SumReducerLegacy {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicAdd(acc, value);
-    }
+    __device__ int accumulate(int* acc, int value) { return atomicAdd(acc, value); }
     __host__ __device__ static int get_default() { return 0; }
 };
 ```
 
-This still works but is significantly slower for large inputs; prefer the fast-path interface when you can.
-
-### Lambda reducers
-
-For one-off reducers, `LambdaReducer` accepts three captureless lambdas instead of a struct. See [`examples/lambda_custom_reducer.cu`](https://github.com/SaltSystemsLab/andes/blob/main/examples/lambda_custom_reducer.cu).
+This still works but is significantly slower for large inputs. Prefer the canned helpers or the three-static-method form whenever you can.
 
 ---
 
@@ -675,6 +688,34 @@ int result = result_tuple.template get<0>();
 ```
 
 ---
+
+## Context types
+
+Each operator's functor receives a `Context&` as its first parameter, but the *concrete type* of that context varies with the operator. The functor's `template<typename Context>` makes this transparent — but knowing which methods are available where helps when you're hunting through autocomplete or compiler errors.
+
+| Operator | Context type | Useful methods |
+|---|---|---|
+| `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_tid()`, `get_coords()`, `get_block_id()`, `get_tile_id()`, `get_block_team()`, `get_tile_team()` |
+| `for_each` | `TaskPathContext` | as above, plus the spawn dimensions are reflected in `get_coords()` for downstream stages |
+| `recurse` | `TaskPathContext` (with `in_recurse=true`) | as above, plus `ctx.subtask(Functor{}, args...)` to spawn children |
+| `wave` | `WaveContext` | `next_wave(DIMS<N>(...), args...)`, `get_task_id()`, `get_block_rank()`, `get_block_team()`, `allocate(...)`, `kill_task()` |
+| `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
+| `multi_wave` phase | `WaveContext` (per-phase) | same as `wave`; the selector decides per-phase grid size |
+| `device_subflow` | the parent operator's context | call `flow(ctx.executor)` to build a flow on-device; `ctx.round` is the submission round |
+
+If you need to write generic code that depends on context capabilities, the simplest check is a SFINAE/concept on the method you want (e.g., `decltype(std::declval<Ctx>().next_wave(...))`). Andes does not currently expose a `context_type` alias on operator holders — adding one is on the QOL backlog.
+
+## Block-size sugar
+
+Three method names show up around block sizing. They all mean roughly the same thing, but the chaining is different:
+
+| Form | Effect |
+|---|---|
+| `.transform(F{}).block<256>()` | Set block size on the operation you just added. Most common. |
+| `.transform(op(F{}).block<256>())` | Configure the operation *before* attaching it. Useful when you want to apply `.block()` / `.tile()` / `.block_range()` to a freshly-constructed op without nesting parens awkwardly. |
+| `.transform(F{}).block_range<1, 256>()` | Mark the operation as autotunable. The default block size is `Min`; the autotune script sweeps powers of two up to `Max`. See [Autotuning](../autotuning.md). |
+
+Operations with different block sizes do not fuse — pick the same size across a chain of `transform`/`filter` if you want one kernel launch.
 
 ## Next Steps
 

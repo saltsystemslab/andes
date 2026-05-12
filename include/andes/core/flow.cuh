@@ -2276,7 +2276,39 @@ private:
     }
     
 public:
-    
+
+    /**
+     * @brief Self-referential task submission for divide-and-conquer patterns.
+     *
+     * Runs @p func once per task. The functor may spawn child tasks via
+     * `ctx.subtask(Functor{}, args...)`; each child re-enters the recurse stage
+     * with the new arguments, inheriting the parent's reducer, future, and
+     * carry state. The chain continues into the next flow stage after every
+     * task (parent and children) finishes its own functor body.
+     *
+     * Use `recurse` when the recursion *shape* is dynamic but the per-step
+     * operation is fixed. For runtime-decided flow *structure* (different
+     * operators per branch), use `device_subflow` instead.
+     *
+     * @code
+     * struct BinaryTreeRecurse {
+     *     template<typename Ctx>
+     *     __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t depth) const {
+     *         if (depth > 0) {
+     *             ctx.subtask(BinaryTreeRecurse{}, depth - 1);
+     *             ctx.subtask(BinaryTreeRecurse{}, depth - 1);
+     *         }
+     *         return wrap(depth);
+     *     }
+     * };
+     *
+     * flow(executor)
+     *     .recurse(BinaryTreeRecurse{})
+     *     .reduce(andes::sum_reducer<uint64_t>());
+     * @endcode
+     *
+     * Not fusable (creates a task boundary).
+     */
     template<typename F>
     __host__ __device__ auto recurse(F func) {
         auto holder = lambda_holder<F, operator_type::RECURSE, false>(func);
@@ -2288,6 +2320,27 @@ public:
         }
     }
 
+    /**
+     * @brief Single-stream wavefront: the kernel tail-launches itself instead of
+     * returning to the executor between rounds.
+     *
+     * Each wave runs @p func across the dimensions chosen by @p selector. One
+     * thread per wave calls `ctx.next_wave(DIMS<N>(size), args...)` to set up
+     * the next round; when no thread does, the chain terminates. Compared to
+     * `recurse`, `wave` avoids `executor_main_kernel` relaunches, queue
+     * insertions, and per-task `global_malloc`/`global_free` — useful for
+     * tight wavefront loops (Smith-Waterman, DP wavefronts).
+     *
+     * @param func     Functor with signature `__device__ CudaTuple<> (Ctx& ctx, Args...)`.
+     *                 The context is a @ref WaveContext; see context-method table in
+     *                 the operator docs.
+     * @param selector Functor returning the thread count for the next wave
+     *                 (`0` terminates). Either light (runs at block 0 / thread 0)
+     *                 or `wave_sync(selector)` (runs on the last finishing block;
+     *                 use when the selector reads state the current wave wrote).
+     *
+     * Not fusable.
+     */
     template<typename F, typename S>
     __host__ __device__ auto wave(F func, S selector) {
         auto holder = wave_holder<F, S>(func, selector);
@@ -2299,6 +2352,29 @@ public:
         }
     }
 
+    /**
+     * @brief Double-buffered frontier for fan-out patterns (BFS, SSSP, tree traversal).
+     *
+     * Each round, threads process entries from the current buffer and write new
+     * entries into the next buffer via `ctx.spawn(args...)` or
+     * `ctx.reserve(n)` + `ctx.write(idx, args...)`. A controller kernel swaps
+     * buffers and relaunches via CDP2 tail-launch — no executor round-trip,
+     * no per-task heap allocation.
+     *
+     * @param func          Functor with signature `__device__ CudaTuple<> (Ctx& ctx, Args...)`.
+     *                      Context is a @ref FrontierContext (`spawn`, `reserve`,
+     *                      `write`, `kill_task`). Entries that do not call
+     *                      `ctx.kill_task()` produce continuation tasks into the
+     *                      next flow stage.
+     * @param capacity_func Functor returning the `uint32_t` capacity of the next
+     *                      frontier buffer, given the current frontier's arguments.
+     *                      Prefer an upper bound — over-allocating is cheap; under-
+     *                      allocating asserts in debug builds.
+     *
+     * Not fusable. Prefer `ctx.reserve(n)` + a loop of `ctx.write()` over
+     * repeated `ctx.spawn()` calls when each entry spawns multiple children —
+     * it collapses N atomics into one.
+     */
     template<typename F, typename CF>
     __host__ __device__ auto frontier(F func, CF capacity_func) {
         auto holder = frontier_holder<F, CF>(func, capacity_func);

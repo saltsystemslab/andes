@@ -109,6 +109,7 @@ __host__ inline void init_global_allocator_host(uint64_t num_bytes, uint64_t see
 __host__ inline void free_global_allocator_host(){
   global_allocator_type* local_copy = global_host_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy);
+  global_host_gallatin_singleton::write_instance(nullptr);
 }
 
 __device__ inline void* global_malloc_host(uint64_t num_bytes,
@@ -154,8 +155,10 @@ __host__ inline void free_global_allocator_combined(){
 #endif
   global_allocator_type* local_copy = global_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy);
+  global_gallatin_singleton::write_instance(nullptr);
   global_allocator_type* local_copy_h = global_host_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy_h);
+  global_host_gallatin_singleton::write_instance(nullptr);
 }
 
 __device__ inline void* global_malloc_combined(uint64_t num_bytes, bool on_host = false,
@@ -573,6 +576,7 @@ __host__ inline void init_global_allocator_host(uint64_t num_bytes, uint64_t see
 __host__ inline void free_global_allocator_host(){
   global_allocator_type* local_copy = global_host_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy);
+  global_host_gallatin_singleton::write_instance(nullptr);
 }
 
 __device__ inline void* global_malloc_host(uint64_t num_bytes,
@@ -633,8 +637,10 @@ __host__ inline void free_global_allocator_combined(){
 #endif
   global_allocator_type* local_copy = global_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy);
+  global_gallatin_singleton::write_instance(nullptr);
   global_allocator_type* local_copy_h = global_host_gallatin_singleton::read_instance();
   global_allocator_type::free_on_device(local_copy_h);
+  global_host_gallatin_singleton::write_instance(nullptr);
 }
 
 __device__ inline void* global_malloc_combined(uint64_t num_bytes, bool on_host = false,

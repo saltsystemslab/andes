@@ -21,11 +21,22 @@
 #include <andes/utils/dims.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/global_allocator.cuh>
+#include <andes/core/submission_handle.cuh>
 #include <cooperative_groups.h>
 
 namespace andes {
 
 struct ReducerMetadataBase;
+
+/// Map ArgPack<Args...> -> DeviceFuture<Args...>. Used when a terminal wave
+/// must resolve a future allocated by its caller (e.g. while_loop body).
+template<typename T>
+struct ArgPackToDeviceFuture;
+
+template<typename... Args>
+struct ArgPackToDeviceFuture<ArgPack<Args...>> {
+    using type = DeviceFuture<Args...>;
+};
 
 /// Tag wrapper: marks a selector as needing full block synchronization
 template<typename S>
@@ -178,6 +189,18 @@ __device__ void wave_handle_selector(
                 exec->submit(next, 0);
             }
         } else {
+            // Wave is the terminal stage of its flow chain. Mirror what
+            // FlowTask::run does for any other terminal operator: write
+            // control->args into the inherited future before decrementing
+            // the parent reducer. Without this, a while_loop body whose
+            // last holder is a wave never resolves its subflow_future, so
+            // the deferred condition task is stuck in the holder queue and
+            // assert_tasks_drained() fires.
+            if (control->future_ptr != nullptr) {
+                using FutureT = typename ArgPackToDeviceFuture<ArgPackType>::type;
+                auto* future = reinterpret_cast<FutureT*>(control->future_ptr);
+                future->set(argpack_to_tuple(control->args));
+            }
             if (control->parent_reducer_ptr != nullptr) {
                 atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
                     control->parent_reducer_ptr)->pending_defers, 1);
@@ -240,6 +263,12 @@ __global__ void wave_static_kernel(
                         reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
                     if (nt) exec->submit(nt, 0);
                 } else {
+                    // Terminal wave — resolve inherited future before decrement.
+                    if (control->future_ptr != nullptr) {
+                        using FutureT = typename ArgPackToDeviceFuture<ArgPackType>::type;
+                        auto* future = reinterpret_cast<FutureT*>(control->future_ptr);
+                        future->set(argpack_to_tuple(args));
+                    }
                     if (control->parent_reducer_ptr)
                         atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
                 }
@@ -316,6 +345,12 @@ __global__ void wave_kernel(
                                 reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
                             if (nt) exec->submit(nt, 0);
                         } else {
+                            // Terminal wave — resolve inherited future before decrement.
+                            if (control->future_ptr != nullptr) {
+                                using FutureT = typename ArgPackToDeviceFuture<ArgPackType>::type;
+                                auto* future = reinterpret_cast<FutureT*>(control->future_ptr);
+                                future->set(argpack_to_tuple(control->args));
+                            }
                             if (control->parent_reducer_ptr)
                                 atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
                         }

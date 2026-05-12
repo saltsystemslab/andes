@@ -4,63 +4,35 @@ Understanding how Andes executes flows on the GPU.
 
 ## Executor
 
-The executor manages task queues and launches GPU kernels:
+The executor manages task queues and launches GPU kernels. The simplest way to stand one up is `AndesSystem`, which RAII-wraps the executor and the Gallatin allocator together:
 
 ```cpp
 using TestExecutor = Executor<GpuTaskBase*>;
 
-TestExecutor* executor = TestExecutor::generate_on_device(
-    3,      // n_queues: number of task queues
-    100,    // tasks_per_queue: queue capacity
-    10,     // blocks_in_pool: metadata blocks
-    64      // slots_per_block: metadata slots
-);
+AndesSystem<TestExecutor> sys;          // boots with sensible H200-class defaults
+TestExecutor* executor = sys.executor;
+```
+
+Need custom sizing? Pass an `AndesParams`:
+
+```cpp
+AndesParams params;
+params.n_queues        = 3;
+params.tasks_per_queue = 100;
+params.blocks_in_pool  = 10;
+params.slots_per_block = 64;
+AndesSystem<TestExecutor> sys{params};
 ```
 
 ### Task Submission
 
-Tasks are submitted to the executor and executed asynchronously:
+Tasks are submitted to the executor; `launch_tasks()` then runs them to completion:
 
 ```cpp
 auto finalized = my_flow.finalize();
 finalized.submit(input_data);
-executor->launch_tasks();  // Non-blocking
-cudaDeviceSynchronize();   // Wait for completion
+executor->launch_tasks();   // host-blocking; returns when the GPU is idle
 ```
-
-## Task Fusion
-
-### Fused Groups
-
-Operations are grouped into fused tasks based on fusability:
-
-```cpp
-auto flow1 = flow(executor)
-    .transform(A{})    // Fused group 1
-    .transform(B{})    // Fused group 1
-    .reduce(R{})       // Task 2 (non-fusable)
-    .transform(C{});   // Fused group 3
-```
-
-This creates 3 GPU kernel launches instead of 4.
-
-### Fusion Rules
-
-**Fusable:**
-- `transform()` with `transform()`
-- `transform()` with `filter()`
-- `filter()` with `transform()`
-- `filter()` with `filter()`
-
-**Not fusable:**
-- Any operation with `reduce()`, `for_each()`, `aggregate()`, `subflow()`, or `while_loop()`
-
-### Benefits
-
-- Fewer kernel launches
-- Reduced memory traffic
-- Better cache utilization
-- Higher throughput
 
 ## Parallelism
 
@@ -93,52 +65,11 @@ auto flow1 = flow(executor)
     .tile<32>();  // 32 threads per tile
 ```
 
-## Task Dependencies
-
-### Sequential Execution
-
-Non-fusable operations create task boundaries and dependencies:
-
-```cpp
-auto flow1 = flow(executor)
-    .transform(A{})    // Task 1
-    .reduce(R{})       // Task 2 (waits for Task 1)
-    .transform(B{});   // Task 3 (waits for Task 2)
-```
-
-### Subflows
-
-Subflows execute asynchronously and return futures:
-
-```cpp
-auto sub = flow(executor)
-    .transform(SubOp{});
-
-auto main = flow(executor)
-    .subflow(sub)      // Launches subflow asynchronously
-    .transform(Next{}); // Waits for subflow completion
-```
-
-### While Loops
-
-While loops re-enqueue tasks based on conditions:
-
-```cpp
-auto body = flow(executor).transform(Decrement{});
-
-auto loop = flow(executor)
-    .while_loop(GreaterThanZero{}, body);  // Loops until condition false
-```
-
 ## Memory Management
 
 ### Global Allocator
 
-Andes uses a global allocator for device memory:
-
-```cpp
-init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);  // 8GB, seed=42
-```
+Andes uses Gallatin for device-side allocation. `AndesSystem` boots it for you; the default pool is 8 GB. Override via `AndesParams::gallatin_bytes` if your workload needs more (or less).
 
 ### Automatic Cleanup
 
@@ -156,6 +87,7 @@ Futures and temporary data are automatically managed:
 
 ## Next Steps
 
-- Learn about [Futures](futures.md)
-- See [Flow Operators](../api/operators.md)
-- Explore [Advanced Patterns](../examples/advanced.md)
+- [Flow System](flow-system.md) — fusion rules, operator categories, what creates task boundaries
+- [Architecture](architecture.md) — how rounds, queues, and deferred tasks fit together
+- [Futures](futures.md) — async result coordination across task boundaries
+- [Flow Operators](../api/operators.md) — full operator reference

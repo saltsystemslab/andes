@@ -1,0 +1,65 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A PR doesn't need its previous in-flight build to finish.
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  compile-check:
+    name: Compile (CUDA ${{ matrix.cuda }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ["12.4.1"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              cmake ninja-build python3 libssl-dev pkg-config
+
+      - name: Install CUDA ${{ matrix.cuda }}
+        uses: Jimver/cuda-toolkit@v0.2.16
+        with:
+          cuda: ${{ matrix.cuda }}
+          method: network
+          # No GPU on hosted runners — we only need the host-side toolchain
+          # (nvcc + headers + device runtime libs). Driver/runtime is skipped.
+          sub-packages: '["nvcc", "cudart-dev", "cccl", "thrust"]'
+          non-cuda-sub-packages: '[]'
+
+      - name: Configure
+        run: |
+          cmake -B build -S . \
+              -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DGPU_ARCHS=80 \
+              -DGTEST_GPU_ARCHS=80
+
+      - name: Build all_tests
+        run: cmake --build build --parallel --target all_tests
+
+      - name: Build examples
+        run: cmake --build build --parallel --target simple_transform_chain reduce_sum while_loop_basic subflow_basic aggregate_collect
+
+      - name: Summary
+        run: |
+          echo "## Build artifacts" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo ""
+            echo '```'
+            ls -la build/correctness_tests/*tests 2>/dev/null | head -5
+            ls -la build/examples/ 2>/dev/null | head -5
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

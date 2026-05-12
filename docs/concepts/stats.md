@@ -35,8 +35,7 @@ Per-round data is stored in a ring buffer of up to 4096 rounds. For executions e
 Print a summary to stdout after execution completes:
 
 ```cpp
-executor->launch_tasks();
-cudaDeviceSynchronize();
+executor->launch_tasks();   // blocks until the GPU drains
 
 #ifdef ANDES_STATS
 Executor::print_stats(executor);

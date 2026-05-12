@@ -39,15 +39,13 @@ nav:
     - Wave & Frontier: concepts/wave-frontier.md
     - Performance Stats: concepts/stats.md
     - Debugging: concepts/debugging.md
+    - Memory Safety: concepts/memory-safety.md
   - API Reference:
     - Overview: api/overview.md
     - Flow Operators: api/operators.md
     - Full API (Doxygen): doxygen/html/index.html
   - Autotuning: autotuning.md
-  - Examples:
-    - Basic Flows: examples/basic.md
-    - Advanced Patterns: examples/advanced.md
-  - Contributing: contributing.md
+  - Examples: examples/index.md
 
 # Hook to copy Doxygen output
 hooks:

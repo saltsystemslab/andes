@@ -4,8 +4,8 @@
 
 - CUDA Toolkit 11.8 or later
 - CMake 3.18 or later
-- C++17 compatible compiler
-- NVIDIA GPU with compute capability 7.0+
+- C++20 compatible host compiler (Andes uses C++20 features)
+- NVIDIA GPU with compute capability 7.0+ (Volta or newer)
 
 ## Building from Source
 
@@ -21,14 +21,30 @@ cd andes
 ```bash
 mkdir build && cd build
 cmake ..
-make
+cmake --build . --parallel
 ```
 
-### 3. Build with Documentation (Optional)
+A first build pulls Gallatin via CPM and compiles the test, example, and demo targets.
+
+### 3. Use a CMake Preset (Recommended)
+
+Andes ships with presets for common configurations:
+
+```bash
+cmake --preset dev-debug         # Debug build with ANDES_DEBUG assertions
+cmake --preset dev-sanitizer     # Debug + POISON + TRACK_ALLOCS for memory bug hunts
+cmake --preset release-profile   # Release + -lineinfo + ptxas verbose
+cmake --preset autotune          # Release with ANDES_AUTOTUNE timing emission
+cmake --build --preset dev-debug
+```
+
+The preset puts build output in `build/<preset-name>/` so multiple configs can coexist.
+
+### 4. Build with Documentation (Optional)
 
 ```bash
 cmake .. -DBUILD_DOCS=ON
-make docs
+cmake --build . --target docs
 ```
 
 This generates Doxygen API documentation in `doxygen_output/html/`.
@@ -46,29 +62,26 @@ Add these to your `~/.bashrc` or `~/.zshrc` to make them permanent.
 
 ## Verify Installation
 
-Run the test suite:
+From the repo root, `run_tests.sh` configures CMake into `build/`, builds the full suite, and runs every test binary:
 
 ```bash
-cd build
-./run_tests.sh
-```
-
-Or with compute-sanitizer:
-
-```bash
-./run_tests.sh --sanitizer
+./run_tests.sh                  # all tests, no sanitizer
+./run_tests.sh --sanitizer      # all tests under compute-sanitizer memcheck
+./run_tests.sh build/           # reuse an existing build dir (skips cmake)
 ```
 
 All tests should pass.
 
-## Debug Build
+## Debug Build (Manual)
 
-For development with debug symbols and assertions:
+If you prefer not to use a preset, the equivalent of `dev-debug` is:
 
 ```bash
-cmake .. -DANDES_DEBUG=ON -DCMAKE_BUILD_TYPE=Debug
-make
+cmake .. -DCMAKE_BUILD_TYPE=Debug -DANDES_DEBUG=ON
+cmake --build . --parallel
 ```
+
+`-DCMAKE_BUILD_TYPE=Debug` adds `-G -g` to the CUDA compile lines (so `cuda-gdb` works). `-DANDES_DEBUG=ON` enables device-side `ANDES_ASSERT(...)` checks. They are independent — turn on whichever you need.
 
 ## Next Steps
 

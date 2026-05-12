@@ -109,11 +109,11 @@ Futures are automatically freed when:
 
 ### Device Synchronization
 
-Wait for all GPU work to complete:
+`launch_tasks()` is host-blocking — it already calls `cudaDeviceSynchronize()` internally. By the time it returns, every future produced by submitted tasks is ready:
 
 ```cpp
-executor->launch_tasks();
-cudaDeviceSynchronize();  // Wait for all kernels
+executor->launch_tasks();   // blocks until all kernels complete
+// futures are now ready to read
 ```
 
 ### Future Readiness
@@ -164,13 +164,13 @@ auto main = flow(executor)
 
 auto finalized = main.finalize_with_result();
 auto handle = finalized.submit(input);
-executor->launch_tasks();
+executor->launch_tasks();   // blocks until the chain drains
 
-auto result = handle.get();  // Waits for entire chain
+auto result = handle.get();
 ```
 
 ## Next Steps
 
 - See [Flow Operators](../api/operators.md) for operations that use futures
-- Explore [Advanced Patterns](../examples/advanced.md) for complex future usage
+- See [Device Flows](device-flows.md) for runtime-constructed flow patterns that depend on futures
 - Check the [Full API Reference](../doxygen/html/index.html) for implementation details

@@ -4,9 +4,13 @@ cache/
 
 # Doxygen output
 doxygen_output/
+docs/html/
 
 # MkDocs output
 site/
+
+# Developer-local SLURM debug scripts (not part of the user-facing repo)
+sbatch/
 
 # IDE
 .vscode/
@@ -26,10 +30,10 @@ Thumbs.db
 *~
 
 # KIRO
-.kiro*
+.kiro/
 
-# CLAUDE 
-*.claude*
+# CLAUDE
+.claude/
 
 # Python
 __pycache__/

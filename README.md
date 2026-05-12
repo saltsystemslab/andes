@@ -1,5 +1,7 @@
 # Andes
 
+[![Build](https://github.com/SaltSystemsLab/andes/actions/workflows/build.yml/badge.svg)](https://github.com/SaltSystemsLab/andes/actions/workflows/build.yml)
+
 ![Andes Logo](logo.jpg)
 
 **A library for recursive, device-side task graph construction on GPUs.**
@@ -23,16 +25,22 @@ Spawn 100 million tasks on the GPU and reduce them to a single value:
 
 ```cpp
 #include <andes/core/flow.cuh>
+#include <andes/core/andes_system.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 
-auto skynet = flow(executor)
+using namespace andes;
+using MyExecutor = Executor<GpuTaskBase*>;
+
+AndesSystem<MyExecutor> sys;
+
+auto skynet = flow(sys.executor)
     .for_each([]__device__(auto& ctx, int) { return DIMS<1>(100'000'000); })
     .transform([]__device__(auto& ctx, int) { return wrap(ctx.get_tid()); })
     .reduce(ReducerWrapper<SumReducer>{});
 
-auto result = skynet.finalize_with_result().submit(0);
-executor->launch_tasks();
-// Result: 4,999,999,950,000,000 (sum of 0 to 99,999,999)
+auto handle = skynet.finalize_with_result().submit(0);
+sys.executor->launch_tasks();
+// handle.get() → 4,999,999,950,000,000 (sum of 0 to 99,999,999)
 ```
 
 The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are fused where possible. The executor processes everything in rounds on the GPU — `launch_tasks()` is the only host call.
@@ -59,6 +67,7 @@ The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are f
 - **Compile-time type deduction** — Result types inferred through the flow chain
 - **Autotuning** — External tool for finding optimal block sizes per operation
 - **Performance stats** — Per-round task counts, timing, and allocator metrics
+- **Memory-safety modes** — Opt-in red-zone poisoning and valgrind-style leak tracking, both designed for bugs that `compute-sanitizer` cannot catch through Gallatin's pool
 
 ## Getting Started
 
@@ -66,57 +75,103 @@ The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are f
 
 - CUDA 11.8 or later
 - CMake 3.18+
-- C++17 compatible compiler
+- C++20 compatible host compiler
+- NVIDIA GPU with compute capability 7.0+
 
 ### Build
 
 ```bash
-git clone https://github.com/saltsystemslab/andes.git
+git clone https://github.com/SaltSystemsLab/andes.git
 cd andes
 mkdir build && cd build
 cmake ..
-make
+cmake --build . --parallel
+```
+
+For a sanitizer or debug configuration, use a [CMake preset](#cmake-presets):
+
+```bash
+cmake --preset dev-sanitizer
+cmake --build --preset dev-sanitizer
 ```
 
 ### Run Examples
 
-```bash
-cmake .. -DANDES_EXAMPLES=ON
-make
+Examples build by default. From the build directory:
 
+```bash
 ./examples/simple_transform_chain
 ./examples/reduce_sum
 ./examples/while_loop_basic
 ```
 
-The `examples/` directory contains 12 working examples covering transforms, filters, reductions, subflows, while loops, aggregation, assertions, and autotuning.
+The `examples/` directory contains runnable programs covering transforms, filters, reductions, subflows, while loops, aggregation, assertions, lambda reducers, multi-value pipelines, and autotuning. See [`examples/README.md`](examples/README.md) for the full list.
 
 ### Run Tests
 
 ```bash
-cmake .. -DANN_CORRECTNESS=ON
-make
-
-./correctness_tests/flow_chain_tests
-./correctness_tests/reducer_tests
-./correctness_tests/while_loop_tests
-./correctness_tests/device_flow_tests
+./run_tests.sh                  # full suite
+./run_tests.sh --sanitizer      # full suite under compute-sanitizer memcheck
+./run_tests.sh build/           # reuse an existing build dir
 ```
 
-### Autotuning
+`run_tests.sh` builds whatever it needs and runs every test binary in `correctness_tests/`.
 
-Andes includes an autotuner that searches for optimal block sizes:
+### Using Andes from Your CMake Project
+
+Andes is a header-only `INTERFACE` library. Add it as a subdirectory (or pull it in via FetchContent / CPM) and link against the `andes` target:
+
+```cmake
+add_subdirectory(third_party/andes)
+
+add_executable(my_app main.cu)
+target_link_libraries(my_app PRIVATE andes)
+```
+
+Setting `CUDA_SEPARABLE_COMPILATION` and `-rdc=true` is required because Andes relies on CUDA dynamic parallelism — those flags are already applied to anything linking the `andes` target.
+
+## CMake Presets
+
+The repo ships a `CMakePresets.json` with the configurations you actually want:
+
+| Preset | What it gives you |
+|---|---|
+| `default` | Release build, no extras |
+| `dev-debug` | Debug build + `-G -g` + `ANDES_DEBUG` assertions |
+| `dev-sanitizer` | Debug + `ANDES_POISON` + `ANDES_TRACK_ALLOCS` for memory bug hunts |
+| `release-profile` | Release + `-lineinfo` + ptxas register reporting |
+| `autotune` | Release + `ANDES_AUTOTUNE` (for `scripts/autotune.py`) |
+
+```bash
+cmake --preset dev-debug
+cmake --build --preset dev-debug
+```
+
+Build output goes to `build/<preset-name>/` so multiple configurations coexist.
+
+### Debug Recipe Cheatsheet
+
+| Symptom | Try |
+|---|---|
+| Memcheck flagged something weird inside a kernel | `cmake --preset dev-sanitizer` then re-run under `compute-sanitizer` |
+| GPU memory keeps growing across iterations | `-DANDES_TRACK_ALLOCS=ON` → reports leaks grouped by file:line at shutdown |
+| Want register/smem usage per kernel | `-DPTXAS_VERBOSE=ON` |
+| Want to profile with NSight Compute | `cmake --preset release-profile` |
+| Build node has no GPU | `-DGPU_ARCHS=90` (or 70, 80, etc. as appropriate) |
+
+## Autotuning
+
+Andes includes an autotuner that searches for optimal block sizes per operation:
 
 ```cpp
-auto pipeline = flow(executor)
+auto pipeline = flow(sys.executor)
     .for_each(SpawnTasks{})
     .transform(HeavyCompute{}).block_range<1, 256>()
-    .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>()));
+    .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>());
 ```
 
 ```bash
-python3 scripts/autotune.py \
-    --source-dir . --target my_app --run ./my_app
+python3 scripts/autotune.py --source-dir . --target my_app --run ./my_app
 ```
 
 See [docs/autotuning.md](docs/autotuning.md) for the full guide.
@@ -130,7 +185,7 @@ mkdocs serve  # http://127.0.0.1:8000
 
 The documentation covers:
 - Installation and quick start
-- Core concepts: flows, task execution, futures, device flows, architecture
+- Core concepts: flows, task execution, futures, device flows, architecture, memory safety
 - API reference with all operators
 - Performance stats and debugging
 - Working examples with source
@@ -139,15 +194,16 @@ The documentation covers:
 
 ```
 andes/
-├── include/andes/          # Header-only library
+├── include/andes/         # Header-only library
 │   ├── core/              # Flow system, tasks, executors
 │   ├── operations/        # Reducers, aggregators
 │   └── utils/             # Tuples, allocators, assertions
-├── examples/              # 12 compilable examples
-├── correctness_tests/     # Test suite
-├── scripts/               # Autotuner
-├── docs/                  # MkDocs documentation
-└── demos/                 # Performance demonstrations
+├── examples/              # Runnable single-file examples
+├── correctness_tests/     # GTest suite
+├── debug/                 # Memory-safety demo programs
+├── demos/                 # Larger benchmark and demo programs
+├── scripts/               # Autotuner, CI helpers
+└── docs/                  # MkDocs documentation source
 ```
 
 ## Use Cases
@@ -162,19 +218,11 @@ Andes is designed for algorithms with irregular or data-dependent parallelism:
 
 ## Contributing
 
-Andes is under active development and not accepting external contributions at this time. For questions or bug reports, please open an issue on GitHub.
+Andes is under active development and not currently accepting external contributions. For questions or bug reports, please open an issue on GitHub.
 
 ## License
 
-[Add your license here]
-
-## Citation
-
-If you use Andes in your research, please cite:
-
-```
-[Add citation information]
-```
+Andes is released under the BSD 3-Clause License. See [`LICENSE`](LICENSE) for the full text.
 
 ## Acknowledgments
 

@@ -7,11 +7,10 @@ This page describes how Andes executes work on the GPU. Understanding the execut
 The executor is the runtime engine. It manages task queues, launches kernels, and schedules work in rounds until all tasks drain. From the host, a single call drives the entire execution:
 
 ```cpp
-executor->launch_tasks();
-cudaDeviceSynchronize();
+executor->launch_tasks();   // host-blocking; returns when the GPU is idle
 ```
 
-Internally, `launch_tasks()` starts a persistent controller kernel on the GPU. This controller runs rounds until no work remains — there are no host round-trips during execution.
+Internally, `launch_tasks()` starts a persistent controller kernel on the GPU. The controller runs rounds until no work remains, then `cudaDeviceSynchronize()` returns control to the host. There are no host round-trips during execution.
 
 ## Round-Based Execution
 
@@ -65,45 +64,29 @@ Holds task memory blocks that have been fully cleaned up and can be recycled by 
 
 ## Task Fusion
 
-At compile time, Andes analyzes the flow chain and fuses adjacent compatible operations into single tasks. This reduces kernel launch overhead and intermediate memory traffic.
-
-**Fusable operations**: `transform`, `filter`
-
-**Fusion boundaries** (non-fusable): `reduce`, `for_each`, `aggregate`, `subflow`, `device_subflow`, `while_loop`
-
-```cpp
-auto my_flow = flow(executor)
-    .transform(A{})    // ┐
-    .transform(B{})    // ├─ Fused into one task
-    .filter(C{})       // ┘
-    .reduce(R{})       // Boundary — starts new task
-    .transform(D{});   // Separate task
-```
-
-Fusion happens during `finalize()`. The fused task executes all operations in sequence within a single thread, avoiding global memory round-trips between them.
+At compile time, Andes fuses adjacent `transform` / `filter` operations into a single task, eliminating intermediate memory traffic. Fusion boundaries (`reduce`, `for_each`, `aggregate`, `subflow`, `device_subflow`, `while_loop`) become the unit of scheduling shown above. See [Flow System — Task Fusion](flow-system.md#task-fusion) for the full rules.
 
 ## Memory Management
 
 ### Memory Pool
 
-The executor pre-allocates a pool of task blocks (`andesMemPool`). Tasks are allocated from this pool on-device without host involvement. The pool is configured at executor creation:
+The executor pre-allocates a pool of task blocks (`andesMemPool`). Tasks are allocated from this pool on-device without host involvement. The pool is configured at boot through `AndesParams`:
 
 ```cpp
-auto* executor = Executor::generate_on_device(
-    3,      // n_queues — sub-queues per MultiQueue
-    100,    // tasks_per_queue — capacity per sub-queue
-    10,     // blocks_in_pool — memory pool blocks
-    64      // slots_per_block — task slots per block
-);
+AndesParams params;
+params.n_queues        = 11;      // sub-queues per MultiQueue (covers up to 2^10 threads/task)
+params.tasks_per_queue = 100;     // capacity per sub-queue
+params.blocks_in_pool  = 10;      // memory pool blocks
+params.slots_per_block = 64;      // task slots per block
+
+AndesSystem<MyExecutor> sys{params};
 ```
+
+See [Quick Start](../getting-started/quickstart.md) for the full boot pattern.
 
 ### Gallatin Allocator
 
-For dynamic allocations (futures, aggregation vectors, device-constructed flows), Andes uses the [Gallatin](https://github.com/saltsystemslab/gallatin) GPU memory allocator. Gallatin provides fast, lock-free allocation on the device.
-
-```cpp
-init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);  // 8 GB pool
-```
+For dynamic allocations (futures, aggregation vectors, device-constructed flows), Andes uses the [Gallatin](https://github.com/saltsystemslab/gallatin) GPU memory allocator. Gallatin provides fast, lock-free allocation on the device. `AndesSystem` sizes the pool through `AndesParams::gallatin_bytes` (default 8 GB).
 
 ## CDP2 Tail-Launch
 
@@ -123,7 +106,7 @@ flow(executor)
 ```
 
 1. **Round 0**: One task runs `for_each`, producing 1000 new tasks.
-2. **Round 1**: 1000 tasks run the fused `transform + reduce` (the transform and reduce's accumulation are fused). The reducer collects partial results.
+2. **Round 1**: 1000 tasks run `transform`. Each thread's output feeds the reducer's accumulation in the same pass (the transform-to-reducer hand-off has no intermediate queue hop, though `reduce` is still a fusion boundary in the formal sense).
 3. **Round 2**: The reducer finalizes. If there's a continuation (e.g., a `transform` after the reduce), it's enqueued.
 4. **Round 3**: Continuation runs. No new work produced. Execution terminates.
 

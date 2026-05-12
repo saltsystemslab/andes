@@ -1,0 +1,80 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 19,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Release (default)",
+      "description": "Release build with no extras. Same as a bare `cmake ..`.",
+      "binaryDir": "${sourceDir}/build/default",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "dev-debug",
+      "displayName": "Debug + ANDES_DEBUG assertions",
+      "description": "Debug build with -G -g and on-device ANDES_ASSERT checks enabled.",
+      "binaryDir": "${sourceDir}/build/dev-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ANDES_DEBUG": "ON"
+      }
+    },
+    {
+      "name": "dev-sanitizer",
+      "displayName": "Memory safety hunt",
+      "description": "Debug + red-zone poisoning + allocation tracking. Pair with `compute-sanitizer` for the full picture. Slow; do not benchmark with this.",
+      "binaryDir": "${sourceDir}/build/dev-sanitizer",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ANDES_DEBUG": "ON",
+        "ANDES_POISON": "ON",
+        "ANDES_TRACK_ALLOCS": "ON"
+      }
+    },
+    {
+      "name": "release-profile",
+      "displayName": "Release + NSight-friendly",
+      "description": "Release build with -lineinfo (NSight Compute / ncu) and ptxas register/smem reporting.",
+      "binaryDir": "${sourceDir}/build/release-profile",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LINFO": "ON",
+        "PTXAS_VERBOSE": "ON"
+      }
+    },
+    {
+      "name": "autotune",
+      "displayName": "Autotune timing emission",
+      "description": "Release build with ANDES_AUTOTUNE so per-step timings are emitted on stdout. Required by scripts/autotune.py.",
+      "binaryDir": "${sourceDir}/build/autotune",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANDES_AUTOTUNE": "ON"
+      }
+    },
+    {
+      "name": "stats",
+      "displayName": "Release + per-round stats",
+      "description": "Release build with ANDES_STATS so executors record per-round task counts, clock cycles, and allocator segment usage.",
+      "binaryDir": "${sourceDir}/build/stats",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANDES_STATS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "default",         "configurePreset": "default",         "jobs": 0 },
+    { "name": "dev-debug",       "configurePreset": "dev-debug",       "jobs": 0 },
+    { "name": "dev-sanitizer",   "configurePreset": "dev-sanitizer",   "jobs": 0 },
+    { "name": "release-profile", "configurePreset": "release-profile", "jobs": 0 },
+    { "name": "autotune",        "configurePreset": "autotune",        "jobs": 0 },
+    { "name": "stats",           "configurePreset": "stats",           "jobs": 0 }
+  ]
+}

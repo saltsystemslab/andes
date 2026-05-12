@@ -51,54 +51,11 @@ target_include_directories(andes INTERFACE
                            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
                            $<INSTALL_INTERFACE:include>)
 
-# Also create gpu_ann as an alias for backward compatibility
-add_library(gpu_ann INTERFACE)
-target_include_directories(gpu_ann INTERFACE
-                           "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-                           $<INSTALL_INTERFACE:include>)
-
-
-
 CPMAddPackage(
   NAME gallatin
   GITHUB_REPOSITORY saltsystemslab/gallatin
   GIT_TAG origin/inlined_commands
 )
-
-# Patch boot_shared_block_container and boot_shared_block_container_one_thread
-# into an anonymous namespace so compute-sanitizer doesn't flag them as
-# "Duplicate entry kernels" when multiple TUs include gallatin.cuh.
-# The marker comment lets us skip the patch on re-configure.
-if(gallatin_SOURCE_DIR)
-  set(_gallatin_cuh "${gallatin_SOURCE_DIR}/include/gallatin/allocators/gallatin.cuh")
-  if(EXISTS "${_gallatin_cuh}")
-    file(READ "${_gallatin_cuh}" _gallatin_content)
-    if(NOT _gallatin_content MATCHES "andes-anon-patch")
-      execute_process(
-        COMMAND python3 -c
-          "import sys
-path = sys.argv[1]
-with open(path) as f:
-    t = f.read()
-# Open anon namespace before first boot kernel, close it before print_overhead_kernel
-t = t.replace(
-    'template <typename allocator>\\n__global__ void boot_shared_block_container(',
-    'namespace { // andes-anon-patch\\ntemplate <typename allocator>\\n__global__ void boot_shared_block_container(')
-t = t.replace(
-    'template <typename allocator>\\n__global__ void print_overhead_kernel(',
-    '} // end andes-anon-patch\\ntemplate <typename allocator>\\n__global__ void print_overhead_kernel(')
-with open(path, 'w') as f:
-    f.write(t)
-print('Patched ' + path)"
-        "${_gallatin_cuh}"
-        RESULT_VARIABLE _patch_result
-      )
-      if(NOT _patch_result EQUAL 0)
-        message(WARNING "Failed to patch Gallatin boot_shared_block_container")
-      endif()
-    endif()
-  endif()
-endif()
 
 CPMAddPackage (
   NAME argparse
@@ -119,13 +76,6 @@ target_link_libraries(andes INTERFACE gpu_error)
 target_link_libraries(andes INTERFACE gallatin)
 target_link_libraries(andes INTERFACE argparse)
 target_link_libraries(andes INTERFACE cudadevrt)
-
-# Backward compatibility
-target_link_libraries(gpu_ann INTERFACE ssl crypto)
-target_link_libraries(gpu_ann INTERFACE gpu_error)
-target_link_libraries(gpu_ann INTERFACE gallatin)
-target_link_libraries(gpu_ann INTERFACE argparse)
-target_link_libraries(gpu_ann INTERFACE cudadevrt)
 
 
 option(LINFO "Add lineInfo for NSight Compute profiling" OFF)
@@ -214,10 +164,22 @@ option(ANDES_CORRECTNESS "Configure CMake to build correctness tests for compone
 
 
 if (ANDES_CORRECTNESS)
-  
+
   add_subdirectory(correctness_tests)
 
 endif(ANDES_CORRECTNESS)
+
+# Benchmarks reuse correctness_tests' culib targets, so must come after.
+# OFF by default — benchmarks are not part of the test suite, and pulling
+# them into a casual `cmake --build .` only slows down normal dev cycles.
+option(ANDES_BENCHMARKS "Build standalone performance benchmarks" OFF)
+
+if (ANDES_BENCHMARKS)
+  if (NOT ANDES_CORRECTNESS)
+    message(FATAL_ERROR "ANDES_BENCHMARKS=ON requires ANDES_CORRECTNESS=ON (benchmarks link against test culibs)")
+  endif()
+  add_subdirectory(benchmarks)
+endif()
 
 # Add debug tests
 option(ANDES_DEBUG_TESTS "Build andes debug tests" ON)

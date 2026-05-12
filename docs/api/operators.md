@@ -12,7 +12,7 @@ template<typename Func>
 auto transform(Func func)
 ```
 
-**Returns:** `CudaTuple` (use `wrap()` helper)
+**Returns:** A bare value (single output) or `CudaTuple` via `wrap(...)` (multi-value output). The flow system auto-wraps bare returns into a one-element `CudaTuple`.
 
 **Fusable:** Yes
 
@@ -82,88 +82,72 @@ auto reduce(ReducerType reducer)
 
 **Fusable:** No
 
-**Simplified API (Recommended):**
+A reducer is a user-defined struct that supplies an identity element and a way to combine values. Wrap it in `ReducerWrapper<...>` and the flow system handles the rest (tree reduction in shared memory, atomic commit to global, future propagation).
 
-Use `ReducerWrapper` to automatically handle boilerplate:
+### Fast-path interface (recommended)
+
+Implement three `static` methods. The wrapper does a shared-memory tree reduction across each block, then one atomic write per block:
 
 ```cpp
 #include <andes/operations/reducer_wrapper.cuh>
 
-struct SimpleSumReducer {
+struct SumReducer {
+    using value_type = int;
+
+    __host__ __device__ static int identity() { return 0; }
+
+    __device__ static int combine(int a, int b) { return a + b; }
+
+    __device__ static void commit(int* acc, int value) { atomicAdd(acc, value); }
+};
+
+auto flow1 = flow(executor)
+    .for_each(GenerateNumbers{})
+    .reduce(ReducerWrapper<SumReducer>{});
+```
+
+The three methods are:
+
+- `identity()` — neutral element (the result for an empty input).
+- `combine(a, b)` — non-atomic binary combine; called pairwise during the in-block tree reduction.
+- `commit(acc, value)` — atomic write into the destination accumulator. Called once per block with that block's partial reduction.
+
+**Min/Max variants** are direct analogues:
+
+```cpp
+struct MinReducer {
+    using value_type = int;
+    __host__ __device__ static int identity() { return INT_MAX; }
+    __device__ static int combine(int a, int b) { return min(a, b); }
+    __device__ static void commit(int* acc, int value) { atomicMin(acc, value); }
+};
+
+struct MaxReducer {
+    using value_type = int;
+    __host__ __device__ static int identity() { return INT_MIN; }
+    __device__ static int combine(int a, int b) { return max(a, b); }
+    __device__ static void commit(int* acc, int value) { atomicMax(acc, value); }
+};
+```
+
+### Legacy interface (atomic-per-thread)
+
+If `combine` or `commit` is missing, the wrapper falls back to a one-atomic-per-thread path. Two methods suffice — useful when you can't write a non-atomic `combine` (e.g., the reduction is intrinsically associative-but-not-commutative under atomic semantics):
+
+```cpp
+struct SumReducerLegacy {
     __device__ int accumulate(int* acc, int value) {
         return atomicAdd(acc, value);
     }
-    
-    __device__ static int get_default() {
-        return 0;
-    }
-};
-
-auto flow1 = flow(executor)
-    .for_each(GenerateNumbers{})
-    .reduce(ReducerWrapper<SimpleSumReducer>{});
-```
-
-**Other reducer examples:**
-
-Min reducer:
-```cpp
-struct MinReducer {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicMin(acc, value);
-    }
-    
-    __device__ static int get_default() {
-        return INT_MAX;
-    }
+    __host__ __device__ static int get_default() { return 0; }
 };
 ```
 
-Max reducer:
-```cpp
-struct MaxReducer {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicMax(acc, value);
-    }
-    
-    __device__ static int get_default() {
-        return INT_MIN;
-    }
-};
-```
+This still works but is significantly slower for large inputs; prefer the fast-path interface when you can.
 
-**Full API (Advanced):**
+### Lambda reducers
 
-For custom finalization logic, implement the full reducer interface:
-
-```cpp
-struct CustomReducer {
-    int sum = 0;
-    bool finalized = false;
-    
-    template<typename Context>
-    __device__ int operator()(Context& ctx, int value) {
-        return atomicAdd(&sum, value);
-    }
-    
-    __device__ int get_result() const {
-        return sum;
-    }
-    
-    __device__ static int default_value() {
-        return 0;
-    }
-    
-    __device__ bool try_finalize() {
-        unsigned int old = atomicCAS((unsigned int*)&finalized, 0, 1);
-        return (old == 0);
-    }
-};
-
-auto flow1 = flow(executor)
-    .for_each(GenerateNumbers{})
-    .reduce(CustomReducer{});
-```
+For one-off reducers, `LambdaReducer` accepts three captureless lambdas instead of a struct. See [`examples/lambda_custom_reducer.cu`](https://github.com/SaltSystemsLab/andes/blob/main/examples/lambda_custom_reducer.cu).
 
 ---
 
@@ -284,7 +268,8 @@ auto parent = flow(executor)
     .transform(CaptureResult{d_result});
 
 auto finalized = parent.finalize();
-finalized.submit(5);  // Input: 5 -> (5+1)*2 = 12
+finalized.submit(5);          // Input: 5 -> (5+1)*2 = 12
+executor->launch_tasks();     // host-blocking; result is now in *d_result
 ```
 
 ---
@@ -323,14 +308,15 @@ auto main_flow = flow(executor)
     .while_loop(GreaterThanZero{}, loop_body);
 
 auto finalized = main_flow.finalize();
-finalized.submit(5);  // Loops: 5->4->3->2->1->0
+finalized.submit(5);          // Loops: 5->4->3->2->1->0
+executor->launch_tasks();
 ```
 
 ---
 
 ## block<N>()
 
-Set the number of threads per block.
+Set the number of threads per block for the preceding operation.
 
 **Signature:**
 ```cpp
@@ -344,6 +330,9 @@ auto flow1 = flow(executor)
     .transform(MyOp{})
     .block<256>();  // 256 threads per block
 ```
+
+!!! note "Fusion impact"
+    Operations with different block sizes do not fuse — they run as separate tasks. If you want a fused `transform → filter → transform` chain to launch as one kernel, give them the same `.block<N>()` (or leave them all at the default).
 
 ---
 
@@ -549,6 +538,51 @@ auto flow2 = flow(executor)
 
 ---
 
+## recurse()
+
+Self-referential task submission. The functor runs once per task, may spawn child tasks via `ctx.subtask(Functor{}, args...)`, and then continues down the flow chain. Children inherit the parent's reducer, future, and carry state — so a `recurse → transform → reduce` chain naturally collects results across the whole spawned tree without extra plumbing.
+
+**Signature:**
+```cpp
+template<typename Func>
+auto recurse(Func func)
+```
+
+**Fusable:** No
+
+Use `recurse()` for divide-and-conquer patterns whose recursion shape isn't expressible as `while_loop`. For runtime-decided flow *structure* (different operations per branch), use [`device_subflow()`](#device_subflow) instead.
+
+**Example (binary tree expansion):**
+```cpp
+struct BinaryTreeRecurse {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t depth) const {
+        if (depth > 0) {
+            ctx.subtask(BinaryTreeRecurse{}, depth - 1);
+            ctx.subtask(BinaryTreeRecurse{}, depth - 1);
+        }
+        return wrap(depth);
+    }
+};
+
+auto tree = flow(executor)
+    .recurse(BinaryTreeRecurse{})
+    .transform(CountOne{})
+    .reduce(ReducerWrapper<SumReducer>{});
+
+auto handle = tree.finalize_with_result().submit((uint64_t)3);
+executor->launch_tasks();
+// handle.get() returns 15 (1 + 2 + 4 + 8 tasks)
+```
+
+**Context methods:**
+
+- `ctx.subtask(Functor{}, args...)` — spawn a child task with the given functor and arguments.
+
+The functor passes itself (or any other compatible functor) to `subtask`; each child re-enters the recurse stage. See [`correctness_tests/static_test_lib/recurse_wrapper.cu`](https://github.com/SaltSystemsLab/andes/blob/main/correctness_tests/static_test_lib/recurse_wrapper.cu) for additional patterns (no-op, fixed-fanout, depth-bounded).
+
+---
+
 ## device_subflow()
 
 Construct and launch a flow entirely on the device. The functor runs on the GPU, builds a flow, submits it, and returns a `DeviceFuture*`. The next operation receives the unwrapped result.
@@ -644,6 +678,5 @@ int result = result_tuple.template get<0>();
 
 ## Next Steps
 
-- See [Basic Examples](../examples/basic.md) for usage patterns
-- Check [Advanced Patterns](../examples/advanced.md) for complex flows
+- See [Examples](../examples/index.md) — runnable programs grouped by operator and pattern
 - View [Full API Reference](../doxygen/html/index.html) for implementation details

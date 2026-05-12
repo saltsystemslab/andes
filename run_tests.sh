@@ -29,7 +29,8 @@ if [ -n "$CUSTOM_BUILD_DIR" ]; then
 else
     BUILD_DIR="${SCRIPT_DIR}/build"
 fi
-RESULTS_FILE="${SCRIPT_DIR}/test_results_$(date +%Y%m%d_%H%M%S).txt"
+mkdir -p "$BUILD_DIR"
+RESULTS_FILE="${BUILD_DIR}/test_results_$(date +%Y%m%d_%H%M%S).txt"
 
 echo "========================================" | tee "$RESULTS_FILE"
 echo "Andes Test Suite" | tee -a "$RESULTS_FILE"
@@ -64,6 +65,7 @@ TEST_TARGETS=(
     "aggregate_tests"
     "subflow_tests"
     "while_loop_tests"
+    "wave_in_while_loop_tests"
     "reducer_tests"
     "lambda_reducer_tests"
     "close_tests"

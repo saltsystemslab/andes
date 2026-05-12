@@ -1,25 +1,25 @@
 # Quick Start
 
-This guide walks you through creating your first Andes flow step-by-step.
+This guide walks you through building and running your first Andes flow. You will define two operations, chain them with the fluent flow builder, and launch the GPU — all from about thirty lines of code.
 
-## Step 1: Include Headers
+## Step 1: Include the Headers
 
 ```cpp
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include <andes/core/andes_system.cuh>
+#include <stdio.h>
 
 using namespace andes;
 using TestExecutor = Executor<GpuTaskBase*>;
 ```
+
+`<andes/core/andes_system.cuh>` brings in `AndesSystem`, the RAII guard that boots the Gallatin allocator and the executor together.
 
 ## Step 2: Define Operations
 
-Operations are functors that transform data. They must:
-- Accept `Context&` as first parameter
-- Return `CudaTuple` using `wrap()`
-- Be marked `__device__`
+Operations are device-callable functors. Each takes a `Context&` as its first parameter; the rest are the values flowing through the pipeline. Single-value returns can be bare types, but using `wrap(...)` keeps the multi-value form available later:
 
 ```cpp
 struct AddOne {
@@ -37,34 +37,31 @@ struct MultiplyTwo {
 };
 ```
 
-## Step 3: Initialize Allocator
+Functors must be **stateless** — no host-side captures. Use struct fields if you need parameters.
 
-Andes uses the Gallatin allocator for device memory:
+## Step 3: Boot the Runtime
+
+`AndesSystem` initializes Gallatin and creates the executor in one move. The destructor tears both down when the object leaves scope, so cleanup is always paired with construction:
 
 ```cpp
 int main() {
-    // Initialize with 8GB pool, seed 42
-    init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    AndesSystem<TestExecutor> sys;          // 8 GB pool, sensible defaults
+    TestExecutor* executor = sys.executor;
 ```
 
-## Step 4: Create Executor
-
-The executor manages task queues and launches kernels:
+Need different sizing? Fill in an `AndesParams` and pass it to the constructor:
 
 ```cpp
-    // Parameters: n_queues, tasks_per_queue, blocks_in_pool, slots_per_block
-    TestExecutor* executor = TestExecutor::generate_on_device(3, 100, 10, 64);
+AndesParams params;
+params.gallatin_bytes  = 4ULL << 30;   // 4 GB Gallatin pool
+params.n_queues        = 11;           // task-size buckets (2^0 … 2^10 threads/task)
+params.tasks_per_queue = 1'000'000;
+AndesSystem<TestExecutor> sys{params};
 ```
 
-**Parameters:**
-- `n_queues` - Number of task queues (3 is typical)
-- `tasks_per_queue` - Max tasks per queue (100-1000)
-- `blocks_in_pool` - Memory pool blocks (10-100)
-- `slots_per_block` - Slots per block (64)
+## Step 4: Build the Flow
 
-## Step 5: Build Flow
-
-Chain operations using the fluent API:
+Chain operations with the fluent builder. Adjacent `transform`/`filter` calls fuse into a single kernel automatically:
 
 ```cpp
     auto my_flow = flow(executor)
@@ -72,69 +69,59 @@ Chain operations using the fluent API:
         .transform(MultiplyTwo{});
 ```
 
-Operations are automatically fused into efficient kernels.
+Nothing has been launched yet — flow construction is entirely a compile-time exercise.
 
-## Step 6: Finalize Flow
+## Step 5: Finalize
 
-Prepare the flow for execution:
+`finalize_with_result()` prepares the flow for submission and gives you a handle for the eventual output. Use `finalize()` instead when you only care about side effects.
 
 ```cpp
     auto finalized = my_flow.finalize_with_result();
 ```
 
-Use `finalize_with_result()` when you need the output, or `finalize()` for side-effects only.
+## Step 6: Submit Input
 
-## Step 7: Submit Input
-
-Submit input data to create a task:
+`submit()` enqueues a single task with the given input value. Returns a result handle:
 
 ```cpp
     auto handle = finalized.submit(42);
 ```
 
-This returns a handle to retrieve results later.
+## Step 7: Launch the GPU
 
-## Step 8: Execute
-
-Launch GPU kernels:
+`launch_tasks()` starts the on-device controller, runs every round until the queues drain, and blocks until the GPU is idle:
 
 ```cpp
     executor->launch_tasks();
-    cudaDeviceSynchronize();  // Wait for completion
 ```
 
-**Important:** Always call `cudaDeviceSynchronize()` before accessing results.
+You do **not** need to call `cudaDeviceSynchronize()` afterwards — `launch_tasks()` calls it internally before returning.
 
-## Step 9: Retrieve Results
+## Step 8: Read the Result
 
-Get the result from the handle:
+After `launch_tasks()` returns, every future is ready:
 
 ```cpp
     auto result_tuple = handle.get();
-    int result = result_tuple.template get<0>();  // (42+1)*2 = 86
-    
+    int result = result_tuple.template get<0>();   // (42 + 1) * 2 = 86
+
     printf("Result: %d\n", result);
-```
-
-## Step 10: Cleanup
-
-Free executor resources:
-
-```cpp
-    TestExecutor::free_on_device(executor);
     return 0;
 }
 ```
 
+That's the whole program. The executor and allocator get cleaned up when `sys` goes out of scope.
+
 ## Complete Example
 
-**See:** `examples/simple_transform_chain.cu`
+This is `examples/simple_transform_chain.cu` end-to-end:
 
 ```cpp
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include <andes/core/andes_system.cuh>
+#include <stdio.h>
 
 using namespace andes;
 using TestExecutor = Executor<GpuTaskBase*>;
@@ -154,64 +141,71 @@ struct MultiplyTwo {
 };
 
 int main() {
-    init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
-    TestExecutor* executor = TestExecutor::generate_on_device(3, 100, 10, 64);
-    
+    AndesSystem<TestExecutor> sys;
+    TestExecutor* executor = sys.executor;
+
     auto my_flow = flow(executor)
         .transform(AddOne{})
         .transform(MultiplyTwo{});
-    
+
     auto finalized = my_flow.finalize_with_result();
-    auto handle = finalized.submit(42);
+    auto handle    = finalized.submit(42);
     executor->launch_tasks();
-    cudaDeviceSynchronize();
-    
+
     auto result_tuple = handle.get();
     int result = result_tuple.template get<0>();
-    printf("Result: %d\n", result);
-    
-    TestExecutor::free_on_device(executor);
-    return 0;
+
+    printf("Result: %d (expected 86)\n", result);
+    return (result == 86) ? 0 : 1;
 }
+```
+
+Build and run it:
+
+```bash
+cmake --build build --target simple_transform_chain
+./build/examples/simple_transform_chain
+# Result: 86 (expected 86)
 ```
 
 ## Key Concepts
 
-### Operations Return CudaTuple
-
-All operations must return `CudaTuple` using `wrap()`:
+### Operations return `CudaTuple` via `wrap()`
 
 ```cpp
-return wrap(x * 2);        // Single value
-return wrap(x, y, z);      // Multiple values
+return wrap(x * 2);        // single value
+return wrap(x, y, z);      // three-tuple
 ```
 
-### Operations Receive Unwrapped Arguments
+### Operations receive unwrapped arguments
 
-Operations receive plain types, not tuples:
+A pipeline stage that produces `CudaTuple<int, int>` feeds the next stage as two separate `int` parameters:
 
 ```cpp
-struct AddTwo {
+struct AddPair {
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int a, int b) const {
-        return wrap(a + b);  // Receives int, int (not CudaTuple)
+        return wrap(a + b);
     }
 };
 ```
 
-### Automatic Fusion
+### Automatic fusion
 
-Adjacent `transform()` and `filter()` operations fuse into single kernels:
+Adjacent `transform()` and `filter()` operations fuse into a single GPU kernel — one launch, no intermediate memory traffic:
 
 ```cpp
 auto fused = flow(executor)
-    .transform(AddOne{})      // \
-    .filter(IsEven{})         //  } Fused into one kernel
-    .transform(MultiplyTwo{}); // /
+    .transform(AddOne{})        // ┐
+    .filter(IsEven{})           // ├─ fused into one kernel
+    .transform(MultiplyTwo{});  // ┘
 ```
+
+`reduce`, `for_each`, `aggregate`, `subflow`, and `while_loop` are fusion boundaries.
 
 ## Next Steps
 
-- Learn about [Flow System concepts](../concepts/flow-system.md)
-- Explore [Flow Operators](../api/operators.md)
-- See more [Examples](../examples/basic.md)
+- [Flow System concepts](../concepts/flow-system.md) — the mental model behind the builder
+- [Architecture](../concepts/architecture.md) — how rounds, queues, and CDP2 tail-launches fit together
+- [Flow Operators](../api/operators.md) — the full operator reference
+- [Examples](../examples/index.md) — fourteen runnable programs covering every operator

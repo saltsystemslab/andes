@@ -40,19 +40,17 @@ If the task specifies new tests, add them following the pattern in `correctness_
 ### 4. Sync and run tests
 ```
 mcp__hpc-mcp__rsync_up(project="andes")
-mcp__hpc-mcp__submit_job(project="andes", script="run_tests_h200.sbatch")
+./scripts/ci/submit_tests.sh --sanitizer
 ```
-**Always use `run_tests_h200.sbatch`** — it targets the H200 GPU partition. Do not use `run_tests.sbatch` or `run_tests_debug.sbatch`.
+`submit_tests.sh` generates a fresh sbatch script targeting the H200 GPU partition, submits it, blocks until the job finishes, and prints the full output. Exits 0 on pass, 1 on failure. Read the output carefully on failure.
 
-`submit_job` blocks until the job finishes and returns the full output. Do not poll manually or sleep — just call it and wait for the result. Read the output carefully on failure.
+**Never submit more than one job at a time.** Always wait for a job to complete before submitting the next one. Do not issue parallel jobs.
 
-**Never submit more than one job at a time.** Always wait for a job to complete before submitting the next one. Do not issue parallel `submit_job` calls.
-
-- Fix issues and repeat (rsync_up → submit_job) up to **5 times**.
+- Fix issues and repeat (rsync_up → submit_tests.sh) up to **5 times**.
 - If still failing after 5 attempts, stop — do not open a PR. Write a `CI_FAILURE.md` at the repo root explaining what you tried and where you got stuck, commit it, and push.
 
 ### 5. Sanitizer run
-`run_tests_h200.sbatch` already runs with `--sanitizer`. If the job passes, both correctness and sanitizer checks are complete.
+`submit_tests.sh --sanitizer` runs every test under `compute-sanitizer memcheck`. If the job passes, both correctness and sanitizer checks are complete.
 
 ### 6. Audit and finalize
 When the job passes:

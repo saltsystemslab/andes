@@ -19,14 +19,15 @@ See [Flow Operators](operators.md) for all available operations.
 
 ### Executor
 
-Manages task queues and GPU execution:
+Manages task queues and GPU execution. The recommended boot pattern is `AndesSystem`, which RAII-pairs the executor with the Gallatin allocator:
 
 ```cpp
 using TestExecutor = Executor<GpuTaskBase*>;
-TestExecutor* executor = TestExecutor::generate_on_device(
-    n_queues, tasks_per_queue, blocks_in_pool, slots_per_block
-);
+AndesSystem<TestExecutor> sys;          // 8 GB default Gallatin pool
+TestExecutor* executor = sys.executor;
 ```
+
+Pass an `AndesParams` to override the queue count, pool sizing, or allocator budget. See [Quick Start](../getting-started/quickstart.md).
 
 ### CudaTuple
 
@@ -151,5 +152,4 @@ For complete API documentation including all classes, functions, and implementat
 ## Next Steps
 
 - Explore [Flow Operators](operators.md) in detail
-- See [Basic Examples](../examples/basic.md)
-- Check [Advanced Patterns](../examples/advanced.md)
+- See [Examples](../examples/index.md) — runnable programs grouped by operator and pattern

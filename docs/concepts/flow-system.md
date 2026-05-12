@@ -71,6 +71,7 @@ Adjacent fusable operations are automatically combined into single GPU kernels. 
 - `for_each()`
 - `aggregate()`
 - `subflow()`
+- `device_subflow()`
 - `while_loop()`
 
 Example:
@@ -98,12 +99,11 @@ Flows execute asynchronously:
 ```cpp
 auto finalized = my_flow.finalize_with_result();
 auto handle = finalized.submit(input);
-executor->launch_tasks();
-cudaDeviceSynchronize();  // Wait for GPU execution to complete
-auto result = handle.get();  // Retrieve result
+executor->launch_tasks();    // blocks until the GPU drains
+auto result = handle.get();  // safe immediately after launch_tasks()
 ```
 
-**Important**: Call `cudaDeviceSynchronize()` before `handle.get()` to ensure GPU execution completes. The future will assert if accessed before the task finishes.
+`launch_tasks()` is host-blocking — it calls `cudaDeviceSynchronize()` internally. By the time it returns, every future is ready and `handle.get()` will not assert.
 
 ### Context
 

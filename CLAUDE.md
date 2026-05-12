@@ -32,8 +32,8 @@ cd ..
 ./run_tests.sh --sanitizer         # all tests with compute-sanitizer memcheck
 ./run_tests.sh build/              # use existing build dir (skips cmake)
 
-# On the cluster (H200, with sanitizer — this is the CI gate)
-sbatch run_tests_h200.sbatch
+# On the H200 cluster (sanitizer run — this is the CI gate)
+./scripts/ci/submit_tests.sh --sanitizer
 ```
 
 **CMake flags of note:**
@@ -90,7 +90,7 @@ Each operation type in `include/andes/operations/` and `include/andes/core/` imp
 
 ### Memory
 
-All device-side allocation goes through **Gallatin** (a fast segregated-fit GPU allocator, pulled via CPM from `saltsystemslab/gallatin`). The repo patches Gallatin's `boot_shared_block_container` kernels into anonymous namespaces to silence compute-sanitizer duplicate-symbol warnings (see `CMakeLists.txt`).
+All device-side allocation goes through **Gallatin** (a fast segregated-fit GPU allocator, pulled via CPM from `saltsystemslab/gallatin`). Gallatin's `boot_shared_block_container` kernels are wrapped in an anonymous namespace upstream so compute-sanitizer doesn't flag them as duplicate-symbol entries when multiple TUs include gallatin.cuh.
 
 - `include/andes/utils/global_allocator.cuh` — `andes_init_global_allocator()`, thin wrapper around Gallatin
 - `include/andes/utils/smem_allocator.cuh` — per-block shared-memory bump allocator passed into kernels as `smem_bytes`

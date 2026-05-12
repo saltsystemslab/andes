@@ -111,7 +111,7 @@ ConfigureTestExecutable(metadata_injection_tests
     ${WRAPPER_DIR}/metadata_builder_wrapper.cu)
 
 ConfigureTestExecutable(block_tile_tests
-    "${CMAKE_CURRENT_SOURCE_DIR}/block_tile_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/block_tile_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/block_tile_wrapper.cu
     ${GALLATIN_SRC})
@@ -138,6 +138,12 @@ ConfigureTestExecutable(while_loop_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/while_loop_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/while_loop_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(wave_in_while_loop_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/wave_in_while_loop_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/wave_in_while_loop_wrapper.cu
     ${GALLATIN_SRC})
 
 ConfigureTestExecutable(reducer_tests
@@ -206,21 +212,8 @@ ConfigureTestExecutable(dynamic_hash_table_tests
     ${WRAPPER_DIR}/dynamic_hash_table_wrapper.cu
     ${GALLATIN_SRC})
 
-# Standalone benchmark binary (no GTest, intentionally NOT registered with
-# gtest_discover_tests so it isn't picked up by run_tests.sh / sanitizer
-# pipeline).  Runs the parametric insert benchmark; intended for
-# `compute-sanitizer`-free perf runs.  Reuses the test's culib.
-add_executable(dynamic_hash_table_benchmark
-    "${CMAKE_CURRENT_SOURCE_DIR}/dynamic_hash_table_benchmark.cpp")
-set_target_properties(dynamic_hash_table_benchmark PROPERTIES
-    CUDA_ARCHITECTURES ${GTEST_GPU_ARCHS}
-    CUDA_SEPARABLE_COMPILATION ON
-    CUDA_RESOLVE_DEVICE_SYMBOLS ON
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-    LINKER_LANGUAGE CUDA
-)
-target_include_directories(dynamic_hash_table_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(dynamic_hash_table_benchmark PRIVATE dynamic_hash_table_tests_culib cudadevrt)
+# Standalone benchmark binary lives in benchmarks/ (separate add_subdirectory
+# in the top-level CMakeLists.txt). It reuses dynamic_hash_table_tests_culib.
 
 # Regression test for "Duplicate entry kernels named ..." compute-sanitizer
 # warnings. Two .cu wrappers each instantiate the same gpu_singleton<T> kernel,
@@ -277,6 +270,7 @@ gtest_discover_tests(concurrent_vector_tests)
 gtest_discover_tests(aggregate_tests)
 gtest_discover_tests(subflow_tests)
 gtest_discover_tests(while_loop_tests)
+gtest_discover_tests(wave_in_while_loop_tests)
 gtest_discover_tests(reducer_tests)
 gtest_discover_tests(lambda_reducer_tests)
 gtest_discover_tests(close_tests)
@@ -305,6 +299,7 @@ add_dependencies(all_tests
     aggregate_tests
     subflow_tests
     while_loop_tests
+    wave_in_while_loop_tests
     reducer_tests
     lambda_reducer_tests
     close_tests
@@ -316,7 +311,6 @@ add_dependencies(all_tests
     device_flow_tests
     frontier_tests
     dynamic_hash_table_tests
-    dynamic_hash_table_benchmark
     singleton_multi_tu_tests
     memory_safety_tests
     inline_optimization_tests

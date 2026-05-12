@@ -76,11 +76,14 @@ struct AggregateHashTable {
             Key current_key = table[idx].key;
             
             if (current_key == key) {
-                // Key exists - spin until vector is visible
-                __threadfence();
+                // Key exists - spin (with backoff) until publisher's vec is visible.
+                // The publisher CAS-claimed the key BEFORE allocating + publishing the
+                // vec, so this slot can have key set but values still nullptr for a
+                // brief window. __nanosleep gives the scheduler a chance to run the
+                // publisher when it's on a different warp/CTA.
                 ValueVector* vec = gpu_error::load_acquire(&table[idx].values);
                 while (vec == nullptr) {
-                    __threadfence();
+                    __nanosleep(64);
                     vec = gpu_error::load_acquire(&table[idx].values);
                 }
                 vec->push_back(value);
@@ -101,11 +104,11 @@ struct AggregateHashTable {
                     __threadfence();
                     return;
                 } else if (old == key) {
-                    // Someone else inserted same key - spin until vector visible
-                    __threadfence();
+                    // CAS lost: someone else won this slot with our key. Spin (with
+                    // backoff) until their vec is visible, then push our value.
                     ValueVector* vec = gpu_error::load_acquire(&table[idx].values);
                     while (vec == nullptr) {
-                        __threadfence();
+                        __nanosleep(64);
                         vec = gpu_error::load_acquire(&table[idx].values);
                     }
                     vec->push_back(value);

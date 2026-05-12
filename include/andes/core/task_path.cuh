@@ -41,8 +41,8 @@ struct GetForEachNDims {
     static constexpr uint32_t value = 1;  ///< Default dimension count
 };
 
-template<typename LambdaType, size_t MetadataSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty>
-struct GetForEachNDims<for_each_holder<LambdaType, MetadataSlot, BlockSize, TileSize, MayBeEmpty>> {
+template<typename LambdaType, size_t MetadataSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, bool MaySmemAlloc>
+struct GetForEachNDims<for_each_holder<LambdaType, MetadataSlot, BlockSize, TileSize, MayBeEmpty, MaySmemAlloc>> {
     static constexpr uint32_t value = 2;  ///< TODO: extract from lambda return type
 };
 
@@ -124,41 +124,61 @@ public:
     }();
 
 private:
-    // Helper: returns true iff every holder in Group 0 has both
-    //   (a) an operation in the inline-safe whitelist (BUILD_METADATA or
-    //       FOR_EACH), so it will not call ctx.allocate() and overflow the
-    //       64-byte inline smem buffer, and
-    //   (b) block_size == 1, so running the whole group with a single thread
-    //       (tid=0, block_id=0) is correct.
-    // The first_group_ends_with_for_each trait only checks the *first* holder's
-    // block_size, but since BUILD_METADATA is always injected with the default
-    // block_size = 1 a downstream FOR_EACH with .block<N>() would slip through
-    // without this stricter per-holder check.
+    // Per-holder inline-safety check.  A Group 0 holder is inline-safe iff:
+    //   (a) its operation is in the inline-safe whitelist (BUILD_METADATA, which
+    //       allocates via global_malloc not ctx.allocate; or FOR_EACH, whose
+    //       lambda is the user-supplied entry point), AND
+    //   (b) its block_size == 1, so running the whole group with a single thread
+    //       (tid=0, block_id=0) is correct, AND
+    //   (c) for FOR_EACH specifically, the holder is NOT marked may_smem_alloc.
+    //       This is the user-facing opt-out tag declared on for_each_holder; a
+    //       lambda that calls ctx.allocate() must be authored as
+    //       `for_each(for_each_builder(lambda).may_smem_alloc())` so that the
+    //       inline path falls back to the executor's full-size smem region.
+    //
+    // The may_smem_alloc check is conditional because lambda_holder (produced
+    // when a user chains .block<N>() onto a for_each) does not carry the field.
+    // Such holders are already rejected by the block_size == 1 gate when N > 1
+    // and otherwise behave as opting in to the inline path with the default
+    // "lambda does not allocate" assumption — preserving existing behavior.
+    template<typename Holder>
+    static constexpr bool holder_is_inline_safe() {
+        using H = std::decay_t<Holder>;
+        if constexpr (H::operation == operator_type::BUILD_METADATA) {
+            return H::block_size == 1;
+        } else if constexpr (H::operation == operator_type::FOR_EACH) {
+            if constexpr (requires { H::may_smem_alloc; }) {
+                return H::block_size == 1 && !H::may_smem_alloc;
+            } else {
+                return H::block_size == 1;
+            }
+        } else {
+            return false;
+        }
+    }
+
     template<typename Group, size_t... Is>
     static constexpr bool group_holders_inline_safe(std::index_sequence<Is...>) {
-        return (((std::decay_t<decltype(std::declval<Group>().template get<Is>())>::operation
-                      == operator_type::BUILD_METADATA ||
-                  std::decay_t<decltype(std::declval<Group>().template get<Is>())>::operation
-                      == operator_type::FOR_EACH)
-                 && std::decay_t<decltype(std::declval<Group>().template get<Is>())>::block_size == 1
-                ) && ...);
+        return (holder_is_inline_safe<decltype(std::declval<Group>().template get<Is>())>() && ...);
     }
 
 public:
     // Stricter trait used at the inline call sites: Group 0 is safe to execute
     // by a single thread inline only when none of its holders may call
     // ctx.allocate() and every holder runs at block_size == 1.  We can't
-    // introspect user lambdas, so we whitelist the operations known not to
-    // allocate from ctx.shared_allocator:
-    //   - BUILD_METADATA: injected, only computes metadata for FOR_EACH.
-    //   - FOR_EACH: terminal — its lambda returns DIMS<N> and conventionally
-    //     does not allocate.
+    // introspect user lambdas in general, so we whitelist the operations known
+    // not to allocate from ctx.shared_allocator:
+    //   - BUILD_METADATA: injected, allocates metadata via global_malloc.
+    //   - FOR_EACH: terminal — its lambda returns DIMS<N> and is assumed not to
+    //     call ctx.allocate().  Users whose for_each lambda DOES need smem
+    //     allocation must opt out with for_each_builder::may_smem_alloc(); the
+    //     holder_is_inline_safe check above gates on that tag.
     // The inline buffer used by submit_with_future_kernel and flow::submit is
-    // 64 bytes (48 usable); allowing TRANSFORM/FILTER/etc. in Group 0 would
-    // risk a smem_allocator overflow if the user's functor calls
-    // ctx.allocate().  When this trait is false we fall back to the original
-    // submit-or-defer path, which uses the full executor-sized smem and the
-    // executor-launched block width.
+    // 64 B (48 B usable), enough for the smem_allocator header plus a small
+    // scratch.  Anything beyond that must opt out via .may_smem_alloc().
+    // When this trait is false we fall back to the original submit-or-defer
+    // path, which uses the full executor-sized smem and the executor-launched
+    // block width.
     static constexpr bool first_group_inline_safe = [] {
         if constexpr (!first_group_ends_with_for_each) {
             return false;
@@ -754,6 +774,10 @@ __device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... a
             // block-wide barrier that would deadlock when this site is reached by
             // only one thread of a wider parent task.
             if (task->ready()) {
+                // 64 B inline scratch — Group 0 holders gated by the
+                // for_each_builder::may_smem_alloc() compile-time tag in
+                // first_group_inline_safe; for_each lambdas that may allocate
+                // from smem must opt out so this small scratch isn't exercised.
                 __shared__ uint32_t flow_submit_inline_smem[16];
                 smem_allocator inline_alloc(flow_submit_inline_smem,
                                             sizeof(flow_submit_inline_smem),

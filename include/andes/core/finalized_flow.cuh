@@ -514,11 +514,13 @@ __global__ void submit_with_future_kernel(
     ArgPackType initial_args,
     FutureType* future
 ) {
-    // Shared memory usable by an inline Group 0 execution when first_group_inline_safe.
-    // 64 bytes is enough for the smem_allocator header; Group 0 holders are limited
-    // to BUILD_METADATA + FOR_EACH (see TaskPathType::first_group_inline_safe), neither
-    // of which allocates from this buffer, so the size does not need to match
-    // executor->smem_bytes.
+    // Shared memory for an inline Group 0 execution when first_group_inline_safe.
+    // 64 B is enough for the smem_allocator header plus a small (48 B usable)
+    // scratch for any minor allocation a future inline-safe Group 0 holder
+    // might do.  The compile-time gate is first_group_inline_safe, which now
+    // includes the for_each_builder::may_smem_alloc() tag check: any for_each
+    // lambda that calls ctx.allocate() must be marked with .may_smem_alloc()
+    // so it falls back to the full executor-sized smem region.
     __shared__ uint32_t submit_inline_smem[16];
 
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -537,9 +539,17 @@ __global__ void submit_with_future_kernel(
                 // The kernel is <<<1,1>>> so the smem_allocator's __syncthreads is a
                 // no-op; we still use the default ctor here for symmetry with the
                 // executor path.
-                smem_allocator inline_alloc(submit_inline_smem, sizeof(submit_inline_smem));
-                first_task->run(inline_alloc, 2, 0, 0);
-                andes::global_free(first_task);
+                //
+                // Mirror the non-inline branch's readiness gate: if any input arg is an
+                // unresolved DeviceFuture (e.g. caller chained a SubmissionHandle from a
+                // prior submission), running inline would dereference it.  Defer instead.
+                if (first_task->ready()) {
+                    smem_allocator inline_alloc(submit_inline_smem, sizeof(submit_inline_smem));
+                    first_task->run(inline_alloc, 2, 0, 0);
+                    andes::global_free(first_task);
+                } else {
+                    executor->defer(first_task);
+                }
             } else {
                 if (first_task->ready()) {
                     executor->submit(first_task, 2);

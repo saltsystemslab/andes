@@ -14,6 +14,10 @@ int test_inline_trait_for_each_first();
 int test_inline_trait_transform_first();
 int test_inline_trait_block_size_gt_one();
 
+// .may_smem_alloc() opt-out tag disables first_group_inline_safe.
+int test_inline_trait_may_smem_alloc_opt_out();
+int test_inline_trait_may_smem_alloc_fallback_runs();
+
 // Main-flow inline path (FinalizedFlowWithResult / submit_with_future_kernel).
 int test_main_flow_inline_for_each_reduce();
 

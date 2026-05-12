@@ -350,9 +350,9 @@ struct UpdateHolderMetadataSlot {
 };
 
 // Specialization for for_each_holder
-template<typename LambdaType, size_t OldSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, size_t NewSlot>
-struct UpdateHolderMetadataSlot<for_each_holder<LambdaType, OldSlot, BlockSize, TileSize, MayBeEmpty>, NewSlot> {
-    using type = for_each_holder<LambdaType, NewSlot, BlockSize, TileSize, MayBeEmpty>;
+template<typename LambdaType, size_t OldSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, bool MaySmemAlloc, size_t NewSlot>
+struct UpdateHolderMetadataSlot<for_each_holder<LambdaType, OldSlot, BlockSize, TileSize, MayBeEmpty, MaySmemAlloc>, NewSlot> {
+    using type = for_each_holder<LambdaType, NewSlot, BlockSize, TileSize, MayBeEmpty, MaySmemAlloc>;
 };
 
 // Specialization for lambda_holder (REDUCE, AGGREGATE)

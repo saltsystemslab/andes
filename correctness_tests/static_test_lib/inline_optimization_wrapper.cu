@@ -155,6 +155,54 @@ int test_inline_trait_block_size_gt_one() {
     return TEST_SUCCESS;
 }
 
+int test_inline_trait_may_smem_alloc_opt_out() {
+    // Flow: for_each(builder.may_smem_alloc()) -> tid+1 -> reduce.  The user
+    // has flagged the for_each lambda as potentially calling ctx.allocate(),
+    // so the inline path must NOT be selected even though everything else
+    // looks inline-safe.  Compile-time trait check only — no kernel launch.
+    TestExecutor* dummy = nullptr;
+    auto f = flow(dummy)
+        .for_each(for_each_builder(GenerateN{4}).may_smem_alloc())
+        .transform(TidPlusOne{})
+        .reduce(SumReducer{});
+    using FT = decltype(f);
+    using TP = TaskPath<FT, TestExecutor>;
+    static_assert(TP::first_group_ends_with_for_each,
+                  "Group 0 still ends with FOR_EACH regardless of may_smem_alloc");
+    static_assert(!TP::first_group_inline_safe,
+                  ".may_smem_alloc() must disable first_group_inline_safe");
+    return TEST_SUCCESS;
+}
+
+int test_inline_trait_may_smem_alloc_fallback_runs() {
+    // Same flow as above (for_each marked may_smem_alloc) — confirm the
+    // executor fallback still produces the correct numeric result, i.e. the
+    // opt-out doesn't break the non-inline path.
+    ensure_inline_optimization_allocator();
+
+    constexpr int N = 5;
+    TestExecutor* executor = TestExecutor::generate_on_device(5, 1000, 50, 64);
+    if (!executor) return TEST_FAILURE;
+
+    auto main_flow = flow(executor)
+        .for_each(for_each_builder(GenerateN{N}).may_smem_alloc())
+        .transform(TidPlusOne{})
+        .reduce(SumReducer{});
+
+    auto finalized = main_flow.finalize_with_result();
+    auto handle = finalized.submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    auto result = handle.get();
+    int value = result.template get<0>();
+    TestExecutor::free_on_device(executor);
+
+    int expected = N * (N + 1) / 2;
+    printf("may_smem_alloc fallback: expected %d, got %d\n", expected, value);
+    return (value == expected) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
 // ============================================================================
 // Main-flow inline path
 //

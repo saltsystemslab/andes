@@ -19,6 +19,10 @@ TEST_F(InlineOptimizationTest, TraitBlockSizeGtOne) {
     EXPECT_EQ(test_inline_trait_block_size_gt_one(), TEST_SUCCESS);
 }
 
+TEST_F(InlineOptimizationTest, TraitMaySmemAllocOptOut) {
+    EXPECT_EQ(test_inline_trait_may_smem_alloc_opt_out(), TEST_SUCCESS);
+}
+
 TEST_F(InlineOptimizationTest, MainFlowInlineForEachReduce) {
     EXPECT_EQ(test_main_flow_inline_for_each_reduce(), TEST_SUCCESS);
 }
@@ -41,4 +45,8 @@ TEST_F(InlineOptimizationTest, DeviceFlowSubmitInlineForEach) {
 
 TEST_F(InlineOptimizationTest, DeviceFinalizeInlineForEach) {
     EXPECT_EQ(test_device_finalize_inline_for_each(), TEST_SUCCESS);
+}
+
+TEST_F(InlineOptimizationTest, TraitMaySmemAllocFallbackRuns) {
+    EXPECT_EQ(test_inline_trait_may_smem_alloc_fallback_runs(), TEST_SUCCESS);
 }

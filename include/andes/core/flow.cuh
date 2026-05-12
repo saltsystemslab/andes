@@ -1244,7 +1244,15 @@ struct lambda_holder {
 };
 
 // Specialized holder for for_each - functor provides dims via get_dims()
-template<typename LambdaType, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1, bool MayBeEmpty = false>
+//
+// may_smem_alloc: opt-out tag for the inline Group 0 optimization.  When
+// false (the default) the inline path in TaskPath::first_group_inline_safe
+// assumes the user's for_each lambda does not call ctx.allocate() and uses
+// a small (16 B header-only) __shared__ smem buffer.  Users whose for_each
+// lambda needs to allocate from ctx.allocate() must opt out via
+// for_each_builder::may_smem_alloc(); the trait then forces the executor
+// path so the lambda gets the full executor-sized smem region.
+template<typename LambdaType, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1, bool MayBeEmpty = false, bool MaySmemAlloc = false>
 struct for_each_holder {
     static constexpr operator_type operation = operator_type::FOR_EACH;
     static constexpr bool fusable = false;
@@ -1252,6 +1260,7 @@ struct for_each_holder {
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
     static constexpr bool may_be_empty = MayBeEmpty;
+    static constexpr bool may_smem_alloc = MaySmemAlloc;
 
     LambdaType lambda;
 
@@ -1267,15 +1276,21 @@ struct for_each_holder {
     }
 };
 
-// Builder for for_each that allows setting may_be_empty
-template<typename F, bool MayBeEmpty = false>
+// Builder for for_each that allows setting may_be_empty and may_smem_alloc
+template<typename F, bool MayBeEmpty = false, bool MaySmemAlloc = false>
 struct for_each_builder {
     F func;
 
     __host__ __device__ for_each_builder(F f) : func(f) {}
 
     __host__ __device__ auto may_be_empty() const {
-        return for_each_builder<F, true>(func);
+        return for_each_builder<F, true, MaySmemAlloc>(func);
+    }
+
+    // Opt out of the inline Group 0 optimization for a for_each whose lambda
+    // calls ctx.allocate().  See for_each_holder's may_smem_alloc note.
+    __host__ __device__ auto may_smem_alloc() const {
+        return for_each_builder<F, MayBeEmpty, true>(func);
     }
 };
 
@@ -1769,10 +1784,10 @@ public:
         }
     }
 
-    // for_each with for_each_builder (supports .may_be_empty())
-    template<typename F, bool MayBeEmpty>
-    __host__ __device__ auto for_each(for_each_builder<F, MayBeEmpty> builder) {
-        auto holder = for_each_holder<F, (size_t)-1, 1, 1, MayBeEmpty>(builder.func);
+    // for_each with for_each_builder (supports .may_be_empty(), .may_smem_alloc())
+    template<typename F, bool MayBeEmpty, bool MaySmemAlloc>
+    __host__ __device__ auto for_each(for_each_builder<F, MayBeEmpty, MaySmemAlloc> builder) {
+        auto holder = for_each_holder<F, (size_t)-1, 1, 1, MayBeEmpty, MaySmemAlloc>(builder.func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
@@ -2554,6 +2569,10 @@ private:
             // barrier that would deadlock when this code is reached by only one
             // thread of a wider parent task.
             if (task->ready()) {
+                // 64 B inline scratch — Group 0 holders gated by the
+                // for_each_builder::may_smem_alloc() compile-time tag in
+                // first_group_inline_safe; for_each lambdas that may allocate
+                // from smem must opt out so this small scratch isn't exercised.
                 __shared__ uint32_t inline_smem[16];
                 smem_allocator inline_alloc(inline_smem, sizeof(inline_smem),
                                             smem_allocator_no_sync);

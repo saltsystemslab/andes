@@ -10,8 +10,12 @@
 #SBATCH --error=andes_tests_%j.err
 #SBATCH --time=02:00:00
 
-# Load any required modules (adjust as needed)
-module load cuda
+# Load any required modules (adjust as needed).
+# Pin CUDA to 12.8 — the cluster default rolled to 13.2, which dropped
+# support for compute_70.  Until EvalGpuArchs is patched to compile its
+# probe binary with a supported arch, fall back to 12.x.
+module unload cuda 2>/dev/null || true
+module load cuda/12.8.0
 module load cmake
 export GTEST_COLOR=1
 

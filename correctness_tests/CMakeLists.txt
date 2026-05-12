@@ -212,6 +212,12 @@ ConfigureTestExecutable(memory_safety_tests
     ${WRAPPER_DIR}/memory_safety_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(inline_optimization_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/inline_optimization_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/inline_optimization_wrapper.cu
+    ${GALLATIN_SRC})
+
 # ── allTests (monolithic, links full static_test_lib) ────────────────
 file(GLOB_RECURSE sources ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
 
@@ -254,6 +260,7 @@ gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
 gtest_discover_tests(memory_safety_tests)
+gtest_discover_tests(inline_optimization_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -279,4 +286,5 @@ add_dependencies(all_tests
     frontier_tests
     singleton_multi_tu_tests
     memory_safety_tests
+    inline_optimization_tests
 )

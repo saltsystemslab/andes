@@ -1018,15 +1018,29 @@ public:
                 );
 
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
-                
+
                 // If current task has a reducer, increment pending_defers for this subflow
                 if (ctx.current_task->reducer_ptr != nullptr) {
                     atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
                 }
-                
-                // Defer the subflow task
-                ctx.executor->submit(subflow_task, ctx.round);
-                
+
+                // Run subflow Group 0 inline only when both:
+                //   1. Its first holder has block_size == 1 (no thread cooperation), and
+                //   2. Group 0 contains only inline-safe holders (BUILD_METADATA / FOR_EACH)
+                //      so it cannot call ctx.allocate() on the parent's smem_allocator.
+                // The inline run reuses ctx.shared_allocator: this is safe because SUBFLOW
+                // sets ctx.filter_passed = false below (terminal position in this fused
+                // group), so no further parent holder will allocate after the inline child
+                // returns and possibly advances the bump pointer.  Do NOT remove that
+                // filter_passed=false without re-auditing this invariant.
+                using SubflowTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
+                if constexpr (SubflowTP::first_group_inline_safe) {
+                    subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
+                    andes::global_free(subflow_task);
+                } else {
+                    ctx.executor->submit(subflow_task, ctx.round);
+                }
+
                 // Create continuation task - it will read from the future when it runs
                 if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
                     // Pass the future as args - continuation will read from it
@@ -1176,8 +1190,21 @@ public:
                     true  // Subflow starts fresh
                 );
                 andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
-                ctx.executor->submit(subflow_task, ctx.round);
-                
+
+                // Run while-body Group 0 inline when it is single-thread AND only
+                // contains inline-safe holders (BUILD_METADATA / FOR_EACH).  Same
+                // ctx.shared_allocator reuse pattern as SUBFLOW; the
+                // ctx.filter_passed = false below this block keeps that reuse safe by
+                // ensuring no parent holder allocates after the inline child runs.  Do
+                // NOT remove that filter_passed=false without re-auditing this invariant.
+                using WhileBodyTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
+                if constexpr (WhileBodyTP::first_group_inline_safe) {
+                    subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
+                    andes::global_free(subflow_task);
+                } else {
+                    ctx.executor->submit(subflow_task, ctx.round);
+                }
+
                 // Create task to re-check condition (TaskIndex - 1 = WHILE_CONDITION task)
                 // The condition task will read from the subflow future
                 // Use unwrapped type here too - resolve_args will unwrap the future at runtime

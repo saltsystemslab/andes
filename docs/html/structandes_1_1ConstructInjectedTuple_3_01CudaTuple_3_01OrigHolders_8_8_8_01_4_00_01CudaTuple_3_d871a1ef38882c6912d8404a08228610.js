@@ -1,4 +1,0 @@
-var structandes_1_1ConstructInjectedTuple_3_01CudaTuple_3_01OrigHolders_8_8_8_01_4_00_01CudaTuple_3_d871a1ef38882c6912d8404a08228610 =
-[
-    [ "construct", "structandes_1_1ConstructInjectedTuple_3_01CudaTuple_3_01OrigHolders_8_8_8_01_4_00_01CudaTuple_3_d871a1ef38882c6912d8404a08228610.html#a33a12598bf3a838410c22a1e87ba1950", null ]
-];

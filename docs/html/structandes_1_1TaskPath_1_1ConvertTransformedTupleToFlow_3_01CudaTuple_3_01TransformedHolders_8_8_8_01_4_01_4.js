@@ -1,4 +1,0 @@
-var structandes_1_1TaskPath_1_1ConvertTransformedTupleToFlow_3_01CudaTuple_3_01TransformedHolders_8_8_8_01_4_01_4 =
-[
-    [ "type", "structandes_1_1TaskPath_1_1ConvertTransformedTupleToFlow_3_01CudaTuple_3_01TransformedHolders_8_8_8_01_4_01_4.html#a8925f56410a7f8327276d0f8d276912d", null ]
-];

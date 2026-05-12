@@ -1,4 +1,0 @@
-var structextract__reducer__result__holder_1_1result__type__helper_3_01T_00_01std_1_1void__t_3_01dec9ac1befa348a014f67d8acd26eaa082b =
-[
-    [ "type", "structextract__reducer__result__holder_1_1result__type__helper_3_01T_00_01std_1_1void__t_3_01dec9ac1befa348a014f67d8acd26eaa082b.html#ad2c4c589da487753f791cbad3bfd90c7", null ]
-];

@@ -1,4 +1,0 @@
-var structandes_1_1ApplyArgsToHolderWithContext_3_01Holder_00_01Context_00_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4 =
-[
-    [ "type", "structandes_1_1ApplyArgsToHolderWithContext_3_01Holder_00_01Context_00_01CudaTuple_3_01ArgTypes_8_8_8_01_4_01_4.html#a7b74a0798a48404ce51fbc1ff2bb6e4c", null ]
-];

@@ -1,8 +1,0 @@
-var searchData=
-[
-  ['smemalloctype_0',['smemAllocType',['../classandes_1_1Executor.html#a016a7696fd709e0fa53800761d696bdb',1,'andes::Executor']]],
-  ['subflow_5fchain_5ftype_1',['subflow_chain_type',['../structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1SUBFLOW_00_01Holder_00_01Args_8_8_8_01_4.html#aef6c3ae07a4b8b14f973ee100a35de19',1,'andes::ComputeIntermediateResultImpl&lt; Context, operator_type::SUBFLOW, Holder, Args... &gt;']]],
-  ['subflow_5fexecutor_2',['subflow_executor',['../structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1SUBFLOW_00_01Holder_00_01Args_8_8_8_01_4.html#af46a4b1b5d6b48be710559f7a592608e',1,'andes::ComputeIntermediateResultImpl&lt; Context, operator_type::SUBFLOW, Holder, Args... &gt;']]],
-  ['subflow_5ftype_3',['subflow_type',['../structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1SUBFLOW_00_01Holder_00_01Args_8_8_8_01_4.html#a8f54429a1743ad96da30e8deaecdbe34',1,'andes::ComputeIntermediateResultImpl&lt; Context, operator_type::SUBFLOW, Holder, Args... &gt;']]],
-  ['subflowtype_5ft_4',['SubFlowType_t',['../structsubflow__holder.html#a75f1ab8b09a72e0d505fc52703b394c5',1,'subflow_holder::SubFlowType_t'],['../structsubflow__holder__with__taskpath.html#afb69f10bd722a7c8a9dbf388831bf1a3',1,'subflow_holder_with_taskpath::SubFlowType_t'],['../structwhile__body__holder.html#a8a0c6f1a3896685210360ad4d5d9aaac',1,'while_body_holder::SubFlowType_t'],['../structwhile__body__holder__with__taskpath.html#a666b054af4b1c0fe8a5cbddbc4f26855',1,'while_body_holder_with_taskpath::SubFlowType_t']]]
-];

@@ -1,4 +1,0 @@
-var structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1EXTRACT__REDUCER21d439cadfed9d620f6482feeb15cc2e =
-[
-    [ "type", "structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1EXTRACT__REDUCER21d439cadfed9d620f6482feeb15cc2e.html#a93f220f26ad59242a54c28ec1fbf6bef", null ]
-];

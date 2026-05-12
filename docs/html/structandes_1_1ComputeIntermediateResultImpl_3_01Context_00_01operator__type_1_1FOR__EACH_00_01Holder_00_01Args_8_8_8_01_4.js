@@ -1,4 +1,0 @@
-var structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1FOR__EACH_00_01Holder_00_01Args_8_8_8_01_4 =
-[
-    [ "type", "structandes_1_1ComputeIntermediateResultImpl_3_01Context_00_01operator__type_1_1FOR__EACH_00_01Holder_00_01Args_8_8_8_01_4.html#a075943eb3228e9295e56544f2680f11e", null ]
-];

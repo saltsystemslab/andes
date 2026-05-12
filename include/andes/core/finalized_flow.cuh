@@ -514,15 +514,6 @@ __global__ void submit_with_future_kernel(
     ArgPackType initial_args,
     FutureType* future
 ) {
-    // Shared memory for an inline Group 0 execution when first_group_inline_safe.
-    // 64 B is enough for the smem_allocator header plus a small (48 B usable)
-    // scratch for any minor allocation a future inline-safe Group 0 holder
-    // might do.  The compile-time gate is first_group_inline_safe, which now
-    // includes the for_each_builder::may_smem_alloc() tag check: any for_each
-    // lambda that calls ctx.allocate() must be marked with .may_smem_alloc()
-    // so it falls back to the full executor-sized smem region.
-    __shared__ uint32_t submit_inline_smem[16];
-
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         task_path->set_executor(executor, 2);
 
@@ -536,16 +527,19 @@ __global__ void submit_with_future_kernel(
                 // Group 0 is a 1-thread for_each — run it inline here instead of going
                 // through a full kernel round.  The for_each handler will submit Group 1
                 // directly to queues[2] with the correct n_threads_in_task.
-                // The kernel is <<<1,1>>> so the smem_allocator's __syncthreads is a
-                // no-op; we still use the default ctor here for symmetry with the
-                // executor path.
+                //
+                // first_group_inline_safe guarantees no Group 0 holder calls
+                // ctx.allocate(), so we pass a null-sentinel smem_allocator — no
+                // __shared__ scratch, no header init, no __syncthreads.  Any unexpected
+                // ctx.allocate() trips smem_allocator's null assertion with a pointer
+                // to .may_smem_alloc() for the user.
                 //
                 // Mirror the non-inline branch's readiness gate: if any input arg is an
                 // unresolved DeviceFuture (e.g. caller chained a SubmissionHandle from a
                 // prior submission), running inline would dereference it.  Defer instead.
                 if (first_task->ready()) {
-                    smem_allocator inline_alloc(submit_inline_smem, sizeof(submit_inline_smem));
-                    first_task->run(inline_alloc, 2, 0, 0);
+                    smem_allocator null_alloc(smem_allocator_null);
+                    first_task->run(null_alloc, 2, 0, 0);
                     andes::global_free(first_task);
                 } else {
                     executor->defer(first_task);

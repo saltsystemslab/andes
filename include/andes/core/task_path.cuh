@@ -789,15 +789,12 @@ __device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... a
             // block-wide barrier that would deadlock when this site is reached by
             // only one thread of a wider parent task.
             if (task->ready()) {
-                // 64 B inline scratch — Group 0 holders gated by the
-                // for_each_builder::may_smem_alloc() compile-time tag in
-                // first_group_inline_safe; for_each lambdas that may allocate
-                // from smem must opt out so this small scratch isn't exercised.
-                __shared__ uint32_t flow_submit_inline_smem[16];
-                smem_allocator inline_alloc(flow_submit_inline_smem,
-                                            sizeof(flow_submit_inline_smem),
-                                            smem_allocator_no_sync);
-                task->run(inline_alloc, round, 0, 0);
+                // first_group_inline_safe guarantees no Group 0 holder calls
+                // ctx.allocate(), so we pass a null-sentinel smem_allocator —
+                // no __shared__ scratch, no header init.  An unexpected
+                // ctx.allocate() trips the null assertion in smem_allocator.
+                smem_allocator null_alloc(smem_allocator_null);
+                task->run(null_alloc, round, 0, 0);
                 andes::global_free(task);
             } else {
                 executor->defer(task);

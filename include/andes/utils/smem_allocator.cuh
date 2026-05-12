@@ -41,6 +41,14 @@ namespace andes {
   struct smem_allocator_no_sync_t {};
   inline constexpr smem_allocator_no_sync_t smem_allocator_no_sync{};
 
+  // Tag selecting the null-sentinel constructor variant of smem_allocator.
+  // Produces an allocator with memory == nullptr; allocate() asserts on it.
+  // Used by inline Group 0 paths whose first_group_inline_safe trait guarantees
+  // no holder ever calls ctx.allocate(), so the caller doesn't have to reserve
+  // any __shared__ scratch just to satisfy run()'s allocator parameter.
+  struct smem_allocator_null_t {};
+  inline constexpr smem_allocator_null_t smem_allocator_null{};
+
   struct smem_allocator {
 
     uint32_t * memory;  ///< Pointer to shared memory
@@ -115,6 +123,15 @@ namespace andes {
     }
 
 
+    // Null-sentinel constructor: produces an allocator with no backing storage.
+    // run()'s context plumbing accepts it like any other smem_allocator, but any
+    // attempt to allocate from it will trip the null check in allocate() below.
+    // Cheaper than a real allocator: no __shared__ buffer, no header write, no
+    // __syncthreads.  Use only when first_group_inline_safe guarantees the run
+    // will not call ctx.allocate().
+    __device__ smem_allocator(smem_allocator_null_t) : memory(nullptr) {}
+
+
     // Reset bump pointer without __syncthreads() — caller must sync externally.
     __device__ void reset(){
       memory[0] = 16;
@@ -127,6 +144,15 @@ namespace andes {
 
     //alignment to 16 bytes.
     __device__ void * allocate(uint32_t n_bytes){
+
+      // Fail fast if this is a null-sentinel allocator (constructed via
+      // smem_allocator_null).  Reaching here means an inline-Group-0 holder
+      // called ctx.allocate() despite the first_group_inline_safe trait — most
+      // likely a for_each lambda that needs smem and forgot the opt-out.
+      andes_assert(memory != nullptr,
+                   "ctx.allocate(", n_bytes, ") called on a null smem_allocator. "
+                   "If your for_each lambda allocates from smem, mark it with "
+                   "for_each_builder(...).may_smem_alloc() to take the executor path.\n");
 
       //16 byte alignment
       uint32_t n_bytes_adjusted = round_bytes_up(n_bytes);

@@ -18,6 +18,10 @@
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/core/holder_queue.cuh>
 
+#ifdef ANDES_BACKEND_GRAPH
+#include <andes/core/executor_graph.cuh>
+#endif
+
 
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
 #define EXECUTOR_SMEM_SIZE_DEFAULT 8192
@@ -546,6 +550,12 @@ public:
 
     uint32_t num_sms;
 
+#ifdef ANDES_BACKEND_GRAPH
+    // Graph backend state; populated by GraphBuilder::build() after device
+    // construction. Probe kernels read handles/devnodes through this field.
+    ExecutorGraphState graph_state;
+#endif
+
 #ifdef ANDES_STATS
     unsigned long long stats_cdp_launches;
     unsigned long long stats_rounds;
@@ -679,6 +689,10 @@ public:
 
     __host__ static void free_on_device(my_type * device_version){
 
+#ifdef ANDES_BACKEND_GRAPH
+        GraphBuilder<my_type>::destroy((void*)device_version);
+#endif
+
         my_type * host_version = gpu_error::move_to_host(device_version);
 
         for (uint32_t i=0; i < 3; i++){
@@ -690,7 +704,7 @@ public:
         host_version->free_queue.free_internally();
 
         andesMemPool<Task>::free_on_device(host_version->memory_pool);
-        
+
         cudaFreeHost(host_version);
 
     }
@@ -882,6 +896,16 @@ public:
         auto autotune_start = std::chrono::high_resolution_clock::now();
 #endif
 
+#ifdef ANDES_BACKEND_GRAPH
+        // Lazy build on first launch — the device executor pointer (`this`)
+        // is only known after generate_on_device returns, so we build once and
+        // cache via the host-side graph registry.
+        auto& reg = graph_host_registry();
+        if (reg.find((void*)this) == reg.end()) {
+            GraphBuilder<my_type>::build(this);
+        }
+        graph_launch_tasks<my_type>((void*)this);
+#else
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
 
         cudaDeviceSynchronize();
@@ -889,7 +913,8 @@ public:
         if (err != cudaSuccess) {
             printf("Executor launch error: %s\n", cudaGetErrorString(err));
         }
-        
+#endif
+
         // Clear handles after tasks complete
         ActiveHandleManager::instance().clear();
 

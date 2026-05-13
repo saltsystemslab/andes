@@ -121,6 +121,20 @@ if(ANDES_USE_BUDDY_ALLOCATOR)
     target_compile_definitions(andes INTERFACE ANDES_USE_BUDDY_ALLOCATOR)
 endif()
 
+# Executor dispatch backend. CDP2 (default) chains kernels via cudaStreamTailLaunch
+# from a controller kernel. GRAPH replaces the controller with a CUDA Graph using
+# conditional + device-updateable kernel nodes (requires CUDA 12.8+).
+set(ANDES_BACKEND "CDP2" CACHE STRING "Executor dispatch backend: CDP2 or GRAPH")
+set_property(CACHE ANDES_BACKEND PROPERTY STRINGS CDP2 GRAPH)
+if(ANDES_BACKEND STREQUAL "GRAPH")
+    target_compile_definitions(andes INTERFACE ANDES_BACKEND_GRAPH)
+elseif(ANDES_BACKEND STREQUAL "CDP2")
+    target_compile_definitions(andes INTERFACE ANDES_BACKEND_CDP2)
+else()
+    message(FATAL_ERROR "ANDES_BACKEND must be CDP2 or GRAPH (got: ${ANDES_BACKEND})")
+endif()
+message(STATUS "Andes dispatch backend: ${ANDES_BACKEND}")
+
 # Memory-safety debug modes. Both are opt-in, independent, and intended for
 # debugging only. Do not enable for performance runs.
 option(ANDES_POISON "Wrap every allocation with red zones and trap on OOB/use-after-free" OFF)

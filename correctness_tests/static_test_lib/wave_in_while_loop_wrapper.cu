@@ -40,11 +40,19 @@ struct SelTerminate {
 };
 
 // Sync selector that returns 1 until a captured device counter hits 0.
+// Uses a saturating CAS-decrement so that surplus selector calls do not
+// underflow the unsigned counter back to UINT32_MAX and re-arm the wave —
+// once `remaining` reaches 0 we want every further call to terminate.
 struct SelCountdown {
     uint32_t* remaining;
     __device__ uint32_t operator()(int& /*x*/) const {
-        uint32_t r = atomicSub(remaining, 1u);
-        return (r > 1) ? 1u : 0u;
+        uint32_t prev = *remaining;
+        while (prev > 0) {
+            uint32_t old = atomicCAS(remaining, prev, prev - 1);
+            if (old == prev) break;
+            prev = old;
+        }
+        return (prev > 1) ? 1u : 0u;
     }
 };
 

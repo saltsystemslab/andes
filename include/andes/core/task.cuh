@@ -32,6 +32,23 @@
 
 namespace andes {
 
+// SFINAE detector for `T::default_value()`. We can't use C++20
+// `requires { T::default_value(); }` directly because some reducers (notably
+// ReducerWrapper) declare default_value() as `__device__`-only, and CUDA 12.4's
+// nvcc rejects a requires-expression that calls a function unreachable from
+// the current execution space (12.8 is more permissive). `std::void_t` checks
+// expression well-formedness via `decltype` instead, which doesn't care about
+// __device__ / __host__ qualifiers — making the detector portable across
+// nvcc versions.
+namespace task_detail {
+    template<typename T, typename = void>
+    struct has_default_value : std::false_type {};
+
+    template<typename T>
+    struct has_default_value<T, std::void_t<decltype(T::default_value())>>
+        : std::true_type {};
+}
+
 /// Trait: true if T is a non-void type whose executor_type is also non-void.
 template<typename T, typename = void>
 struct has_valid_executor : std::false_type {};
@@ -1473,7 +1490,7 @@ public:
                 using reducer_type = std::decay_t<decltype(holder.lambda)>;
                 
                 // Check that reducer has default_value() method
-                static_assert(requires { reducer_type::default_value(); },
+                static_assert(task_detail::has_default_value<reducer_type>::value,
                     "\n\n"
                     "\033[1;31m"
                     "================================================================================\n"

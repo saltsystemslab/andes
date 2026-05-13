@@ -703,7 +703,25 @@ Each operator's functor receives a `Context&` as its first parameter, but the *c
 | `multi_wave` phase | `WaveContext` (per-phase) | same as `wave`; the selector decides per-phase grid size |
 | `device_subflow` | the parent operator's context | call `flow(ctx.executor)` to build a flow on-device; `ctx.round` is the submission round |
 
-If you need to write generic code that depends on context capabilities, the simplest check is a SFINAE/concept on the method you want (e.g., `decltype(std::declval<Ctx>().next_wave(...))`). Andes does not currently expose a `context_type` alias on operator holders — adding one is on the QOL backlog.
+### Querying the context family at compile time
+
+The concrete context type (`TaskPathContext<...>`, `WaveContext<...>`, `FrontierContext<...>`) is parameterized by flow-chain details that aren't known when an operator is first attached, so each operator's *holder* struct publishes a `context_tag` alias naming the context *family* instead. Three tag types live in the `andes::` namespace:
+
+| Tag | Operators that use it |
+|---|---|
+| `andes::task_path_context_tag` | `transform`, `filter`, `reduce`, `for_each`, `aggregate`, `aggregate_by_key`, `recurse`, `device_subflow`, `while_loop` predicate |
+| `andes::wave_context_tag` | `wave`, `multi_wave` phases |
+| `andes::frontier_context_tag` | `frontier` |
+
+Use them for compile-time dispatch:
+
+```cpp
+template<typename Holder>
+constexpr bool is_wave_op =
+    std::is_same_v<typename Holder::context_tag, andes::wave_context_tag>;
+```
+
+For finer-grained capability checks (e.g. "does this context have `next_wave`?"), a SFINAE/concept on the method itself — `decltype(std::declval<Ctx>().next_wave(...))` — is still the right tool.
 
 ## Block-size sugar
 

@@ -503,6 +503,36 @@ enum class operator_type {
 };
 
 /**
+ * @brief Tag types identifying which context family an operator's functor receives.
+ *
+ * Every operator's functor is invoked with a `Context&` as its first argument,
+ * but the concrete type — `TaskPathContext<...>`, `WaveContext<...>`,
+ * `FrontierContext<...>` — is parameterized by flow-chain-dependent template
+ * arguments that aren't visible at holder-definition time. These tag types
+ * give users a machine-readable answer to "what *family* of context does this
+ * operator use?" so they can SFINAE / `static_assert` on it without naming the
+ * parameterized type.
+ *
+ * Each user-facing holder publishes a `context_tag` alias selecting one of:
+ *
+ *   - `task_path_context_tag`  — transform, filter, reduce, for_each,
+ *                                 aggregate, aggregate_by_key, recurse,
+ *                                 device_subflow, while_loop predicate
+ *   - `wave_context_tag`       — wave (and multi_wave phases)
+ *   - `frontier_context_tag`   — frontier
+ *
+ * Usage:
+ * @code
+ * template<typename Holder>
+ * constexpr bool is_wave_op =
+ *     std::is_same_v<typename Holder::context_tag, andes::wave_context_tag>;
+ * @endcode
+ */
+struct task_path_context_tag {};
+struct wave_context_tag {};
+struct frontier_context_tag {};
+
+/**
  * @brief Convert operator_type enum to string representation
  * 
  * @param op The operator type to convert
@@ -823,6 +853,7 @@ struct frontier_holder {
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    using context_tag = frontier_context_tag;
     static constexpr uint32_t min_block = 0;
     static constexpr uint32_t max_block = 0;
     static constexpr bool is_tunable = false;
@@ -850,6 +881,7 @@ struct wave_holder {
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    using context_tag = wave_context_tag;
     static constexpr uint32_t min_block = 0;
     static constexpr uint32_t max_block = 0;
     static constexpr bool is_tunable = false;
@@ -896,6 +928,7 @@ struct aggregate_by_key_holder {
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    using context_tag = task_path_context_tag;
     
     F lambda;
     
@@ -1152,6 +1185,7 @@ struct lambda_holder {
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    using context_tag = task_path_context_tag;
     static constexpr uint32_t min_block = MinBlock;
     static constexpr uint32_t max_block = MaxBlock;
     static constexpr bool is_tunable = (MinBlock > 0 && MaxBlock > 0);
@@ -1289,6 +1323,7 @@ struct for_each_holder {
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
     static constexpr uint32_t tile_size = TileSize;
+    using context_tag = task_path_context_tag;
     static constexpr bool may_be_empty = MayBeEmpty;
     static constexpr bool may_smem_alloc = MaySmemAlloc;
 
@@ -1372,6 +1407,7 @@ struct device_subflow_holder {
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
     static constexpr uint32_t tile_size = 1;
+    using context_tag = task_path_context_tag;
     
     using lambda_type = LambdaType;
     
@@ -1426,6 +1462,7 @@ struct while_condition_holder {
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
     static constexpr uint32_t tile_size = 1;
+    using context_tag = task_path_context_tag;
     
     ConditionFunctor condition;
     

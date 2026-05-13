@@ -14,7 +14,9 @@ static bool allocator_initialized = false;
 void ensure_foreach_allocator() {
     if (!allocator_initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
-        //gpu_error::init_log_allocator(1ULL * 1024 * 1024*1024);  // Just allocator, no managed memory
+        #ifndef NDEBUG
+        cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+        #endif
         allocator_initialized = true;
     }
 }

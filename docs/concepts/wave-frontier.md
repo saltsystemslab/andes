@@ -17,12 +17,13 @@ The `wave()` operation is designed for **wavefront patterns** where each round o
 
 ### How It Works
 
-1. The executor launches the first wave kernel (fire-and-forget)
-2. The kernel runs the functor across all threads in the wave
-3. One thread calls `ctx.next_wave(dims, args...)` to set up the next round
-4. The kernel tail-launches itself with the new parameters
-5. When no `next_wave()` is called, the chain terminates
-6. The executor resumes normal operation
+1. `wave(func, selector)` takes both the wavefront functor *and* a selector functor — the selector runs at submission and returns the size of the first wave.
+2. The executor launches the first wave kernel (fire-and-forget) with the size the selector returned.
+3. The kernel runs the functor across all threads in the wave.
+4. One thread calls `ctx.next_wave(dims, args...)` to set up the next round.
+5. The kernel tail-launches itself with the new parameters.
+6. When no `next_wave()` is called, the chain terminates.
+7. The executor resumes normal operation.
 
 ### Overhead Eliminated
 
@@ -54,10 +55,24 @@ struct Wavefront {
     }
 };
 
-auto wf = flow(executor).wave(Wavefront{}).block<32>().finalize();
+// Selector for the *initial* wave: receives the same arguments as the
+// wave functor and returns the thread count. Subsequent waves get their
+// size from ctx.next_wave(...) calls inside the functor.
+struct InitialSize {
+    __device__ uint32_t operator()(int* /*data*/, uint32_t n, uint32_t /*waveId*/) const {
+        return n;
+    }
+};
+
+auto wf = flow(executor)
+    .wave(Wavefront{}, InitialSize{})
+    .block<32>()
+    .finalize();
 wf.submit(data, n, 0U);
 executor->launch_tasks();
 ```
+
+If you need the selector to read state written by the prior wave (i.e. you're chaining waves and the next size depends on what the body just wrote), wrap it with `wave_sync(...)` so it runs on the last finishing block rather than at block 0 thread 0. See `multi_wave` below for the same pattern across phases.
 
 ## frontier()
 

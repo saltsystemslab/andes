@@ -15,7 +15,7 @@ auto pipeline = flow(executor)
     .for_each(SpawnTasks{})
     .transform(HeavyCompute{}).block_range<1, 256>()
     .filter(MyFilter{}).block_range<1, 256>()
-    .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>());
+    .reduce(op(andes::sum_reducer<int>()).block_range<1, 256>());
 ```
 
 Both styles work:

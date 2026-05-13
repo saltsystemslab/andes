@@ -10,7 +10,7 @@ two systems below close that gap.
 | Mode | What it catches | Cost |
 |------|-----------------|------|
 | `ANDES_POISON` | OOB writes (1 byte past the request), use-after-free reads, double-free, header corruption | ~1.5–2× memory per allocation; trap on violation |
-| `ANDES_TRACK_ALLOCS` | Leaks (with file:line), double-free, free of unknown pointer, peak/live stats | ~25 GiB managed RAM per 8 GiB pool (default); ~1 atomicAdd per malloc |
+| `ANDES_TRACK_ALLOCS` | Leaks (with file:line), double-free, free of unknown pointer, peak/live stats | several-GiB managed RAM, scales with pool size and `ANDES_TRACK_MIN_ALLOC` (init banner reports exact size); ~1 atomicAdd per malloc |
 
 Both flags are independent and can be combined. Neither is on in normal
 builds — they are debug-only.
@@ -303,8 +303,10 @@ Both modes are debug-only. Their costs are intentional:
   fill of the body).
 - **Track**: each allocation does one atomicCAS into managed memory + a
   few field stores. The entire tracker table lives in host RAM (paged in
-  on-demand to the GPU), sized at init based on pool capacity. For an
-  8 GiB pool with default knobs, expect ~20 GiB of managed RAM.
+  on-demand to the GPU), sized at init based on pool capacity. Cost scales
+  with `pool_bytes / ANDES_TRACK_MIN_ALLOC * ANDES_TRACK_LOAD_FACTOR` —
+  the init banner shown below reports the exact slot count and managed-RAM
+  footprint for your build's settings.
 
 If managed RAM is tight, raise `ANDES_TRACK_MIN_ALLOC` (assumes the
 average allocation is at least that large; tracker shrinks proportionally)

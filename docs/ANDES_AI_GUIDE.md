@@ -8,11 +8,11 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 
 1. [Core Concepts](#core-concepts)
 2. [Boot Sequence](#boot-sequence)
-3. [GpuTaskBase — Writing Raw Tasks](#gputablebase--writing-raw-tasks)
-4. [Flows — Composable Pipelines](#flows--composable-pipelines)
-5. [Flow Operators Reference](#flow-operators-reference)
-6. [Execution and Result Retrieval](#execution-and-result-retrieval)
-7. [Memory Model](#memory-model)
+3. [Flows — Composable Pipelines](#flows--composable-pipelines)
+4. [Flow Operators Reference](#flow-operators-reference)
+5. [Execution and Result Retrieval](#execution-and-result-retrieval)
+6. [Memory Model](#memory-model)
+7. [Custom Tasks — the escape hatch](#custom-tasks--the-escape-hatch)
 8. [Key Constraints and Gotchas](#key-constraints-and-gotchas)
 
 ---
@@ -21,7 +21,7 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 
 | Component | Role |
 |---|---|
-| `GpuTaskBase` | Abstract base for any unit of GPU work |
+| `GpuTaskBase` | Abstract base for any GPU task; used as the `Executor`'s template parameter (`Executor<GpuTaskBase*>`). Subclass directly only in the rare cases the flow operators don't cover — see [Custom Tasks](#custom-tasks--the-escape-hatch) |
 | `Executor<Task, BlockSize>` | On-device scheduler; owns queues and memory pool |
 | `AndesSystem<ExecutorType>` | RAII host wrapper: boots Gallatin + Executor, tears both down |
 | `AndesParams` | Configuration struct with sensible defaults |
@@ -97,70 +97,9 @@ andes::free_global_allocator();
 
 ---
 
-## GpuTaskBase — Writing Raw Tasks
-
-Use raw tasks when you need direct control over scheduling (e.g., recursive graph traversal). For data-parallel pipelines, prefer flows.
-
-### Subclassing
-
-```cpp
-struct MyTask : andes::GpuTaskBase {
-    int* output;
-    int  value;
-
-    // n = number of threads assigned to this task (1 for serial tasks)
-    __host__ __device__ MyTask(int* out, int v, uint32_t n = 1)
-        : GpuTaskBase(n), output(out), value(v) {}
-
-    // Called on-device. Return true when the task is done.
-    __device__ bool run(smem_allocator alloc, uint32_t round,
-                        uint64_t tid, uint32_t block_id = 0) override {
-        atomicAdd(output, value);
-        return true;
-    }
-
-    __device__ void destroy() override {}
-    __device__ bool ready() const override { return true; }
-};
-```
-
-### Allocating and submitting tasks on-device
-
-```cpp
-// Inside another __device__ function or task's run():
-MyTask* t = (MyTask*) andes::global_malloc(sizeof(MyTask));
-new (t) MyTask(output_ptr, 42);
-executor->submit(t, round);   // round is the current scheduling round
-```
-
-### Recursive tasks
-
-```cpp
-__device__ bool run(smem_allocator alloc, uint32_t round,
-                    uint64_t tid, uint32_t block_id = 0) override {
-    if (depth < max_depth) {
-        auto* child = (MyTask*) andes::global_malloc(sizeof(MyTask));
-        new (child) MyTask(output, depth + 1, max_depth, executor);
-        executor->submit(child, round);
-    }
-    return true;
-}
-```
-
-### Key `GpuTaskBase` fields
-
-| Field | Type | Meaning |
-|---|---|---|
-| `n_threads_in_task` | `uint32_t` | Number of parallel threads for this task |
-| `block_size` | `uint32_t` | Threads per block (set via flow's `.block<N>()`) |
-| `future_ptr` | `void*` | Linked future for result propagation |
-| `run_direct` | function pointer | Devirtualized fast path (set automatically by flows) |
-
----
-
 ## Flows — Composable Pipelines
 
-Flows are the primary API. They compile to chains of `GpuTaskBase` subclasses at compile time and execute through the `Executor`.
+Flows are the primary (and intended) API. The chain is built host-side at compile time, lowered to typed GPU tasks during `finalize()`, and dispatched by the `Executor` on `launch_tasks()`. Every supported pattern — per-element transforms, conditional filters, dynamic spawning, reductions, aggregation, nested subflows, conditional iteration, on-device flow construction, wavefronts, frontiers, recursion — is expressed through the flow operators below. For the rare case where none of those fit, see [Custom Tasks](#custom-tasks--the-escape-hatch).
 
 ### Entry point
 
@@ -354,22 +293,36 @@ executor->launch_tasks();    // runs both; handles resolved after return
 
 ## Memory Model
 
-### On-device allocation (task memory)
+### On-device allocation
 
-Tasks are GPU objects allocated from Gallatin. Use `global_malloc` / `global_free` inside device code:
+Gallatin's `global_malloc` / `global_free` are available from device code. Two common cases:
+
+**Auxiliary buffers** produced by a flow functor and consumed downstream:
 
 ```cpp
-// allocate
+struct ProduceBuffer {
+    template<typename Ctx>
+    __device__ CudaTuple<int*> operator()(Ctx& ctx, uint64_t n) const {
+        int* buf = (int*) andes::global_malloc(sizeof(int) * n);
+        // ... initialize buf ...
+        return wrap(buf);   // downstream stage receives int*
+    }
+};
+```
+
+Free the buffer in a later stage, or hand it to `.aggregate(...)`'s `ConcurrentVector` machinery — that path handles the lifecycle for you.
+
+**Custom task instances** (see [Custom Tasks](#custom-tasks--the-escape-hatch)) are allocated the same way:
+
+```cpp
 MyTask* t = (MyTask*) andes::global_malloc(sizeof(MyTask));
 new (t) MyTask(...);
-
-// free (usually done inside destroy() or by the executor's cleanup phase)
-andes::global_free(t);
+executor->submit(t, round);
 ```
 
 ### Deferred frees
 
-If a task needs to free memory that might still be in use, use the executor's deferred queue:
+If a buffer or task might still be live when a `global_free` would run (e.g., it was handed to multiple downstream consumers, or a child task may still need its parent's state), use the executor's deferred queue:
 
 ```cpp
 executor->defer_free(ptr);   // freed after the current round completes
@@ -378,8 +331,79 @@ executor->defer_free(ptr);   // freed after the current round completes
 ### Memory ownership
 
 - Flow infrastructure (task queue pool) — managed by `Executor`; freed by `free_on_device`
-- Task objects — allocated from Gallatin; freed via `global_free` inside `destroy()` or by the cleanup kernel
+- Flow-generated task objects — allocated from Gallatin by the framework; freed by the executor's cleanup kernel between rounds
+- Custom tasks (`GpuTaskBase` subclasses) — `global_malloc`'d by you; freed via `global_free` in `destroy()` or by the cleanup kernel
+- User-allocated buffers (from `global_malloc` inside a functor) — your responsibility; free explicitly or `defer_free`
 - `AndesSystem` — frees executor pool then Gallatin on destruction
+
+---
+
+## Custom Tasks — the escape hatch
+
+The flow operators cover every pattern Andes is designed for, so most user code never reaches this section. But the executor is generic — it schedules any class derived from `GpuTaskBase`, not only the typed task chains that `flow(...)` produces. If you have a pattern that doesn't fit a flow operator (custom scheduling glue, interop with another framework, ad-hoc graph construction), subclass `GpuTaskBase` directly and submit instances to the executor.
+
+For divide-and-conquer that *does* fit, prefer `.recurse(...)` — it inherits reducer/future plumbing for free, where a custom task has to wire that up itself.
+
+### The interface
+
+```cpp
+struct MyTask : andes::GpuTaskBase {
+    int* output;
+    int  value;
+
+    // n = number of threads assigned to this task (1 for serial tasks)
+    __host__ __device__ MyTask(int* out, int v, uint32_t n = 1)
+        : GpuTaskBase(n), output(out), value(v) {}
+
+    // Called on-device. Return true when the task is done.
+    __device__ bool run(smem_allocator alloc, uint32_t round,
+                        uint64_t tid, uint32_t block_id = 0) override {
+        atomicAdd(output, value);
+        return true;
+    }
+
+    __device__ void destroy() override {}
+    __device__ bool ready() const override { return true; }
+};
+```
+
+`n_threads_in_task` (set via the `GpuTaskBase` constructor) controls how many threads the executor launches into `run()`. Use 1 for serial tasks; the executor batches many of them into one kernel.
+
+### Allocating and submitting on-device
+
+```cpp
+// Inside another __device__ function or a task's run():
+MyTask* t = (MyTask*) andes::global_malloc(sizeof(MyTask));
+new (t) MyTask(output_ptr, 42);
+executor->submit(t, round);   // round is the current scheduling round
+```
+
+### Recursive submission
+
+Custom tasks can spawn children from inside `run()`:
+
+```cpp
+__device__ bool run(smem_allocator alloc, uint32_t round,
+                    uint64_t tid, uint32_t block_id = 0) override {
+    if (depth < max_depth) {
+        auto* child = (MyTask*) andes::global_malloc(sizeof(MyTask));
+        new (child) MyTask(output, depth + 1, max_depth);
+        executor->submit(child, round);
+    }
+    return true;
+}
+```
+
+For most divide-and-conquer patterns, `.recurse(...)` is the better choice — it threads the reducer and future plumbing through children automatically.
+
+### Key `GpuTaskBase` fields
+
+| Field | Type | Meaning |
+|---|---|---|
+| `n_threads_in_task` | `uint32_t` | Number of parallel threads for this task |
+| `block_size` | `uint32_t` | Threads per block (set via flow's `.block<N>()`) |
+| `future_ptr` | `void*` | Linked future for result propagation |
+| `run_direct` | function pointer | Devirtualized fast path (set automatically by flows) |
 
 ---
 

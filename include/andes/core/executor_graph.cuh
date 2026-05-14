@@ -309,8 +309,15 @@ __global__ void graph_probe_setup(Executor* exec) {
     printf("[probe_setup round=%u] n_queues=%u\n", round, n_queues);
 #endif
 
+    // Track whether ANY queue has live tasks this round. We mirror CDP2's
+    // `live_kernel_launches==0` gate on the holder drain so we don't ever
+    // drain when the executor still has work in the main queues (CDP2's
+    // assert_tasks_drained invariant only holds under that gate).
+    bool any_live_this_round = false;
+
     for (uint32_t q = 0; q < n_queues; ++q) {
         uint64_t n_tasks = exec->get_n_live_tasks(round, q);
+        if (n_tasks != 0) any_live_this_round = true;
         uint64_t threads_per_task = 1ULL << q;
 
 #ifdef ANDES_GRAPH_DEBUG
@@ -403,8 +410,12 @@ __global__ void graph_probe_setup(Executor* exec) {
     }
 
     uint64_t holder_n = exec->get_deferred_tasks_count();
-    cudaGraphSetConditional(g.holder_drain_h, holder_n > 0 ? 1u : 0u);
-    if (holder_n > 0) {
+    // CDP2 only drains holder when no live work this round; mirror that or
+    // we risk firing drain (and the swap that follows) when nothing in holder
+    // can be re-submitted yet.
+    bool drain_holder = (holder_n > 0) && !any_live_this_round;
+    cudaGraphSetConditional(g.holder_drain_h, drain_holder ? 1u : 0u);
+    if (drain_holder) {
         uint64_t n_deferred_blocks = (holder_n - 1) / exec->slots_per_block() + 1;
         g.holder_args->round = round;
         g.holder_args->n_tasks = holder_n;
@@ -506,6 +517,8 @@ __host__ inline cudaGraphNode_t GraphBuilder<Executor>::add_dev_updateable_kerne
 
 template <typename Executor>
 __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr) {
+    cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+
     uint32_t n_queues = 0;
     cudaMemcpy(&n_queues,
                (char*)device_executor_ptr + offsetof(Executor, n_queues),
@@ -537,7 +550,7 @@ __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr
     gs.current_round = 0;
 
     std::vector<cudaGraphConditionalHandle> h_dispatch_multi(n_queues), h_dispatch_single(n_queues),
-                                            h_dispatch_custom(n_queues), h_cleanup(n_queues);
+                                            h_dispatch_custom(n_queues, 0), h_cleanup(n_queues);
 
     cudaGraphConditionalHandleCreate(&gs.round_continue_h, graph, 1u, cudaGraphCondAssignDefault);
     cudaGraphConditionalHandleCreate(&gs.free_drain_h,     graph, 0u, cudaGraphCondAssignDefault);
@@ -545,7 +558,11 @@ __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr
     for (uint32_t q = 0; q < n_queues; ++q) {
         cudaGraphConditionalHandleCreate(&h_dispatch_multi[q],  graph, 0u, cudaGraphCondAssignDefault);
         cudaGraphConditionalHandleCreate(&h_dispatch_single[q], graph, 0u, cudaGraphCondAssignDefault);
-        cudaGraphConditionalHandleCreate(&h_dispatch_custom[q], graph, 0u, cudaGraphCondAssignDefault);
+        // Phase 1: dispatch_custom is unused — fast_reduce routes through
+        // graph_process_single_task. Don't create the handle (CUDA rejects
+        // unused conditional handles in cudaGraphInstantiate). Custom path
+        // becomes a Phase 2 task once typed reduce kernels are folded into
+        // the graph directly.
         cudaGraphConditionalHandleCreate(&h_cleanup[q],         graph, 0u, cudaGraphCondAssignDefault);
     }
     cudaMemcpy(gs.dispatch_multi_h,  h_dispatch_multi.data(),  sizeof(cudaGraphConditionalHandle) * n_queues, cudaMemcpyHostToDevice);
@@ -650,9 +667,9 @@ __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr
         prev = add_if_kernel(h_dispatch_single[q], prev,
                              (void*)graph_process_single_task<Executor>,
                              q, &tmp_single[q], exec_block, exec_smem);
-        prev = add_if_kernel(h_dispatch_custom[q], prev,
-                             (void*)graph_launch_custom<Executor>,
-                             q, &tmp_custom[q], dim3(1,1,1), 0);
+        // Phase 1: dispatch_custom path is disabled (see handle creation
+        // above). Phase 2 will fold typed reduce/run kernels into the graph.
+        tmp_custom[q] = nullptr;
         prev = add_if_kernel(h_cleanup[q],         prev,
                              (void*)graph_clean_tasks<Executor>,
                              q, &tmp_cleanup[q], exec_block, 0);
@@ -721,11 +738,29 @@ __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr
         (void)fin_n;
     }
 
-    // -- Instantiate
-    cudaGraphExec_t exec_handle;
-    cudaError_t inst_err = cudaGraphInstantiate(&exec_handle, graph, 0);
+    // -- Instantiate. Use WithParams so we get the specific failure reason
+    // when the validator rejects a topology (e.g. a kernel whose body
+    // contains a CDP2 launch hits NodeOpNotSupported on Blackwell). The
+    // executor's launch_tasks falls back to CDP2 dispatch when instantiate
+    // fails — that covers `frontier` until its internal CDP2 self-relaunch
+    // is converted to a self-relaunching graph.
+    cudaGraphExec_t exec_handle = nullptr;
+    cudaGraphInstantiateParams inst_params = {};
+    cudaError_t inst_err = cudaGraphInstantiateWithParams(&exec_handle, graph, &inst_params);
     if (inst_err != cudaSuccess) {
-        fprintf(stderr, "executor_graph: cudaGraphInstantiate failed: %s\n", cudaGetErrorString(inst_err));
+        const char* r = "unknown";
+        switch (inst_params.result_out) {
+            case cudaGraphInstantiateSuccess: r = "Success"; break;
+            case cudaGraphInstantiateError: r = "Error"; break;
+            case cudaGraphInstantiateInvalidStructure: r = "InvalidStructure"; break;
+            case cudaGraphInstantiateNodeOperationNotSupported: r = "NodeOpNotSupported"; break;
+            case cudaGraphInstantiateMultipleDevicesNotSupported: r = "MultiDeviceNotSupported"; break;
+            case cudaGraphInstantiateConditionalHandleUnused: r = "ConditionalHandleUnused"; break;
+            default: break;
+        }
+        fprintf(stderr, "executor_graph: cudaGraphInstantiate failed: %s (%s)\n",
+                cudaGetErrorString(inst_err), r);
+        exec_handle = nullptr;  // Force CDP2 fallback in launch_tasks.
     }
 
     GraphBackendHostState st;

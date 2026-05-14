@@ -904,7 +904,20 @@ public:
         if (reg.find((void*)this) == reg.end()) {
             GraphBuilder<my_type>::build(this);
         }
-        graph_launch_tasks<my_type>((void*)this);
+        auto it = reg.find((void*)this);
+        if (it != reg.end() && it->second.graph_exec != nullptr) {
+            graph_launch_tasks<my_type>((void*)this);
+        } else {
+            // Graph instantiate rejected this executor's topology (e.g., a
+            // flow whose task->run() launches CDP2 kernels like frontier).
+            // Fall back to the CDP2 dispatcher so the executor still works.
+            executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
+            cudaDeviceSynchronize();
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                printf("Executor (CDP2 fallback) launch error: %s\n", cudaGetErrorString(err));
+            }
+        }
 #else
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
 

@@ -38,9 +38,9 @@ int main(int argc, char** argv) {
       archs.insert(buff);
     }
   }
-  //empty arch defaults to 70 for building on V100
+  //empty arch defaults to 90 for building on H200 (CUDA 13 dropped sm_70)
   if(archs.empty()) {
-    printf(\"70\");
+    printf(\"90\");
   } else {
     bool first = true;
     for(const auto& arch : archs) {

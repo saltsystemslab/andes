@@ -26,7 +26,11 @@ endif()
 
 # Honor a user-supplied -DGPU_ARCHS=... (e.g. when configuring on a node that
 # cannot see the target GPU). Otherwise probe the local device.
-if(NOT DEFINED GPU_ARCHS OR GPU_ARCHS STREQUAL "")
+# Read cache entry explicitly for cmake 4.x compatibility (cache variables are
+# not automatically promoted to normal scope in newer cmake policy modes).
+if(DEFINED CACHE{GPU_ARCHS} AND NOT "$CACHE{GPU_ARCHS}" STREQUAL "")
+  set(GPU_ARCHS "$CACHE{GPU_ARCHS}")
+elseif(NOT DEFINED GPU_ARCHS OR GPU_ARCHS STREQUAL "")
   set(GPU_ARCHS "")
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EvalGpuArchs.cmake)
   evaluate_gpu_archs(GPU_ARCHS)

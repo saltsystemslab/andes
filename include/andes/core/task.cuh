@@ -12,6 +12,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <cooperative_groups/reduce.cuh>
 #include <andes/utils/andes_stats.cuh>
 #include <andes/core/task_base.cuh>
 #include <andes/core/submission_handle.cuh>
@@ -426,16 +427,25 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     reduce_buf[threadIdx.x] = (block_rank == 0) ? local_accum : reducer_wrapper_type::default_value();
     __syncthreads();
     value_type val = reduce_buf[threadIdx.x];
-    for (int offset = 16; offset > 0; offset >>= 1)
-        val = reducer_wrapper_type::combine(val, __shfl_down_sync(0xFFFFFFFF, val, offset));
-    uint32_t warp_id = threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (lane == 0) reduce_buf[warp_id] = val;
-    __syncthreads();
-    if (warp_id == 0) {
-        val = (lane < blockDim.x / 32) ? reduce_buf[lane] : reducer_wrapper_type::default_value();
-        for (int offset = 16; offset > 0; offset >>= 1)
-            val = reducer_wrapper_type::combine(val, __shfl_down_sync(0xFFFFFFFF, val, offset));
-        if (lane == 0) reduce_buf[0] = val;
+
+    auto combine = [](value_type a, value_type b) { return reducer_wrapper_type::combine(a, b); };
+    // BS in [2,31]: whole block fits in one sub-warp tile. BS==1 launches at
+    // ExecutorBlockSize (>=32) and falls into the multi-warp path.
+    constexpr uint32_t tile_width = (BS >= 2 && BS < 32) ? BS : 32u;
+    auto warp = cooperative_groups::tiled_partition<tile_width>(cooperative_groups::this_thread_block());
+    val = cooperative_groups::reduce(warp, val, combine);
+
+    if constexpr (tile_width < 32) {
+        if (warp.thread_rank() == 0) reduce_buf[0] = val;
+    } else {
+        uint32_t warp_id = threadIdx.x / 32;
+        if (warp.thread_rank() == 0) reduce_buf[warp_id] = val;
+        __syncthreads();
+        if (warp_id == 0) {
+            val = (warp.thread_rank() < blockDim.x / 32) ? reduce_buf[warp.thread_rank()] : reducer_wrapper_type::default_value();
+            val = cooperative_groups::reduce(warp, val, combine);
+            if (warp.thread_rank() == 0) reduce_buf[0] = val;
+        }
     }
 
     if (threadIdx.x == 0) {

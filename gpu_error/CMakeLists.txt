@@ -23,7 +23,10 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 
 endif()
 
-if (DEFINED GPU_ARCHS)
+if(DEFINED CACHE{GPU_ARCHS} AND NOT "$CACHE{GPU_ARCHS}" STREQUAL "")
+  set(GPU_ARCHS "$CACHE{GPU_ARCHS}")
+  message("GPU_ARCHS is defined as ${GPU_ARCHS}")
+elseif(DEFINED GPU_ARCHS AND NOT GPU_ARCHS STREQUAL "")
   message("GPU_ARCHS is defined as ${GPU_ARCHS}")
 else()
   message("GPU_ARCHS not specified, auto-detecting GPU...")

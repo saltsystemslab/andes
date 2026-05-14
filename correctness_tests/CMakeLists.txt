@@ -41,7 +41,9 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
 # ── GPU architecture detection ───────────────────────────────────────
-if(NOT DEFINED GTEST_GPU_ARCHS OR GTEST_GPU_ARCHS STREQUAL "")
+if(DEFINED CACHE{GTEST_GPU_ARCHS} AND NOT "$CACHE{GTEST_GPU_ARCHS}" STREQUAL "")
+  set(GTEST_GPU_ARCHS "$CACHE{GTEST_GPU_ARCHS}")
+elseif(NOT DEFINED GTEST_GPU_ARCHS OR GTEST_GPU_ARCHS STREQUAL "")
   set(GTEST_GPU_ARCHS "")
   evaluate_gpu_archs(GTEST_GPU_ARCHS)
 endif()

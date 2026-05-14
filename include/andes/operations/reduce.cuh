@@ -23,7 +23,9 @@ namespace andes {
 struct ReducerMetadataBase {
     uint32_t pending_defers = 0;  ///< Count of deferred tasks that must complete before finalization
     bool guaranteed_first = false;  ///< True if no thread-killing ops between BUILD_METADATA and finalize
+    ReducerMetadataBase* chained_free_ptr = nullptr;  ///< Freed (after release_resources) when this metadata is done
     virtual __device__ bool try_finalize() { return true; }
+    virtual __device__ void release_resources() {}  ///< Free any owned device resources before global_free
     virtual ~ReducerMetadataBase() = default;
 };
 
@@ -60,6 +62,22 @@ struct AggregateByKeyMetadata : AggregateByKeyMetadataBase {
     
     __device__ bool try_finalize(uint32_t total_threads) {
         return atomicAdd(&completed_threads, 1u) == (total_threads - 1);
+    }
+
+    __device__ void release_resources() override {
+        auto* tbl = get_table();
+        if (tbl == nullptr) return;
+        for (uint64_t i = 0; i < capacity; ++i) {
+            if (tbl->is_index_filled(i)) {
+                auto* vec = tbl->table[i].values;
+                if (vec != nullptr) {
+                    vec->release();
+                    andes::global_free(vec);
+                }
+            }
+        }
+        tbl->release();
+        andes::global_free(tbl);
     }
 };
 

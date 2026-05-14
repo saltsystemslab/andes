@@ -183,6 +183,12 @@ __global__ void enqueue_test_tasks(TestExecutor* executor, TestTask** tasks, int
 }
 
 
+__global__ void free_task_array(TestTask** tasks, int n_tasks) {
+    int tid = threadIdx.x + blockIdx.x * blockDim.x;
+    for (int i = tid; i < n_tasks; i += blockDim.x)
+        andes::global_free(tasks[i]);
+}
+
 __global__ void enqueue_large_tasks(TestExecutor* executor, TestTask** tasks, int n_tasks, int* result, uint32_t round, uint32_t threads_per_task) {
     int tid = threadIdx.x + blockIdx.x * blockDim.x;
     
@@ -281,10 +287,13 @@ int test_task_execution_direct() {
     
     process_tasks_kernel<TestExecutor><<<n_blocks, TestExecutor::ExecutorBlockSize, 8192>>>(executor, round, queue_id, queue_threads_per_task, n_tasks, 8192);
     cudaDeviceSynchronize();
-    
+
+    free_task_array<<<1, 128>>>(d_tasks, n_tasks);
+    cudaDeviceSynchronize();
+
     int h_result;
     cudaMemcpy(&h_result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
-    
+
     cudaFree(d_result);
     cudaFree(d_tasks);
     TestExecutor::free_on_device(executor);

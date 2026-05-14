@@ -232,22 +232,6 @@ struct LastHolderIsFastReduce {
     static constexpr bool value = check<N>::value;
 };
 
-// Lightweight block team — uses cooperative_groups when BS <= 32, raw sync otherwise
-template<uint32_t BS>
-struct LightBlockTeam {
-    __device__ uint32_t thread_rank() const { return threadIdx.x % BS; }
-    __device__ uint32_t size() const { return BS; }
-    __device__ void sync() const { __syncthreads(); }
-    template<typename T>
-    __device__ T shfl(T val, uint32_t src) const {
-        __shared__ T _shfl_tmp;
-        if (threadIdx.x % BS == src) _shfl_tmp = val;
-        __syncthreads();
-        T result = _shfl_tmp;
-        __syncthreads();
-        return result;
-    }
-};
 
 // Lightweight context for typed kernels — minimal register footprint
 template<uint32_t BS, uint32_t TS>
@@ -263,18 +247,13 @@ struct LightCtx {
     __device__ uint64_t get_tid() const { return tid; }
     __device__ uint32_t get_block_rank() const { return block_rank_val; }
     __device__ auto get_block_team() const {
-        if constexpr (BS <= 32) {
-            return cooperative_groups::tiled_partition<BS>(cooperative_groups::this_thread_block());
-        } else {
-            return LightBlockTeam<BS>{};
-        }
+        // CUDA 12: tiled_partition supports all power-of-2 sizes up to blockDim.x.
+        // In typed kernels blockDim.x == BS so meta_group_size==1 folds to a constant,
+        // giving the same zero register overhead as the old LightBlockTeam path.
+        return cooperative_groups::tiled_partition<BS>(cooperative_groups::this_thread_block());
     }
     __device__ auto get_tile_team() const {
-        if constexpr (TS <= 32) {
-            return cooperative_groups::tiled_partition<TS>(cooperative_groups::this_thread_block());
-        } else {
-            return LightBlockTeam<TS>{};
-        }
+        return cooperative_groups::tiled_partition<TS>(cooperative_groups::this_thread_block());
     }
     __device__ void* allocate(uint32_t n_bytes) { return alloc.allocate(n_bytes); }
     template<typename Group>
@@ -1399,6 +1378,7 @@ public:
                     void* mem = andes::global_malloc(sizeof(ReducerMetadata<reducer_type>));
                     auto* meta = new(mem) ReducerMetadata<reducer_type>(reducer_type{});
                     meta->guaranteed_first = holder.guaranteed_first;
+                    meta->chained_free_ptr = ctx.current_task->reducer_ptr;
                     ctx.current_task->reducer_ptr = meta;
                 } else if constexpr (holder.meta_type == metadata_type::AGGREGATE) {
                     // Use pre-computed type information from FlowTask

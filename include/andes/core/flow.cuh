@@ -726,7 +726,15 @@ struct extract_reducer_result_holder {
         // so it remains valid; any reducer that returns references into
         // `meta` would already break at this scope boundary anyway.
         ctx.current_task->reducer_ptr = nullptr;
+        auto* chained = meta->chained_free_ptr;
         andes::global_free(meta);
+
+        // Free any resource chained when this reducer's BUILD_METADATA ran
+        // (e.g. AggregateByKeyMetadata + its hash table and value vectors).
+        if (chained != nullptr) {
+            chained->release_resources();
+            andes::global_free(chained);
+        }
 
         // If result is already a CudaTuple, return as-is; otherwise wrap it
         if constexpr (is_cuda_tuple<decltype(result)>::value) {

@@ -251,6 +251,7 @@ __global__ void run_taskpath_transform_kernel(int* result, TaskPathType* task_pa
         auto* task = task_path->template getNextTask<0>(make_arg_pack(5), DIMS<1>(1), true);
         if (task) {
             task->run(allocator, 0, 0);
+            andes::global_free(task);
             *result = 1;
         }
     }

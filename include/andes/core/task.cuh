@@ -12,7 +12,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
-#include <cooperative_groups/reduce.cuh>
+#include <cooperative_groups.h>
 #include <andes/utils/andes_stats.cuh>
 #include <andes/core/task_base.cuh>
 #include <andes/core/submission_handle.cuh>

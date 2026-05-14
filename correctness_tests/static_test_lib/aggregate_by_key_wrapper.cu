@@ -16,6 +16,9 @@ static bool allocator_initialized = false;
 void ensure_allocator_abk() {
     if (!allocator_initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        #ifndef NDEBUG
+        cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+        #endif
         cudaDeviceSynchronize();
         allocator_initialized = true;
     }

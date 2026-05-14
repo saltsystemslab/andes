@@ -15,18 +15,8 @@ static void ensure_subflow_allocator_initialized() {
     if (!initialized) {
         andes_test_init_global_allocator(8ULL*1024*1024*1024, 42);
         
-        #ifdef NDEBUG
-        // Release mode: default stack size is fine
-        #else
-        // Debug mode: increase stack size to prevent overflow
-        size_t stack_size = 0;
-        cudaDeviceGetLimit(&stack_size, cudaLimitStackSize);
-        printf("Default CUDA stack size: %zu bytes\n", stack_size);
-        
-        // Increase to 16KB for debug builds (default is usually 1KB)
+        #ifndef NDEBUG
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
-        cudaDeviceGetLimit(&stack_size, cudaLimitStackSize);
-        printf("Increased CUDA stack size to: %zu bytes\n", stack_size);
         #endif
         
         initialized = true;

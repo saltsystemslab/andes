@@ -173,6 +173,9 @@ struct VerifyFinalComplex {
 
 extern "C" int test_carry_readd_basic() {
     andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    #ifndef NDEBUG
+    cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+    #endif
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -198,6 +201,9 @@ extern "C" int test_carry_readd_basic() {
 
 extern "C" int test_carry_readd_with_for_each() {
     andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    #ifndef NDEBUG
+    cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+    #endif
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -225,6 +231,9 @@ extern "C" int test_carry_readd_with_for_each() {
 
 extern "C" int test_carry_readd_with_reduce() {
     andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    #ifndef NDEBUG
+    cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+    #endif
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -253,6 +262,9 @@ extern "C" int test_carry_readd_with_reduce() {
 // Multiple carry/readd: carry1 -> transform -> readd1 -> carry2 -> transform -> readd2
 extern "C" int test_multiple_carry_readd() {
     andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    #ifndef NDEBUG
+    cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+    #endif
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
@@ -282,6 +294,9 @@ extern "C" int test_multiple_carry_readd() {
 // Complex: carry -> for_each -> reduce -> readd -> carry -> for_each -> close -> readd
 extern "C" int test_carry_for_each_reduce_readd_carry_for_each_close_readd() {
     andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    #ifndef NDEBUG
+    cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+    #endif
     cudaDeviceSynchronize();
     
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);

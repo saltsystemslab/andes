@@ -17,6 +17,9 @@ void ensure_block_tile_allocator() {
         printf("Block/Tile: Initializing GPU log and allocator...\n");
         // Removed - using andes_assert now
         andes_test_init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
+        #ifndef NDEBUG
+        cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+        #endif
         cudaDeviceSynchronize();
         
         cudaError_t err = cudaGetLastError();

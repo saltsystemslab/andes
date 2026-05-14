@@ -23,13 +23,16 @@ extern "C" void ensure_allocator_initialized_executor_2() {
         printf("Initializing allocator...\n");
         // Removed - using andes_assert now
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        #ifndef NDEBUG
+        cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+        #endif
         cudaDeviceSynchronize();
-        
+
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
             printf("ERROR during allocator init: %s\n", cudaGetErrorString(err));
         }
-        
+
         allocator_initialized = true;
         printf("Allocator initialized\n");
     } else {

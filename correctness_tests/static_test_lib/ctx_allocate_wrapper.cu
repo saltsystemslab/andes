@@ -10,6 +10,9 @@ static bool ctx_alloc_initialized = false;
 void ensure_ctx_alloc_init() {
     if (!ctx_alloc_initialized) {
         andes_test_init_global_allocator(512ULL * 1024 * 1024, 42);
+        #ifndef NDEBUG
+        cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+        #endif
         cudaDeviceSynchronize();
         ctx_alloc_initialized = true;
     }

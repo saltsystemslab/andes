@@ -461,7 +461,7 @@ __host__ inline AllocSnapshot take_snapshot() {
 
 namespace {
 
-__global__ inline void andes_track_diff_kernel(unsigned long long snap_seq,
+__global__ void andes_track_diff_kernel(unsigned long long snap_seq,
                                                 unsigned long long* out_count,
                                                 unsigned long long* out_bytes,
                                                 unsigned int* out_printed,

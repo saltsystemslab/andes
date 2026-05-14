@@ -15,6 +15,9 @@ void ensure_cv_allocator() {
     if (!cv_allocator_initialized) {
         printf("ConcurrentVector: Initializing allocator...\n");
         andes_test_init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
+        #ifndef NDEBUG
+        cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+        #endif
         // Removed - using andes_assert now
         cudaDeviceSynchronize();
         cv_allocator_initialized = true;

@@ -205,7 +205,7 @@ __device__ inline bool is_global_host_allocator_init(){
 }
 
 namespace {
-__global__ inline void framework_drain_kernel() {
+__global__ void framework_drain_kernel() {
   FrameworkAllocRegistry* reg = framework_registry_singleton::instance();
   if (reg == nullptr) return;
   unsigned long long tid    = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -469,7 +469,7 @@ __device__ inline void _andes_poison_free_on(Alloc* alloc, void* user_ptr){
 // when ANDES_POISON is enabled).
 // =========================================================================
 namespace {
-__global__ inline void framework_drain_kernel() {
+__global__ void framework_drain_kernel() {
   FrameworkAllocRegistry* reg = framework_registry_singleton::instance();
   if (reg == nullptr) return;
   unsigned long long tid    = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;

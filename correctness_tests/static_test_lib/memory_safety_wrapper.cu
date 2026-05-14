@@ -30,6 +30,9 @@ extern "C" int memsafe_track_enabled() {
 
 extern "C" int memsafe_init() {
     andes_test_init_global_allocator(POOL_BYTES, 42);
+    #ifndef NDEBUG
+    cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
+    #endif
     cudaDeviceSynchronize();
     return TEST_SUCCESS;
 }

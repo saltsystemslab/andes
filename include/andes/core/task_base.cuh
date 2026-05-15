@@ -33,7 +33,6 @@ struct GpuTaskBase {
   uint32_t n_threads_in_task;  ///< Number of threads per task instance
   void* future_ptr;            ///< Pointer to future for result (propagated to child tasks)
   uint32_t block_size;         ///< Number of blocks for this task
-  uint32_t tile_size;          ///< Number of tiles for this task
   ReducerMetadataBase* reducer_ptr;  ///< Pointer to reducer (if this task has a REDUCE/AGGREGATE operation)
   ReducerMetadataBase* parent_reducer_ptr;  ///< Parent's reducer to decrement when this task completes
   void* carry_ptr;             ///< Pointer to carried data (separate from reducer)
@@ -48,13 +47,12 @@ struct GpuTaskBase {
 
   /**
    * @brief Construct a new GpuTaskBase
-   * 
+   *
    * @param n_threads Number of threads per task instance
    * @param blocks Number of blocks for parallel execution
-   * @param tiles Number of tiles for parallel execution
    */
-  __host__ __device__ GpuTaskBase(uint32_t n_threads = 1, uint32_t blocks = 1, uint32_t tiles = 1) 
-    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), tile_size(tiles), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr), is_first(false), fast_reduce(false), run_direct(nullptr) {}
+  __host__ __device__ GpuTaskBase(uint32_t n_threads = 1, uint32_t blocks = 1)
+    : n_threads_in_task(n_threads), future_ptr(nullptr), block_size(blocks), reducer_ptr(nullptr), parent_reducer_ptr(nullptr), carry_ptr(nullptr), is_first(false), fast_reduce(false), run_direct(nullptr) {}
 
   /**
    * @brief Execute one round of the task

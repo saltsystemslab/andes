@@ -41,8 +41,8 @@ struct GetForEachNDims {
     static constexpr uint32_t value = 1;  ///< Default dimension count
 };
 
-template<typename LambdaType, size_t MetadataSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, bool MaySmemAlloc>
-struct GetForEachNDims<for_each_holder<LambdaType, MetadataSlot, BlockSize, TileSize, MayBeEmpty, MaySmemAlloc>> {
+template<typename LambdaType, size_t MetadataSlot, uint32_t BlockSize, bool MayBeEmpty, bool MaySmemAlloc>
+struct GetForEachNDims<for_each_holder<LambdaType, MetadataSlot, BlockSize, MayBeEmpty, MaySmemAlloc>> {
     static constexpr uint32_t value = 2;  ///< TODO: extract from lambda return type
 };
 
@@ -281,7 +281,6 @@ public:
         FlowTaskType* current_task;
         uint64_t my_tid;  // Thread-local tid for for_each
         uint32_t block_id;  // Block ID within task (0 to block_size-1)
-        uint32_t tile_id;   // Tile ID within block (0 to tile_size-1)
         bool filter_passed;  // Thread-local filter state
         // True when the chain was rejected by a user FILTER specifically (not
         // just suppressed by SUBFLOW/WHILE_BODY/REDUCE etc. spawning their
@@ -293,8 +292,7 @@ public:
         bool in_recurse;     // True when executing inside a recurse functor
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
-        static constexpr uint32_t tile_size = FlowTaskType::tile_size;
-        
+
         __device__ void* allocate(uint32_t n_bytes) {
             return shared_allocator.allocate(n_bytes);
         }
@@ -422,29 +420,26 @@ public:
         __device__ uint32_t get_block_rank() const {
             return block_id;
         }
-        
-        __device__ uint32_t get_tile_rank() const {
-            return tile_id;
-        }
-        
+
         // Get block team - threads within the same block_size group
         __device__ auto get_block_team() const {
             if constexpr (std::is_void_v<FlowTaskType>) {
                 return cooperative_groups::this_thread();
             } else {
-                //constexpr uint32_t block_size = FlowTaskType::block_size;
                 return cooperative_groups::tiled_partition<block_size>(cooperative_groups::this_thread_block());
             }
         }
-        
-        // Get tile team - threads within the same tile_size group, partitioned from block team
+
+        // Sub-block tile of N threads partitioned off this task's block team.
+        // Users who want cooperative tiles within a block call this with the
+        // tile width they need; N must be a power-of-2 divisor of block_size.
+        // Call `.thread_rank()` on the returned tile to get the rank-within-tile.
+        template<uint32_t N>
         __device__ auto get_tile_team() const {
             if constexpr (std::is_void_v<FlowTaskType>) {
                 return cooperative_groups::this_thread();
             } else {
-                //constexpr uint32_t tile_size = FlowTaskType::tile_size;
-                auto block_team = get_block_team();
-                return cooperative_groups::tiled_partition<tile_size>(block_team);
+                return cooperative_groups::tiled_partition<N>(get_block_team());
             }
         }
 
@@ -478,10 +473,10 @@ public:
     };
     
     template<typename FlowTaskType>
-    __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0, uint32_t tile_id = 0) {
+    __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) {
         // Use the tid passed from executor (already gated and calculated correctly)
         // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false, in_recurse=false
-        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true, false, false, false};
+        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false, false};
         ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
         return ctx;
     }
@@ -668,11 +663,10 @@ public:
         auto current_fused_group = fused_groups.template get<Index>();
         auto holder_chain = HolderChain(current_fused_group);
         
-        // Extract block_size and tile_size from first holder
+        // Extract block_size from first holder
         constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
-        constexpr uint32_t TileSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::tile_size;
-        
-        using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, TileSize, InitialArgsTuple, OutputArgs...>;
+
+        using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
         
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 
@@ -707,12 +701,11 @@ public:
         auto current_fused_group = fused_groups.template get<GroupIndex>();
         auto holder_chain = HolderChain(current_fused_group);
         
-        // Extract block_size and tile_size from first holder
+        // Extract block_size from first holder
         constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
-        constexpr uint32_t TileSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::tile_size;
-        
+
         // InitialArgsTuple is CudaTuple<Args...>, Args... are the actual task input types
-        using task_type = FlowTask<TaskPath, GroupIndex, decltype(holder_chain), N_DIMS, BlockSize, TileSize, CudaTuple<Args...>, Args...>;
+        using task_type = FlowTask<TaskPath, GroupIndex, decltype(holder_chain), N_DIMS, BlockSize, CudaTuple<Args...>, Args...>;
         
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 

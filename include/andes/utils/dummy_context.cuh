@@ -42,36 +42,37 @@ struct DummyContext {
     using carried_type = CudaTuple<>;
 
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
-    
+
     /// Return placeholder coordinates
     __host__ __device__ auto get_coords() const {
         return DIMS<1>{0};
     }
-    
+
     /// Metadata access (no-op)
     __device__ void* metadata() const { return nullptr; }
-    
+
     /// Task submission (no-op)
     template<typename... Args>
     __device__ void submit_next_task(ArgPack<Args...> results) {}
-    
+
     /// Thread ID access
     __device__ uint64_t get_task_id() const { return 0; }
     __device__ uint64_t get_parent_tid() const { return 0; }
-    
-    /// Block and tile rank access
+
+    /// Block rank access
     __device__ uint32_t get_block_rank() const { return 0; }
-    __device__ uint32_t get_tile_rank() const { return 0; }
 
     //memory defer
     __device__ void defer_free(void * allocation){ return; }
-    
+
     /// Cooperative group access (returns dummy thread)
     __device__ auto get_block_team() const {
         return cooperative_groups::this_thread();
     }
-    
+
+    /// Sub-block tile (no-op for type deduction; templated on the requested
+    /// tile width so type-deducing user code can call get_tile_team<N>()).
+    template<uint32_t N>
     __device__ auto get_tile_team() const {
         return cooperative_groups::this_thread();
     }

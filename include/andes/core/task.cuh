@@ -191,7 +191,7 @@ __global__ void construct_flow_task_kernel(FlowTaskType* d_task, HolderChainType
 }
 
 // Forward declarations
-template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
+template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, typename InitialArgsTuple, typename... Args>
 struct FlowTask;
 
 // Metadata container for tasks
@@ -271,14 +271,13 @@ struct LastHolderIsFastReduce {
 
 
 // Lightweight context for typed kernels — minimal register footprint
-template<uint32_t BS, uint32_t TS>
+template<uint32_t BS>
 struct LightCtx {
     smem_allocator& alloc;
     uint64_t tid;
     uint32_t block_rank_val;
     bool filter_passed = true;
     static constexpr uint32_t block_size = BS;
-    static constexpr uint32_t tile_size = TS;
 
     __device__ uint64_t get_task_id() const { return tid; }
     __device__ uint64_t get_tid() const { return tid; }
@@ -289,8 +288,12 @@ struct LightCtx {
         // giving the same zero register overhead as the old LightBlockTeam path.
         return cooperative_groups::tiled_partition<BS>(cooperative_groups::this_thread_block());
     }
+    // Sub-block tile of N threads partitioned off the block team. Users who
+    // want cooperative tiles within a block call this with the tile width
+    // they need — N must be a power-of-2 divisor of BS.
+    template<uint32_t N>
     __device__ auto get_tile_team() const {
-        return cooperative_groups::tiled_partition<TS>(cooperative_groups::this_thread_block());
+        return cooperative_groups::tiled_partition<N>(get_block_team());
     }
     __device__ void* allocate(uint32_t n_bytes) { return alloc.allocate(n_bytes); }
     template<typename Group>
@@ -304,7 +307,7 @@ struct LightCtx {
 };
 
 // POD struct for typed kernels — no vtable, decoupled from FlowTask
-template<typename HolderChainType, typename TaskPathType, uint32_t BS, uint32_t TS, size_t TIdx, typename InitialArgsTuple, typename... Args>
+template<typename HolderChainType, typename TaskPathType, uint32_t BS, size_t TIdx, typename InitialArgsTuple, typename... Args>
 struct KernelArgs {
     ArgPack<Args...> args;
     HolderChainType holder_chain;
@@ -314,7 +317,6 @@ struct KernelArgs {
     void* carry_ptr;
     ReducerMetadataBase* parent_reducer_ptr;
     static constexpr uint32_t block_size = BS;
-    static constexpr uint32_t tile_size = TS;
     static constexpr size_t task_index = TIdx;
     using initial_args_tuple = InitialArgsTuple;
     using holder_chain_type_alias = HolderChainType;
@@ -360,7 +362,7 @@ __device__ auto run_holder_chain(HolderChainType& holders, Ctx& ctx, ArgPackType
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS, KArgs::tile_size>;
+    using LCtx = LightCtx<BS>;
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t N = HCT::num_holders;
     constexpr bool last_is_close = (HCT::template holder_at<N - 1>::operation == operator_type::CLOSE);
@@ -406,7 +408,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     using reducer_wrapper_type = typename HCT::template holder_at<HCT::num_holders - 1>::lambda_type;
     using value_type = typename reducer_wrapper_type::value_type;
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS, KArgs::tile_size>;
+    using LCtx = LightCtx<BS>;
 
     // Detect the standalone-reduce case: the holder chain contains only the
     // reducer (no upstream transform fused in). This happens when an upstream
@@ -498,10 +500,9 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
 #endif
 }
 
-template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, uint32_t TileSize, typename InitialArgsTuple, typename... Args>
+template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, typename InitialArgsTuple, typename... Args>
 struct FlowTask : public GpuTaskBase {
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     static constexpr size_t task_index = TaskIndex;
     using task_path_type = TaskPathType;
     using initial_args_tuple = InitialArgsTuple;
@@ -537,8 +538,8 @@ struct FlowTask : public GpuTaskBase {
     std::remove_reference_t<TaskPathType>* task_path_ptr;
     DIMS<N_DIMS> dims;  // Dimension object for this task
     
-    __host__ __device__ FlowTask(HolderChainType h, ArgPack<Args...> a, std::remove_reference_t<TaskPathType>* tp, DIMS<N_DIMS> d, uint32_t n_threads = 1) 
-        : GpuTaskBase(n_threads, BlockSize, TileSize), holder_chain(h), args(a), task_path_ptr(tp), dims(d) {
+    __host__ __device__ FlowTask(HolderChainType h, ArgPack<Args...> a, std::remove_reference_t<TaskPathType>* tp, DIMS<N_DIMS> d, uint32_t n_threads = 1)
+        : GpuTaskBase(n_threads, BlockSize), holder_chain(h), args(a), task_path_ptr(tp), dims(d) {
         
         // Set devirtualized run pointer
         run_direct = &FlowTask::run_trampoline;
@@ -576,7 +577,7 @@ struct FlowTask : public GpuTaskBase {
         // For BS>1, launch with BS so __syncthreads() covers the full cooperative group.
         uint32_t block_sz = (BlockSize == 1) ? executor_type::ExecutorBlockSize : BlockSize;
 
-        using KArgs = KernelArgs<HolderChainType, std::remove_reference_t<TaskPathType>, BlockSize, TileSize, TaskIndex, InitialArgsTuple, Args...>;
+        using KArgs = KernelArgs<HolderChainType, std::remove_reference_t<TaskPathType>, BlockSize, TaskIndex, InitialArgsTuple, Args...>;
         KArgs kargs{
             this->args,
             this->holder_chain,
@@ -736,9 +737,7 @@ public:
         } else {
             andes_assert(task_path_ptr != nullptr, "task_path_ptr is null at run() entry! TaskIndex=", TaskIndex, " this=", (uint64_t)this, "\n");
             // Full mode with TaskPath and executor
-            // tile_id is which tile within the block (sequential: 0, 1, 2, ...)
-            uint32_t tile_id = block_id / tile_size;
-            auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id, tile_id);
+            auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id);
             
             // Execute the chain
             auto results = execute_chain<0>(args, ctx);

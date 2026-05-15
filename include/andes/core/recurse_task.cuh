@@ -31,7 +31,6 @@ struct RecurseTask : GpuTaskBase {
     using initial_args_tuple = InitialArgsTuple;
     static constexpr size_t task_index = ContinuationIndex - 1;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = 1;
 
     CleanTaskPathType* task_path_ptr;
     ExecutorType* executor;
@@ -40,7 +39,7 @@ struct RecurseTask : GpuTaskBase {
     DIMS<N_DIMS> dims;
 
     __device__ RecurseTask(CleanTaskPathType* tp, ExecutorType* exec, Lambda f, ArgPack<Args...> a, DIMS<N_DIMS> d)
-        : GpuTaskBase(d.get_size(), BlockSize, 1), task_path_ptr(tp), executor(exec), func(f), args(a), dims(d) {
+        : GpuTaskBase(d.get_size(), BlockSize), task_path_ptr(tp), executor(exec), func(f), args(a), dims(d) {
         run_direct = &RecurseTask::run_trampoline;
     }
 

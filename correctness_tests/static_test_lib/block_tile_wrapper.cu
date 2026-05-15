@@ -311,62 +311,66 @@ int test_block_team_sum() {
     return success ? TEST_SUCCESS : TEST_FAILURE;
 }
 
-// Test tile team coordination
+// Test tile team coordination — exercises ctx.get_tile_team<N>() against the
+// current block team. With block<4>, get_tile_team<2>() partitions each
+// 4-thread block into two 2-thread tiles; cg::reduce + meta_group_rank()
+// give a per-tile result.
 struct TileTeamMax {
     int* results;
-    
+
     __host__ __device__ TileTeamMax(int* r) : results(r) {}
-    
+
     template<typename Ctx>
     __device__ CudaTuple<int> operator()(Ctx& ctx, int value) const {
-        auto team = ctx.get_tile_team();
+        auto team = ctx.template get_tile_team<2>();
         int max_val = cooperative_groups::reduce(team, value, cooperative_groups::greater<int>());
-        
+
         if (team.thread_rank() == 0 && results) {
-            uint32_t idx = ctx.get_task_id() * 2 + ctx.get_tile_rank();
+            uint32_t tile_in_block = team.meta_group_rank();
+            uint32_t idx = ctx.get_task_id() * 2 + tile_in_block;
             results[idx] = max_val;
         }
-        
+
         return wrap(max_val);
     }
 };
 
 int test_tile_team_max() {
     printf("\n=== Testing Tile Team Max ===\n");
-    
+
     ensure_block_tile_allocator();
-    
+
     TestExecutor* executor = TestExecutor::generate_on_device(8, 128, 1024, 64);
-    
+
     int* d_results;
     cudaMalloc(&d_results, 8 * sizeof(int));  // 4 blocks * 2 tiles
     cudaMemset(d_results, 0, 8 * sizeof(int));
-    
+
     auto test_flow = flow(executor)
         .for_each(SpawnFour{})
-        .transform(GetValue{}).block<4>().tile<2>()
-        .transform(TileTeamMax{d_results}).block<4>().tile<2>();
-    
+        .transform(GetValue{}).block<4>()
+        .transform(TileTeamMax{d_results}).block<4>();
+
     auto finalized = test_flow.finalize();
     finalized.submit(20);
-    
+
     executor->launch_tasks();
     cudaDeviceSynchronize();
-    
+
     int h_results[8];
     cudaMemcpy(h_results, d_results, 8 * sizeof(int), cudaMemcpyDeviceToHost);
-    
-    printf("Tile team max (4 tasks × block_size=4 × tile_size=2, value=20 per thread):\n");
+
+    printf("Tile team max (4 tasks × block_size=4, ctx.get_tile_team<2>(), value=20 per thread):\n");
     bool success = true;
     for (int i = 0; i < 8; i++) {
         int expected = 20;  // All threads have same value
         printf("  Tile %d: %d (expected %d) %s\n", i, h_results[i], expected,
-               h_results[i] == expected ? "✓" : "✗");
+               h_results[i] == expected ? "OK" : "MISMATCH");
         if (h_results[i] != expected) success = false;
     }
-    
+
     cudaFree(d_results);
     TestExecutor::free_on_device(executor);
-    
+
     return success ? TEST_SUCCESS : TEST_FAILURE;
 }

@@ -76,17 +76,25 @@ struct FrontierContext {
     uint32_t next_capacity;
 
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = 1;
 
     __device__ uint64_t get_task_id() const { return my_tid; }
     __device__ uint32_t get_block_rank() const { return block_id; }
-    __device__ uint32_t get_tile_rank() const { return 0; }
     __device__ void kill_task() { filter_passed = false; }
 
     __device__ auto get_block_team() const {
         if constexpr (BlockSize > 1) {
             return cooperative_groups::tiled_partition<BlockSize>(
                 cooperative_groups::this_thread_block());
+        } else {
+            return cooperative_groups::this_thread();
+        }
+    }
+
+    // Sub-block tile of N threads partitioned off this task's block team.
+    template<uint32_t N>
+    __device__ auto get_tile_team() const {
+        if constexpr (BlockSize > 1) {
+            return cooperative_groups::tiled_partition<N>(get_block_team());
         } else {
             return cooperative_groups::this_thread();
         }

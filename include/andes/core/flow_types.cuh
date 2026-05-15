@@ -217,39 +217,39 @@ struct ComputeHolderOutput {
 };
 
 // Specialization for FOR_EACH: forwards arguments unchanged
-template<typename Lambda, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, bool MaySmemAlloc, typename Context, typename... Args>
-struct ComputeHolderOutput<for_each_holder<Lambda, SourceIndex, BlockSize, TileSize, MayBeEmpty, MaySmemAlloc>, Context, Args...> {
+template<typename Lambda, size_t SourceIndex, uint32_t BlockSize, bool MayBeEmpty, bool MaySmemAlloc, typename Context, typename... Args>
+struct ComputeHolderOutput<for_each_holder<Lambda, SourceIndex, BlockSize, MayBeEmpty, MaySmemAlloc>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for FILTER: forwards arguments unchanged
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for RECURSE: forwards arguments unchanged
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for WAVE: forwards arguments unchanged (same as RECURSE)
-template<typename Lambda, typename Selector, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize, TileSize>, Context, Args...> {
+template<typename Lambda, typename Selector, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for FRONTIER: forwards arguments unchanged (same as RECURSE)
-template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize, TileSize>, Context, Args...> {
+template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for AGGREGATE: returns ConcurrentVector*
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
-    using holder_type = lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>;
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    using holder_type = lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
     
     // Unwrap DeviceFuture types before computing element type
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
@@ -280,106 +280,106 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsy
 };
 
 // Specialization for CARRY (lambda_holder): output is the passthrough tuple (second element)
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>, Context, Args...> {
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
-    
+
     template<typename UnwrappedTuple>
     struct ComputeResult;
-    
+
     template<typename... UnwrappedArgs>
     struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
-        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize, MinBlock, MaxBlock>::template result_type_with_args<Context, UnwrappedArgs...>;
+        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>::template result_type_with_args<Context, UnwrappedArgs...>;
         // nested is CudaTuple<CudaTuple<Carried...>, CudaTuple<Passthrough...>>
         // Extract second element (passthrough)
         using type = std::decay_t<decltype(std::declval<nested>().template get<1>())>;
     };
-    
+
     using type = typename ComputeResult<UnwrappedArgsTuple>::type;
 };
 
 // Helper to extract carried type from CARRY lambda result (first element)
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
 struct ExtractCarriedFromCarryHolder {
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
-    
+
     template<typename UnwrappedTuple>
     struct Impl;
-    
+
     template<typename... UnwrappedArgs>
     struct Impl<CudaTuple<UnwrappedArgs...>> {
-        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, TileSize>::template result_type_with_args<Context, UnwrappedArgs...>;
+        using nested = typename lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize>::template result_type_with_args<Context, UnwrappedArgs...>;
         using type = std::decay_t<decltype(std::declval<nested>().template get<0>())>;
     };
-    
+
     using type = typename Impl<UnwrappedArgsTuple>::type;
 };
 
 // Specialization for CARRY: forwards arguments unchanged
-template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<carry_holder<BlockSize, TileSize>, Context, Args...> {
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<carry_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for READD: placeholder (real output computed in DetermineOriginalArgumentsHelper)
-template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<readd_holder<BlockSize, TileSize>, Context, Args...> {
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<readd_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for CLOSE: forwards input args unchanged
-template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<close_holder<BlockSize, TileSize>, Context, Args...> {
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<close_holder<BlockSize>, Context, Args...> {
     // Close just forwards the input args
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for CLOSE_PASSTHROUGH: forwards input args unchanged
-template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<close_passthrough_holder<BlockSize, TileSize>, Context, Args...> {
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<close_passthrough_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for BUILD_METADATA: passes through args unchanged
-template<metadata_type MetaType, size_t MetadataSlot, size_t SourceIndex, typename DataType, uint32_t BlockSize, uint32_t TileSize, bool GuaranteedFirst, typename Context, typename... Args>
-struct ComputeHolderOutput<metadata_builder_holder<MetaType, MetadataSlot, SourceIndex, DataType, BlockSize, TileSize, GuaranteedFirst>, Context, Args...> {
+template<metadata_type MetaType, size_t MetadataSlot, size_t SourceIndex, typename DataType, uint32_t BlockSize, bool GuaranteedFirst, typename Context, typename... Args>
+struct ComputeHolderOutput<metadata_builder_holder<MetaType, MetadataSlot, SourceIndex, DataType, BlockSize, GuaranteedFirst>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for EXTRACT_REDUCER_RESULT: returns reducer result type
-template<typename ReducerType, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<extract_reducer_result_holder<ReducerType, BlockSize, TileSize>, Context, Args...> {
-    using type = typename extract_reducer_result_holder<ReducerType, BlockSize, TileSize>::result_type;
+template<typename ReducerType, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<extract_reducer_result_holder<ReducerType, BlockSize>, Context, Args...> {
+    using type = typename extract_reducer_result_holder<ReducerType, BlockSize>::result_type;
 };
 
 // Specialization for AGGREGATE_PASSTHROUGH: passes through args unchanged
-template<uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<aggregate_passthrough_holder<BlockSize, TileSize>, Context, Args...> {
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<aggregate_passthrough_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for SET_TABLE_SIZE: passes through args unchanged
-template<typename DimsFunctor, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<set_table_size_holder<DimsFunctor, BlockSize, TileSize>, Context, Args...> {
+template<typename DimsFunctor, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<set_table_size_holder<DimsFunctor, BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for SPAWN_TABLE_INIT: passes through args unchanged
-template<size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<spawn_table_init_holder<SourceIndex, BlockSize, TileSize>, Context, Args...> {
+template<size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<spawn_table_init_holder<SourceIndex, BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for INIT_AGGREGATE_TABLE: passes through args unchanged
-template<size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<init_aggregate_table_holder<SourceIndex, BlockSize, TileSize>, Context, Args...> {
+template<size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<init_aggregate_table_holder<SourceIndex, BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for AGGREGATE_BY_KEY: returns hash table pointer
-template<typename F, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<aggregate_by_key_holder<F, BlockSize, TileSize>, Context, Args...> {
-    using holder_type = aggregate_by_key_holder<F, BlockSize, TileSize>;
+template<typename F, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<aggregate_by_key_holder<F, BlockSize>, Context, Args...> {
+    using holder_type = aggregate_by_key_holder<F, BlockSize>;
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
     
     template<typename UnwrappedTuple>
@@ -433,8 +433,8 @@ struct ComputeHolderOutput<while_body_holder_with_taskpath<TaskPathType>, Contex
 };
 
 // Specialization for REDUCE: returns result of get_result()
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t TileSize, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::REDUCE, IsAsync, SourceIndex, BlockSize, TileSize>, Context, Args...> {
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::REDUCE, IsAsync, SourceIndex, BlockSize>, Context, Args...> {
 private:
     // Check if Lambda has get_result() method
     template<typename T, typename = void>
@@ -487,9 +487,9 @@ struct DetermineOriginalArgumentsHelper {
     template<typename Holder, typename Args, typename = void>
     struct GetCarryExtract { using type = typename Context::carried_type; };
     
-    template<typename L, bool A, size_t S, uint32_t BS, uint32_t TS, typename... As>
-    struct GetCarryExtract<lambda_holder<L, operator_type::CARRY, A, S, BS, TS>, CudaTuple<As...>> {
-        using type = typename ExtractCarriedFromCarryHolder<L, A, S, BS, TS, Context, As...>::type;
+    template<typename L, bool A, size_t S, uint32_t BS, typename... As>
+    struct GetCarryExtract<lambda_holder<L, operator_type::CARRY, A, S, BS>, CudaTuple<As...>> {
+        using type = typename ExtractCarriedFromCarryHolder<L, A, S, BS, Context, As...>::type;
     };
     
     using next_carried = std::conditional_t<is_carry, typename GetCarryExtract<current_holder, CurrentArgs>::type,

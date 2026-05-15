@@ -339,32 +339,33 @@
  *     .block<256>();  // Execute with 256 threads per block
  * ```
  * 
- * @subsection mod_tile tile<N>()
- * 
- * **Purpose**: Set tile size for cooperative group operations within blocks.
- * 
- * Tile size determines the size of thread tiles for cooperative operations.
- * Use `ctx.get_tile_team()` to access the tile team for reductions and other
- * collective operations within the tile.
- * 
+ * @subsection mod_tile get_tile_team<N>() (context API)
+ *
+ * **Purpose**: Get a sub-block cooperative-group tile from inside a functor.
+ *
+ * There is no `.tile<N>()` flow modifier — tiles are an *executor-side*
+ * cooperative concern, not a flow shape. From any block-cooperative
+ * functor, call `ctx.get_tile_team<N>()` to obtain a thread-block tile of
+ * `N` threads partitioned off the current `ctx.get_block_team()`. `N` must
+ * be a power-of-2 divisor of the active block size.
+ *
  * **Example**:
  * ```cpp
  * struct TileMax {
  *     template<typename Context>
  *     __device__ CudaTuple<int> operator()(Context& ctx, int value) const {
- *         auto team = ctx.get_tile_team();  // Get tile team
- *         int max_val = cooperative_groups::reduce(team, value, 
+ *         auto team = ctx.template get_tile_team<32>();
+ *         int max_val = cooperative_groups::reduce(team, value,
  *                                          cooperative_groups::greater<int>());
  *         return wrap(max_val);
  *     }
  * };
- * 
+ *
  * auto flow1 = flow()
  *     .transform(TileMax{})
- *     .block<256>()
- *     .tile<32>();  // 32 threads per tile for cooperative operations
+ *     .block<256>();
  * ```
- * 
+ *
  * @section flow_execution Flow Execution
  * 
  * @subsection exec_finalize finalize()
@@ -642,9 +643,8 @@ struct function_holder {
  * @tparam SourceIndex Index in original flow
  * @tparam ReducerType Type of reducer (for REDUCE operations)
  * @tparam BlockSize Block size for parallel operations
- * @tparam TileSize Tile size for parallel operations
  */
-template<metadata_type MetaType, size_t SlotIndex, size_t SourceIndex, typename ReducerType = void, uint32_t BlockSize = 1, uint32_t TileSize = 1, bool GuaranteedFirst = false>
+template<metadata_type MetaType, size_t SlotIndex, size_t SourceIndex, typename ReducerType = void, uint32_t BlockSize = 1, bool GuaranteedFirst = false>
 struct metadata_builder_holder {
     static constexpr operator_type operation = operator_type::BUILD_METADATA;
     static constexpr bool fusable = true;
@@ -652,7 +652,6 @@ struct metadata_builder_holder {
     static constexpr size_t slot_index = SlotIndex;
     static constexpr size_t source_index = SourceIndex;  // Index in original flow
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     static constexpr bool guaranteed_first = GuaranteedFirst;  // True if no thread-killing ops in segment
     
     /**
@@ -681,15 +680,14 @@ struct metadata_builder_holder {
  * 
  * @tparam ReducerType Type of the reducer
  * @tparam BlockSize Block size used in reduction
- * @tparam TileSize Tile size used in reduction
  */
-template<typename ReducerType, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<typename ReducerType, uint32_t BlockSize = 1>
 struct extract_reducer_result_holder {
     static constexpr operator_type operation = operator_type::EXTRACT_REDUCER_RESULT;
     static constexpr bool fusable = true;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
-    
+
+
     /// Helper to deduce result type from reducer
     template<typename T, typename = void>
     struct result_type_helper {
@@ -747,13 +745,13 @@ struct extract_reducer_result_holder {
 };
 
 // Passthrough holder for aggregate continuation
-template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<uint32_t BlockSize = 1>
 struct aggregate_passthrough_holder {
     static constexpr operator_type operation = operator_type::AGGREGATE_PASSTHROUGH;
     static constexpr bool fusable = true;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
-    
+
+
     template<typename VectorPtr>
     using result_type = CudaTuple<VectorPtr>;
     
@@ -772,13 +770,13 @@ struct aggregate_passthrough_holder {
 };
 
 // Holder for close operation - synchronizes and forwards one thread's args
-template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<uint32_t BlockSize = 1>
 struct close_holder {
     static constexpr operator_type operation = operator_type::CLOSE;
     static constexpr bool fusable = false;  // Not fusable - needs synchronization
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
-    
+
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
     
@@ -789,13 +787,13 @@ struct close_holder {
 };
 
 // Passthrough holder for close continuation - cleans up metadata
-template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<uint32_t BlockSize = 1>
 struct close_passthrough_holder {
     static constexpr operator_type operation = operator_type::CLOSE_PASSTHROUGH;
     static constexpr bool fusable = true;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
-    
+
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
     
@@ -819,13 +817,13 @@ struct close_passthrough_holder {
 
 // Holder for CARRY - lambda splits args into (carried, passthrough)
 // carry_holder is just a tag; the actual CARRY uses lambda_holder<Lambda, operator_type::CARRY>
-template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<uint32_t BlockSize = 1>
 struct carry_holder {
     static constexpr operator_type operation = operator_type::CARRY;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
-    
+
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
     
@@ -836,13 +834,13 @@ struct carry_holder {
 };
 
 // Holder for READD - retrieves carried args and appends to current args
-template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<uint32_t BlockSize = 1>
 struct readd_holder {
     static constexpr operator_type operation = operator_type::READD;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
-    
+
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
     
@@ -853,13 +851,12 @@ struct readd_holder {
 };
 
 // Holder for FRONTIER — stores the recurse functor and a capacity functor
-template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize = 1>
 struct frontier_holder {
     static constexpr operator_type operation = operator_type::FRONTIER;
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     using context_tag = frontier_context_tag;
     static constexpr uint32_t min_block = 0;
     static constexpr uint32_t max_block = 0;
@@ -881,13 +878,12 @@ struct frontier_holder {
 };
 
 // Holder for WAVE — stores the wave functor and a selector functor
-template<typename Lambda, typename Selector, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<typename Lambda, typename Selector, uint32_t BlockSize = 1>
 struct wave_holder {
     static constexpr operator_type operation = operator_type::WAVE;
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     using context_tag = wave_context_tag;
     static constexpr uint32_t min_block = 0;
     static constexpr uint32_t max_block = 0;
@@ -909,15 +905,15 @@ struct wave_holder {
 };
 
 // Holder to set table size for aggregate_by_key
-template<typename DimsFunctor, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<typename DimsFunctor, uint32_t BlockSize = 1>
 struct set_table_size_holder {
     using DimsFunctor_t = DimsFunctor;
-    
+
     static constexpr operator_type operation = operator_type::SET_TABLE_SIZE;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
-    
+
+
     DimsFunctor lambda;
     
     template<typename Ctx, typename... Args>
@@ -929,12 +925,11 @@ struct set_table_size_holder {
     constexpr set_table_size_holder(DimsFunctor df) : lambda(df) {}
 };
 
-template<typename F, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<typename F, uint32_t BlockSize = 1>
 struct aggregate_by_key_holder {
     static constexpr operator_type operation = operator_type::AGGREGATE_BY_KEY;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     using context_tag = task_path_context_tag;
     
     F lambda;
@@ -949,12 +944,11 @@ struct aggregate_by_key_holder {
 };
 
 // Holder for initializing aggregate_by_key table buckets
-template<size_t SourceIndex, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<size_t SourceIndex, uint32_t BlockSize = 1>
 struct init_aggregate_table_holder {
     static constexpr operator_type operation = operator_type::INIT_AGGREGATE_TABLE;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     static constexpr size_t source_index = SourceIndex;
     
     template<typename Ctx, typename... Args>
@@ -967,12 +961,11 @@ struct init_aggregate_table_holder {
 };
 
 // Holder to spawn FOR_EACH for table initialization
-template<size_t SourceIndex, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+template<size_t SourceIndex, uint32_t BlockSize = 1>
 struct spawn_table_init_holder {
     static constexpr operator_type operation = operator_type::SPAWN_TABLE_INIT;
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     static constexpr size_t source_index = SourceIndex;
     
     template<typename Ctx, typename... Args>
@@ -991,7 +984,6 @@ struct cleanup_future_holder {
     static constexpr bool fusable = true;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
     
     FutureType* future_ptr;
     
@@ -1123,15 +1115,13 @@ __host__ __device__ constexpr auto typed_wrapper_fn(Args... args) {
 // Constexpr helpers for fusion checks
 template<typename H1, typename H2>
 constexpr bool can_fuse() {
-    return H1::fusable && H2::fusable && 
-           H1::block_size == H2::block_size &&
-           H1::tile_size == H2::tile_size;
+    return H1::fusable && H2::fusable &&
+           H1::block_size == H2::block_size;
 }
 
 template<typename H1, typename H2>
 constexpr bool sizes_match() {
-    return H1::block_size == H2::block_size &&
-           H1::tile_size == H2::tile_size;
+    return H1::block_size == H2::block_size;
 }
 
 // Legacy type-based wrappers for compatibility
@@ -1145,23 +1135,18 @@ struct SizesMatch {
     static constexpr bool value = sizes_match<H1, H2>();
 };
 
-// Builder that holds the operation and allows setting block/tile
-template<typename F, uint32_t BlockSize = 1, uint32_t TileSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0>
+// Builder that holds the operation and allows setting block
+template<typename F, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0>
 struct op_builder {
     F func;
-    
+
     __host__ __device__ op_builder(F f) : func(f) {}
-    
+
     template<uint32_t NewBlockSize>
     __host__ __device__ auto block() const {
-        return op_builder<F, NewBlockSize, TileSize, 0, 0>(func);
+        return op_builder<F, NewBlockSize, 0, 0>(func);
     }
-    
-    template<uint32_t NewTileSize>
-    __host__ __device__ auto tile() const {
-        return op_builder<F, BlockSize, NewTileSize, MinBlock, MaxBlock>(func);
-    }
-    
+
     /// Mark this operation as tunable with a block size range [Min, Max].
     /// The default block size is Min. The autotune system will explore
     /// powers of 2 within [Min, Max].
@@ -1169,9 +1154,9 @@ struct op_builder {
     __host__ __device__ auto block_range() const {
         static_assert(Min > 0 && Max >= Min, "block_range requires 0 < Min <= Max");
         static_assert((Max & (Max - 1)) == 0, "block_range Max must be a power of 2");
-        return op_builder<F, Min, TileSize, Min, Max>(func);
+        return op_builder<F, Min, Min, Max>(func);
     }
-    
+
     static constexpr uint32_t min_block = MinBlock;
     static constexpr uint32_t max_block = MaxBlock;
     static constexpr bool is_tunable = (MinBlock > 0 && MaxBlock > 0);
@@ -1185,13 +1170,12 @@ __host__ __device__ auto op(F func) {
 
 // Lambda holder that defers function pointer creation until argument types are known
 // Lambda holder that stores lambda instance for device compatibility
-template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0>
+template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0>
 struct lambda_holder {
     static constexpr operator_type operation = op;
     static constexpr bool fusable = can_fuse;
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     using context_tag = task_path_context_tag;
     static constexpr uint32_t min_block = MinBlock;
     static constexpr uint32_t max_block = MaxBlock;
@@ -1270,10 +1254,10 @@ struct lambda_holder {
     
     __host__ __device__ void debug_print_addresses() const {
         #ifdef __CUDA_ARCH__
-        printf("Device lambda_holder: this=%p, lambda=%p, sizeof(lambda)=%lu, block_size=%u, tile_size=%u\n", 
-               (void*)this, (void*)&lambda, sizeof(lambda), block_size, tile_size);
+        printf("Device lambda_holder: this=%p, lambda=%p, sizeof(lambda)=%lu, block_size=%u\n",
+               (void*)this, (void*)&lambda, sizeof(lambda), block_size);
         #else
-        printf("Host lambda_holder: this=%p, lambda=%p, sizeof(lambda)=%lu\n", 
+        printf("Host lambda_holder: this=%p, lambda=%p, sizeof(lambda)=%lu\n",
                (void*)this, (void*)&lambda, sizeof(lambda));
         #endif
     }
@@ -1323,13 +1307,12 @@ struct lambda_holder {
 // lambda needs to allocate from ctx.allocate() must opt out via
 // for_each_builder::may_smem_alloc(); the trait then forces the executor
 // path so the lambda gets the full executor-sized smem region.
-template<typename LambdaType, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t TileSize = 1, bool MayBeEmpty = false, bool MaySmemAlloc = false>
+template<typename LambdaType, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, bool MayBeEmpty = false, bool MaySmemAlloc = false>
 struct for_each_holder {
     static constexpr operator_type operation = operator_type::FOR_EACH;
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
-    static constexpr uint32_t tile_size = TileSize;
     using context_tag = task_path_context_tag;
     static constexpr bool may_be_empty = MayBeEmpty;
     static constexpr bool may_smem_alloc = MaySmemAlloc;
@@ -1377,7 +1360,6 @@ struct subflow_holder {
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
     
     using SubFlowType_t = SubFlowType;  // Expose for type computation
     
@@ -1393,7 +1375,6 @@ struct subflow_holder_with_taskpath {
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
     
     using TaskPathType_t = TaskPathType;
     // Extract SubFlowType from TaskPath<FlowType, ExecutorType>
@@ -1413,7 +1394,6 @@ struct device_subflow_holder {
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
     using context_tag = task_path_context_tag;
     
     using lambda_type = LambdaType;
@@ -1468,7 +1448,6 @@ struct while_condition_holder {
     static constexpr bool fusable = false;  // Must be its own task
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
     using context_tag = task_path_context_tag;
     
     ConditionFunctor condition;
@@ -1483,7 +1462,6 @@ struct while_body_holder {
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
     
     using SubFlowType_t = SubFlowType;
     
@@ -1499,7 +1477,6 @@ struct while_body_holder_with_taskpath {
     static constexpr bool fusable = false;
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
-    static constexpr uint32_t tile_size = 1;
     
     using TaskPathType_t = TaskPathType;
     using SubFlowType_t = typename TaskPathType::flow_type;
@@ -1605,8 +1582,8 @@ public:
     __host__ __device__ flow(ExecutorType* exec, H... h) : holders(h...), executor(exec) {}
     
     // Transform with op_builder
-    template<typename F, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock>
-    __host__ __device__ auto transform(op_builder<F, BlockSize, TileSize, MinBlock, MaxBlock> builder) {
+    template<typename F, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock>
+    __host__ __device__ auto transform(op_builder<F, BlockSize, MinBlock, MaxBlock> builder) {
         static_assert(BlockSize <= ExecutorType::ExecutorBlockSize,
             "block size exceeds ExecutorBlockSize — reduce the block size or increase the executor's block size");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
@@ -1614,7 +1591,7 @@ public:
         constexpr uint32_t step_index = sizeof...(Holders);
         if constexpr (MinBlock > 0 && MaxBlock > 0) {
             constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
-            auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
+            auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, resolved, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
@@ -1622,7 +1599,7 @@ public:
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
-            auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, BlockSize, TileSize, MinBlock, MaxBlock>(builder.func);
+            auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, BlockSize, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
@@ -1661,7 +1638,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto transform(F func) {
-        auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, 1, 1>(func);
+        auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, 1>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
@@ -1671,8 +1648,8 @@ public:
     }
     
     // Filter with op_builder
-    template<typename F, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock>
-    __host__ __device__ auto filter(op_builder<F, BlockSize, TileSize, MinBlock, MaxBlock> builder) {
+    template<typename F, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock>
+    __host__ __device__ auto filter(op_builder<F, BlockSize, MinBlock, MaxBlock> builder) {
         static_assert(BlockSize <= ExecutorType::ExecutorBlockSize,
             "block size exceeds ExecutorBlockSize");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
@@ -1680,7 +1657,7 @@ public:
         constexpr uint32_t step_index = sizeof...(Holders);
         if constexpr (MinBlock > 0 && MaxBlock > 0) {
             constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
-            auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
+            auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, resolved, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
@@ -1688,7 +1665,7 @@ public:
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
-            auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, BlockSize, TileSize, MinBlock, MaxBlock>(builder.func);
+            auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, BlockSize, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
@@ -1782,9 +1759,9 @@ public:
         }
     }
     
-    // Overload for op_builder to support .block() and .tile()
-    template<typename F, uint32_t BlockSize, uint32_t TileSize, uint32_t MinBlock, uint32_t MaxBlock>
-    __host__ __device__ auto reduce(op_builder<F, BlockSize, TileSize, MinBlock, MaxBlock> builder) {
+    // Overload for op_builder to support .block()
+    template<typename F, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock>
+    __host__ __device__ auto reduce(op_builder<F, BlockSize, MinBlock, MaxBlock> builder) {
         static_assert(BlockSize <= ExecutorType::ExecutorBlockSize,
             "block size exceeds ExecutorBlockSize — reduce the block size or increase the executor's block size");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
@@ -1792,7 +1769,7 @@ public:
         constexpr uint32_t step_index = sizeof...(Holders);
         if constexpr (MinBlock > 0 && MaxBlock > 0) {
             constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
-            auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, resolved, TileSize, MinBlock, MaxBlock>(builder.func);
+            auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, resolved, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
@@ -1800,7 +1777,7 @@ public:
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
-            auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, BlockSize, TileSize, MinBlock, MaxBlock>(builder.func);
+            auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, BlockSize, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
@@ -1845,7 +1822,7 @@ public:
     // for_each with for_each_builder (supports .may_be_empty(), .may_smem_alloc())
     template<typename F, bool MayBeEmpty, bool MaySmemAlloc>
     __host__ __device__ auto for_each(for_each_builder<F, MayBeEmpty, MaySmemAlloc> builder) {
-        auto holder = for_each_holder<F, (size_t)-1, 1, 1, MayBeEmpty, MaySmemAlloc>(builder.func);
+        auto holder = for_each_holder<F, (size_t)-1, 1, MayBeEmpty, MaySmemAlloc>(builder.func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
@@ -1923,9 +1900,9 @@ public:
      *     });
      * ```
      */
-    template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+    template<uint32_t BlockSize = 1>
     __host__ __device__ auto close() {
-        auto holder = close_holder<BlockSize, TileSize>{};
+        auto holder = close_holder<BlockSize>{};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
@@ -1933,13 +1910,13 @@ public:
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
-    
+
     /**
      * @brief Set table size for subsequent aggregate_by_key operation
      */
-    template<typename DimsFunctor, uint32_t BlockSize = 1, uint32_t TileSize = 1>
+    template<typename DimsFunctor, uint32_t BlockSize = 1>
     __host__ __device__ auto set_table_size(DimsFunctor dims_func) {
-        auto holder = set_table_size_holder<DimsFunctor, BlockSize, TileSize>{dims_func};
+        auto holder = set_table_size_holder<DimsFunctor, BlockSize>{dims_func};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
@@ -1980,9 +1957,9 @@ public:
     /**
      * @brief Retrieve carried args and append them to current args
      */
-    template<uint32_t BlockSize = 1, uint32_t TileSize = 1>
+    template<uint32_t BlockSize = 1>
     __host__ __device__ auto readd() {
-        auto holder = readd_holder<BlockSize, TileSize>{};
+        auto holder = readd_holder<BlockSize>{};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
@@ -2154,13 +2131,6 @@ public:
         return modify_last_holder_block_range<Min, Max>();
     }
     
-    // Modify tile_size of last holder
-    template<uint32_t NewTileSize>
-    __host__ __device__ auto tile() {
-        static_assert(sizeof...(Holders) > 0, "Cannot set tile size on empty flow");
-        return modify_last_holder_tile_size<NewTileSize>();
-    }
-    
 #ifdef ANDES_AUTOTUNE
     template<size_t... Is>
     void emit_autotune_metadata(std::index_sequence<Is...>) {
@@ -2230,15 +2200,15 @@ private:
     __host__ __device__ auto modify_holder_block(H holder) {
         if constexpr (Idx == LastIdx) {
             if constexpr (H::operation == operator_type::FRONTIER) {
-                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, NewBlockSize, H::tile_size>(holder.lambda, holder.capacity_func);
+                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, NewBlockSize>(holder.lambda, holder.capacity_func);
             } else if constexpr (H::operation == operator_type::WAVE) {
-                return wave_holder<typename H::lambda_type, typename H::selector_type, NewBlockSize, H::tile_size>(holder.lambda, holder.selector);
+                return wave_holder<typename H::lambda_type, typename H::selector_type, NewBlockSize>(holder.lambda, holder.selector);
             } else if constexpr (requires { holder.lambda; }) {
-                return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, H::tile_size, 0, 0>(holder.lambda);
+                return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, 0, 0>(holder.lambda);
             } else if constexpr (H::operation == operator_type::CLOSE) {
-                return close_holder<NewBlockSize, H::tile_size>{};
+                return close_holder<NewBlockSize>{};
             } else if constexpr (H::operation == operator_type::CLOSE_PASSTHROUGH) {
-                return close_passthrough_holder<NewBlockSize, H::tile_size>{};
+                return close_passthrough_holder<NewBlockSize>{};
             } else {
                 // For other holders without lambda, return as-is (shouldn't happen)
                 return holder;
@@ -2247,13 +2217,13 @@ private:
             return holder;
         }
     }
-    
+
     // Helper to modify last holder's block_range (autotune)
     template<uint32_t Min, uint32_t Max>
     __host__ __device__ auto modify_last_holder_block_range() {
         return modify_last_impl_block_range<Min, Max>(std::index_sequence_for<Holders...>{});
     }
-    
+
     template<uint32_t Min, uint32_t Max, size_t... Is>
     __host__ __device__ auto modify_last_impl_block_range(std::index_sequence<Is...>) {
         constexpr size_t last_idx = sizeof...(Holders) - 1;
@@ -2261,19 +2231,19 @@ private:
             executor, modify_holder_block_range<Min, Max, Is, last_idx>(holders.template get<Is>())...
         );
     }
-    
+
     template<uint32_t Min, uint32_t Max, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_block_range(H holder) {
         if constexpr (Idx == LastIdx) {
             if constexpr (H::operation == operator_type::FRONTIER) {
                 constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
-                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, resolved, H::tile_size>(holder.lambda, holder.capacity_func);
+                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, resolved>(holder.lambda, holder.capacity_func);
             } else if constexpr (H::operation == operator_type::WAVE) {
                 constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
-                return wave_holder<typename H::lambda_type, typename H::selector_type, resolved, H::tile_size>(holder.lambda, holder.selector);
+                return wave_holder<typename H::lambda_type, typename H::selector_type, resolved>(holder.lambda, holder.selector);
             } else if constexpr (requires { holder.lambda; }) {
                 constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
-                return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, resolved, H::tile_size, Min, Max>(holder.lambda);
+                return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, resolved, Min, Max>(holder.lambda);
             } else {
                 return holder;
             }
@@ -2281,43 +2251,7 @@ private:
             return holder;
         }
     }
-    
-    // Helper to modify last holder's tile_size
-    template<uint32_t NewTileSize, size_t... Is>
-    __host__ __device__ auto modify_last_impl_tile(std::index_sequence<Is...>) {
-        constexpr size_t last_idx = sizeof...(Holders) - 1;
-        return flow<ExecutorType, decltype(modify_holder_tile<NewTileSize, Is, last_idx>(holders.template get<Is>()))...>(
-            executor, modify_holder_tile<NewTileSize, Is, last_idx>(holders.template get<Is>())...
-        );
-    }
-    
-    template<uint32_t NewTileSize>
-    __host__ __device__ auto modify_last_holder_tile_size() {
-        return modify_last_impl_tile<NewTileSize>(std::index_sequence_for<Holders...>{});
-    }
-    
-    template<uint32_t NewTileSize, size_t Idx, size_t LastIdx, typename H>
-    __host__ __device__ auto modify_holder_tile(H holder) {
-        if constexpr (Idx == LastIdx) {
-            if constexpr (H::operation == operator_type::FRONTIER) {
-                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, H::block_size, NewTileSize>(holder.lambda, holder.capacity_func);
-            } else if constexpr (H::operation == operator_type::WAVE) {
-                return wave_holder<typename H::lambda_type, typename H::selector_type, H::block_size, NewTileSize>(holder.lambda, holder.selector);
-            } else if constexpr (requires { holder.lambda; }) {
-                return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, H::block_size, NewTileSize, 0, 0>(holder.lambda);
-            } else if constexpr (H::operation == operator_type::CLOSE) {
-                return close_holder<H::block_size, NewTileSize>{};
-            } else if constexpr (H::operation == operator_type::CLOSE_PASSTHROUGH) {
-                return close_passthrough_holder<H::block_size, NewTileSize>{};
-            } else {
-                // For other holders without lambda, return as-is (shouldn't happen)
-                return holder;
-            }
-        } else {
-            return holder;
-        }
-    }
-    
+
 public:
 
     /**
@@ -2542,8 +2476,8 @@ __host__ __device__ auto build_fusion_groups(CudaTuple<Holders...> chain, CudaTu
     } else {
         using current_type = std::tuple_element_t<Index, std::tuple<Holders...>>;
         
-        ANDES_DEBUG_PRINT("  -> Current holder: fusable=%d, block=%u, tile=%u\n",
-               (int)current_type::fusable, current_type::block_size, current_type::tile_size);
+        ANDES_DEBUG_PRINT("  -> Current holder: fusable=%d, block=%u\n",
+               (int)current_type::fusable, current_type::block_size);
         
         if constexpr (current_type::fusable) {
             // Start new fusable group - collect until non-fusable or end
@@ -2579,9 +2513,9 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
         auto current_holder = chain.template get<CurrentIndex>();
         auto new_group = tuple_cat(group, make_tuple(current_holder));
         
-        ANDES_DEBUG_PRINT("collect_fusable_impl: Index=%lu, current fusable=%d block=%u tile=%u\n",
+        ANDES_DEBUG_PRINT("collect_fusable_impl: Index=%lu, current fusable=%d block=%u\n",
                CurrentIndex, (int)decltype(current_holder)::fusable,
-               decltype(current_holder)::block_size, decltype(current_holder)::tile_size);
+               decltype(current_holder)::block_size);
         
         if constexpr (decltype(current_holder)::fusable && (CurrentIndex + 1 < sizeof...(Holders))) {
             // Current is fusable, check next
@@ -2589,10 +2523,10 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
             using CurrentType = decltype(current_holder);
             using NextType = decltype(next_holder);
             
-            ANDES_DEBUG_PRINT("Fusion check: current block=%u tile=%u, next fusable=%d block=%u tile=%u, sizes_match=%d\n",
-                   CurrentType::block_size, CurrentType::tile_size,
+            ANDES_DEBUG_PRINT("Fusion check: current block=%u, next fusable=%d block=%u, sizes_match=%d\n",
+                   CurrentType::block_size,
                    (int)NextType::fusable,
-                   NextType::block_size, NextType::tile_size,
+                   NextType::block_size,
                    (int)SizesMatch<CurrentType, NextType>::value);
             
             if constexpr (NextType::operation == operator_type::WHILE_CONDITION) {

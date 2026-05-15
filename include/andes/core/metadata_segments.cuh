@@ -332,7 +332,7 @@ template<typename... Holders, size_t SlotIndex, size_t SourceIndex, bool Guarant
 struct InjectAggregateByKeyInit<HolderChain<Holders...>, SlotIndex, SourceIndex, GuaranteedFirst> {
 public:
     using type = typename PrependToChain<
-        metadata_builder_holder<metadata_type::AGGREGATE_BY_KEY, SlotIndex, SourceIndex, void, 1, 1, GuaranteedFirst>,
+        metadata_builder_holder<metadata_type::AGGREGATE_BY_KEY, SlotIndex, SourceIndex, void, 1, GuaranteedFirst>,
         typename PrependToChain<
             spawn_table_init_holder<SourceIndex>,
             typename PrependToChain<
@@ -350,9 +350,9 @@ struct UpdateHolderMetadataSlot {
 };
 
 // Specialization for for_each_holder
-template<typename LambdaType, size_t OldSlot, uint32_t BlockSize, uint32_t TileSize, bool MayBeEmpty, bool MaySmemAlloc, size_t NewSlot>
-struct UpdateHolderMetadataSlot<for_each_holder<LambdaType, OldSlot, BlockSize, TileSize, MayBeEmpty, MaySmemAlloc>, NewSlot> {
-    using type = for_each_holder<LambdaType, NewSlot, BlockSize, TileSize, MayBeEmpty, MaySmemAlloc>;
+template<typename LambdaType, size_t OldSlot, uint32_t BlockSize, bool MayBeEmpty, bool MaySmemAlloc, size_t NewSlot>
+struct UpdateHolderMetadataSlot<for_each_holder<LambdaType, OldSlot, BlockSize, MayBeEmpty, MaySmemAlloc>, NewSlot> {
+    using type = for_each_holder<LambdaType, NewSlot, BlockSize, MayBeEmpty, MaySmemAlloc>;
 };
 
 // Specialization for lambda_holder (REDUCE, AGGREGATE)
@@ -399,7 +399,7 @@ public:
             SegmentInfo::meta_type == metadata_type::REDUCE,
             typename AppendToChain<
                 typename PrependToChain<
-                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type, 1, 1, guaranteed_first>,
+                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type, 1, guaranteed_first>,
                     UpdatedHolders
                 >::type,
                 extract_reducer_result_holder<typename SegmentInfo::reducer_type>
@@ -409,7 +409,7 @@ public:
                 SegmentInfo::meta_type == metadata_type::AGGREGATE,
                 typename AppendToChain<
                     typename PrependToChain<
-                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, 1, guaranteed_first>,
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, guaranteed_first>,
                         UpdatedHolders
                     >::type,
                     aggregate_passthrough_holder<>
@@ -421,7 +421,7 @@ public:
                     // For CLOSE: prepend BUILD_METADATA and append close_passthrough
                     typename AppendToChain<
                         typename PrependToChain<
-                            metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, 1, guaranteed_first>,
+                            metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, guaranteed_first>,
                             UpdatedHolders
                         >::type,
                         close_passthrough_holder<>

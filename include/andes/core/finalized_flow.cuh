@@ -670,7 +670,7 @@ public:
         using HolderChainType = typename TaskPathType::holder_chain_type;
         
         // Create a task and execute its chain
-        FlowTask<TaskPathType, 0, HolderChainType, 1, 1, 1, ArgPack> task(flow.task_path, HolderChainType{});
+        FlowTask<TaskPathType, 0, HolderChainType, 1, 1, ArgPack> task(flow.task_path, HolderChainType{});
         return task.template execute_chain<0>(args, ctx);
     }
     
@@ -731,8 +731,8 @@ private:
         
         // Special handling for subflows
         if constexpr (Holder::operation == operator_type::SUBFLOW) {
-            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
-                   Holder::block_size, Holder::tile_size,
+            printf(" (BlockSize=%u, Fusable=%s)\n",
+                   Holder::block_size,
                    Holder::fusable ? "true" : "false");
             
             // Print nested subflow structure
@@ -751,8 +751,8 @@ private:
                 printf("\n");
             }
         } else {
-            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
-                   Holder::block_size, Holder::tile_size,
+            printf(" (BlockSize=%u, Fusable=%s)\n",
+                   Holder::block_size,
                    Holder::fusable ? "true" : "false");
         }
     }
@@ -776,9 +776,9 @@ private:
     
     template<size_t HolderIdx, typename Holder>
     void print_subflow_holder() const {
-        printf("          [%lu] %s (BlockSize=%u, TileSize=%u)\n",
+        printf("          [%lu] %s (BlockSize=%u)\n",
                HolderIdx, operator_type_to_string(Holder::operation),
-               Holder::block_size, Holder::tile_size);
+               Holder::block_size);
     }
 };
 
@@ -892,8 +892,8 @@ private:
         
         // Special handling for subflows
         if constexpr (Holder::operation == operator_type::SUBFLOW) {
-            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
-                   Holder::block_size, Holder::tile_size,
+            printf(" (BlockSize=%u, Fusable=%s)\n",
+                   Holder::block_size,
                    Holder::fusable ? "true" : "false");
             
             // Print nested subflow structure
@@ -912,8 +912,8 @@ private:
                 printf("\n");
             }
         } else {
-            printf(" (BlockSize=%u, TileSize=%u, Fusable=%s)\n",
-                   Holder::block_size, Holder::tile_size,
+            printf(" (BlockSize=%u, Fusable=%s)\n",
+                   Holder::block_size,
                    Holder::fusable ? "true" : "false");
         }
     }
@@ -937,9 +937,9 @@ private:
     
     template<size_t HolderIdx, typename Holder>
     void print_subflow_holder() const {
-        printf("          [%lu] %s (BlockSize=%u, TileSize=%u)\n",
+        printf("          [%lu] %s (BlockSize=%u)\n",
                HolderIdx, operator_type_to_string(Holder::operation),
-               Holder::block_size, Holder::tile_size);
+               Holder::block_size);
     }
 };
 

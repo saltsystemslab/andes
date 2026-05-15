@@ -194,7 +194,7 @@ int test_inline_trait_may_smem_alloc_fallback_runs() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
 
     int expected = N * (N + 1) / 2;
@@ -229,7 +229,7 @@ int test_main_flow_inline_for_each_reduce() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     TestExecutor::free_on_device(executor);
 
@@ -371,7 +371,7 @@ int test_fallback_transform_first() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
 
     int expected = N * (N + 1) / 2;

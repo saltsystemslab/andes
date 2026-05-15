@@ -92,7 +92,7 @@ extern "C" void test_close_billion_tasks(int* result) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t final_value = future.get().template get<0>();
+    uint64_t final_value = future.get();
     printf("Final value is %lu\n", final_value);
     *result = (final_value > 0 && final_value < 1'000'000'000ULL * 2) ? 1 : 0;
 
@@ -117,7 +117,7 @@ extern "C" void test_close_multiple_loops(int* result) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t final_value = future.get().template get<0>();
+    uint64_t final_value = future.get();
     *result = (final_value > 0) ? 1 : 0;
     TestExecutor::free_on_device(executor);
 }
@@ -143,7 +143,7 @@ extern "C" void test_close_with_subflow(int* result) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t final_value = future.get().template get<0>();
+    uint64_t final_value = future.get();
     *result = (final_value > 0) ? 1 : 0;
     TestExecutor::free_on_device(executor);
 }
@@ -169,7 +169,7 @@ extern "C" void test_close_with_while_loop(int* result) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t final_value = future.get().template get<0>();
+    uint64_t final_value = future.get();
     *result = (final_value == 0) ? 1 : 0;  // Should decrement to 0
     TestExecutor::free_on_device(executor);
 }
@@ -190,7 +190,7 @@ extern "C" void test_close_with_filter_50_percent(int* result) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t final_value = future.get().template get<0>();
+    uint64_t final_value = future.get();
     // Should be an even ID + 1, then * 2
     // Result should be even (since (even + 1) * 2 is even)
     *result = (final_value > 0 && final_value % 2 == 0) ? 1 : 0;
@@ -213,7 +213,7 @@ extern "C" void test_close_with_single_thread_filter(int* result) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t final_value = future.get().template get<0>();
+    uint64_t final_value = future.get();
     // Only thread 0 passes filter, so result should be (0 + 1) * 2 = 2
     *result = (final_value == 2) ? 1 : 0;
     TestExecutor::free_on_device(executor);
@@ -234,7 +234,7 @@ extern "C" void test_close_with_block_size_32(int* result) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t final_value = future.get().template get<0>();
+    uint64_t final_value = future.get();
     // Thread 0 should win, result should be (0 + 1) * 2 = 2
     *result = (final_value == 2) ? 1 : 0;
     TestExecutor::free_on_device(executor);

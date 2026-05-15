@@ -823,7 +823,7 @@ int test_foreach_small_fanout() {
 
     printf("Starting read of results\n");
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Small fanout (10x10): result=%llu, expected=100\n", result);
     
     TestExecutor::free_on_device(executor);
@@ -878,7 +878,7 @@ int test_foreach_zero_dims_no_close() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("ForEach zero dims no close: result=%llu, expected=1\n", result);
 
     TestExecutor::free_on_device(executor);
@@ -922,7 +922,7 @@ int test_foreach_million_fanout() {
 
 
     auto result_tuple = handle.get();  // Returns CudaTuple<int>
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Result: %lu\n", result);
     
     // Sum: 1000 × (1+1+2+...+999) = 1000 × 499501 = 499501000

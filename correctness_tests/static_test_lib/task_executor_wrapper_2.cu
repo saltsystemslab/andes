@@ -544,7 +544,7 @@ int test_finalized_flow_with_result_single() {
     }
     
     auto result_tuple = handle.get();
-    int result = result_tuple.template get<0>();
+    int result = result_tuple;
     printf("Result: %d (expected 12: (5+1)*2)\n", result);
     
     TestExecutor::free_on_device(executor);
@@ -579,8 +579,8 @@ int test_finalized_flow_with_result_multiple() {
     cudaDeviceSynchronize();
     
     // Check both results
-    int result1 = handle1.get().template get<0>();
-    int result2 = handle2.get().template get<0>();
+    int result1 = handle1.get();
+    int result2 = handle2.get();
     
     printf("First result: %d (expected 8: (3+1)*2)\n", result1);
     printf("Second result: %d (expected 22: (10+1)*2)\n", result2);
@@ -613,18 +613,18 @@ int test_finalized_flow_with_result_reuse() {
     auto handle1 = finalized.submit(2);
     launch_executor(executor, 0);
     cudaDeviceSynchronize();
-    int result1 = handle1.get().template get<0>();
+    int result1 = handle1.get();
     printf("Result 1: %d (expected 18: (2+1)*2*3)\n", result1);
     
     printf("Submission 2: input=5\n");
     auto handle2 = finalized.submit(5);
     launch_executor(executor, 0);
     cudaDeviceSynchronize();
-    int result2 = handle2.get().template get<0>();
+    int result2 = handle2.get();
     printf("Result 2: %d (expected 36: (5+1)*2*3)\n", result2);
     
     // Access cached result again
-    int result1_cached = handle1.get().template get<0>();
+    int result1_cached = handle1.get();
     printf("Result 1 (cached): %d\n", result1_cached);
     
     TestExecutor::free_on_device(executor);
@@ -786,7 +786,7 @@ int test_defer_free_vector() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
 
-    int result = handle1.get().template get<0>();
+    int result = handle1.get();
 
     printf("Result is %d\n", result);
 

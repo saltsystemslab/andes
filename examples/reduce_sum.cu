@@ -48,7 +48,7 @@ int main() {
     executor->launch_tasks();
     
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     
     printf("Sum: %d (expected 145)\n", value);
     

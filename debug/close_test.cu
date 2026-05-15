@@ -49,7 +49,7 @@ int main() {
     cudaDeviceSynchronize();
     
     auto result = future.get();
-    int final_value = result.template get<0>();
+    int final_value = result;
     
     printf("Final result: %d\n", final_value);
     printf("SUCCESS: .close() executed!\n");

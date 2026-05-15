@@ -396,9 +396,8 @@
  * auto handle = finalized.submit(42);
  * executor->launch_tasks();
  * 
- * // Get result as CudaTuple
- * auto result_tuple = handle.get();  // Returns CudaTuple<int>
- * int result = result_tuple.template get<0>();  // Extract: (42+1)*2 = 86
+ * // Get result directly
+ * int result = handle.get();  // Returns int directly: (42+1)*2 = 86
  * ```
  * 
  * @section flow_fusion Task Fusion
@@ -1570,9 +1569,8 @@ __host__ __device__ auto tuple_slice(const CudaTuple<Ts...>& t) {
  * auto handle = finalized.submit(42);
  * executor->launch_tasks();
  * 
- * // Get result
- * auto result_tuple = handle.get();  // Returns CudaTuple<int>
- * int result = result_tuple.template get<0>();  // Extract value
+ * // Get result directly
+ * int result = handle.get();  // Returns int directly
  * ```
  * 
  * @section flow_features Key Features

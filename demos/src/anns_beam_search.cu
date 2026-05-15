@@ -375,7 +375,7 @@ void run_query_benchmark(const std::string& index_file,
         
         auto result = handle.try_get();
         if (result.has_value()) {
-            uint32_t visited = result->template get<0>();
+            uint32_t visited = *result;
             if (q == 0) {
                 std::cout << "Query " << q << ": visited " << visited << " nodes" << std::endl;
             }

@@ -124,6 +124,42 @@ struct is_device_future_ptr : std::false_type {};
 template<typename... ResultTypes>
 struct is_device_future_ptr<DeviceFuture<ResultTypes...>*> : std::true_type {};
 
+// Detect if any holder in HCT is WHILE_CONDITION or WHILE_BODY.
+// Tasks containing these holders pass their DeviceFuture inputs forward to another
+// task rather than consuming them; the downstream task does the cleanup.
+template<typename HCT, size_t... Is>
+constexpr bool chain_passes_device_future_impl(std::index_sequence<Is...>) {
+    return ((HCT::template holder_at<Is>::operation == operator_type::WHILE_CONDITION ||
+             HCT::template holder_at<Is>::operation == operator_type::WHILE_BODY) || ...);
+}
+template<typename HCT>
+constexpr bool chain_passes_device_future() {
+    return chain_passes_device_future_impl<HCT>(
+        std::make_index_sequence<HCT::num_holders>{});
+}
+
+// Free a single flow-managed DeviceFuture arg once execute_chain has consumed it.
+template<typename T>
+__device__ void free_consumed_device_future(T& arg) {
+    if constexpr (is_device_future_ptr<std::decay_t<T>>::value) {
+        if (arg != nullptr && arg->flow_managed) {
+            if (andes::claim_framework_slot(arg, arg->fw_slot)) {
+                andes::global_free(arg);
+            }
+        }
+    }
+}
+template<typename... ArgTypes, size_t... Is>
+__device__ void free_consumed_device_futures_impl(ArgPack<ArgTypes...>& args,
+                                                   std::index_sequence<Is...>) {
+    (..., free_consumed_device_future(args.template get<Is>()));
+}
+// Free all flow-managed DeviceFuture inputs in an ArgPack. Call after execute_chain.
+template<typename... ArgTypes>
+__device__ void free_consumed_device_futures(ArgPack<ArgTypes...>& args) {
+    free_consumed_device_futures_impl(args, std::make_index_sequence<sizeof...(ArgTypes)>{});
+}
+
 /**
  * @brief Extract dimension count from DIMS type
  * 
@@ -706,6 +742,13 @@ public:
             
             // Execute the chain
             auto results = execute_chain<0>(args, ctx);
+
+            // Free any flow-managed DeviceFuture inputs that execute_chain consumed.
+            // WHILE_CONDITION and WHILE_BODY pass the future pointer forward to another
+            // task — those tasks are responsible for cleanup instead.
+            if constexpr (!chain_passes_device_future<HolderChainType>()) {
+                free_consumed_device_futures(args);
+            }
 
             // Submit next task if filter passed
             if (ctx.filter_passed) {

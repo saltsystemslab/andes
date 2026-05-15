@@ -452,7 +452,7 @@ int test_frontier_continuation_reduce() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     // Root (1) + 3 children (1 each) = 4
     printf("frontier_continuation_reduce: result=%llu, expected=4\n", result);
     TestExecutor::free_on_device(executor);

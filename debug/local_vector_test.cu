@@ -78,7 +78,7 @@ int main() {
 
     cudaDeviceSynchronize();
     
-    auto result = future.get().template get<0>();
+    auto result = future.get();
     printf("Result vector size: %lu (expected: 45)\n", result);
     
     if (result == 45) {

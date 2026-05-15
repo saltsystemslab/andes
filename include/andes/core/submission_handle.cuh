@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <cuda_runtime.h>
 #include <andes/utils/tuple.cuh>
 #include <vector>
@@ -148,12 +149,34 @@ struct DeviceFuture {
     }
 };
 
+namespace detail {
+template<typename Tuple, std::size_t... Is>
+auto cuda_tuple_to_std_tuple_impl(const Tuple& t, std::index_sequence<Is...>) {
+    return std::make_tuple(t.template get<Is>()...);
+}
+template<typename... Ts>
+auto cuda_tuple_to_std_tuple(const CudaTuple<Ts...>& t) {
+    return cuda_tuple_to_std_tuple_impl(t, std::index_sequence_for<Ts...>{});
+}
+} // namespace detail
+
 // Host-side handle for accessing results
 template<typename... ResultTypes>
 class SubmissionHandle : public SubmissionHandleBase {
     std::shared_ptr<DeviceFuture<ResultTypes...>> device_future;
     mutable std::optional<CudaTuple<ResultTypes...>> cached_result;
-    
+
+    bool fetch_if_ready() const {
+        if (cached_result) return true;
+        bool ready = false;
+        cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
+        if (!ready) return false;
+        CudaTuple<ResultTypes...> result(ResultTypes{}...);
+        cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
+        cached_result = result;
+        return true;
+    }
+
 public:
     SubmissionHandle() {
         //printf("Allocating DeviceFuture, sizeof = %lu\n", (unsigned long)sizeof(DeviceFuture<ResultTypes...>));
@@ -176,46 +199,52 @@ public:
         return device_future;
     }
     
-    // Non-blocking get - returns empty optional if not ready
-    std::optional<CudaTuple<ResultTypes...>> try_get() const {
-        if (cached_result) {
-            return cached_result;
-        }
-        
-        // Check if ready without waiting
-        bool ready = false;
-        cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
-        
-        if (!ready) {
-            return std::nullopt;
-        }
-        
-        // Copy result
-        CudaTuple<ResultTypes...> result(ResultTypes{}...);
-        cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
-        cached_result = result;
-        return cached_result;
-    }
-    
-    // Blocking get - waits for result
-    const CudaTuple<ResultTypes...>& get() const {
-        if (!cached_result) {
-            // Check if ready after synchronization
+    // Non-blocking get.
+    // 0 results → bool (true if ready).
+    // 1 result  → std::optional<T>.
+    // N results → std::optional<std::tuple<T1, T2, ...>>.
+    auto try_get() const {
+        if constexpr (sizeof...(ResultTypes) == 0) {
             bool ready = false;
             cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
-            
-            if (!ready) {
-                fprintf(stderr, "ERROR: Future %p not ready after executor completion!\n", device_future.get());
-                fprintf(stderr, "This indicates the task never executed or didn't write to its future.\n");
-                throw std::runtime_error("Future not ready - task did not complete");
-            }
-            
-            // Copy result - initialize with default values first
-            CudaTuple<ResultTypes...> result(ResultTypes{}...);
-            cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
-            cached_result = result;
+            return ready;
+        } else if constexpr (sizeof...(ResultTypes) == 1) {
+            using T = std::tuple_element_t<0, std::tuple<ResultTypes...>>;
+            if (!fetch_if_ready()) return std::optional<T>{};
+            return std::optional<T>{cached_result->template get<0>()};
+        } else {
+            using Tup = std::tuple<ResultTypes...>;
+            if (!fetch_if_ready()) return std::optional<Tup>{};
+            return std::optional<Tup>{detail::cuda_tuple_to_std_tuple(*cached_result)};
         }
-        return *cached_result;
+    }
+
+    // Blocking get (call after launch_tasks returns).
+    // 0 results → void.
+    // 1 result  → T directly (no wrapper).
+    // N results → std::tuple<T1, T2, ...> (supports structured bindings).
+    auto get() const {
+        if constexpr (sizeof...(ResultTypes) == 0) {
+            return;
+        } else {
+            if (!cached_result) {
+                bool ready = false;
+                cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
+                if (!ready) {
+                    fprintf(stderr, "ERROR: Future %p not ready after executor completion!\n", device_future.get());
+                    fprintf(stderr, "This indicates the task never executed or didn't write to its future.\n");
+                    throw std::runtime_error("Future not ready - task did not complete");
+                }
+                CudaTuple<ResultTypes...> result(ResultTypes{}...);
+                cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
+                cached_result = result;
+            }
+            if constexpr (sizeof...(ResultTypes) == 1) {
+                return cached_result->template get<0>();
+            } else {
+                return detail::cuda_tuple_to_std_tuple(*cached_result);
+            }
+        }
     }
     
     // Non-blocking check

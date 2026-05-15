@@ -191,7 +191,7 @@ extern "C" int test_carry_readd_basic() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    int success = result.get().template get<0>();
+    int success = result.get();
     TestExecutor::free_on_device(executor);
     
     andes_test_free_global_allocator();
@@ -221,7 +221,7 @@ extern "C" int test_carry_readd_with_for_each() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    int success = result.get().template get<0>();
+    int success = result.get();
     TestExecutor::free_on_device(executor);
     
     andes_test_free_global_allocator();
@@ -251,7 +251,7 @@ extern "C" int test_carry_readd_with_reduce() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    int success = result.get().template get<0>();
+    int success = result.get();
     TestExecutor::free_on_device(executor);
     
     andes_test_free_global_allocator();
@@ -283,7 +283,7 @@ extern "C" int test_multiple_carry_readd() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    int success = result.get().template get<0>();
+    int success = result.get();
     TestExecutor::free_on_device(executor);
     
     andes_test_free_global_allocator();
@@ -319,7 +319,7 @@ extern "C" int test_carry_for_each_reduce_readd_carry_for_each_close_readd() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    int success = result.get().template get<0>();
+    int success = result.get();
     TestExecutor::free_on_device(executor);
     
     andes_test_free_global_allocator();

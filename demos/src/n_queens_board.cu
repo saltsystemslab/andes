@@ -159,7 +159,7 @@ void run(FILE* csv = nullptr) {
 
     int solutions = 0;
     auto r = handle.try_get();
-    if (r.has_value()) solutions = r->template get<0>();
+    if (r.has_value()) solutions = *r;
 
     printf("Found %d solutions for %d-queens in %.3f ms\n", solutions, N, ms);
     if (csv) fprintf(csv, "%d,%d,%.3f\n", N, solutions, ms);

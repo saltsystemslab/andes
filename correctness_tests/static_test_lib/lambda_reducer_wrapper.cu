@@ -41,7 +41,7 @@ static int run_sum_1_to_N(Reducer reducer, T expected) {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    T value = result.template get<0>();
+    T value = result;
 
     TestExecutor::free_on_device(executor);
     return (value == expected) ? TEST_SUCCESS : TEST_FAILURE;
@@ -64,7 +64,7 @@ static int run_sum_1_to_N_float(float expected) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    float value = result.template get<0>();
+    float value = result;
 
     TestExecutor::free_on_device(executor);
     bool ok = (value > expected - 0.01f) && (value < expected + 0.01f);
@@ -106,7 +106,7 @@ int test_bitwise_and_reducer() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    uint32_t value = result.template get<0>();
+    uint32_t value = result;
     TestExecutor::free_on_device(executor);
     return (value == 0u) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -143,7 +143,7 @@ int test_make_reducer_signed_min_with_negatives() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
     return (value == -3) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -163,7 +163,7 @@ int test_lambda_reducer_single_element() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
     return (value == 42) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -191,7 +191,7 @@ int test_lambda_reducer_large_n() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    uint64_t value = result.template get<0>();
+    uint64_t value = result;
     TestExecutor::free_on_device(executor);
     return (value == static_cast<uint64_t>(N)) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -213,7 +213,7 @@ int test_lambda_reducer_with_block_range() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
     return (value == 55) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -237,7 +237,7 @@ int test_lambda_full_pipeline() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
     // evens in 1..10: 2+4+6+8+10 = 30
     return (value == 30) ? TEST_SUCCESS : TEST_FAILURE;
@@ -263,7 +263,7 @@ int test_transform_returns_raw_scalar() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
     return (value == 55) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -285,7 +285,7 @@ int test_transform_returns_explicit_tuple_still_works() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     TestExecutor::free_on_device(executor);
     return (value == 55) ? TEST_SUCCESS : TEST_FAILURE;
 }

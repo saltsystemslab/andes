@@ -92,7 +92,7 @@ int test_recurse_basic_with_reduce() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Recurse basic: result=%llu, expected=6\n", result);
 
     TestExecutor::free_on_device(executor);
@@ -137,7 +137,7 @@ int test_recurse_tree_depth3() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Recurse tree depth 3: result=%llu, expected=15\n", result);
 
     TestExecutor::free_on_device(executor);
@@ -178,7 +178,7 @@ int test_recurse_zero_subtasks() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Recurse zero subtasks: result=%llu, expected=1\n", result);
 
     TestExecutor::free_on_device(executor);
@@ -229,7 +229,7 @@ int test_recurse_with_close() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     // Close picks an arbitrary winner from the 4 tasks (root + 3 children)
     // All pass through value 0 or 1, doubled -> result is 0 or 2
     printf("Recurse with close: result=%llu (expected 0 or 2)\n", result);
@@ -283,7 +283,7 @@ int test_recurse_with_filter_and_reduce() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     // Root passes filter (value=5 > 0), 10 children all have value=0, filtered out
     // Only root contributes 1
     printf("Recurse with filter: result=%llu, expected=1\n", result);
@@ -327,7 +327,7 @@ int test_recurse_large_fanout() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Recurse large fanout: result=%llu, expected=1001\n", result);
 
     TestExecutor::free_on_device(executor);
@@ -375,7 +375,7 @@ int test_recurse_kill_task() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Recurse kill_task: result=%llu, expected=5\n", result);
 
     TestExecutor::free_on_device(executor);
@@ -420,7 +420,7 @@ int test_recurse_dims_subtask() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     printf("Recurse DIMS subtask: result=%llu, expected=11\n", result);
 
     TestExecutor::free_on_device(executor);
@@ -473,7 +473,7 @@ int test_recurse_block() {
     cudaDeviceSynchronize();
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     // Root: 1 thread (block<32> but single-thread FlowTask), block_rank=0, survives -> 1
     // Child DIMS(4) with block<32>: 4 logical tasks × 32 threads each = 128 total
     // only block_rank=0 in each logical task survives -> 4 contribute 1 each

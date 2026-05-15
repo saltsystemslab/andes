@@ -278,9 +278,9 @@ int test_future_chaining() {
     cudaDeviceSynchronize();
     
     // Get results
-    int result1 = handle1.get().template get<0>();
-    int result2 = handle2.get().template get<0>();
-    
+    int result1 = handle1.get();
+    int result2 = handle2.get();
+
     printf("Flow1 result: %d (expected 6: 5+1)\n", result1);
     printf("Flow2 result: %d (expected 12: 6*2)\n", result2);
     
@@ -327,9 +327,9 @@ int test_future_multiple_dependencies() {
     cudaDeviceSynchronize();
     
     // Get results
-    int result1 = handle1.get().template get<0>();
-    int result2 = handle2.get().template get<0>();
-    int result3 = handle3.get().template get<0>();
+    int result1 = handle1.get();
+    int result2 = handle2.get();
+    int result3 = handle3.get();
     
     printf("Flow1 result: %d (expected 6: 5+1)\n", result1);
     printf("Flow2 result: %d (expected 6: 3*2)\n", result2);
@@ -375,16 +375,9 @@ int test_future_multi_value_dependencies() {
     cudaDeviceSynchronize();
     
     // Get results
-    auto result1 = handle1.get();
-    auto result2 = handle2.get();
-    auto result3 = handle3.get();
-    
-    float r1_a = result1.template get<0>();
-    float r1_b = result1.template get<1>();
-    float r2_a = result2.template get<0>();
-    float r2_b = result2.template get<1>();
-    float r3_a = result3.template get<0>();
-    float r3_b = result3.template get<1>();
+    auto [r1_a, r1_b] = handle1.get();
+    auto [r2_a, r2_b] = handle2.get();
+    auto [r3_a, r3_b] = handle3.get();
     
     printf("Flow1 result: (%.1f, %.1f) expected (2.0, 4.0)\n", r1_a, r1_b);
     printf("Flow2 result: (%.1f, %.1f) expected (3.0, 6.0)\n", r2_a, r2_b);
@@ -430,13 +423,8 @@ int test_future_triple_value() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    auto result1 = handle1.get();
-    auto result2 = handle2.get();
-    
-    int r1_a = result1.template get<0>();
-    int r1_b = result1.template get<1>();
-    int r1_c = result1.template get<2>();
-    int r2 = result2.template get<0>();
+    auto [r1_a, r1_b, r1_c] = handle1.get();
+    int r2 = handle2.get();
     
     printf("Triple result: (%d, %d, %d) expected (5, 10, 15)\n", r1_a, r1_b, r1_c);
     printf("Sum result: %d expected 30\n", r2);
@@ -483,14 +471,9 @@ int test_future_mixed_values() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    auto result1 = handle1.get();
-    auto result2 = handle2.get();
-    auto result3 = handle3.get();
-    
-    int r1 = result1.template get<0>();
-    float r2_a = result2.template get<0>();
-    float r2_b = result2.template get<1>();
-    float r3 = result3.template get<0>();
+    int r1 = handle1.get();
+    auto [r2_a, r2_b] = handle2.get();
+    float r3 = handle3.get();
     
     printf("Single result: %d expected 11\n", r1);
     printf("Pair result: (%.1f, %.1f) expected (2.0, 4.0)\n", r2_a, r2_b);
@@ -531,11 +514,8 @@ int test_future_type_chain() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    auto result1 = handle1.get();
-    auto result2 = handle2.get();
-    
-    float r1 = result1.template get<0>();
-    double r2 = result2.template get<0>();
+    float r1 = handle1.get();
+    double r2 = handle2.get();
     
     printf("Int->Float result: %.1f expected 42.0\n", r1);
     printf("Float->Double result: %.1f expected 42.0\n", r2);
@@ -575,14 +555,9 @@ int test_future_expansion() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    auto result1 = handle1.get();
-    auto result2 = handle2.get();
-    auto result3 = handle3.get();
-    
-    uint64_t r0 = result3.template get<0>();
-    uint64_t r1 = result3.template get<1>();
-    uint64_t r2 = result3.template get<2>();
-    uint64_t r3 = result3.template get<3>();
+    handle1.get();
+    handle2.get();
+    auto [r0, r1, r2, r3] = handle3.get();
     
     printf("Results:  %lu %lu %lu %lu\n", r0,r1,r2,r3);
     printf("Expected: %lu %lu %lu %lu\n", 1ULL, 1ULL, 1ULL, 1ULL);
@@ -632,10 +607,7 @@ int test_deferred_handle() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    auto result1 = final_handle.get();
-
-    
-    uint64_t r0 = result1.template get<0>();
+    uint64_t r0 = final_handle.get();
 
     
     printf("Results:  %lu\n", r0);
@@ -681,10 +653,7 @@ int test_looped_handle() {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    auto result1 = h1.get();
-
-    
-    uint64_t r0 = result1.template get<0>();
+    uint64_t r0 = h1.get();
 
     
     printf("Results:  %lu\n", r0);

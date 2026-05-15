@@ -53,7 +53,7 @@ int main() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    uint64_t size = result.template get<0>();
+    uint64_t size = result;
     
     printf("Collected %lu values (expected 10)\n", size);
     

@@ -247,7 +247,7 @@ int test_aggregate_tuples_dynamic(int for_each_fanout) {
     }
 
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     
     // printf("Aggregate tuples test completed\n");
     TestExecutor::free_on_device(executor);
@@ -344,7 +344,7 @@ int test_aggregate_billion() {
     }
     
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     
     printf("Expected: 1000000000, Got: %lu\n", result);
     
@@ -400,7 +400,7 @@ int test_aggregate_two_aggregates() {
     }
     
     auto result_tuple = handle.get();
-    uint64_t result = result_tuple.template get<0>();
+    uint64_t result = result_tuple;
     
     printf("Two aggregates test: final result=%lu (should be 1)\n", result);
     

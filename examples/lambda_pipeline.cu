@@ -40,7 +40,7 @@ int main() {
     exec->launch_tasks();
     cudaDeviceSynchronize();
 
-    int sum = handle.get().get<0>();
+    int sum = handle.get();
     // Sum of squares of evens from 1..100 = 4 + 16 + 36 + ... + 10000
     // = 4 * (1^2 + 2^2 + ... + 50^2) = 4 * 50*51*101/6 = 171700
     printf("Sum of even squares in 1..100 = %d (expected 171700)\n", sum);

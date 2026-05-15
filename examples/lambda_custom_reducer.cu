@@ -50,7 +50,7 @@ int main() {
     exec->launch_tasks();
     cudaDeviceSynchronize();
 
-    uint32_t result = handle.get().get<0>();
+    uint32_t result = handle.get();
     printf("OR of (1<<i) for i in 0..9 = 0x%X (expected 0x3FF)\n", result);
 
     Exec::free_on_device(exec);

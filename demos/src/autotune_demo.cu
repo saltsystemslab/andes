@@ -101,7 +101,7 @@ int main() {
 
 #ifndef ANDES_TUNE_STOP_AFTER_STEP
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     printf("Result: %d\n", value);
 #endif
 

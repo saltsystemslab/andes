@@ -145,7 +145,7 @@ int test_simple_sum_reducer() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     
     bool success = (value == 55);  // Sum of 1..10
     
@@ -177,7 +177,7 @@ int test_min_reducer_int() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     
     bool success = (value == 1);  // Min of 1..10
     
@@ -209,7 +209,7 @@ int test_max_reducer_int() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     
     bool success = (value == 10);  // Max of 1..10
     
@@ -241,7 +241,7 @@ int test_sum_reducer_uint32() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    uint32_t value = result.template get<0>();
+    uint32_t value = result;
     
     bool success = (value == 55);  // Sum of 1..10
     
@@ -273,7 +273,7 @@ int test_sum_reducer_uint64() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    uint64_t value = result.template get<0>();
+    uint64_t value = result;
     
     bool success = (value == 55);  // Sum of 1..10
     
@@ -305,7 +305,7 @@ int test_min_reducer_uint32() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    uint32_t value = result.template get<0>();
+    uint32_t value = result;
     
     bool success = (value == 1);  // Min of 1..10
     
@@ -337,7 +337,7 @@ int test_max_reducer_uint64() {
     cudaDeviceSynchronize();
     
     auto result = handle.get();
-    uint64_t value = result.template get<0>();
+    uint64_t value = result;
     
     bool success = (value == 10);  // Max of 1..10
     

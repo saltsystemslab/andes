@@ -204,7 +204,7 @@ void run_n_queens(FILE* csv_file = nullptr) {
     auto result_opt = handle.try_get();
     int solution_count = 0;
     if (result_opt.has_value()) {
-        solution_count = result_opt->template get<0>();
+        solution_count = *result_opt;
     }
     
     printf("Found %d solutions for %d-queens in %.3f ms\n", solution_count, N, milliseconds);

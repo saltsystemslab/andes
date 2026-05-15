@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
         cudaEventSynchronize(stop);
         cudaEventElapsedTime(&milliseconds, start, stop);
         
-        int result1 = future1.get().template get<0>();
+        int result1 = future1.get();
         printf("Baseline result: %d (expected: %u), time: %.3f ms\n", result1, n_threads, milliseconds);
     
     // Test optimized
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
         cudaEventSynchronize(stop);
         cudaEventElapsedTime(&milliseconds, start, stop);
         
-        int result = future.get().template get<0>();
+        int result = future.get();
         printf("Optimized result: %d (expected: %u), time: %.3f ms\n", result, n_threads, milliseconds);
     
     cudaEventDestroy(start);

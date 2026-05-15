@@ -35,7 +35,7 @@ int main() {
     executor->launch_tasks();
     
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     
     printf("Result: %d (expected 15)\n", value);
     

@@ -44,7 +44,7 @@ int main() {
     auto handle1 = finalized.submit(42);
     executor->launch_tasks();
     auto result1 = handle1.get();
-    int value1 = result1.template get<0>();
+    int value1 = result1;
     printf("Result: %d (expected 84)\n", value1);
     
     // Test with invalid input (uncomment to see assertion failure)

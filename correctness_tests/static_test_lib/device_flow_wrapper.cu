@@ -494,7 +494,7 @@ int test_device_subflow_host_flow() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     int h_result;
     cudaMemcpy(&h_result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
@@ -548,7 +548,7 @@ int test_device_subflow_with_reduce() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     TestExecutor::free_on_device(executor);
 
@@ -599,7 +599,7 @@ int test_device_subflow_nested_in_subflow() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     TestExecutor::free_on_device(executor);
     return (value == 8) ? TEST_SUCCESS : TEST_FAILURE;
@@ -654,7 +654,7 @@ int test_device_subflow_sequential() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     TestExecutor::free_on_device(executor);
     // (5+1)*2 = 12
@@ -709,7 +709,7 @@ int test_device_subflow_then_for_each() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     TestExecutor::free_on_device(executor);
     // 4+1=5, for_each(5), sum(1..5)=15
@@ -755,7 +755,7 @@ int test_device_subflow_large_fanout() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     TestExecutor::free_on_device(executor);
     // sum(1..100) = 5050
@@ -812,7 +812,7 @@ int test_device_subflow_multi_value() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     TestExecutor::free_on_device(executor);
     // 5+1=6, 5*2=10, 6+10=16

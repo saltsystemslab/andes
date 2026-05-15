@@ -188,7 +188,7 @@ int test_dht_insert_1m_from_1024() {
     cudaDeviceSynchronize();
 
     auto result    = handle.get();
-    uint32_t count = result.template get<0>();
+    uint32_t count = result;
 
     printf("DHT insert 1M from 1024: inserted=%u, expected=%llu\n",
            count, (unsigned long long)N_KEYS);
@@ -220,7 +220,7 @@ int test_dht_insert_and_query_1m() {
         executor->launch_tasks();
         cudaDeviceSynchronize();
 
-        uint32_t inserted = handle.get().template get<0>();
+        uint32_t inserted = handle.get();
         printf("DHT insert+query: inserted=%u / %llu\n",
                inserted, (unsigned long long)N_KEYS);
 
@@ -247,7 +247,7 @@ int test_dht_insert_and_query_1m() {
         executor->launch_tasks();
         cudaDeviceSynchronize();
 
-        uint32_t found = handle.get().template get<0>();
+        uint32_t found = handle.get();
         printf("DHT insert+query: found=%u / %llu\n",
                found, (unsigned long long)N_KEYS);
 
@@ -298,7 +298,7 @@ int test_dht_benchmark_inserts(uint64_t n_keys,
     auto t1 = std::chrono::high_resolution_clock::now();
     double secs = std::chrono::duration<double>(t1 - t0).count();
 
-    uint32_t inserted = handle.get().template get<0>();
+    uint32_t inserted = handle.get();
     double mops = (double)n_keys / secs / 1e6;
 
     printf("\n=== DHT benchmark ===\n");

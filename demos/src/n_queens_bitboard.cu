@@ -267,7 +267,7 @@ void run_bitboard_n_queens(FILE* csv_file = nullptr) {
     auto result_opt = handle.try_get();
     int solution_count = 0;
     if (result_opt.has_value()) {
-        solution_count = result_opt->template get<0>();
+        solution_count = *result_opt;
     }
     
     // No need to multiply - multiplier already applied per solution

@@ -69,9 +69,7 @@ int main() {
 
     cudaDeviceSynchronize();
     
-    auto result = future.get();
-    int min_result = result.template get<0>();
-    int max_result = result.template get<1>();
+    auto [min_result, max_result] = future.get();
     
     printf("Min: %d (expected: 0), Max: %d (expected: 999)\n", min_result, max_result);
     

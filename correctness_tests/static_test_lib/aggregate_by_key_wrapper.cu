@@ -143,7 +143,7 @@ int run_abk_count_values(uint32_t expected) {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
 
     TestExecutor::free_on_device(executor);
     return (total == expected) ? TEST_SUCCESS : TEST_FAILURE;
@@ -171,7 +171,7 @@ int run_abk_count_keys(uint32_t expected) {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
 
     TestExecutor::free_on_device(executor);
     return (total == expected) ? TEST_SUCCESS : TEST_FAILURE;
@@ -266,7 +266,7 @@ int test_abk_with_args() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
     TestExecutor::free_on_device(executor);
     return (total == 50) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -331,7 +331,7 @@ int test_abk_uint64_keys() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
     TestExecutor::free_on_device(executor);
     return (total == 20) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -372,7 +372,7 @@ int test_abk_float_values() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
     TestExecutor::free_on_device(executor);
     return (total == 40) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -426,7 +426,7 @@ int test_abk_with_multi_args() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
     TestExecutor::free_on_device(executor);
     return (total == 30) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -471,7 +471,7 @@ int test_abk_uint64_key_with_args() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
     TestExecutor::free_on_device(executor);
     return (total == 70) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -516,7 +516,7 @@ int test_abk_tuple_value_type() {
     cudaDeviceSynchronize();
 
     auto result = handle.get();
-    uint32_t total = result.template get<0>();
+    uint32_t total = result;
     TestExecutor::free_on_device(executor);
     return (total == 40) ? TEST_SUCCESS : TEST_FAILURE;
 }

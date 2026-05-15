@@ -44,7 +44,7 @@ int main() {
     auto handle1 = finalized.submit(5);
     executor->launch_tasks();
     auto result1 = handle1.get();
-    int value1 = result1.template get<0>();
+    int value1 = result1;
     printf("Input 5: Result %d (expected 12)\n", value1);
     
     TestExecutor::free_on_device(executor);

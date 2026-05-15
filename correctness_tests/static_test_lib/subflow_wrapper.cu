@@ -191,7 +191,7 @@ int test_subflow_with_result() {
     
     // Get result
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     
     bool success = (value == 22);  // (10+1)*2 = 22
     
@@ -281,7 +281,7 @@ int test_subflow_reduce() {
     
     // Get result
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
     
     bool success = (value == 10);
     
@@ -333,7 +333,7 @@ int test_subflow_complicated() {
     
     // Get result
     auto result = handle.get();
-    int value = result.template get<0>();
+    int value = result;
 
     printf("Value is %d\n", value);
     

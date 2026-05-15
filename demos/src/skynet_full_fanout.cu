@@ -118,7 +118,7 @@ void run_skynet(int iteration, FILE* csv_file = nullptr) {
     auto result_opt = handle.try_get();
     uint64_t solution_count = 0;
     if (result_opt.has_value()) {
-        solution_count = result_opt->template get<0>();
+        solution_count = *result_opt;
     }
     
     printf("Summed %lu final count for 100M skynet problem in %.3f ms\n", solution_count, milliseconds);

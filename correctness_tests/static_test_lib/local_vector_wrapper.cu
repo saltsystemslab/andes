@@ -111,7 +111,7 @@ extern "C" void test_local_vector_basic(int* result, size_t* result_size) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t size = future.get().template get<0>();
+    uint64_t size = future.get();
     *result_size = size;
     *result = (size == 45) ? 1 : 0;
 }
@@ -138,7 +138,7 @@ extern "C" void test_local_vector_tuple_elements(int* result, size_t* result_siz
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t size = future.get().template get<0>();
+    uint64_t size = future.get();
     *result_size = size;
     *result = (size == 45) ? 1 : 0;
 }
@@ -166,7 +166,7 @@ extern "C" void test_local_vector_block_size(int* result, size_t* result_size) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t size = future.get().template get<0>();
+    uint64_t size = future.get();
     *result_size = size;
     *result = (size == 45) ? 1 : 0;
 }
@@ -194,7 +194,7 @@ extern "C" void test_local_vector_one_thread(int* result, size_t* result_size) {
     executor->launch_tasks();
     cudaDeviceSynchronize();
     
-    uint64_t size = future.get().template get<0>();
+    uint64_t size = future.get();
     *result_size = size;
     *result = (size == 45) ? 1 : 0;
 }

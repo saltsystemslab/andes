@@ -1012,7 +1012,13 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.executor->smem_bytes);
+                            ctx.executor->smem_bytes,
+#ifdef ANDES_BACKEND_GRAPH
+                            holder.graph_dispatcher
+#else
+                            nullptr
+#endif
+                        );
                     }
                 }
 

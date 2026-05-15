@@ -608,25 +608,42 @@ private:
     auto submit_with_result_type_impl(Args&&... args) {
         // Store input handles in singleton to keep their device futures alive
         (store_if_handle(args), ...);
-        
+
         // Copy flow to device (without FinishFuture - we'll pass future directly)
         using FinalTaskPathType = TaskPath<FlowType, ExecutorType>;
+
+#ifdef ANDES_BACKEND_GRAPH
+        // Graph backend: walk the flow's holder chain and build per-template
+        // FrontierDispatcher graphs before the chain is snapshot'd to device.
+        // The dispatchers own host-side cudaGraphExec_t handles drained by
+        // Executor::launch_tasks between executor-graph rounds.
+        {
+            using TmpArgPack = decltype(make_arg_pack(
+                convert_arg_to_device(std::declval<Args>())...));
+            using RawTuple = typename TmpArgPack::as_tuple_type;
+            // InitialArgsTuple convention is CudaTuple<...> (see submit_with_future_kernel).
+            using IATuple = typename UnwrapFutureTypes<RawTuple>::type;
+            FrontierWalker<FlowType, FinalTaskPathType, ExecutorType,
+                           IATuple>::run(flow, executor);
+        }
+#endif
+
         FinalTaskPathType* d_final_path = FinalTaskPathType::copy_to_device(flow);
-        
+
         // Create handle for output
         SubmissionHandle<ResultTypes...> handle;
-        
+
         // Convert SubmissionHandles to DeviceFuture pointers for kernel
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
-        
+
         submit_with_future_kernel<<<1, 1>>>(
-            d_final_path, 
-            executor, 
+            d_final_path,
+            executor,
             initial_args,
             handle.get_device_future()
         );
         cudaDeviceSynchronize();
-        
+
         return handle;
     }
 
@@ -776,9 +793,16 @@ public:
 private:
     std::shared_ptr<TaskPathType> device_task_path;
     ExecutorType* executor;
-    
+#ifdef ANDES_BACKEND_GRAPH
+    FlowType host_flow_;
+#endif
+
 public:
-    FinalizedFlow(FlowType flow, ExecutorType* exec) : executor(exec) {
+    FinalizedFlow(FlowType flow, ExecutorType* exec) : executor(exec)
+#ifdef ANDES_BACKEND_GRAPH
+        , host_flow_(flow)
+#endif
+    {
         TaskPathType* d_ptr = TaskPathType::copy_to_device(flow);
         device_task_path = std::shared_ptr<TaskPathType>(
             d_ptr, [](TaskPathType* ptr) { (void)ptr; }
@@ -789,6 +813,28 @@ public:
     template<typename... Args>
     void submit(Args... args) {
         (store_if_handle(args), ...);
+
+#ifdef ANDES_BACKEND_GRAPH
+        // Register frontier dispatchers for this flow's holders before any
+        // task can fire. The device-side TaskPath holders carry the
+        // dispatcher pointer in their `graph_dispatcher` field, populated
+        // by FrontierWalker. Use the flow_type's holders as the chain.
+        // NB: device_task_path was already created at construction time
+        // (without frontier dispatchers wired); for graph mode we need to
+        // re-copy after walking. For now, walk + rebuild.
+        // -- limitation: assumes single submit per FinalizedFlow.
+        {
+            using TmpArgPack = decltype(make_arg_pack(
+                convert_arg_to_device(std::declval<Args>())...));
+            using RawTuple = typename TmpArgPack::as_tuple_type;
+            using IATuple = typename UnwrapFutureTypes<RawTuple>::type;
+            FrontierWalker<flow_type, TaskPathType, ExecutorType,
+                           IATuple>::run(host_flow_, executor);
+            TaskPathType* d_ptr = TaskPathType::copy_to_device(host_flow_);
+            device_task_path.reset(d_ptr, [](TaskPathType*){});
+        }
+#endif
+
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
         submit_with_future_kernel<<<1, 1>>>(
             device_task_path.get(),

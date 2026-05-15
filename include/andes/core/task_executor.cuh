@@ -20,6 +20,7 @@
 
 #ifdef ANDES_BACKEND_GRAPH
 #include <andes/core/executor_graph.cuh>
+#include <andes/core/frontier_graph.cuh>
 #endif
 
 
@@ -905,18 +906,22 @@ public:
             GraphBuilder<my_type>::build(this);
         }
         auto it = reg.find((void*)this);
-        if (it != reg.end() && it->second.graph_exec != nullptr) {
+        if (it == reg.end() || it->second.graph_exec == nullptr) {
+            printf("Executor graph build failed — no fallback in this build.\n");
+            return;
+        }
+
+        // Host loop: alternate executor-graph rounds with frontier dispatcher
+        // drains until both quiesce. Each pass drains executor's CDP2-free
+        // queues, then the frontier dispatchers, then re-runs the executor
+        // graph in case the frontiers submitted continuations.
+        constexpr int MAX_PASSES = 1024;
+        for (int pass = 0; pass < MAX_PASSES; ++pass) {
             graph_launch_tasks<my_type>((void*)this);
-        } else {
-            // Graph instantiate rejected this executor's topology (e.g., a
-            // flow whose task->run() launches CDP2 kernels like frontier).
-            // Fall back to the CDP2 dispatcher so the executor still works.
-            executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
-            cudaDeviceSynchronize();
-            cudaError_t err = cudaGetLastError();
-            if (err != cudaSuccess) {
-                printf("Executor (CDP2 fallback) launch error: %s\n", cudaGetErrorString(err));
-            }
+
+            bool any_frontier_ran =
+                FrontierDispatcherGlobalRegistry::instance().drain_pending();
+            if (!any_frontier_ran) break;
         }
 #else
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);

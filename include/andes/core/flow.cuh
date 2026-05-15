@@ -864,6 +864,13 @@ struct frontier_holder {
     Lambda lambda;
     CapacityFunctor capacity_func;
 
+#ifdef ANDES_BACKEND_GRAPH
+    // Per-template-instance FrontierDispatcher pointer, set host-side during
+    // submit() once chain context (InitialArgsTuple etc.) is known. Captured
+    // by copy_to_device when present.
+    mutable void* graph_dispatcher = nullptr;
+#endif
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
 
@@ -1590,7 +1597,15 @@ public:
     
     // Accessor for executor
     __host__ __device__ ExecutorType* get_executor() const { return executor; }
-    
+
+    // Mutable accessor for the holder at index I (used host-side by the
+    // graph backend to set per-holder runtime fields like graph_dispatcher
+    // before TaskPath::copy_to_device snapshots the chain).
+    template<size_t I>
+    __host__ __device__ auto& get_mutable_holder() {
+        return holders.template get<I>();
+    }
+
     // Executor is required
     __host__ __device__ explicit flow(ExecutorType* exec) : executor(exec) {}
     

@@ -29,6 +29,10 @@
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_assert.cuh>
 
+#ifdef ANDES_BACKEND_GRAPH
+#include <andes/core/frontier_graph.cuh>
+#endif
+
 namespace andes {
 
 // Forward declarations
@@ -331,7 +335,8 @@ __device__ void launch_frontier(
     void* future_ptr,
     void* carry_ptr,
     ReducerMetadataBase* parent_reducer_ptr,
-    uint32_t smem_bytes
+    uint32_t smem_bytes,
+    void* graph_dispatcher = nullptr  // graph backend only
 ) {
     using AP = ArgPack<Args...>;
     using FCB = FrontierControlBlock<AP>;
@@ -362,6 +367,26 @@ __device__ void launch_frontier(
     __threadfence();
 
     constexpr uint32_t ebs = ExecutorType::ExecutorBlockSize;
+
+#ifdef ANDES_BACKEND_GRAPH
+    // Graph mode: enqueue into the per-template dispatcher (already host-
+    // built). Host will drain after the executor graph round.
+    (void)func;  // captured into dispatcher at registration; unused here.
+    using Disp = FrontierDispatcher<Lambda, BlockSize, AP, ebs,
+                                    TaskPathType, ExecutorType,
+                                    ContinuationIndex, InitialArgsTuple>;
+    auto* dispatcher = reinterpret_cast<Disp*>(graph_dispatcher);
+    if (dispatcher == nullptr) {
+        printf("Andes: graph-mode frontier dispatcher is unregistered "
+               "(no host-side build wired up for this flow).\n");
+        return;
+    }
+    frontier_dispatcher_enqueue<Lambda, BlockSize, AP, ebs,
+                                TaskPathType, ExecutorType,
+                                ContinuationIndex, InitialArgsTuple>(
+        dispatcher, control);
+#else
+    (void)graph_dispatcher;
     uint32_t tpb = ebs / BlockSize;
     if (tpb == 0) tpb = 1;
     uint32_t n_blocks = 1;
@@ -371,6 +396,7 @@ __device__ void launch_frontier(
                     ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ebs, smem_bytes, cudaStreamFireAndForget>>>(
             func, control, 1);
+#endif
 }
 
 } // namespace andes

@@ -52,6 +52,7 @@
 #include <stdio.h>
 
 #include <andes/core/task_base.cuh>
+#include <andes/core/frontier_graph.cuh>  // for g_andes_pending_dispatcher_items
 #include <andes/utils/andes_assert.cuh>
 #include <gpu_error/thread_selectors.cuh>
 
@@ -450,7 +451,18 @@ __global__ void graph_probe_finalize(Executor* exec) {
     for (uint32_t q = 0; q < exec->n_queues; ++q) {
         if (exec->get_n_live_tasks(next_round, q) != 0) { any_live = true; break; }
     }
-    if (!any_live && exec->get_deferred_tasks_count() != 0) any_live = true;
+    // Mirror the CDP2 spin-until-empty style: keep the WHILE alive while
+    // deferred tasks remain so the holder_drain has a chance to re-enqueue
+    // resolved deferreds (reducer-based futures get set during executor
+    // work). Exception: if any frontier/wave dispatcher items are pending,
+    // their resolution requires the host loop to drain dispatchers — yield
+    // back to host so it can run them, then re-enter the executor graph.
+    if (!any_live && exec->get_deferred_tasks_count() != 0) {
+        if (g_andes_pending_dispatcher_items == 0) {
+            any_live = true;  // stay and spin like CDP2
+        }
+        // else: fall through, any_live stays false → exit, host drains.
+    }
 
 #ifdef ANDES_GRAPH_DEBUG
     printf("[probe_finalize next_round=%u] any_live=%d\n", next_round, (int)any_live);

@@ -24,6 +24,10 @@
 #include <andes/core/submission_handle.cuh>
 #include <cooperative_groups.h>
 
+#ifdef ANDES_BACKEND_GRAPH
+#include <andes/core/wave_graph.cuh>
+#endif
+
 namespace andes {
 
 struct ReducerMetadataBase;
@@ -417,7 +421,8 @@ __device__ void launch_wave(
     void* future_ptr,
     void* carry_ptr,
     ReducerMetadataBase* parent_reducer_ptr,
-    uint32_t smem_bytes
+    uint32_t smem_bytes,
+    void* graph_dispatcher = nullptr
 ) {
     using AP = ArgPack<Args...>;
     using WCB = WaveControlBlock<AP>;
@@ -437,8 +442,24 @@ __device__ void launch_wave(
     control->max_blocks = executor->max_blocks();
     control->is_batch_tail = true;  // first wave always re-batches
 
-    constexpr uint32_t bs = BlockSize;
     constexpr uint32_t ebs = ExecutorType::ExecutorBlockSize;
+
+#ifdef ANDES_BACKEND_GRAPH
+    (void)func; (void)selector;
+    using Disp = WaveDispatcher<Lambda, Selector, BlockSize, AP, ebs,
+                                TaskPathType, ExecutorType,
+                                ContinuationIndex, InitialArgsTuple>;
+    auto* dispatcher = reinterpret_cast<Disp*>(graph_dispatcher);
+    if (dispatcher == nullptr) {
+        printf("Andes: graph-mode wave dispatcher is unregistered.\n");
+        return;
+    }
+    wave_dispatcher_enqueue<Lambda, Selector, BlockSize, AP, ebs,
+                            TaskPathType, ExecutorType,
+                            ContinuationIndex, InitialArgsTuple>(dispatcher, control);
+#else
+    (void)graph_dispatcher;
+    constexpr uint32_t bs = BlockSize;
     uint32_t tpb = ebs / bs;
     if (tpb == 0) tpb = 1;
     uint64_t blocks_needed = ((uint64_t)n_threads + tpb - 1) / tpb;
@@ -450,6 +471,7 @@ __device__ void launch_wave(
                 ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ebs, smem_bytes, cudaStreamFireAndForget>>>(
             func, selector, control, n_threads, n_blocks);
+#endif
 }
 
 } // namespace andes

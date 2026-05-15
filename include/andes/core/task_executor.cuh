@@ -918,7 +918,6 @@ public:
         constexpr int MAX_PASSES = 1024;
         for (int pass = 0; pass < MAX_PASSES; ++pass) {
             graph_launch_tasks<my_type>((void*)this);
-
             bool any_frontier_ran =
                 FrontierDispatcherGlobalRegistry::instance().drain_pending();
             if (!any_frontier_ran) break;

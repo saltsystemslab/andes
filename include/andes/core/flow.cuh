@@ -899,6 +899,12 @@ struct wave_holder {
     Lambda lambda;
     Selector selector;
 
+#ifdef ANDES_BACKEND_GRAPH
+    // Per-template-instance WaveDispatcher pointer, set host-side at submit
+    // time once chain context is known. See wave_graph.cuh.
+    mutable void* graph_dispatcher = nullptr;
+#endif
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
 

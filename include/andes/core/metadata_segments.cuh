@@ -688,7 +688,11 @@ private:
         } else if constexpr (InjHolder::operation == operator_type::WAVE) {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();
-            return InjHolder{orig_holder.lambda, orig_holder.selector};
+            auto h = InjHolder{orig_holder.lambda, orig_holder.selector};
+#ifdef ANDES_BACKEND_GRAPH
+            h.graph_dispatcher = orig_holder.graph_dispatcher;
+#endif
+            return h;
         } else {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();

@@ -625,6 +625,8 @@ private:
             using IATuple = typename UnwrapFutureTypes<RawTuple>::type;
             FrontierWalker<FlowType, FinalTaskPathType, ExecutorType,
                            IATuple>::run(flow, executor);
+            WaveWalker<FlowType, FinalTaskPathType, ExecutorType,
+                       IATuple>::run(flow, executor);
         }
 #endif
 
@@ -825,6 +827,8 @@ public:
             using IATuple = typename UnwrapFutureTypes<RawTuple>::type;
             FrontierWalker<flow_type, TaskPathType, ExecutorType,
                            IATuple>::run(host_flow_, executor);
+            WaveWalker<flow_type, TaskPathType, ExecutorType,
+                       IATuple>::run(host_flow_, executor);
             TaskPathType* d_ptr = TaskPathType::copy_to_device(host_flow_);
             device_task_path.reset(d_ptr, [](TaskPathType*){});
         }

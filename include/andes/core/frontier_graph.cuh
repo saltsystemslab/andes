@@ -48,6 +48,12 @@
 
 namespace andes {
 
+// Global counter of in-flight dispatcher items (frontier + wave). Incremented
+// on device enqueue, decremented when the dispatcher's controller drains an
+// item. probe_finalize in executor_graph.cuh reads this to decide whether to
+// yield back to the host loop instead of spinning on deferred-only state.
+__device__ inline uint32_t g_andes_pending_dispatcher_items = 0;
+
 struct ReducerMetadataBase;
 
 // Forward declare from frontier.cuh.
@@ -274,6 +280,7 @@ __global__ void frontier_graph_controller(
             andes::global_free(control->buffers[1]);
             andes::global_free(control);
             state->current_control = nullptr;
+            atomicSub(&g_andes_pending_dispatcher_items, 1u);
         }
     }
 
@@ -602,6 +609,7 @@ __device__ void frontier_dispatcher_enqueue(
                        InitialArgsTuple>* state,
     FrontierControlBlock<ArgPackType>* control
 ) {
+    atomicAdd(&g_andes_pending_dispatcher_items, 1u);
     uint32_t pos = atomicAdd(&state->queue_tail, 1u);
     uint32_t idx = pos % FrontierDispatcher<Lambda, BlockSize, ArgPackType, ExecBlockSize,
                                             TaskPathType, ExecutorType, ContinuationIndex,

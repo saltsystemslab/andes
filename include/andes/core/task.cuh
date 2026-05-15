@@ -1112,9 +1112,10 @@ public:
                         using ET = typename TP::executor_type;
                         constexpr size_t continuation = TaskIndex + 1;
 
+                        using HolderT_wave = std::decay_t<decltype(holder)>;
                         launch_wave<continuation, InitialArgsTuple,
                                     decltype(holder.lambda), decltype(holder.selector),
-                                    holder.block_size,
+                                    HolderT_wave::block_size,
                                     TP, ET>(
                             holder.lambda,
                             holder.selector,
@@ -1145,10 +1146,11 @@ public:
                         using ET = typename TP::executor_type;
                         constexpr size_t continuation = TaskIndex + 1;
 
+                        using HolderT_frontier = std::decay_t<decltype(holder)>;
                         launch_frontier<continuation, InitialArgsTuple,
                                         decltype(holder.lambda),
                                         decltype(holder.capacity_func),
-                                        holder.block_size,
+                                        HolderT_frontier::block_size,
                                         TP, ET>(
                             holder.lambda,
                             holder.capacity_func,
@@ -1934,7 +1936,7 @@ public:
                 bool is_winner;
                 if (meta->guaranteed_first) {
                     is_winner = ctx.is_first;
-                } else if constexpr (holder.block_size > 1) {
+                } else if constexpr (std::decay_t<decltype(holder)>::block_size > 1) {
                     is_winner = (threadIdx.x == 0) && meta->try_finalize();
                 } else {
                     is_winner = meta->try_finalize();

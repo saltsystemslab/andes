@@ -24,50 +24,73 @@ struct ReducerMetadataBase;
 class SubmissionHandleBase;
 
 /**
+ * @brief Base class for submission handles to allow polymorphic storage
+ */
+class SubmissionHandleBase {
+public:
+    virtual ~SubmissionHandleBase() = default;
+
+    // Called by ActiveHandleManager::finalize_all() at the end of
+    // Executor::launch_tasks. If the kernel left the future unset (neither
+    // ready nor skipped), flip was_skipped=true so host get() / try_get can
+    // distinguish "kernel ran with no terminal reached" from "kernel
+    // hasn't run yet". `ready` stays false — a skipped future has no real
+    // result. No-op if the kernel already wrote (set or set_skipped).
+    virtual void finalize_if_unready() = 0;
+};
+
+/**
  * @brief Singleton manager for active submission handles
- * 
+ *
  * Manages the lifetime of submission handles to prevent premature cleanup.
  * Handles are automatically cleared when no longer needed.
  */
 class ActiveHandleManager {
     std::vector<std::shared_ptr<SubmissionHandleBase>> handles;
-    
+
     ActiveHandleManager() = default;
-    
+
 public:
     /**
      * @brief Get the singleton instance
-     * 
+     *
      * @return Reference to the manager instance
      */
     static ActiveHandleManager& instance() {
         static ActiveHandleManager mgr;
         return mgr;
     }
-    
+
     /**
      * @brief Add a handle to be managed
-     * 
+     *
      * @param handle Shared pointer to submission handle
      */
     void add(std::shared_ptr<SubmissionHandleBase> handle) {
         handles.push_back(handle);
     }
-    
+
+    /**
+     * @brief Finalize every tracked handle whose device future is still unset
+     *
+     * Walks all tracked handles after the executor kernel has drained and,
+     * for each future the kernel left untouched (neither ready nor skipped),
+     * flips was_skipped=true. `ready` stays false. This makes the "no
+     * terminal task reached" case observable to host get() / try_get
+     * without requiring per-flow plumbing.
+     */
+    void finalize_all() {
+        for (auto& h : handles) {
+            if (h) h->finalize_if_unready();
+        }
+    }
+
     /**
      * @brief Clear all managed handles
      */
     void clear() {
         handles.clear();
     }
-};
-
-/**
- * @brief Base class for submission handles to allow polymorphic storage
- */
-class SubmissionHandleBase {
-public:
-    virtual ~SubmissionHandleBase() = default;
 };
 
 // Forward declaration
@@ -117,18 +140,26 @@ struct DeviceFuture {
     CudaTuple<ResultTypes...> result;  ///< Stored result values
     bool ready = false;                ///< Whether result is available
     bool flow_managed = false;         ///< True if flow system manages lifetime
+    // True when the chain that owed this future was skipped (filter dropped
+    // every task that would have written to it, or the host finalize ran
+    // after launch_tasks with no terminal task reached). `ready` stays false
+    // in this state — a skipped future never carries a real result, so
+    // consumers that read `result` must check was_skipped first to know
+    // whether they're looking at a real value or the zero-init default.
+    bool was_skipped = false;
     ReducerMetadataBase* parent_reducer = nullptr;  ///< If set, decremented when result is written
     void* chained_future = nullptr;    ///< If set, propagate result to this DeviceFuture on set()
     // Index in the framework allocation registry. cleanup_single_arg /
     // cleanup_future_holder use it to claim the slot before freeing so the
     // registry drain doesn't double-free. ~0 means "not registered".
     unsigned long long fw_slot = ~0ULL;
-    
+
     /**
      * @brief Set the result value
      */
     __device__ void set(const CudaTuple<ResultTypes...>& res) {
         result = res;
+        was_skipped = false;  // real write clears any prior pre-seed/skip marker
         ready = true;
         if (parent_reducer != nullptr) {
             atomicSub(&parent_reducer->pending_defers, 1);
@@ -138,10 +169,44 @@ struct DeviceFuture {
             chained->set(res);
         }
     }
-    
+
+    /**
+     * @brief Mark this future as skipped (its chain produced no result).
+     *
+     * Called from end-of-chain when filter_passed is false, or by the holder
+     * queue drain when a continuation is cancelled because its input was
+     * already skipped. `ready` stays false — a skipped future never carries
+     * a real result, so we don't claim "ready" for downstream consumers.
+     * Instead, was_skipped signals "resolved with no value": downstream
+     * task->ready() accepts it as resolved (so dependents stop blocking) but
+     * the holder-queue drain cancels rather than executes those dependents.
+     *
+     * Decrements parent_reducer (mirroring set()'s decrement so the
+     * increment/decrement balance is preserved) and propagates skip through
+     * chained_future.
+     */
+    __device__ void set_skipped() {
+        // If a real set() already landed (e.g. some sibling path succeeded
+        // while another got filtered), don't touch the future — keep the
+        // real result and don't double-decrement parent_reducer. The check
+        // isn't atomic but reduces the visible race to the brief window
+        // where a concurrent set() is mid-write; the device store ordering
+        // (set writes result/was_skipped/ready in order) keeps the typical
+        // case clean.
+        if (ready) return;
+        was_skipped = true;
+        if (parent_reducer != nullptr) {
+            atomicSub(&parent_reducer->pending_defers, 1);
+        }
+        if (chained_future != nullptr) {
+            auto* chained = reinterpret_cast<DeviceFuture<ResultTypes...>*>(chained_future);
+            chained->set_skipped();
+        }
+    }
+
     /**
      * @brief Check if result is ready
-     * 
+     *
      * @return true if result is available, false otherwise
      */
     __device__ bool is_ready() const {
@@ -166,11 +231,16 @@ class SubmissionHandle : public SubmissionHandleBase {
     std::shared_ptr<DeviceFuture<ResultTypes...>> device_future;
     mutable std::optional<CudaTuple<ResultTypes...>> cached_result;
 
-    bool fetch_if_ready() const {
+    // True once the future has either a real result (ready) or has been
+    // marked skipped — both are "resolved" states for try_get / get. Caches
+    // device_future->result on first resolved read.
+    bool fetch_if_resolved() const {
         if (cached_result) return true;
         bool ready = false;
+        bool skipped = false;
         cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
-        if (!ready) return false;
+        cudaMemcpy(&skipped, &device_future->was_skipped, sizeof(bool), cudaMemcpyDeviceToHost);
+        if (!ready && !skipped) return false;
         CudaTuple<ResultTypes...> result(ResultTypes{}...);
         cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
         cached_result = result;
@@ -200,28 +270,40 @@ public:
     }
     
     // Non-blocking get.
-    // 0 results → bool (true if ready).
-    // 1 result  → std::optional<T>.
+    //
+    // A "resolved" future is one where the kernel has either written a real
+    // result (ready=true) or marked the chain as skipped (was_skipped=true,
+    // ready=false). The result buffer is well-defined in both cases — real
+    // value or zero-init default. Callers can disambiguate via was_skipped().
+    //
+    // 0 results → bool (true if resolved).
+    // 1 result  → std::optional<T> (engaged if resolved; default when skipped).
     // N results → std::optional<std::tuple<T1, T2, ...>>.
     auto try_get() const {
         if constexpr (sizeof...(ResultTypes) == 0) {
-            bool ready = false;
-            cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
-            return ready;
+            return fetch_if_resolved();
         } else if constexpr (sizeof...(ResultTypes) == 1) {
             using T = std::tuple_element_t<0, std::tuple<ResultTypes...>>;
-            if (!fetch_if_ready()) return std::optional<T>{};
+            if (!fetch_if_resolved()) return std::optional<T>{};
             return std::optional<T>{cached_result->template get<0>()};
         } else {
             using Tup = std::tuple<ResultTypes...>;
-            if (!fetch_if_ready()) return std::optional<Tup>{};
+            if (!fetch_if_resolved()) return std::optional<Tup>{};
             return std::optional<Tup>{detail::cuda_tuple_to_std_tuple(*cached_result)};
         }
     }
 
     // Blocking get (call after launch_tasks returns).
+    //
+    // After launch_tasks has finalized the handle, the device future is in
+    // one of two terminal states: (ready, !was_skipped) — a real result was
+    // written by set(); or (!ready, was_skipped) — the chain owing this
+    // future was skipped (no terminal task reached, or set_skipped() was
+    // explicitly called). If neither flag is set, the user called get()
+    // before launch_tasks ran — that's a usage error and we throw.
+    //
     // 0 results → void.
-    // 1 result  → T directly (no wrapper).
+    // 1 result  → T directly (zero-init default if skipped).
     // N results → std::tuple<T1, T2, ...> (supports structured bindings).
     auto get() const {
         if constexpr (sizeof...(ResultTypes) == 0) {
@@ -229,12 +311,19 @@ public:
         } else {
             if (!cached_result) {
                 bool ready = false;
+                bool skipped = false;
                 cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
-                if (!ready) {
-                    fprintf(stderr, "ERROR: Future %p not ready after executor completion!\n", device_future.get());
-                    fprintf(stderr, "This indicates the task never executed or didn't write to its future.\n");
-                    throw std::runtime_error("Future not ready - task did not complete");
+                cudaMemcpy(&skipped, &device_future->was_skipped, sizeof(bool), cudaMemcpyDeviceToHost);
+                if (!ready && !skipped) {
+                    fprintf(stderr, "ERROR: Future %p not ready and not skipped — "
+                            "did you forget to call launch_tasks() before get()?\n",
+                            device_future.get());
+                    throw std::runtime_error("Future not finalized — call launch_tasks() before get()");
                 }
+                // Either real result (ready=true) or skipped/default
+                // (was_skipped=true). Both leave device_future->result in a
+                // well-defined state — set() wrote it, or it stayed at the
+                // zero-init from ctor.
                 CudaTuple<ResultTypes...> result(ResultTypes{}...);
                 cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
                 cached_result = result;
@@ -246,14 +335,42 @@ public:
             }
         }
     }
-    
-    // Non-blocking check
+
+    // True iff a real result was written to the future. Skipped futures
+    // report false — use was_skipped() to distinguish skipped from pending.
     bool is_ready() const {
         if (cached_result) return true;
-        
+
         bool ready;
         cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
         return ready;
+    }
+
+    // True if the chain owing this future was skipped (no terminal task ran,
+    // or set_skipped() was explicitly called). When this returns true,
+    // get() returns the zero-init default — there's no real result.
+    bool was_skipped() const {
+        bool skipped;
+        cudaMemcpy(&skipped, &device_future->was_skipped, sizeof(bool), cudaMemcpyDeviceToHost);
+        return skipped;
+    }
+
+    // SubmissionHandleBase override. Called by ActiveHandleManager at the
+    // end of Executor::launch_tasks. If the kernel left the future unset
+    // (neither ready nor skipped), flip was_skipped=true so the host can
+    // distinguish "kernel ran but no terminal reached" from "kernel hasn't
+    // run yet". `ready` stays false — a skipped future has no real result.
+    // Idempotent: real set() already cleared was_skipped and set ready;
+    // explicit set_skipped() already set was_skipped — both no-op here.
+    void finalize_if_unready() override {
+        bool ready = false;
+        bool skipped = false;
+        cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&skipped, &device_future->was_skipped, sizeof(bool), cudaMemcpyDeviceToHost);
+        if (!ready && !skipped) {
+            bool t = true;
+            cudaMemcpy(&device_future->was_skipped, &t, sizeof(bool), cudaMemcpyHostToDevice);
+        }
     }
 };
 

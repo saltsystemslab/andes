@@ -338,8 +338,94 @@ int test_subflow_complicated() {
     printf("Value is %d\n", value);
     
     bool success = (value == 5500);
-    
+
     TestExecutor::free_on_device(executor);
-    
+
     return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Bug 4 regression: a for_each-spawned subflow whose internal filter drops
+// every task, feeding an aggregate. Pre-fix this aborted mid-kernel with the
+// `Holder Queue must drain at least one task when drain is called` assertion
+// because the aggregate continuations sat forever waiting on a subflow_future
+// no one would ever write. Post-fix: subflow's last task (filter rejecting)
+// calls set_skipped() at end-of-chain, the drain cancels the dependent
+// aggregate continuations via cancel_chain, the chain terminates cleanly,
+// and the user future is finalized at ready=false/was_skipped=true.
+
+struct FanOutN {
+    template<typename Ctx>
+    __device__ DIMS<1> operator()(Ctx& ctx, uint32_t, uint32_t n) const {
+        return DIMS<1>(n);
+    }
+};
+
+struct MakeIntPair {
+    template<typename Ctx>
+    __device__ CudaTuple<int, int> operator()(Ctx& ctx, uint32_t, uint32_t) const {
+        return wrap((int)1, (int)1);
+    }
+};
+
+struct IdentityPairTransform {
+    template<typename Ctx>
+    __device__ CudaTuple<int, int> operator()(Ctx& ctx, int a, int b) const {
+        return wrap(a, b);
+    }
+};
+
+struct DropAllIntPair {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx& ctx, int, int) const {
+        return false;
+    }
+};
+
+struct PassThroughPair {
+    template<typename Ctx>
+    __device__ CudaTuple<int, int> operator()(Ctx& ctx, int a, int b) const {
+        return wrap(a, b);
+    }
+};
+
+struct ExtractAggregateSize {
+    template<typename Ctx, typename Vec>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, Vec* v) const {
+        return wrap((uint64_t)(v ? v->size() : 0));
+    }
+};
+
+int test_subflow_filter_drops_all_into_aggregate() {
+    ensure_subflow_allocator_initialized();
+
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 100;
+    const uint64_t slots_per_block = 1024;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor)
+        .transform(IdentityPairTransform{})
+        .filter(DropAllIntPair{});
+
+    auto main_flow = flow(executor)
+        .for_each(FanOutN{})
+        .transform(MakeIntPair{})
+        .subflow(inner)
+        .aggregate(PassThroughPair{})
+        .transform(ExtractAggregateSize{});
+
+    auto handle = main_flow.finalize_with_result().submit((uint32_t)42, (uint32_t)100);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t size = handle.get();
+    bool skipped = handle.was_skipped();
+    printf("Subflow filter-drops-all into aggregate: size=%llu (expect 0), was_skipped=%d (expect 1)\n",
+           size, (int)skipped);
+
+    TestExecutor::free_on_device(executor);
+    return (size == 0ULL && skipped) ? TEST_SUCCESS : TEST_FAILURE;
 }

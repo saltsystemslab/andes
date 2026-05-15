@@ -509,14 +509,24 @@ using TraceFlowTypesWithTuple = TraceFlowTypesHelper<Context, FlowType, ArgsTupl
 // Kernel to submit initial task with future
 template<typename TaskPathType, typename ExecutorType, typename ArgPackType, typename FutureType>
 __global__ void submit_with_future_kernel(
-    TaskPathType* task_path, 
-    ExecutorType* executor, 
+    TaskPathType* task_path,
+    ExecutorType* executor,
     ArgPackType initial_args,
     FutureType* future
 ) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         task_path->set_executor(executor, 2);
 
+        // The user future starts at (ready=false, was_skipped=false) from the
+        // host-side cudaMemset in SubmissionHandle's ctor. We deliberately do
+        // not pre-seed any state here — that would either make downstream
+        // consumers (chained submits, in-flow continuations) see a stale
+        // resolution, or make get() return the wrong thing before
+        // launch_tasks runs. Instead, the "no task ever writes" case is
+        // handled by ActiveHandleManager::finalize_all() at the end of
+        // Executor::launch_tasks: it sets was_skipped=true on any future the
+        // kernel left at !ready, only after the kernel has had its chance.
+        //
         // Extract initial args types as CudaTuple, unwrapping DeviceFuture pointers
         using RawArgsTuple = typename ArgPackType::as_tuple_type;
         using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
@@ -608,25 +618,33 @@ private:
     auto submit_with_result_type_impl(Args&&... args) {
         // Store input handles in singleton to keep their device futures alive
         (store_if_handle(args), ...);
-        
+
         // Copy flow to device (without FinishFuture - we'll pass future directly)
         using FinalTaskPathType = TaskPath<FlowType, ExecutorType>;
         FinalTaskPathType* d_final_path = FinalTaskPathType::copy_to_device(flow);
-        
+
         // Create handle for output
         SubmissionHandle<ResultTypes...> handle;
-        
+
+        // Also register the output handle so launch_tasks's finalize_all
+        // pass sees it. If the kernel never writes this future (e.g. every
+        // path got filtered before reaching the terminal), finalize_all
+        // marks was_skipped=true. The handle returned to the caller stays
+        // alive via the caller's shared_ptr; the singleton entry is just to
+        // get a polymorphic SubmissionHandleBase* for finalize_all to walk.
+        ActiveHandleManager::instance().add(std::make_shared<SubmissionHandle<ResultTypes...>>(handle));
+
         // Convert SubmissionHandles to DeviceFuture pointers for kernel
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
-        
+
         submit_with_future_kernel<<<1, 1>>>(
-            d_final_path, 
-            executor, 
+            d_final_path,
+            executor,
             initial_args,
             handle.get_device_future()
         );
         cudaDeviceSynchronize();
-        
+
         return handle;
     }
 

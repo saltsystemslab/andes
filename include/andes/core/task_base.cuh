@@ -78,10 +78,47 @@ struct GpuTaskBase {
   
   /**
    * @brief Check if all dependencies are satisfied
-   * 
-   * @return true if task is ready to execute, false otherwise
+   *
+   * Returns true once every input future is "resolved" — either holding a
+   * real result (set() was called) or marked was_skipped (set_skipped() was
+   * called, or the kernel left it unwritten and the host finalize ran).
+   * Skipped inputs count as resolved here so dependents stop blocking; the
+   * holder-queue drain decides at submit-time whether to actually execute
+   * the task or cancel its chain.
+   *
+   * @return true if task is ready for the drain to make a decision on,
+   *         false otherwise
    */
   virtual __device__ bool ready() const = 0;
+
+  /**
+   * @brief Returns true if any input future of this task is was_skipped.
+   *
+   * Used by drain_holder_queue (and the close_holder_queue safety net) to
+   * differentiate "task is ready to execute" from "task should be cancelled
+   * because an upstream chain was skipped". Default false for task types
+   * that don't take DeviceFuture inputs (FOR_EACH children, recurse subtasks,
+   * etc.).
+   */
+  virtual __device__ bool any_input_skipped() const { return false; }
+
+  /**
+   * @brief Cancel this task's chain when its upstream was skipped.
+   *
+   * Called by the holder-queue drain (when any_input_skipped() returns true)
+   * or by the close_holder_queue safety net. Mirrors the end-of-chain
+   * bookkeeping that FlowTask::run() would have done with filter_passed=false:
+   *   - if this task is end-of-chain (TaskIndex+1 >= task_count), propagate
+   *     skip to future_ptr (chains the skip downstream),
+   *   - decrement parent_reducer_ptr's pending_defers to balance any
+   *     increment a parent SUBFLOW/WHILE_BODY/DEVICE_SUBFLOW handler did
+   *     when it spawned this chain.
+   *
+   * Does NOT free `this` — the caller is responsible for global_free after
+   * this returns. Default no-op for task types that don't participate in
+   * the FlowTask end-of-chain protocol.
+   */
+  virtual __device__ void cancel_chain() {}
   
   /**
    * @brief Get total number of threads across all blocks

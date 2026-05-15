@@ -484,3 +484,47 @@ int test_recurse_block() {
 
     return (result == 5ULL) ? TEST_SUCCESS : TEST_FAILURE;
 }
+
+// Bug 5 regression: filter that drops every recurse-emitted task. Before the
+// skip-propagation fix this aborted with "Future not ready - task did not
+// complete" because EXTRACT_REDUCER_RESULT never spawned. After the fix the
+// host-side finalize sees the future at !ready and marks it was_skipped, so
+// handle.get() returns 0 (the zero-init default) and handle.was_skipped()
+// returns true.
+struct DropAllFilter {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx& ctx, uint64_t) const {
+        return false;
+    }
+};
+
+int test_recurse_filter_drops_all_to_reduce() {
+    ensure_recurse_allocator();
+
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 100;
+    const uint64_t slots_per_block = 1024;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto my_flow = flow(executor)
+        .recurse(SpawnTenChildren{})
+        .filter(DropAllFilter{})
+        .transform(ReturnOneU64{})
+        .reduce(SumReduceU64Recurse{});
+
+    auto handle = my_flow.finalize_with_result().submit((uint64_t)3);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t result = handle.get();
+    bool skipped = handle.was_skipped();
+    printf("Recurse filter-drops-all: result=%llu (expect 0), was_skipped=%d (expect 1)\n",
+           result, (int)skipped);
+
+    TestExecutor::free_on_device(executor);
+
+    return (result == 0ULL && skipped) ? TEST_SUCCESS : TEST_FAILURE;
+}

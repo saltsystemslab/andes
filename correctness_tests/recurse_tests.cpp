@@ -42,3 +42,9 @@ TEST_F(RecurseTest, DimsSubtask) {
 TEST_F(RecurseTest, Block) {
     EXPECT_EQ(test_recurse_block(), TEST_SUCCESS);
 }
+
+// Bug 5 regression — recurse → filter (always-false) → transform → reduce.
+// Pre-fix: aborted with "Future not ready" because no task wrote the future.
+TEST_F(RecurseTest, FilterDropsAllToReduce) {
+    EXPECT_EQ(test_recurse_filter_drops_all_to_reduce(), TEST_SUCCESS);
+}

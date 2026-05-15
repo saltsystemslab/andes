@@ -784,6 +784,36 @@ public:
                         atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
                     }
                 }
+            } else if (ctx.was_skipped) {
+                // A user FILTER explicitly rejected this chain. If this task
+                // sits at the end of its chain, mirror the success path's
+                // bookkeeping: mark our future as skipped so any continuation
+                // waiting on it can be cancelled by the holder-queue drain,
+                // and decrement parent_reducer to balance the increment a
+                // parent SUBFLOW handler did when it spawned this chain.
+                //
+                // Gate on ctx.was_skipped (not just !filter_passed) because
+                // SUBFLOW/WHILE_BODY/REDUCE/AGGREGATE also clear filter_passed
+                // to suppress automatic continuation — those aren't actual
+                // filter rejections and must not propagate skip.
+                if constexpr (TaskIndex + 1 >= TaskPathType::task_count) {
+                    if (this->future_ptr != nullptr) {
+                        if constexpr (is_arg_pack_v<decltype(results)>) {
+                            using ResultTuple = typename std::decay_t<decltype(results)>::as_tuple_type;
+                            using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                            auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                            future->set_skipped();
+                        } else if constexpr (is_cuda_tuple<decltype(results)>::value) {
+                            using ResultTuple = std::decay_t<decltype(results)>;
+                            using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                            auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                            future->set_skipped();
+                        }
+                    }
+                    if (this->parent_reducer_ptr != nullptr) {
+                        atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+                    }
+                }
             }
 
             //printf("FlowTask::run() END: round=%u, tid=%llu\n", round, tid);
@@ -803,11 +833,58 @@ public:
                 return false;  // Still have pending deferred children
             }
         }
-        
-        // Check if all input arguments (futures) are ready
+
+        // A task is eligible for processing once every input is "resolved" —
+        // either ready (real result available) OR was_skipped (no result will
+        // ever come). The drain decides at submit-time whether to execute the
+        // task (no skipped inputs) or cancel its chain (any skipped input).
         return check_args_ready<0>();
     }
-    
+
+    // Returns true if any DeviceFuture argument is in the was_skipped state.
+    // Used by drain_holder_queue to cancel the chain instead of executing the
+    // task when an upstream chain was skipped.
+    __device__ bool any_input_skipped() const override {
+        return check_args_skipped<0>();
+    }
+
+    // Cancel this chain when an upstream got skipped. Mirrors the
+    // filter_passed=false end-of-chain bookkeeping in run() so the
+    // cancellation path looks identical to "ran and got filtered". The
+    // caller (drain_holder_queue or close_holder_queue) frees the task
+    // memory after this returns.
+    __device__ void cancel_chain() override {
+        if constexpr (TaskIndex + 1 >= TaskPathType::task_count) {
+            // Type-deduce the output future shape exactly like the success
+            // path in run() does, so we hit set_skipped() on the right
+            // DeviceFuture<Ts...>* without needing a runtime tag. Even
+            // though we don't have a real `results` value here, decltype()
+            // is well-formed because execute_chain's type machinery is all
+            // compile-time.
+            if (this->future_ptr != nullptr) {
+                using ChainResultType = decltype(
+                    std::declval<FlowTask&>().template execute_chain<0>(
+                        std::declval<ArgPack<Args...>&>(),
+                        std::declval<typename std::remove_reference_t<TaskPathType>::template TaskPathContext<FlowTask>&>()
+                    )
+                );
+                if constexpr (is_arg_pack_v<ChainResultType>) {
+                    using ResultTuple = typename std::decay_t<ChainResultType>::as_tuple_type;
+                    using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                    auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                    future->set_skipped();
+                } else if constexpr (is_cuda_tuple<ChainResultType>::value) {
+                    using FutureType = typename TupleToDeviceFuture<std::decay_t<ChainResultType>>::type;
+                    auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                    future->set_skipped();
+                }
+            }
+            if (this->parent_reducer_ptr != nullptr) {
+                atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+            }
+        }
+    }
+
 private:
     template<size_t Index>
     __device__ bool check_args_ready() const {
@@ -816,15 +893,33 @@ private:
         } else {
             using ArgType = typename std::tuple_element<Index, std::tuple<Args...>>::type;
             auto& arg = args.template get<Index>();
-            
-            // Check if this arg is a DeviceFuture pointer
+
+            // A DeviceFuture arg counts as resolved if it's ready (real
+            // result) or was_skipped (no result will come). Either lets us
+            // make a decision; the drain picks submit vs cancel from there.
             if constexpr (is_device_future_ptr<ArgType>::value) {
-                if (arg != nullptr && !arg->is_ready()) {
-                    return false;  // Future not ready
+                if (arg != nullptr && !arg->is_ready() && !arg->was_skipped) {
+                    return false;
                 }
             }
-            
+
             return check_args_ready<Index + 1>();
+        }
+    }
+
+    template<size_t Index>
+    __device__ bool check_args_skipped() const {
+        if constexpr (Index >= sizeof...(Args)) {
+            return false;
+        } else {
+            using ArgType = typename std::tuple_element<Index, std::tuple<Args...>>::type;
+            auto& arg = args.template get<Index>();
+            if constexpr (is_device_future_ptr<ArgType>::value) {
+                if (arg != nullptr && arg->was_skipped) {
+                    return true;
+                }
+            }
+            return check_args_skipped<Index + 1>();
         }
     }
     
@@ -966,7 +1061,12 @@ public:
                 ctx.filter_passed = apply_holder(holder, current_args, ctx);
 
                 if (!ctx.filter_passed) {
-                    // Filter failed - return default with same type as successful execution
+                    // User filter explicitly rejected — distinguish this from
+                    // filter_passed=false set by SUBFLOW/WHILE_BODY/etc. that
+                    // spawn their own continuation. End-of-chain skip
+                    // propagation in run() gates on was_skipped so it only
+                    // fires for actual user-filter rejection.
+                    ctx.was_skipped = true;
                     using success_type = decltype(execute_chain<Index + 1>(current_args, ctx));
                     return success_type{};
                 }

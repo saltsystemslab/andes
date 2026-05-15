@@ -146,6 +146,32 @@ __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t
 
 
 
+// Walk the (post-swap, now-active) holder queue and cancel every task in it.
+// Invoked from swap_and_drain_holder_queues when the previous drain pass
+// made zero forward progress (no task was either submitted or cancelled) —
+// that means every remaining task is stuck on a future no one will ever
+// resolve, and we'd otherwise loop forever. Cancelling propagates skip
+// through each task's chain (FlowTask::cancel_chain marks future_ptr skipped
+// when end-of-chain and decrements parent_reducer) and frees the task.
+template <typename Executor>
+__global__ void close_holder_queue(Executor* executor, uint64_t n_tasks, uint64_t n_blocks, uint32_t round){
+    __threadfence();
+    uint64_t tid = gpu_error::get_tid();
+    if (tid >= n_tasks) return;
+
+    auto task = executor->holder_queue.read_active_task_by_task_id(tid);
+    task->cancel_chain();
+    andes::global_free(task);
+
+    if (tid == 0){
+        uint32_t active = executor->holder_queue.get_active_queue();
+        executor->holder_queue.reset_queue(active);
+    }
+    executor->holder_queue.reset_queue_block(executor->holder_queue.get_active_queue(), tid);
+    __threadfence();
+}
+
+
 template <typename Executor>
 __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t active_queue_n_blocks, uint32_t active_queue, uint32_t round){
 
@@ -155,8 +181,9 @@ __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t activ
 
     if (tid >= active_queue_n_blocks) return;
 
+    bool made_progress = false;
     if (tid == 0){
-        andes_assert(executor->holder_queue.assert_tasks_drained(), "Design Bug: Holder Queue must drain at least one task when drain is called\n");
+        made_progress = executor->holder_queue.assert_tasks_drained();
         executor->holder_queue.switch_active_queue();
         // Reset the old active queue (now passive) task count
         executor->holder_queue.reset_queue(active_queue);
@@ -167,14 +194,28 @@ __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t activ
 
     __threadfence();
 
+    if (tid == 0 && !made_progress){
+        // No task became ready and none were cancelled either — every
+        // remaining task is permanently blocked. Sweep the holder queue
+        // (now the new active queue after swap) and cancel every task so
+        // the executor can terminate. This is the holder-queue closing
+        // pass; it replaces the old andes_assert that fired on stalls.
+        uint32_t new_active = executor->holder_queue.get_active_queue();
+        uint64_t n_remaining = executor->holder_queue.get_active_n_tasks();
+        if (n_remaining > 0){
+            uint64_t n_close_blocks = (n_remaining-1)/Executor::ExecutorBlockSize+1;
+            close_holder_queue<Executor><<<n_close_blocks, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, n_remaining, n_close_blocks, round);
+        }
+    }
 }
 
 
 //signal a drain of the holder queue system.
 // host cleanup calls this kernel.
-//pull from active queue and either 
-// 1) reenqueue into executor.
-// 2) defer to the next iteration of the holder.
+//pull from active queue and either
+// 1) reenqueue into executor (task is fully resolved),
+// 2) cancel its chain (task is resolved but an upstream got skipped),
+// 3) defer to the next iteration of the holder (still pending).
 template <typename Executor>
 __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
 
@@ -186,19 +227,22 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
 
     uint32_t active_queue = executor->holder_queue.get_active_queue();
 
-    //printf("Reading active queue as %u\n", active_queue);
-
     auto task = executor->holder_queue.read_active_task_by_task_id(tid);
 
     bool is_ready = task->ready();
-    //printf("drain_holder_queue: task %p ready=%d\n", task, is_ready);
 
     if (is_ready){
-        //printf("Launching task %p to main queue\n", task);
-        executor->submit(task, round);
+        // Resolved: real result available, or every input is was_skipped.
+        // The latter means an upstream chain was cancelled — propagate skip
+        // through this task's chain rather than running it.
+        if (task->any_input_skipped()){
+            task->cancel_chain();
+            andes::global_free(task);
+        } else {
+            executor->submit(task, round);
+        }
         executor->holder_queue.set_tasks_enqueued();
     } else {
-        //printf("Deferring task %p back to holder queue\n", task);
         executor->holder_queue.enqueue_to_passive_queue(task);
     }
 
@@ -889,7 +933,13 @@ public:
         if (err != cudaSuccess) {
             printf("Executor launch error: %s\n", cudaGetErrorString(err));
         }
-        
+
+        // Finalize any tracked handle whose device future the kernel never
+        // wrote — flip was_skipped=true so the host can distinguish "kernel
+        // ran with no terminal reached" from "kernel hasn't run yet". Done
+        // before clear() so we walk the still-populated list.
+        ActiveHandleManager::instance().finalize_all();
+
         // Clear handles after tasks complete
         ActiveHandleManager::instance().clear();
 

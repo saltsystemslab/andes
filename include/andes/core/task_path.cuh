@@ -283,6 +283,12 @@ public:
         uint32_t block_id;  // Block ID within task (0 to block_size-1)
         uint32_t tile_id;   // Tile ID within block (0 to tile_size-1)
         bool filter_passed;  // Thread-local filter state
+        // True when the chain was rejected by a user FILTER specifically (not
+        // just suppressed by SUBFLOW/WHILE_BODY/REDUCE etc. spawning their
+        // own continuation). End-of-chain skip propagation gates on this so
+        // it doesn't fire for legitimate "task spawned its own continuation"
+        // patterns.
+        bool was_skipped;
         bool is_first;       // True if this thread is the designated "first" (tid==0)
         bool in_recurse;     // True when executing inside a recurse functor
 
@@ -474,7 +480,8 @@ public:
     template<typename FlowTaskType>
     __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0, uint32_t tile_id = 0) {
         // Use the tid passed from executor (already gated and calculated correctly)
-        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true, false, false};
+        // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false, in_recurse=false
+        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, tile_id, true, false, false, false};
         ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
         return ctx;
     }

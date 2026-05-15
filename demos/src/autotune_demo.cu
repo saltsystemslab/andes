@@ -76,11 +76,15 @@ int main() {
     TestExecutor* executor = TestExecutor::generate_on_device(20, 1000000, 10000, 1024);
 
     // The two tunable operations:
-    // - HeavyCompute: try blocks 32-512 (compute-bound, benefits from occupancy)
+    // - HeavyCompute: try blocks 32-256 (compute-bound, benefits from occupancy)
     // - Reduce: try blocks 32-256 (atomic-bound, smaller may reduce contention)
+    //
+    // 256 is the default Executor<GpuTaskBase*>::ExecutorBlockSize, so that's
+    // the hard upper bound here. Override the executor's block size template
+    // arg to push the range higher.
     auto pipeline = flow(executor)
         .for_each(SpawnTasks{})
-        .transform(op(HeavyCompute{}).block_range<32, 512>())
+        .transform(op(HeavyCompute{}).block_range<32, 256>())
         .filter(AboveThreshold{})
         .reduce(op(ReducerWrapper<SumReducer>{}).block_range<32, 256>());
 

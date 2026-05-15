@@ -23,9 +23,14 @@ static void ensure_inline_optimization_allocator() {
 
 // ============================================================================
 // Functors shared across the inline-path tests.
+//
+// NB: `GenerateNU64` is named to distinguish it from `GenerateN` in
+// device_flow_wrapper.cu — both would be at file scope so a clash would
+// trip ODR when the monolithic allTests target links all wrappers
+// together.
 // ============================================================================
 
-struct GenerateN {
+struct GenerateNU64 {
     uint64_t n;
     template<typename Ctx>
     __device__ DIMS<1> operator()(Ctx& ctx, int) const {
@@ -107,7 +112,7 @@ int test_inline_trait_for_each_first() {
     // Group 0 is [BUILD_METADATA, FOR_EACH], block_size==1, inline-safe.
     TestExecutor* dummy = nullptr;
     auto f = flow(dummy)
-        .for_each(GenerateN{4})
+        .for_each(GenerateNU64{4})
         .transform(TidPlusOne{})
         .reduce(SumReducer{});
     using FT = decltype(f);
@@ -126,7 +131,7 @@ int test_inline_trait_transform_first() {
     TestExecutor* dummy = nullptr;
     auto f = flow(dummy)
         .transform(AddOne{})
-        .for_each(GenerateN{4})
+        .for_each(GenerateNU64{4})
         .reduce(SumReducer{});
     using FT = decltype(f);
     using TP = TaskPath<FT, TestExecutor>;
@@ -145,7 +150,7 @@ int test_inline_trait_block_size_gt_one() {
     TestExecutor* dummy = nullptr;
     auto f = flow(dummy)
         .transform(AddOne{}).block<4>()
-        .for_each(GenerateN{4})
+        .for_each(GenerateNU64{4})
         .reduce(SumReducer{});
     using FT = decltype(f);
     using TP = TaskPath<FT, TestExecutor>;
@@ -161,7 +166,7 @@ int test_inline_trait_may_smem_alloc_opt_out() {
     // looks inline-safe.  Compile-time trait check only — no kernel launch.
     TestExecutor* dummy = nullptr;
     auto f = flow(dummy)
-        .for_each(for_each_builder(GenerateN{4}).may_smem_alloc())
+        .for_each(for_each_builder(GenerateNU64{4}).may_smem_alloc())
         .transform(TidPlusOne{})
         .reduce(SumReducer{});
     using FT = decltype(f);
@@ -184,7 +189,7 @@ int test_inline_trait_may_smem_alloc_fallback_runs() {
     if (!executor) return TEST_FAILURE;
 
     auto main_flow = flow(executor)
-        .for_each(for_each_builder(GenerateN{N}).may_smem_alloc())
+        .for_each(for_each_builder(GenerateNU64{N}).may_smem_alloc())
         .transform(TidPlusOne{})
         .reduce(SumReducer{});
 
@@ -219,7 +224,7 @@ int test_main_flow_inline_for_each_reduce() {
     if (!executor) return TEST_FAILURE;
 
     auto main_flow = flow(executor)
-        .for_each(GenerateN{N})
+        .for_each(GenerateNU64{N})
         .transform(TidPlusOne{})
         .reduce(SumReducer{});
 
@@ -258,7 +263,7 @@ int test_subflow_inline_for_each_reduce() {
     cudaMemset(d_result, 0, sizeof(int));
 
     auto inner = flow(executor)
-        .for_each(GenerateN{N})
+        .for_each(GenerateNU64{N})
         .transform(TidPlusOne{})
         .reduce(SumReducer{});
 
@@ -361,7 +366,7 @@ int test_fallback_transform_first() {
 
     auto main_flow = flow(executor)
         .transform(AddOne{})
-        .for_each(GenerateN{N})
+        .for_each(GenerateNU64{N})
         .transform(TidPlusOne{})
         .reduce(SumReducer{});
 
@@ -403,7 +408,7 @@ struct SpawnInlineForEach {
     template<typename Ctx>
     __device__ CudaTuple<> operator()(Ctx& ctx, int) const {
         auto f = flow(exec)
-            .for_each(GenerateN{4})
+            .for_each(GenerateNU64{4})
             .transform(WriteAtIndex{arr});
         f.submit(ctx.round, 0);
         return wrap();
@@ -456,7 +461,7 @@ struct SpawnDeviceFinalizeInline {
     template<typename Ctx>
     __device__ CudaTuple<> operator()(Ctx& ctx, int input) const {
         auto inner = flow(exec)
-            .for_each(GenerateN{4})
+            .for_each(GenerateNU64{4})
             .transform(TidPlusOne{})
             .reduce(SumReducer{});
         auto fin = inner.device_finalize();

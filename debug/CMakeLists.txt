@@ -10,5 +10,12 @@ ConfigureExecutableAndes(once_reducer_test once_reducer_test.cu "${CMAKE_CURRENT
 ConfigureExecutableAndes(minmax_reducer_test minmax_reducer_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(close_test close_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(local_vector_test local_vector_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
-ConfigureExecutableAndes(memory_safety_demo memory_safety_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
+# memory_safety_demo uses the ANDES_TRACK_ALLOCS take_snapshot / diff_against
+# API to bracket allocations. Those symbols only exist when that mode is on,
+# so only configure the target when -DANDES_TRACK_ALLOCS=ON is set. The demo
+# is meaningless without the tracker anyway — its scenarios exercise its
+# detection paths.
+if(ANDES_TRACK_ALLOCS)
+  ConfigureExecutableAndes(memory_safety_demo memory_safety_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 

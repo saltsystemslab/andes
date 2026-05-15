@@ -38,8 +38,7 @@ int main() {
     auto handle = finalized.submit(42);
     executor->launch_tasks();
     
-    auto result_tuple = handle.get();
-    int result = result_tuple.template get<0>();
+    int result = handle.get();
     
     printf("Result: %d (expected 86)\n", result);
     

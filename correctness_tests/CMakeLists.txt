@@ -242,9 +242,17 @@ ConfigureTestExecutable(inline_optimization_tests
     ${GALLATIN_SRC})
 
 # ── allTests (monolithic, links full static_test_lib) ────────────────
+# EXCLUDE_FROM_ALL: each per-suite wrapper TU defines its own test_* helpers
+# at file scope (some shared names like test_min_reducer_int are defined in
+# multiple wrappers — fine for per-binary linking, ODR-violating only here),
+# and linking everything into one binary trips host-side multiple-definition
+# and device-side nvlink prototype-mismatch errors. The umbrella `all_tests`
+# custom target below (which depends on every per-suite binary) is the
+# normal entry point. allTests is kept for ad-hoc monolithic profiling but
+# off the default build.
 file(GLOB_RECURSE sources ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
 
-add_executable(allTests "${sources}")
+add_executable(allTests EXCLUDE_FROM_ALL "${sources}")
 
 set_target_properties(allTests PROPERTIES
     CUDA_ARCHITECTURES ${GPU_ARCHS}

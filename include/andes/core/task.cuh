@@ -760,14 +760,29 @@ public:
                             // ArgPack case
                             using ResultTuple = typename std::decay_t<decltype(results)>::as_tuple_type;
                             using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
-                            auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                            using FutureValueType = typename std::remove_pointer<FutureType>::type;
+                            auto* future = reinterpret_cast<FutureValueType*>(this->future_ptr);
                             future->set(argpack_to_tuple(results));
+                            // If this was a flow-managed intermediary that chains to another
+                            // future (SUBFLOW/DEVICE_SUBFLOW last-in-chain), free it now
+                            // that the result has been propagated.
+                            if (future->flow_managed && future->chained_future != nullptr) {
+                                if (andes::claim_framework_slot(future, future->fw_slot)) {
+                                    andes::global_free(future);
+                                }
+                            }
                         } else if constexpr (is_cuda_tuple<decltype(results)>::value) {
                             // CudaTuple case
                             using ResultTuple = std::decay_t<decltype(results)>;
                             using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
-                            auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                            using FutureValueType = typename std::remove_pointer<FutureType>::type;
+                            auto* future = reinterpret_cast<FutureValueType*>(this->future_ptr);
                             future->set(results);
+                            if (future->flow_managed && future->chained_future != nullptr) {
+                                if (andes::claim_framework_slot(future, future->fw_slot)) {
+                                    andes::global_free(future);
+                                }
+                            }
                         }
                     }
                 }
@@ -1228,9 +1243,23 @@ public:
                     );
 
                     andes_assert(continuation_task != nullptr, "Bad continuation task allocation\n");
-                    
+
                     ctx.executor->defer(continuation_task);
 
+                } else {
+                    // SUBFLOW is last in the outer chain. Chain subflow_future to the
+                    // outer future so the inner subflow's final run() propagates the
+                    // result and then eagerly frees subflow_future (flow_managed +
+                    // chained_future != nullptr triggers the free in run()).
+                    if (this->future_ptr != nullptr) {
+                        subflow_future->chained_future = this->future_ptr;
+                    }
+                    // Let set() decrement the outer reducer when the inner subflow finishes.
+                    subflow_future->parent_reducer = ctx.current_task->reducer_ptr;
+                    // Decrement the grandparent reducer now (mirrors DEVICE_SUBFLOW).
+                    if (this->parent_reducer_ptr != nullptr) {
+                        atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+                    }
                 }
                 
                 // Mark filter_passed=false so current task doesn't create continuation

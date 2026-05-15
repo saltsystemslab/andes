@@ -71,9 +71,16 @@ public:
     virtual ~FrontierDispatcherBase() = default;
     /** Returns true if queue has pending control blocks (head < tail). */
     virtual bool has_pending() const = 0;
-    /** Launches the dispatcher graph (drains the queue). Synchronous: blocks
-        until the graph completes. */
+    /** Launches the dispatcher graph standalone (drains the queue). Blocks
+        until the graph completes. Used by host-loop integrations; the
+        primary integration is via embedded child graph nodes (see
+        get_drain_graph()). */
     virtual void run() = 0;
+    /** Returns the host-side cudaGraph_t used to drain this dispatcher.
+        executor_graph.cuh embeds this as a child graph node inside the
+        executor's WHILE body so the whole flow runs from a single host
+        cudaGraphLaunch. */
+    virtual cudaGraph_t get_drain_graph() const = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -131,6 +138,10 @@ struct FrontierDispatcher : public FrontierDispatcherBase {
         if (err != cudaSuccess) {
             printf("Frontier dispatcher launch error: %s\n", cudaGetErrorString(err));
         }
+    }
+
+    __host__ cudaGraph_t get_drain_graph() const override {
+        return graph;
     }
 };
 
@@ -251,8 +262,7 @@ template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
 __global__ void frontier_graph_controller(
     FrontierDispatcher<Lambda, BlockSize, ArgPackType, ExecBlockSize,
                        TaskPathType, ExecutorType, ContinuationIndex,
-                       InitialArgsTuple>* state,
-    cudaGraphConditionalHandle handle
+                       InitialArgsTuple>* state
 ) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
 
@@ -260,51 +270,35 @@ __global__ void frontier_graph_controller(
     using FCB = FrontierControlBlock<AP>;
 
     FCB* control = state->current_control;
+    if (control == nullptr) return;
 
-    if (control != nullptr) {
-        uint32_t active   = control->active;
-        uint32_t next_idx = active ^ 1;
-        control->counts[active] = 0;
-        uint32_t next_n = control->counts[next_idx];
+    uint32_t active   = control->active;
+    uint32_t next_idx = active ^ 1;
+    control->counts[active] = 0;
+    uint32_t next_n = control->counts[next_idx];
 
-        if (next_n > 0) {
-            // More rounds — same control block, swap active.
-            control->active = next_idx;
-        } else {
-            // Drain: free buffers + control; decrement parent reducer.
-            if (control->parent_reducer_ptr != nullptr) {
-                atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
-                    control->parent_reducer_ptr)->pending_defers, 1);
-            }
-            andes::global_free(control->buffers[0]);
-            andes::global_free(control->buffers[1]);
-            andes::global_free(control);
-            state->current_control = nullptr;
-            atomicSub(&g_andes_pending_dispatcher_items, 1u);
+    if (next_n > 0) {
+        // More rounds — same control block, swap active.
+        control->active = next_idx;
+    } else {
+        if (control->parent_reducer_ptr != nullptr) {
+            atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
+                control->parent_reducer_ptr)->pending_defers, 1);
         }
+        andes::global_free(control->buffers[0]);
+        andes::global_free(control->buffers[1]);
+        andes::global_free(control);
+        state->current_control = nullptr;
+        atomicSub(&g_andes_pending_dispatcher_items, 1u);
     }
-
-    // If no current and queue non-empty, dequeue.
-    if (state->current_control == nullptr) {
-        uint32_t head = state->queue_head;
-        uint32_t tail = state->queue_tail;
-        if (head < tail) {
-            uint32_t idx = head % FrontierDispatcher<Lambda, BlockSize,
-                ArgPackType, ExecBlockSize, TaskPathType, ExecutorType,
-                ContinuationIndex, InitialArgsTuple>::QUEUE_CAPACITY;
-            state->current_control = state->queue[idx];
-            state->queue_head = head + 1;
-        }
-    }
-
-    // Continue iterating if we still have work.
-    uint32_t cont = (state->current_control != nullptr) ? 1u : 0u;
-    cudaGraphSetConditional(handle, cont);
 }
 
 // ---------------------------------------------------------------------------
-// Initial setup kernel — primes the dispatcher graph's WHILE handle and
-// dequeues the first item if current_control is null.
+// Setup kernel: dequeues an item if current_control is null.
+// Replaces the WHILE-based dispatcher with a one-shot setup+worker+controller
+// sequence that the executor's outer WHILE iterates. Required because
+// cudaGraphAddNode(type=Graph) clones the child graph, breaking conditional-
+// handle binding — we can't use the dispatcher's own WHILE once embedded.
 // ---------------------------------------------------------------------------
 template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
          uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
@@ -312,24 +306,19 @@ template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
 __global__ void frontier_graph_setup(
     FrontierDispatcher<Lambda, BlockSize, ArgPackType, ExecBlockSize,
                        TaskPathType, ExecutorType, ContinuationIndex,
-                       InitialArgsTuple>* state,
-    cudaGraphConditionalHandle handle
+                       InitialArgsTuple>* state
 ) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-
-    if (state->current_control == nullptr) {
-        uint32_t head = state->queue_head;
-        uint32_t tail = state->queue_tail;
-        if (head < tail) {
-            uint32_t idx = head % FrontierDispatcher<Lambda, BlockSize,
-                ArgPackType, ExecBlockSize, TaskPathType, ExecutorType,
-                ContinuationIndex, InitialArgsTuple>::QUEUE_CAPACITY;
-            state->current_control = state->queue[idx];
-            state->queue_head = head + 1;
-        }
+    if (state->current_control != nullptr) return;
+    uint32_t head = state->queue_head;
+    uint32_t tail = state->queue_tail;
+    if (head < tail) {
+        uint32_t idx = head % FrontierDispatcher<Lambda, BlockSize,
+            ArgPackType, ExecBlockSize, TaskPathType, ExecutorType,
+            ContinuationIndex, InitialArgsTuple>::QUEUE_CAPACITY;
+        state->current_control = state->queue[idx];
+        state->queue_head = head + 1;
     }
-    uint32_t cont = (state->current_control != nullptr) ? 1u : 0u;
-    cudaGraphSetConditional(handle, cont);
 }
 
 // ---------------------------------------------------------------------------
@@ -365,11 +354,12 @@ __host__ void build_frontier_dispatcher_graph(
     cudaGraph_t g;
     cudaGraphCreate(&g, 0);
 
-    cudaGraphConditionalHandle h;
-    cudaGraphConditionalHandleCreate(&h, g, 0u, cudaGraphCondAssignDefault);
-    d->continue_handle = h;
-
-    // setup -> WHILE { worker, controller }
+    // Flat setup -> worker -> controller, NO internal WHILE. The graph is
+    // embedded as a child graph node inside the executor's WHILE body so
+    // the executor's outer WHILE iterates the dispatcher one round at a
+    // time. (Child-graph nodes clone their topology on add, so any internal
+    // conditional handles get re-scoped and the dispatcher's kernels can no
+    // longer set them. Single-iteration topology sidesteps the issue.)
     cudaGraphNodeParams setup_p{};
     setup_p.type = cudaGraphNodeTypeKernel;
     setup_p.kernel.func     = (void*)(&frontier_graph_setup<Lambda, BlockSize, ArgPackType,
@@ -379,20 +369,10 @@ __host__ void build_frontier_dispatcher_graph(
     setup_p.kernel.gridDim  = dim3(1,1,1);
     setup_p.kernel.blockDim = dim3(1,1,1);
     Disp* d_arg     = d;
-    cudaGraphConditionalHandle h_arg = h;
-    void* setup_args[] = { &d_arg, &h_arg };
+    void* setup_args[] = { &d_arg };
     setup_p.kernel.kernelParams = setup_args;
     cudaGraphNode_t setup_n;
     cudaGraphAddNode(&setup_n, g, nullptr, 0, &setup_p);
-
-    cudaGraphNodeParams while_p{};
-    while_p.type = cudaGraphNodeTypeConditional;
-    while_p.conditional.handle = h;
-    while_p.conditional.type   = cudaGraphCondTypeWhile;
-    while_p.conditional.size   = 1;
-    cudaGraphNode_t while_n;
-    cudaGraphAddNode(&while_n, g, &setup_n, 1, &while_p);
-    cudaGraph_t body = while_p.conditional.phGraph_out[0];
 
     cudaGraphNodeParams worker_p{};
     worker_p.type = cudaGraphNodeTypeKernel;
@@ -406,7 +386,7 @@ __host__ void build_frontier_dispatcher_graph(
     void* worker_args[] = { &d_arg };
     worker_p.kernel.kernelParams = worker_args;
     cudaGraphNode_t worker_n;
-    cudaGraphAddNode(&worker_n, body, nullptr, 0, &worker_p);
+    cudaGraphAddNode(&worker_n, g, &setup_n, 1, &worker_p);
 
     cudaGraphNodeParams ctrl_p{};
     ctrl_p.type = cudaGraphNodeTypeKernel;
@@ -416,10 +396,10 @@ __host__ void build_frontier_dispatcher_graph(
                                                                 InitialArgsTuple>);
     ctrl_p.kernel.gridDim  = dim3(1,1,1);
     ctrl_p.kernel.blockDim = dim3(1,1,1);
-    void* ctrl_args[] = { &d_arg, &h_arg };
+    void* ctrl_args[] = { &d_arg };
     ctrl_p.kernel.kernelParams = ctrl_args;
     cudaGraphNode_t ctrl_n;
-    cudaGraphAddNode(&ctrl_n, body, &worker_n, 1, &ctrl_p);
+    cudaGraphAddNode(&ctrl_n, g, &worker_n, 1, &ctrl_p);
 
     cudaGraphInstantiateParams ip{};
     cudaGraphExec_t e = nullptr;
@@ -486,6 +466,14 @@ public:
             }
         }
         return any;
+    }
+
+    /** Returns the current set of registered dispatchers — used by the
+        executor's graph builder to embed each dispatcher's drain-graph as
+        a child graph node inside the executor's WHILE body. */
+    std::vector<FrontierDispatcherBase*> get_all() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return dispatchers_;
     }
 };
 

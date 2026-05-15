@@ -82,6 +82,10 @@ struct WaveDispatcher : public WaveDispatcherBase {
             printf("Wave dispatcher launch error: %s\n", cudaGetErrorString(err));
         }
     }
+
+    __host__ cudaGraph_t get_drain_graph() const override {
+        return graph;
+    }
 };
 
 template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
@@ -134,8 +138,7 @@ template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPac
 __global__ void wave_graph_controller(
     WaveDispatcher<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
                    TaskPathType, ExecutorType, ContinuationIndex,
-                   InitialArgsTuple>* state,
-    cudaGraphConditionalHandle handle
+                   InitialArgsTuple>* state
 ) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
 
@@ -182,21 +185,6 @@ __global__ void wave_graph_controller(
             atomicSub(&g_andes_pending_dispatcher_items, 1u);
         }
     }
-
-    if (state->current_control == nullptr) {
-        uint32_t head = state->queue_head;
-        uint32_t tail = state->queue_tail;
-        if (head < tail) {
-            uint32_t idx = head % WaveDispatcher<Lambda, Selector, BlockSize,
-                ArgPackType, ExecBlockSize, TaskPathType, ExecutorType,
-                ContinuationIndex, InitialArgsTuple>::QUEUE_CAPACITY;
-            state->current_control = state->queue[idx];
-            state->queue_head = head + 1;
-        }
-    }
-
-    uint32_t cont = (state->current_control != nullptr) ? 1u : 0u;
-    cudaGraphSetConditional(handle, cont);
 }
 
 template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
@@ -205,23 +193,19 @@ template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPac
 __global__ void wave_graph_setup(
     WaveDispatcher<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
                    TaskPathType, ExecutorType, ContinuationIndex,
-                   InitialArgsTuple>* state,
-    cudaGraphConditionalHandle handle
+                   InitialArgsTuple>* state
 ) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    if (state->current_control == nullptr) {
-        uint32_t head = state->queue_head;
-        uint32_t tail = state->queue_tail;
-        if (head < tail) {
-            uint32_t idx = head % WaveDispatcher<Lambda, Selector, BlockSize,
-                ArgPackType, ExecBlockSize, TaskPathType, ExecutorType,
-                ContinuationIndex, InitialArgsTuple>::QUEUE_CAPACITY;
-            state->current_control = state->queue[idx];
-            state->queue_head = head + 1;
-        }
+    if (state->current_control != nullptr) return;
+    uint32_t head = state->queue_head;
+    uint32_t tail = state->queue_tail;
+    if (head < tail) {
+        uint32_t idx = head % WaveDispatcher<Lambda, Selector, BlockSize,
+            ArgPackType, ExecBlockSize, TaskPathType, ExecutorType,
+            ContinuationIndex, InitialArgsTuple>::QUEUE_CAPACITY;
+        state->current_control = state->queue[idx];
+        state->queue_head = head + 1;
     }
-    uint32_t cont = (state->current_control != nullptr) ? 1u : 0u;
-    cudaGraphSetConditional(handle, cont);
 }
 
 template<typename Disp>
@@ -253,10 +237,7 @@ __host__ void build_wave_dispatcher_graph(
     cudaGraph_t g;
     cudaGraphCreate(&g, 0);
 
-    cudaGraphConditionalHandle h;
-    cudaGraphConditionalHandleCreate(&h, g, 0u, cudaGraphCondAssignDefault);
-    d->continue_handle = h;
-
+    // Flat setup -> worker -> controller; executor's outer WHILE iterates.
     cudaGraphNodeParams setup_p{};
     setup_p.type = cudaGraphNodeTypeKernel;
     setup_p.kernel.func     = (void*)(&wave_graph_setup<Lambda, Selector, BlockSize, ArgPackType,
@@ -265,20 +246,10 @@ __host__ void build_wave_dispatcher_graph(
     setup_p.kernel.gridDim  = dim3(1,1,1);
     setup_p.kernel.blockDim = dim3(1,1,1);
     Disp* d_arg     = d;
-    cudaGraphConditionalHandle h_arg = h;
-    void* setup_args[] = { &d_arg, &h_arg };
+    void* setup_args[] = { &d_arg };
     setup_p.kernel.kernelParams = setup_args;
     cudaGraphNode_t setup_n;
     cudaGraphAddNode(&setup_n, g, nullptr, 0, &setup_p);
-
-    cudaGraphNodeParams while_p{};
-    while_p.type = cudaGraphNodeTypeConditional;
-    while_p.conditional.handle = h;
-    while_p.conditional.type   = cudaGraphCondTypeWhile;
-    while_p.conditional.size   = 1;
-    cudaGraphNode_t while_n;
-    cudaGraphAddNode(&while_n, g, &setup_n, 1, &while_p);
-    cudaGraph_t body = while_p.conditional.phGraph_out[0];
 
     cudaGraphNodeParams worker_p{};
     worker_p.type = cudaGraphNodeTypeKernel;
@@ -291,7 +262,7 @@ __host__ void build_wave_dispatcher_graph(
     void* worker_args[] = { &d_arg };
     worker_p.kernel.kernelParams = worker_args;
     cudaGraphNode_t worker_n;
-    cudaGraphAddNode(&worker_n, body, nullptr, 0, &worker_p);
+    cudaGraphAddNode(&worker_n, g, &setup_n, 1, &worker_p);
 
     cudaGraphNodeParams ctrl_p{};
     ctrl_p.type = cudaGraphNodeTypeKernel;
@@ -300,10 +271,10 @@ __host__ void build_wave_dispatcher_graph(
                                                             ContinuationIndex, InitialArgsTuple>);
     ctrl_p.kernel.gridDim  = dim3(1,1,1);
     ctrl_p.kernel.blockDim = dim3(1,1,1);
-    void* ctrl_args[] = { &d_arg, &h_arg };
+    void* ctrl_args[] = { &d_arg };
     ctrl_p.kernel.kernelParams = ctrl_args;
     cudaGraphNode_t ctrl_n;
-    cudaGraphAddNode(&ctrl_n, body, &worker_n, 1, &ctrl_p);
+    cudaGraphAddNode(&ctrl_n, g, &worker_n, 1, &ctrl_p);
 
     cudaGraphInstantiateParams ip{};
     cudaGraphExec_t e = nullptr;

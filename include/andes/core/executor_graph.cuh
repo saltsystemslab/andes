@@ -452,16 +452,14 @@ __global__ void graph_probe_finalize(Executor* exec) {
         if (exec->get_n_live_tasks(next_round, q) != 0) { any_live = true; break; }
     }
     // Mirror the CDP2 spin-until-empty style: keep the WHILE alive while
-    // deferred tasks remain so the holder_drain has a chance to re-enqueue
-    // resolved deferreds (reducer-based futures get set during executor
-    // work). Exception: if any frontier/wave dispatcher items are pending,
-    // their resolution requires the host loop to drain dispatchers — yield
-    // back to host so it can run them, then re-enter the executor graph.
-    if (!any_live && exec->get_deferred_tasks_count() != 0) {
-        if (g_andes_pending_dispatcher_items == 0) {
-            any_live = true;  // stay and spin like CDP2
-        }
-        // else: fall through, any_live stays false → exit, host drains.
+    // deferred tasks remain. Holder_drain re-enqueues resolved deferreds,
+    // and dispatcher child graphs in the same WHILE body drain pending
+    // frontier/wave items in-line (setting futures, decrementing reducer
+    // pending_defers) — so what previously required a host loop now
+    // resolves entirely on-device.
+    if (!any_live) {
+        if (exec->get_deferred_tasks_count() != 0) any_live = true;
+        else if (g_andes_pending_dispatcher_items != 0) any_live = true;
     }
 
 #ifdef ANDES_GRAPH_DEBUG
@@ -733,6 +731,31 @@ __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr
             dim3(1,1,1), exec_block, 0, args, &gs.holder_swap_node);
 
         prev = if_node;
+    }
+
+    // -- Embedded frontier/wave dispatcher child graphs (after holder drain;
+    // see comment above). Each registered dispatcher's drain graph is added
+    // as a child graph node so the whole executor/dispatcher loop runs in a
+    // single host-launched graph. Dispatcher kernels are pure (no CDP2, no
+    // device-side graph launches); their controllers atomically decrement
+    // g_andes_pending_dispatcher_items so probe_finalize knows when to exit.
+    // NB: Registry is read at graph-build time. GraphBuilder::build() runs
+    // lazily on the first launch_tasks() after the walker has registered
+    // dispatchers at submit() time, so single-flow-per-executor sees every
+    // needed dispatcher here.
+    {
+        auto dispatchers =
+            FrontierDispatcherGlobalRegistry::instance().get_all();
+        for (auto* d : dispatchers) {
+            cudaGraph_t child = d->get_drain_graph();
+            if (child == nullptr) continue;
+            cudaGraphNodeParams p = {};
+            p.type = cudaGraphNodeTypeGraph;
+            p.graph.graph = child;
+            cudaGraphNode_t child_n;
+            cudaGraphAddNode(&child_n, round_body, &prev, 1, &p);
+            prev = child_n;
+        }
     }
 
     // -- probe_finalize tail

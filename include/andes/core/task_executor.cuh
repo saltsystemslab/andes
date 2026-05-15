@@ -911,17 +911,11 @@ public:
             return;
         }
 
-        // Host loop: alternate executor-graph rounds with frontier dispatcher
-        // drains until both quiesce. Each pass drains executor's CDP2-free
-        // queues, then the frontier dispatchers, then re-runs the executor
-        // graph in case the frontiers submitted continuations.
-        constexpr int MAX_PASSES = 1024;
-        for (int pass = 0; pass < MAX_PASSES; ++pass) {
-            graph_launch_tasks<my_type>((void*)this);
-            bool any_frontier_ran =
-                FrontierDispatcherGlobalRegistry::instance().drain_pending();
-            if (!any_frontier_ran) break;
-        }
+        // Single graph launch: the executor's WHILE body contains the
+        // frontier/wave dispatcher child graphs, so executor rounds and
+        // dispatcher drains alternate entirely on-device until both
+        // quiesce.
+        graph_launch_tasks<my_type>((void*)this);
 #else
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
 

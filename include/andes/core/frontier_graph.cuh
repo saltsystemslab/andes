@@ -500,13 +500,8 @@ register_frontier_dispatcher(Lambda lambda, uint32_t smem_bytes,
                                     InitialArgsTuple>;
     return FrontierDispatcherGlobalRegistry::instance().template get_or_create<Disp>(
         [=]() -> Disp* {
-            printf("[frontier-graph] building dispatcher (BS=%u, EBS=%u, smem=%u, max_blocks=%u, sizeof(Disp)=%zu)\n",
-                   BlockSize, ExecBlockSize, smem_bytes, max_blocks, sizeof(Disp));
             Disp* d = allocate_dispatcher_managed<Disp>();
-            if (d == nullptr) {
-                printf("[frontier-graph] allocate_dispatcher_managed returned null!\n");
-                return nullptr;
-            }
+            if (d == nullptr) return nullptr;
             d->lambda     = lambda;
             d->smem_bytes = smem_bytes;
             d->max_blocks = max_blocks;
@@ -514,8 +509,6 @@ register_frontier_dispatcher(Lambda lambda, uint32_t smem_bytes,
                                             ExecBlockSize, TaskPathType,
                                             ExecutorType, ContinuationIndex,
                                             InitialArgsTuple>(d);
-            printf("[frontier-graph] dispatcher %p built; exec=%p\n",
-                   (void*)d, (void*)d->exec);
             return d;
         });
 }
@@ -563,10 +556,16 @@ struct FrontierWalkerImpl<FlowType, TaskPathType, ExecutorType,
             constexpr uint32_t BS  = FirstH::block_size;
             constexpr uint32_t EBS = ExecutorType::ExecutorBlockSize;
             constexpr size_t   CI  = Index + 1;
+            // NOTE: `exec` is a device pointer; dereferencing from host is UB.
+            // Use fixed-but-safe defaults — smem and grid sizing don't need
+            // to match the executor exactly for the dispatcher's kernels.
+            (void)exec;
+            const uint32_t default_smem_bytes = 4096;
+            const uint32_t default_max_blocks = 256;
             auto* d = register_frontier_dispatcher<Lambda, BS, AP, EBS,
                                                    TaskPathType, ExecutorType,
                                                    CI, InitialArgsTuple>(
-                holder.lambda, exec->smem_bytes, exec->num_sms * 32);
+                holder.lambda, default_smem_bytes, default_max_blocks);
             holder.graph_dispatcher = static_cast<void*>(d);
         }
         FrontierWalkerImpl<FlowType, TaskPathType, ExecutorType,

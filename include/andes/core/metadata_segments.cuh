@@ -678,7 +678,13 @@ private:
         } else if constexpr (InjHolder::operation == operator_type::FRONTIER) {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();
-            return InjHolder{orig_holder.lambda, orig_holder.capacity_func};
+            auto h = InjHolder{orig_holder.lambda, orig_holder.capacity_func};
+#ifdef ANDES_BACKEND_GRAPH
+            // Carry the host-built FrontierDispatcher* through chain
+            // reconstruction; the constructor takes only (Lambda, CapacityFunctor).
+            h.graph_dispatcher = orig_holder.graph_dispatcher;
+#endif
+            return h;
         } else if constexpr (InjHolder::operation == operator_type::WAVE) {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();

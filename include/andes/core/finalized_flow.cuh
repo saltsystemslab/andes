@@ -815,14 +815,9 @@ public:
         (store_if_handle(args), ...);
 
 #ifdef ANDES_BACKEND_GRAPH
-        // Register frontier dispatchers for this flow's holders before any
-        // task can fire. The device-side TaskPath holders carry the
-        // dispatcher pointer in their `graph_dispatcher` field, populated
-        // by FrontierWalker. Use the flow_type's holders as the chain.
-        // NB: device_task_path was already created at construction time
-        // (without frontier dispatchers wired); for graph mode we need to
-        // re-copy after walking. For now, walk + rebuild.
-        // -- limitation: assumes single submit per FinalizedFlow.
+        // Register frontier dispatchers for this flow's holders. The first
+        // copy_to_device in the ctor snapshot'd holders with null dispatcher
+        // pointers; re-walk now that we know InitialArgsTuple, then re-copy.
         {
             using TmpArgPack = decltype(make_arg_pack(
                 convert_arg_to_device(std::declval<Args>())...));

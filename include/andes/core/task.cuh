@@ -1051,7 +1051,7 @@ public:
                         ctx.current_task->parent_reducer_ptr,
                         ctx.is_first
                     );
-                    andes_assert(next_task != nullptr, "Bad init continuation task allocation\n");
+                    andes_assert(next_task != nullptr, "global_malloc returned nullptr for INIT_AGGREGATE_TABLE continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                     ctx.executor->defer(next_task);
                 }
                 
@@ -1206,7 +1206,7 @@ public:
                     true  // Subflow starts fresh — its first task is always first
                 );
 
-                andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
+                andes_assert(subflow_task != nullptr, "global_malloc returned nullptr for SUBFLOW child task (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
                 // If current task has a reducer, increment pending_defers for this subflow
                 if (ctx.current_task->reducer_ptr != nullptr) {
@@ -1243,7 +1243,7 @@ public:
                         ctx.is_first
                     );
 
-                    andes_assert(continuation_task != nullptr, "Bad continuation task allocation\n");
+                    andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for SUBFLOW continuation (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
                     ctx.executor->defer(continuation_task);
 
@@ -1295,7 +1295,7 @@ public:
                         ctx.current_task->parent_reducer_ptr,
                         ctx.is_first
                     );
-                    andes_assert(continuation_task != nullptr, "Bad device_subflow continuation\n");
+                    andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for DEVICE_SUBFLOW continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                     ctx.executor->defer(continuation_task);
                 } else {
                     // Last task in flow — chain device_future to output future so
@@ -1335,7 +1335,7 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(skip_task != nullptr, "Bad skip task allocation\n");
+                        andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WHILE_CONDITION skip task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->submit(skip_task, ctx.round);
                     } else if (this->future_ptr != nullptr) {
                         // Loop is last task - manually set the future
@@ -1392,7 +1392,7 @@ public:
                     ctx.current_task->reducer_ptr,  // Pass current reducer as parent
                     true  // Subflow starts fresh
                 );
-                andes_assert(subflow_task != nullptr, "Bad subflow task allocation\n");
+                andes_assert(subflow_task != nullptr, "global_malloc returned nullptr for WHILE_BODY subflow task (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
                 // Run while-body Group 0 inline when it is single-thread AND only
                 // contains inline-safe holders (BUILD_METADATA / FOR_EACH).  Same
@@ -1424,7 +1424,7 @@ public:
                     ctx.current_task->parent_reducer_ptr,  // Pass parent reducer
                     ctx.is_first
                 );
-                andes_assert(condition_task != nullptr, "Bad condition task allocation\n");
+                andes_assert(condition_task != nullptr, "global_malloc returned nullptr for WHILE_BODY condition re-check task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                 
                 // If this task has a reducer, increment pending_defers
                 if (ctx.current_task->reducer_ptr != nullptr) {
@@ -1704,7 +1704,7 @@ public:
                             this->parent_reducer_ptr,
                             meta->guaranteed_first
                         );
-                        andes_assert(next_task != nullptr, "Bad reducer continuation task allocation\n");
+                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for REDUCE continuation (EXTRACT_REDUCER_RESULT, TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
                     }
                 }
@@ -1753,7 +1753,7 @@ public:
                             this->parent_reducer_ptr,
                             meta->guaranteed_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
+                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
@@ -1807,7 +1807,7 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
+                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
@@ -1830,7 +1830,7 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate continuation task allocation\n");
+                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
@@ -1883,7 +1883,7 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
+                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE_BY_KEY continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
@@ -1912,7 +1912,7 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
-                        andes_assert(next_task != nullptr, "Bad aggregate_by_key continuation task allocation\n");
+                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE_BY_KEY continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
@@ -1952,7 +1952,7 @@ public:
                         this->parent_reducer_ptr,
                         ctx.is_first
                     );
-                    andes_assert(next_task != nullptr, "Bad close continuation task allocation\n");
+                    andes_assert(next_task != nullptr, "global_malloc returned nullptr for CLOSE continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                     ctx.executor->defer(next_task);
                 }
                 ctx.filter_passed = false;

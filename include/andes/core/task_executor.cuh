@@ -63,9 +63,10 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
 
     if (task_id >= n_tasks) return;
 
-    // andes_assert(tid < n_tasks * queue_threads_per_task, "Thread ", tid, " exceeds expected range ", n_tasks * queue_threads_per_task, "\n");
-
-    andes_assert(tid < n_tasks * queue_threads_per_task, "Bad tid\n");
+    andes_assert(tid < n_tasks * queue_threads_per_task,
+                 "process_tasks_kernel: tid=", tid,
+                 " exceeds n_tasks*queue_threads_per_task=", n_tasks * queue_threads_per_task,
+                 " (round=", round, ", queue_id=", queue_id, ")\n");
 
     andes_assert(task_id < n_tasks,  "Task ID ", task_id, " more than ", n_tasks, "\n");
 
@@ -123,7 +124,10 @@ __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t
 
             auto task = executor->get_reset_task(round, queue_id, task_id);
 
-            andes_assert(task != nullptr, "Bad task in cleanup\n");
+            andes_assert(task != nullptr,
+                         "clean_tasks_kernel: get_reset_task returned nullptr (round=", round,
+                         ", queue_id=", queue_id, ", task_id=", task_id,
+                         "/", n_tasks, "); queue likely corrupted\n");
 
             andes::global_free(task);
 

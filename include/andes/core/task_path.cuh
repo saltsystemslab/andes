@@ -672,14 +672,18 @@ public:
 
         void* mem = andes::global_malloc(sizeof(task_type));
 
-        andes_assert(mem != nullptr, "Bad allocation\n");
+        andes_assert(mem != nullptr, "global_malloc returned nullptr for FlowTask (createNextTask Index=", Index, ", sizeof=", sizeof(task_type), "); allocator likely exhausted\n");
         auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
-        
+
         // Verify task_path_ptr was written correctly
-        andes_assert(task->task_path_ptr == this, "task_path_ptr mismatch after construction! sizeof=", sizeof(task_type),
-            " holder_chain_offset=", (uintptr_t)&task->holder_chain - (uintptr_t)task,
-            " args_offset=", (uintptr_t)&task->args - (uintptr_t)task,
-            " tp_offset=", (uintptr_t)&task->task_path_ptr - (uintptr_t)task, "\n");
+        andes_assert(task->task_path_ptr == this,
+            "task_path_ptr mismatch after FlowTask construction (Index=", Index,
+            ", expected this=", (uintptr_t)this,
+            ", got task->task_path_ptr=", (uintptr_t)task->task_path_ptr,
+            "); sizeof(task_type)=", sizeof(task_type),
+            ", holder_chain_offset=", (uintptr_t)&task->holder_chain - (uintptr_t)task,
+            ", args_offset=", (uintptr_t)&task->args - (uintptr_t)task,
+            ", tp_offset=", (uintptr_t)&task->task_path_ptr - (uintptr_t)task, "\n");
         
         // Pass reducer, future, carry, and parent_reducer to child task
         task->reducer_ptr = reducer;
@@ -711,7 +715,7 @@ public:
 
         void* mem = andes::global_malloc(sizeof(task_type));
 
-        andes_assert(mem != nullptr, "Bad allocation\n");
+        andes_assert(mem != nullptr, "global_malloc returned nullptr for FlowTask (getNextTask GroupIndex=", GroupIndex, ", sizeof=", sizeof(task_type), "); allocator likely exhausted\n");
         auto* task = new(mem) task_type(holder_chain, input_args, this, dims, dims.get_size());
         
         // Initialize to nullptr (this is for standalone usage without futures/reducers)

@@ -9,9 +9,22 @@ A `DeviceFuture<ResultTypes...>` represents a value that will be available after
 Key fields:
 
 - **result** — A `CudaTuple<ResultTypes...>` holding the output once ready
-- **ready** — Whether the result has been written
+- **ready** — `true` iff a real result was written via `set()`
+- **was_skipped** — `true` iff the chain owing this future was skipped (a user `filter` dropped every task that would have written the future, or `set_skipped()` was called explicitly, or the host finalize stamped it post-`launch_tasks`)
 - **parent_reducer** — If set, the parent reducer's pending count is decremented when the result arrives (used for `for_each` + subflow coordination)
-- **chained_future** — If set, the result is automatically propagated to another future (used when a device_subflow is the last operation in a chain)
+- **chained_future** — If set, the result (or the skip) is automatically propagated to another future (used when a device_subflow is the last operation in a chain)
+
+### Terminal states
+
+After `launch_tasks()` returns, every tracked future is in exactly one of:
+
+| `ready` | `was_skipped` | meaning                                                                                                          |
+|---------|---------------|------------------------------------------------------------------------------------------------------------------|
+| `true`  | `false`       | real result available; `handle.get()` returns it                                                                 |
+| `false` | `true`        | chain was skipped (filter dropped everything, or no terminal task reached); `handle.get()` returns the zero-init |
+| `false` | `false`       | `launch_tasks()` wasn't called — `handle.get()` throws                                                            |
+
+`ready` strictly means "a real `set()` happened". Downstream task `ready()` checks accept either state as "resolved": the holder-queue drain submits if `was_skipped=false` and cancels the chain if `was_skipped=true`.
 
 ## Getting Results
 
@@ -24,9 +37,13 @@ auto finalized = my_flow.finalize_with_result();
 auto handle = finalized.submit(input);
 executor->launch_tasks();
 
-// Get result (blocks until ready)
-auto result_tuple = handle.get();
-int value = result_tuple.template get<0>();
+// After launch_tasks, the handle is finalized. get() returns the result
+// type directly: T for one result, std::tuple<T1, T2, ...> for many.
+int value = handle.get();
+
+// Check was_skipped if you need to distinguish "real zero" from
+// "chain produced nothing" (e.g. an upstream filter dropped everything).
+if (handle.was_skipped()) { /* default value, not a real result */ }
 ```
 
 ### finalize()

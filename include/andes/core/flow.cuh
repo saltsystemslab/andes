@@ -486,7 +486,6 @@ enum class operator_type {
   BUILD_METADATA,               ///< Injected operation to build metadata before parallel ops
   EXTRACT_REDUCER_RESULT,       ///< Injected operation to extract result from reducer
   SUBFLOW,                      ///< Execute a subflow asynchronously with future
-  CLEANUP_FUTURE,               ///< Injected operation to free future after continuation
   WHILE_CONDITION,              ///< Check condition for while loop
   WHILE_BODY,                   ///< Execute body of while loop (subflow)
   AGGREGATE_PASSTHROUGH,        ///< Injected operation to pass aggregate vector to continuation
@@ -549,7 +548,6 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::BUILD_METADATA: return "BUILD_METADATA";
         case operator_type::EXTRACT_REDUCER_RESULT: return "EXTRACT_REDUCER_RESULT";
         case operator_type::SUBFLOW: return "SUBFLOW";
-        case operator_type::CLEANUP_FUTURE: return "CLEANUP_FUTURE";
         case operator_type::WHILE_CONDITION: return "WHILE_CONDITION";
         case operator_type::WHILE_BODY: return "WHILE_BODY";
         case operator_type::AGGREGATE_PASSTHROUGH: return "AGGREGATE_PASSTHROUGH";
@@ -808,7 +806,7 @@ struct close_passthrough_holder {
             ctx.current_task->reducer_ptr = nullptr;
         }
         // Verify executor survived the free
-        andes_assert(ctx.executor != nullptr, "executor corrupted after close_passthrough free!\n");
+        andes_assert(ctx.executor != nullptr, "CLOSE_PASSTHROUGH: ctx.executor became nullptr after freeing close metadata — the metadata's free likely overran into the context, or this task's context was reused after free\n");
         return wrap(args...);
     }
     
@@ -977,37 +975,6 @@ struct spawn_table_init_holder {
     constexpr spawn_table_init_holder() = default;
 };
 
-// Holder for cleaning up futures after continuation reads from them
-template<typename FutureType>
-struct cleanup_future_holder {
-    static constexpr operator_type operation = operator_type::CLEANUP_FUTURE;
-    static constexpr bool fusable = true;
-    static constexpr size_t metadata_slot = (size_t)-1;
-    static constexpr uint32_t block_size = 1;
-    
-    FutureType* future_ptr;
-    
-    __host__ __device__ cleanup_future_holder(FutureType* ptr) : future_ptr(ptr) {}
-    
-    template<typename Context, typename... Args>
-    __device__ auto operator()(Context& ctx, Args&&... args) const {
-        // Free the future. If FutureType is a DeviceFuture (which is
-        // registered with the framework registry), claim the slot first so
-        // drain doesn't double-free.
-        if (future_ptr != nullptr) {
-            if constexpr (requires { future_ptr->fw_slot; }) {
-                if (andes::claim_framework_slot(future_ptr, future_ptr->fw_slot)) {
-                    andes::global_free(future_ptr);
-                }
-            } else {
-                andes::global_free(future_ptr);
-            }
-        }
-        // Forward arguments unchanged
-        return make_arg_pack(std::forward<Args>(args)...);
-    }
-};
-
 // Evaluator class for executing CudaTuple of lambda holders
 template<typename... Holders>
 class evaluator {
@@ -1106,11 +1073,6 @@ struct FlowContext {
     }
 };
 
-// Generic wrapper that gives any callable linkage with specific argument types
-template<auto Callable, typename... Args>
-__host__ __device__ constexpr auto typed_wrapper_fn(Args... args) {
-    return Callable(args...);
-}
 
 // Constexpr helpers for fusion checks
 template<typename H1, typename H2>

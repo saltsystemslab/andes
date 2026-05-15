@@ -632,22 +632,19 @@ See [Device Flows](../concepts/device-flows.md) for the full guide.
 
 ---
 
-## tile<N>()
+## ctx.get_tile_team<N>()
 
-Set tile size for cooperative groups.
-
-**Signature:**
-```cpp
-template<uint32_t TileSize>
-auto tile()
-```
+Sub-block tile of `N` threads partitioned off the block team. There is no
+`.tile<N>()` flow modifier — tile width lives at the call site inside the
+functor, not in the flow shape. `N` must be a power-of-2 divisor of the
+active `block_size`.
 
 **Example:**
 ```cpp
 struct TileSum {
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
-        auto tile = ctx.get_tile_team();
+        auto tile = ctx.template get_tile_team<32>();
         int sum = cooperative_groups::reduce(tile, x, cg::plus<int>());
         return wrap(sum);
     }
@@ -655,7 +652,8 @@ struct TileSum {
 
 auto flow1 = flow(executor)
     .transform(TileSum{})
-    .tile<32>();  // 32 threads per tile
+    .block<256>();  // run TileSum with 256 threads/block; the functor
+                    // partitions that into eight 32-thread tiles
 ```
 
 ---
@@ -683,8 +681,15 @@ auto finalized = my_flow.finalize_with_result();
 auto handle = finalized.submit(42);
 executor->launch_tasks();
 
-auto result_tuple = handle.get();  // Returns CudaTuple
-int result = result_tuple.template get<0>();
+// handle.get() returns the result type directly:
+//   1 result  -> T
+//   N results -> std::tuple<T1, T2, ...>
+//   0 results -> void
+int result = handle.get();
+// or for multi-result: auto [a, b] = handle.get();
+
+// Distinguish "real result" from "chain was skipped":
+if (handle.was_skipped()) { /* upstream filter dropped every task */ }
 ```
 
 ---
@@ -695,7 +700,7 @@ Each operator's functor receives a `Context&` as its first parameter, but the *c
 
 | Operator | Context type | Useful methods |
 |---|---|---|
-| `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_tid()`, `get_coords()`, `get_block_id()`, `get_tile_id()`, `get_block_team()`, `get_tile_team()` |
+| `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()` |
 | `for_each` | `TaskPathContext` | as above, plus the spawn dimensions are reflected in `get_coords()` for downstream stages |
 | `recurse` | `TaskPathContext` (with `in_recurse=true`) | as above, plus `ctx.subtask(Functor{}, args...)` to spawn children |
 | `wave` | `WaveContext` | `next_wave(DIMS<N>(...), args...)`, `get_task_id()`, `get_block_rank()`, `get_block_team()`, `allocate(...)`, `kill_task()` |
@@ -730,7 +735,7 @@ Three method names show up around block sizing. They all mean roughly the same t
 | Form | Effect |
 |---|---|
 | `.transform(F{}).block<256>()` | Set block size on the operation you just added. Most common. |
-| `.transform(op(F{}).block<256>())` | Configure the operation *before* attaching it. Useful when you want to apply `.block()` / `.tile()` / `.block_range()` to a freshly-constructed op without nesting parens awkwardly. |
+| `.transform(op(F{}).block<256>())` | Configure the operation *before* attaching it. Useful when you want to apply `.block()` / `.block_range()` to a freshly-constructed op without nesting parens awkwardly. |
 | `.transform(F{}).block_range<1, 256>()` | Mark the operation as autotunable. The default block size is `Min`; the autotune script sweeps powers of two up to `Max`. See [Autotuning](../autotuning.md). |
 
 Operations with different block sizes do not fuse — pick the same size across a chain of `transform`/`filter` if you want one kernel launch.

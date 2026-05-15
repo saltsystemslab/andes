@@ -115,10 +115,9 @@ Each operation receives a `Context` object providing access to execution state:
 - `get_max_coords()` - Maximum dimensions
 
 **Parallelism control:**
-- `get_block_id()` - Block ID (0 to block_size-1)
-- `get_tile_id()` - Tile ID (0 to tile_size-1)
-- `get_block_team()` - Cooperative groups block team
-- `get_tile_team()` - Cooperative groups tile team
+- `get_block_rank()` - Rank within the block (0 to block_size-1)
+- `get_block_team()` - Cooperative group team of all threads in the block
+- `template get_tile_team<N>()` - Sub-block tile of `N` threads partitioned off the block team (`N` must be a power-of-2 divisor of `block_size`); call `.thread_rank()` on the returned tile for rank-within-tile
 
 ```cpp
 struct UseContext {

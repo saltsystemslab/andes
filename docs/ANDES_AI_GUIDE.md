@@ -130,7 +130,8 @@ struct MyFunctor {
 
 `Context` provides:
 - `ctx.get_coords()` — coordinates from a preceding `for_each`
-- `ctx.get_tile_team()` — cooperative-group tile for reductions
+- `ctx.get_block_team()` — cooperative-group team of all threads in the block
+- `ctx.template get_tile_team<N>()` — sub-block tile of `N` threads (must be a power-of-2 divisor of `block_size`)
 - `ctx.submit(task)` — submit a new task to the executor
 
 ---
@@ -265,10 +266,30 @@ auto finalized = my_flow.finalize_with_result();
 auto handle    = finalized.submit(initial_value);
 executor->launch_tasks();
 
-// After launch_tasks returns, the result is ready
-auto tuple  = handle.get();               // returns CudaTuple<...>
-int  result = tuple.template get<0>();    // extract first element
+// After launch_tasks returns, the handle is finalized.
+// get() returns the result type directly:
+//   * 1 result type  -> T          (no wrapper)
+//   * N result types -> std::tuple<T1, T2, ...>  (supports structured bindings)
+//   * 0 result types -> void
+int result = handle.get();
+
+// Multi-result example:
+//   auto [a, b] = handle.get();
 ```
+
+### Skipped vs ready
+
+A handle is in one of these terminal states after `launch_tasks()`:
+
+* `handle.is_ready()` true, `handle.was_skipped()` false — a real result was
+  computed and `handle.get()` returns it.
+* `handle.is_ready()` false, `handle.was_skipped()` true — the chain owing
+  this future was skipped: an upstream filter dropped every task, or no
+  terminal task ran. `handle.get()` returns a zero-init / default value.
+
+If neither flag is set, you called `get()` before `launch_tasks()` — `get()`
+throws in that case. Check `was_skipped()` first when correctness depends on
+distinguishing a real zero from "the chain produced no result".
 
 ### Async variant
 
@@ -419,8 +440,8 @@ For most divide-and-conquer patterns, `.recurse(...)` is the better choice — i
 ### Fusion rules
 Only `transform` and `filter` fuse. Any `for_each`, `reduce`, `aggregate`, `subflow`, or `while_loop` breaks the fusion chain, creating an explicit task boundary.
 
-### Block and tile modifiers
-`.block<N>()` and `.tile<N>()` apply to the **preceding** operation. Operations with different block sizes do not fuse:
+### Block size modifier
+`.block<N>()` applies to the **preceding** operation. Operations with different block sizes do not fuse:
 
 ```cpp
 // OK — all default block size, fused into one kernel

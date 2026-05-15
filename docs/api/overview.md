@@ -60,8 +60,8 @@ Operations for building flows:
 
 ### Configuration
 
-- `block<N>()` - Set threads per block
-- `tile<N>()` - Set tile size for cooperative groups
+- `block<N>()` - Set threads per block on the preceding operation
+- Sub-block tiles: call `ctx.template get_tile_team<N>()` inside a functor (no flow modifier)
 
 ## Type System
 

@@ -68,10 +68,10 @@ thread (0,0,0) in block (0,0,0) in kernel 1
 (cuda-gdb) cuda kernel
 kernel 1: "task_executor_kernel"
 
-(cuda-gdb) print ctx.get_tid()
+(cuda-gdb) print ctx.get_task_id()
 $2 = 0
 
-(cuda-gdb) print ctx.get_block_id()
+(cuda-gdb) print ctx.get_block_rank()
 $3 = 0
 
 (cuda-gdb) print ctx.get_coords()
@@ -87,10 +87,10 @@ This gives you:
 
 **Context methods available in the debugger** (see [Flow System — Context](flow-system.md#context)):
 
-- `ctx.get_tid()` — Thread ID
+- `ctx.get_task_id()` — Logical task id (thread id within the for_each / recurse fan-out)
 - `ctx.get_coords()` — Multi-dimensional coordinates
-- `ctx.get_block_id()` — Block ID within the task
-- `ctx.get_tile_id()` — Tile ID within the block
+- `ctx.get_block_rank()` — Rank within the block (0 to block_size-1)
+- `ctx.template get_tile_team<N>()` — Sub-block tile of N threads partitioned off the block team
 
 ## Best Practices
 

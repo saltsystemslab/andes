@@ -46,15 +46,19 @@ auto flow1 = flow(executor)
     .block<256>();  // 256 threads per block
 ```
 
-### Tile Size
+### Sub-Block Tiles
 
-Use cooperative groups for thread cooperation:
+Use cooperative groups for thread cooperation within a block. The tile
+width is a template argument on the context method — there is no `.tile<N>()`
+flow modifier:
 
 ```cpp
 struct TileOp {
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
-        auto tile = ctx.get_tile_team();
+        // Sub-block tile of 32 threads partitioned off the current block team.
+        // N must be a power-of-2 divisor of the active block_size.
+        auto tile = ctx.template get_tile_team<32>();
         int sum = cooperative_groups::reduce(tile, x, cg::plus<int>());
         return wrap(sum);
     }
@@ -62,7 +66,8 @@ struct TileOp {
 
 auto flow1 = flow(executor)
     .transform(TileOp{})
-    .tile<32>();  // 32 threads per tile
+    .block<256>();  // run the transform with 256 threads/block; TileOp
+                    // partitions that into 256/32 = 8 tiles per block
 ```
 
 ## Memory Management

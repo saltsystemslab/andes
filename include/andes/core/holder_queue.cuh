@@ -58,7 +58,7 @@ public:
     //called by a single thread to enplace a prepared task in the queue.
     __device__ void enqueue_to_active_queue(Task my_task){
 
-        andes_assert(active_queue < 2, "Bad active queue selection of ", active_queue, "out of 2.\n");
+        andes_assert(active_queue < 2, "HolderQueue: active_queue=", active_queue, " out of [0,1] — state likely corrupted\n");
 
         queues[active_queue].add_task(my_task);
 
@@ -70,9 +70,9 @@ public:
 
         uint32_t passive_queue = active_queue ^ 1U;
 
-        andes_assert(passive_queue < 2, "Bad passive queue selection of ", active_queue, "out of 2.\n");
+        andes_assert(passive_queue < 2, "HolderQueue: passive_queue=", passive_queue, " (active_queue=", active_queue, ") out of [0,1] — state likely corrupted\n");
 
-        andes_assert(passive_queue != active_queue, "Bad queue selection between ", active_queue, " and ", passive_queue, ".\n");
+        andes_assert(passive_queue != active_queue, "HolderQueue: passive_queue (", passive_queue, ") collided with active_queue (", active_queue, ") — both queues would write the same slot\n");
 
         queues[passive_queue].add_task(my_task);
 
@@ -117,7 +117,7 @@ public:
 
     __device__ uint64_t get_active_n_tasks(){
 
-        andes_assert(active_queue < 2, "Bad active queue selection of ", active_queue, "out of 2.\n");
+        andes_assert(active_queue < 2, "HolderQueue: active_queue=", active_queue, " out of [0,1] — state likely corrupted\n");
 
 
         return queues[active_queue].get_n_tasks();
@@ -128,7 +128,7 @@ public:
 
         uint32_t passive_queue = active_queue ^ 1U;
 
-        andes_assert(passive_queue < 2, "Bad passive queue selection of ", active_queue, "out of 2.\n");
+        andes_assert(passive_queue < 2, "HolderQueue: passive_queue=", passive_queue, " (active_queue=", active_queue, ") out of [0,1] — state likely corrupted\n");
 
 
         return queues[passive_queue].get_n_tasks();
@@ -138,7 +138,7 @@ public:
 
     __device__ uint64_t reset_queue(uint32_t queue_id){
 
-        andes_assert(queue_id < 2, "Bad queue id ", queue_id, " must be <= 1\n");
+        andes_assert(queue_id < 2, "HolderQueue: queue_id=", queue_id, " out of [0,1] (only 2 queues per holder pair)\n");
 
         return queues[queue_id].reset_queue();
         
@@ -146,7 +146,7 @@ public:
 
     __device__ void reset_queue_block(uint32_t queue_id, uint64_t block_index){
         
-        andes_assert(queue_id < 2, "Bad queue id ", queue_id, " must be <= 1\n");
+        andes_assert(queue_id < 2, "HolderQueue: queue_id=", queue_id, " out of [0,1] (only 2 queues per holder pair)\n");
 
         queues[queue_id].reset_block(block_index);
     }

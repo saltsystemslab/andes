@@ -771,7 +771,7 @@ public:
                 return false;  // Still have pending deferred children
             }
         }
-        
+
         // Check if all input arguments (futures) are ready
         return check_args_ready<0>();
     }
@@ -1004,6 +1004,19 @@ public:
                         using ET = typename TP::executor_type;
                         constexpr size_t continuation = TaskIndex + 1;
 
+#ifdef ANDES_BACKEND_GRAPH
+                        // Gate any downstream EXTRACT_REDUCER_RESULT on the
+                        // host-orchestrated frontier completing. In CDP2 mode
+                        // the parallel kernel launches accidentally serialize
+                        // EXTRACT after reduces; in graph mode we need an
+                        // explicit pending_defers gate. The reducer pointer
+                        // is already set up by the chain's prepended
+                        // BUILD_METADATA holder, which runs before the
+                        // frontier task is created.
+                        if (this->reducer_ptr != nullptr) {
+                            atomicAdd(&this->reducer_ptr->pending_defers, 1);
+                        }
+#endif
                         launch_frontier<continuation, InitialArgsTuple,
                                         decltype(holder.lambda),
                                         decltype(holder.capacity_func),
@@ -1531,7 +1544,7 @@ public:
                 
                 auto* meta = static_cast<ReducerMetadata<reducer_type>*>(ctx.current_task->reducer_ptr);
                 auto& reducer = meta->reducer;
-                
+
                 // Only one thread per block should reduce
                 if (ctx.get_block_rank() == 0) {
                     auto old_value = current_args.apply_with_context(reducer, ctx);

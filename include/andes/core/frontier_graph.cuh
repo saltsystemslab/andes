@@ -205,7 +205,13 @@ __global__ void frontier_graph_worker(
                         reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr),
                         false);
                     if (next_task != nullptr) {
-                        exec->submit(next_task, 0);
+                        // Submit to the currently-active round so the reduce
+                        // continuation lands in the queue the executor reads
+                        // next; hardcoding 0 (CDP2 idiom) breaks here because
+                        // the round counter advances per executor-WHILE
+                        // iteration in graph mode.
+                        exec->submit(next_task,
+                                     exec->graph_state.current_round);
                     }
                 }
             }
@@ -281,6 +287,13 @@ __global__ void frontier_graph_controller(
         // More rounds — same control block, swap active.
         control->active = next_idx;
     } else {
+        // Balance the atomicAdd done in task.cuh's FRONTIER case (graph
+        // mode): signal downstream EXTRACT that no more reduce continuations
+        // will be created.
+        if (control->reducer_ptr != nullptr) {
+            atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
+                control->reducer_ptr)->pending_defers, 1);
+        }
         if (control->parent_reducer_ptr != nullptr) {
             atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
                 control->parent_reducer_ptr)->pending_defers, 1);

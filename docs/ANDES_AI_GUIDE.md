@@ -192,21 +192,20 @@ auto f = flow(executor).for_each(SpawnN{}).transform(UseCoord{});
 ### `reduce(reducer)` — parallel reduction
 
 ```cpp
-// Reducer struct: define accumulate() and get_default()
+// Reducer struct: define identity(), combine(), commit()
 struct SumReducer {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicAdd(acc, value);
-    }
-    __device__ static int get_default() { return 0; }
+    __host__ __device__ static int identity() { return 0; }
+    __device__ static int combine(int a, int b) { return a + b; }
+    __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
 auto f = flow(executor)
     .for_each(SpawnN{})
     .transform(GetValue{})
-    .reduce(ReducerWrapper<SumReducer>{});
+    .reduce(SumReducer{});   // auto-wrapped in ReducerWrapper<>
 ```
 
-- `ReducerWrapper<T>` wraps your reducer struct; include `<andes/operations/reducer_wrapper.cuh>`
+- For sums / min / max / bitwise, use the canned `sum_reducer<T>()`, `max_reducer<T>()`, etc. from `<andes/operations/lambda_reducer.cuh>`
 - **Not fusable**
 
 ### `aggregate(func)` — collect into a `ConcurrentVector`

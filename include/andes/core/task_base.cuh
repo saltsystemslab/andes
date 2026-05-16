@@ -39,6 +39,24 @@ struct GpuTaskBase {
   bool is_first;               ///< True if the spawning thread was the designated "first"
   bool fast_reduce = false;    ///< True if this task supports fast-path reduce kernel
 
+  /// Hyperreducer view this task writes its body value into. Type-erased
+  /// (DetView<T>*) so non-templated GpuTaskBase can carry it. nullptr when
+  /// the flow doesn't use deterministic_reduce.
+  void*    det_view_array = nullptr;
+  /// Body slot index in det_view_array->slots(). The subtree slot is at
+  /// (det_view_slot_idx + 1); per-body ctx.subtask contributions land in a
+  /// SubtreeChain whose final fold writes into that subtree slot.
+  uint64_t det_view_slot_idx = 0;
+  /// Number of ctx.subtask calls the body made. Combined with det_subtask_chain
+  /// (a SubtreeChain<T>* allocated lazily on the first call), this lets the
+  /// DETERMINISTIC_REDUCE op tell "no subtasks → claim body + subtree slot in
+  /// one shot" from "has subtasks → claim body slot only; chain merge will
+  /// fill the subtree slot once all subtask folds land".
+  uint32_t det_subtask_count = 0;
+  /// SubtreeChain<T>* allocated lazily by the first ctx.subtask call inside
+  /// the body. Type-erased so non-templated GpuTaskBase can carry it.
+  void*    det_subtask_chain = nullptr;
+
   /// Function pointer type for devirtualized run calls
   using run_fn_t = bool (*)(GpuTaskBase*, smem_allocator, uint32_t, uint64_t, uint32_t);
 

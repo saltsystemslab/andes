@@ -441,6 +441,7 @@
 #include <andes/utils/autotune.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/operations/reduce.cuh>
+#include <andes/operations/reducer_wrapper.cuh>
 #include <andes/core/holder_chain.cuh>
 
 /// Debug print macro - enabled when ANDES_DEBUG is defined
@@ -479,6 +480,7 @@ enum class operator_type {
   TRANSFORM,                    ///< Element-wise transformation operation
   FILTER,                       ///< Conditional filtering operation
   REDUCE,                       ///< Parallel reduction operation
+  DETERMINISTIC_REDUCE,         ///< Hyperreducer: ordered fold of per-strand views (serial-equivalent)
   FOR_EACH,                     ///< Parallel iteration operation
   AGGREGATE,                    ///< Aggregation operation
   AGGREGATE_BY_KEY,             ///< Aggregate into hash table by key
@@ -542,6 +544,7 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::TRANSFORM: return "TRANSFORM";
         case operator_type::FILTER: return "FILTER";
         case operator_type::REDUCE: return "REDUCE";
+        case operator_type::DETERMINISTIC_REDUCE: return "DETERMINISTIC_REDUCE";
         case operator_type::FOR_EACH: return "FOR_EACH";
         case operator_type::AGGREGATE: return "AGGREGATE";
         case operator_type::RECURSE: return "RECURSE";
@@ -572,11 +575,12 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
  * Used to identify what metadata needs to be built before execution.
  */
 enum class metadata_type {
-  REDUCE,           ///< Metadata for reduction operations
-  AGGREGATE,        ///< Metadata for aggregation operations
-  AGGREGATE_BY_KEY, ///< Metadata for aggregate by key operations
-  FOR_EACH,         ///< Metadata for parallel iteration
-  CLOSE             ///< Metadata for close operation
+  REDUCE,                  ///< Metadata for reduction operations
+  DETERMINISTIC_REDUCE,    ///< Metadata for deterministic (ordered) reductions
+  AGGREGATE,               ///< Metadata for aggregation operations
+  AGGREGATE_BY_KEY,        ///< Metadata for aggregate by key operations
+  FOR_EACH,                ///< Metadata for parallel iteration
+  CLOSE                    ///< Metadata for close operation
 };
 
 /**
@@ -1027,7 +1031,8 @@ private:
                 }
                 return execute_chain<Index + 1>(ctx, args...);
             }
-            else if constexpr (current_holder.operation == operator_type::REDUCE) {
+            else if constexpr (current_holder.operation == operator_type::REDUCE ||
+                               current_holder.operation == operator_type::DETERMINISTIC_REDUCE) {
                 // For reduce, first arg is accumulator, rest are data
                 return make_tuple(args...);
                 // auto result = current_holder.apply(ctx, args...);
@@ -1712,15 +1717,76 @@ public:
      */
     template<typename F>
     __host__ __device__ auto reduce(F func) {
-        auto holder = lambda_holder<F, operator_type::REDUCE, false>(func);
-        if constexpr (sizeof...(Holders) == 0) {
-            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        // Auto-wrap a bare reducer struct (one with static identity / combine /
+        // commit methods) in ReducerWrapper<> so users don't need to type the
+        // wrapper at the call site. LambdaReducer (returned by make_reducer /
+        // sum_reducer / etc.) and ReducerWrapper itself both tag themselves
+        // with `using andes_reducer_wrapper_tag = void` so the auto-wrap
+        // doesn't double-wrap them.
+        if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
+            auto wrapped = ReducerWrapper<F>{};
+            auto holder = lambda_holder<decltype(wrapped), operator_type::REDUCE, false>(wrapped);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
-            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            auto holder = lambda_holder<F, operator_type::REDUCE, false>(func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         }
     }
     
+    /**
+     * @brief Deterministic (hyperreducer-style) reduction.
+     *
+     * Same reducer interface as `.reduce()` (identity / combine / commit), but
+     * the result is computed by an ordered fold of per-strand views indexed by
+     * `logical_tid`, so it is bitwise-stable across runs regardless of thread
+     * scheduling. For *associative* combines, the result is also equal to a
+     * single-threaded left-fold over the input — i.e., Cilk-style
+     * serial-equivalent determinism.
+     *
+     * Phase 1 supports `for_each(N) -> ... -> deterministic_reduce(r)`. The
+     * view array is sized to N (one slot per child) and allocated via
+     * `andes::global_malloc`. The fold happens inline on the thread that
+     * completes the last slot write.
+     *
+     * For non-associative combines (e.g. float +), the result is still
+     * deterministic across runs but is a *tree fold*, not a left fold —
+     * document and accept this for Phase 1.
+     */
+    template<typename F>
+    __host__ __device__ auto deterministic_reduce(F func) {
+        // Auto-wrap a bare reducer struct (one with static identity / combine /
+        // commit methods) in ReducerWrapper<> so users don't need to type the
+        // wrapper at the call site. Mirrors `.reduce()` behavior.
+        if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
+            auto wrapped = ReducerWrapper<F>{};
+            auto holder = lambda_holder<decltype(wrapped), operator_type::DETERMINISTIC_REDUCE, false>(wrapped);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        } else {
+            auto holder = lambda_holder<F, operator_type::DETERMINISTIC_REDUCE, false>(func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        }
+    }
+
     // Overload for op_builder to support .block()
     template<typename F, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock>
     __host__ __device__ auto reduce(op_builder<F, BlockSize, MinBlock, MaxBlock> builder) {

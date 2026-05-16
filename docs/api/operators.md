@@ -106,29 +106,39 @@ The helpers cover the everyday workloads:
 
 Supported element types: `int32_t`, `uint32_t`, `int64_t`, `uint64_t`, `float`, `double` for sum; integer types for the bitwise/min/max variants. The two 64-bit variants of `sum_reducer` use the appropriate atomic shape internally (CAS-based on signed 64-bit, where there's no native atomic).
 
-### Custom reducers from three lambdas
+### Custom reducers from three lambdas (preferred)
 
-If your reduction isn't one of the canned ones but is still expressible as `identity` + `combine` + `commit`, hand them to `make_reducer`:
+If your reduction isn't one of the canned ones but you can write a native atomic commit, hand `identity` + `combine` + `commit` to `make_reducer`:
 
 ```cpp
 auto flow2 = flow(executor)
     .for_each(GenerateNumbers{})
     .reduce(andes::make_reducer(
-        []__host__ __device__()              { return 0.0f; },
-        []__host__ __device__(float a, float b) { return a * b; },     // product
-        []__device__         (float* p, float v) { atomicAdd(p, v); }  // approximate; product needs CAS in practice
+        []__host__ __device__()              { return 0; },
+        []__host__ __device__(int a, int b)  { return a + b; },     // sum
+        []__device__         (int* p, int v) { atomicAdd(p, v); }   // native atomic
     ));
 ```
 
 All three callables must be captureless (default-constructible).
 
-### Custom reducers as a struct
+### Custom reducers from two lambdas (CAS-loop, slow path)
 
-For more complex reducers (e.g., compound state, non-trivial finalization), implement three `static` methods and wrap in `ReducerWrapper<>`. The wrapper does a shared-memory tree reduction across each block, then one atomic commit per block:
+For combines that don't have a corresponding native atomic intrinsic (e.g. product, custom struct), use the two-lambda form. The system synthesizes `commit` as an `atomicCAS` retry loop driven by your `combine`:
 
 ```cpp
-#include <andes/operations/reducer_wrapper.cuh>
+auto product = andes::make_reducer(
+    []__host__ __device__()                  { return 1.0f; },
+    []__host__ __device__(float a, float b)  { return a * b; });
+```
 
+⚠ **This is materially slower than the three-lambda form.** The atomicCAS loop serializes committing threads against each other; cost grows linearly with the number of threads targeting the same accumulator (empirically 2-10× the three-lambda form on hot reductions). Use this when correctness is the priority and you can't write a hand-tuned atomic. For sum/min/max/bitwise, prefer the canned helpers above. `T` must be trivially-copyable and 4 or 8 bytes in size (atomicCAS only comes in 32-bit and 64-bit variants).
+
+### Custom reducers as a struct
+
+For more complex reducers (e.g., compound state, non-trivial finalization), implement three `static` methods on a struct. `.reduce()` auto-wraps any bare struct that has `identity` / `combine` / `commit` — you do *not* need to type `ReducerWrapper<>` at the call site. The wrapper does a shared-memory tree reduction across each block, then one atomic commit per block:
+
+```cpp
 struct SumOfSquares {
     using value_type = uint64_t;
     __host__ __device__ static uint64_t identity() { return 0; }
@@ -140,7 +150,7 @@ struct SumOfSquares {
 
 auto flow3 = flow(executor)
     .transform([]__device__(auto& ctx, int x) { return wrap((uint64_t)(x * x)); })
-    .reduce(ReducerWrapper<SumOfSquares>{});
+    .reduce(SumOfSquares{});   // auto-wrapped in ReducerWrapper<>
 ```
 
 The three methods are:
@@ -148,19 +158,6 @@ The three methods are:
 - `identity()` — neutral element (the result for an empty input).
 - `combine(a, b)` — non-atomic binary combine; called pairwise during the in-block tree reduction.
 - `commit(acc, value)` — atomic write into the destination accumulator. Called once per block with that block's partial reduction.
-
-### Legacy interface (atomic-per-thread fallback)
-
-If a reducer struct is missing `combine` or `commit`, the wrapper falls back to a one-atomic-per-thread path. Two methods suffice — useful when you can't write a non-atomic `combine` cleanly:
-
-```cpp
-struct SumReducerLegacy {
-    __device__ int accumulate(int* acc, int value) { return atomicAdd(acc, value); }
-    __host__ __device__ static int get_default() { return 0; }
-};
-```
-
-This still works but is significantly slower for large inputs. Prefer the canned helpers or the three-static-method form whenever you can.
 
 ---
 

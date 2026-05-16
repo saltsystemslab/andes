@@ -1,0 +1,333 @@
+/**
+ * @file det_reduce_join.cuh
+ * @brief Parallel ordered fold for `deterministic_reduce`, with cascading
+ *        across nested DetView<T> spawn sites.
+ *
+ * A DeterministicJoinTask folds one DetView<T>'s slot array into a single
+ * value via a deterministic block-local tree reduction. When the final pass
+ * completes:
+ *   - if the view has a parent: write the fold into the parent's slot,
+ *     atomicSub the parent's pending counter, and (if pending hits 0)
+ *     spawn another JoinTask on the parent;
+ *   - if the view is root (parent == nullptr): write the fold directly into
+ *     the reducer metadata's accumulator and submit EXTRACT_REDUCER_RESULT.
+ *
+ * Determinism contract:
+ *   - Tile size is fixed (TILE = 256). Each pass partitions the slot range
+ *     into TILE-sized tiles, each tile-folded by the manual interleaved-
+ *     addressing reduction in shared memory. Parenthesization is purely
+ *     a function of fanout, not scheduling.
+ *   - For associative combines this equals a serial left-fold.
+ *   - For non-associative combines (e.g. float +) it is bitwise-stable
+ *     across runs but differs from a serial fold by tree shape.
+ *
+ * The cascade through `parent_slot`/`parent_pending` works because body and
+ * subtree slots are distinct in DetView's layout (slot 2k vs 2k+1), so the
+ * combine-into-slot at the parent never races.
+ */
+
+#ifndef ANDES_DET_REDUCE_JOIN_CUH
+#define ANDES_DET_REDUCE_JOIN_CUH
+
+#include <andes/core/task_base.cuh>
+#include <andes/core/det_reduce_view.cuh>
+#include <andes/operations/reduce.cuh>     // DeterministicReducerMetadata<R>
+#include <andes/utils/global_allocator.cuh>
+#include <andes/utils/andes_assert.cuh>
+
+namespace andes {
+
+/**
+ * @brief One pass of the deterministic-reduce join.
+ *
+ * `slots_in` is the array being folded; `slots_out` holds one partial per
+ * TILE-sized tile. When `n_out > 1`, a follow-on JoinTask runs on
+ * `slots_out`. When `n_out == 1`, the single partial is the fold of the
+ * input view, and it cascades up to the parent via DetView's parent_slot /
+ * parent_pending, or commits to the reducer accumulator at the root.
+ *
+ * @tparam ReducerType        User reducer (LambdaReducer / ReducerWrapper).
+ * @tparam TaskPathType       Originating flow's TaskPath — for spawning the
+ *                            EXTRACT_REDUCER_RESULT continuation at root.
+ * @tparam ContinuationIndex  Flow index of EXTRACT_REDUCER_RESULT (the op
+ *                            immediately after DETERMINISTIC_REDUCE).
+ * @tparam InitialArgsTuple   Initial flow args (template currying).
+ * @tparam CurrentArgsPack    Runtime ArgPack at the DETERMINISTIC_REDUCE site;
+ *                            the FlowTask constructor for the continuation
+ *                            requires a matching ArgPack instance even though
+ *                            EXTRACT_REDUCER_RESULT ignores its args.
+ * @tparam ExecutorType       Concrete executor type.
+ */
+template<typename ReducerType,
+         typename TaskPathType,
+         size_t ContinuationIndex,
+         typename InitialArgsTuple,
+         typename CurrentArgsPack,
+         typename ExecutorType>
+struct DeterministicJoinTask : GpuTaskBase {
+    using value_type = typename ReducerType::value_type;
+    using CleanTaskPathType = std::remove_reference_t<TaskPathType>;
+
+    static constexpr uint32_t TILE = 256;
+
+    DetView<value_type>* view;      ///< the DetView being folded; freed at the end of the terminal pass
+    value_type* slots_in;            ///< slot array we're reading; first pass: view->slots(); later passes: previous partials
+    value_type* slots_out;           ///< partials array we write to this pass
+    uint64_t n_in;
+    uint64_t n_out;
+    bool slots_in_is_view_storage;   ///< true on the first pass — slots_in lives inside view's allocation, freed via the view
+    DeterministicReducerMetadata<ReducerType>* meta;
+    CleanTaskPathType* task_path_ptr;
+    ExecutorType* executor;
+    CurrentArgsPack init_args;
+    bool guaranteed_first;
+    uint32_t pending_partials;
+
+    __device__ DeterministicJoinTask(DetView<value_type>* v,
+                                      value_type* in, value_type* out,
+                                      uint64_t nin, uint64_t nout,
+                                      bool in_is_view_storage,
+                                      DeterministicReducerMetadata<ReducerType>* m,
+                                      CleanTaskPathType* tp,
+                                      ExecutorType* exec,
+                                      CurrentArgsPack ia,
+                                      bool gf)
+        : GpuTaskBase(static_cast<uint32_t>(nout), TILE),
+          view(v), slots_in(in), slots_out(out), n_in(nin), n_out(nout),
+          slots_in_is_view_storage(in_is_view_storage), meta(m),
+          task_path_ptr(tp), executor(exec),
+          init_args(ia), guaranteed_first(gf),
+          pending_partials(static_cast<uint32_t>(nout))
+    {
+        run_direct = &run_trampoline;
+    }
+
+    static __device__ bool run_trampoline(GpuTaskBase* base, smem_allocator allocator,
+                                          uint32_t round, uint64_t tid, uint32_t block_id) {
+        return static_cast<DeterministicJoinTask*>(base)->run(allocator, round, tid, block_id);
+    }
+
+    __device__ bool run(smem_allocator /*allocator*/, uint32_t round,
+                        uint64_t logical_tid, uint32_t block_id) override {
+        if (logical_tid >= n_out) return true;
+
+        // Manual interleaved-addressing tree reduction in shared memory.
+        // Strict left-leaning parenthesization preserves slot-index order
+        // for non-commutative associative combines.
+        __shared__ value_type tile_buf[TILE];
+
+        uint64_t slot_idx = logical_tid * TILE + block_id;
+        tile_buf[block_id] = (slot_idx < n_in) ? slots_in[slot_idx]
+                                               : ReducerType::default_value();
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t stride = 1; stride < TILE; stride *= 2) {
+            uint32_t partner = block_id + stride;
+            bool active = ((block_id & ((stride << 1) - 1u)) == 0u) && (partner < TILE);
+            if (active) {
+                tile_buf[block_id] = ReducerType::combine(tile_buf[block_id], tile_buf[partner]);
+            }
+            __syncthreads();
+        }
+
+        if (block_id != 0) return true;
+
+        // One representative per tile writes its partial.
+        slots_out[logical_tid] = tile_buf[0];
+        __threadfence();
+
+        uint32_t prev = atomicSub(&pending_partials, 1u);
+        if (prev != 1u) return true;
+
+        // Last writer for this pass owns the cleanup + cascade decision.
+        if (slots_in_is_view_storage) {
+            // slots_in is the storage inside `view`. Freeing the view also
+            // frees those slots; do not free slots_in separately.
+        } else {
+            andes::global_free(slots_in);
+        }
+
+        if (n_out > 1) {
+            // Need another pass on the partials we just produced.
+            uint64_t next_n_in  = n_out;
+            uint64_t next_n_out = (next_n_in + TILE - 1) / TILE;
+            void* mem = andes::global_malloc(next_n_out * sizeof(value_type));
+            andes_assert(mem != nullptr,
+                         "DeterministicJoinTask: failed to allocate intra-view partials (next_n_out=", next_n_out, ")\n");
+            auto* next_partials = static_cast<value_type*>(mem);
+
+            using SelfTask = DeterministicJoinTask;
+            void* task_mem = andes::global_malloc(sizeof(SelfTask));
+            andes_assert(task_mem != nullptr,
+                         "DeterministicJoinTask: failed to allocate intra-view follow-on task\n");
+            auto* next_task = new (task_mem) SelfTask(
+                view,
+                /*slots_in*/  slots_out,
+                /*slots_out*/ next_partials,
+                /*n_in*/      next_n_in,
+                /*n_out*/     next_n_out,
+                /*in_is_view_storage*/ false,
+                meta, task_path_ptr, executor, init_args, guaranteed_first);
+
+            next_task->reducer_ptr        = this->reducer_ptr;
+            next_task->future_ptr         = this->future_ptr;
+            next_task->carry_ptr          = this->carry_ptr;
+            next_task->parent_reducer_ptr = this->parent_reducer_ptr;
+            next_task->is_first           = this->is_first;
+            next_task->n_threads_in_task  = static_cast<uint32_t>(next_n_out);
+
+            __threadfence();
+            executor->submit(next_task, round);
+            return true;
+        }
+
+        // Terminal pass for this DetView. slots_out[0] is the view's fold.
+        value_type fold = slots_out[0];
+        andes::global_free(slots_out);
+
+        DetView<value_type>* parent = view->parent;
+        value_type* parent_slot = view->parent_slot;
+        uint32_t*   parent_pending = view->parent_pending;
+        andes::global_free(view);
+
+        if (parent_slot == nullptr) {
+            // Root: commit directly to the reducer accumulator and spawn
+            // EXTRACT_REDUCER_RESULT. No combine needed — root has no
+            // pre-existing partial.
+            meta->reducer.accumulator = fold;
+            __threadfence();
+
+            auto* next_task = task_path_ptr->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                init_args,
+                this->reducer_ptr,
+                this->future_ptr,
+                this->carry_ptr,
+                this->parent_reducer_ptr,
+                guaranteed_first);
+            andes_assert(next_task != nullptr,
+                         "DeterministicJoinTask: failed to allocate EXTRACT_REDUCER_RESULT continuation\n");
+            inherit_det_view(next_task);
+            executor->defer(next_task);
+            return true;
+        }
+
+        // Non-root: merge into parent's slot. The parent slot may already
+        // hold a body value written by the spawning task; combine in.
+        // Reads/writes here are single-thread (one per terminal pass), so
+        // a plain combine + store is safe.
+        *parent_slot = ReducerType::combine(*parent_slot, fold);
+        __threadfence();
+
+        andes_assert(parent_pending != nullptr,
+                     "DeterministicJoinTask: non-root view has null parent_pending\n");
+        uint32_t parent_prev = atomicSub(parent_pending, 1u);
+
+        // Captured before we potentially free the chain.
+        auto* parent_chain = view->parent_chain;
+
+        if (parent_prev == 1u) {
+            if (parent_chain != nullptr) {
+                // We cascaded into a SubtreeChain. Drain its body-token + per-call
+                // contributions and run the chain merge inline.
+                merge_chain_then_cascade(parent_chain, round);
+            } else {
+                // Parent is a DetView — kick off its fold.
+                spawn_join_on(parent, round);
+            }
+        }
+        return true;
+    }
+
+    /// Walk the chunked chain in slot order, fold inline (single-thread),
+    /// write the result into the chain's parent_view subtree slot, decrement
+    /// parent_view.pending by 1, and free the chunks + chain. If the
+    /// parent_view's pending hits 0 here, spawn its JoinTask. If the parent_view
+    /// is itself the root (its parent_slot is nullptr), commit directly to the
+    /// reducer accumulator.
+    __device__ void merge_chain_then_cascade(SubtreeChain<value_type>* chain, uint32_t round) {
+        value_type acc = chain->identity;
+        uint32_t total = chain->count;
+        SubtreeChunk<value_type>* cur = chain->head;
+        uint32_t i = 0;
+        while (cur != nullptr && i < total) {
+            uint32_t in_chunk = total - i;
+            if (in_chunk > SubtreeChunk<value_type>::CAPACITY) {
+                in_chunk = SubtreeChunk<value_type>::CAPACITY;
+            }
+            for (uint32_t k = 0; k < in_chunk; ++k) {
+                acc = ReducerType::combine(acc, cur->slots[k]);
+            }
+            i += in_chunk;
+            auto* next_chunk = cur->next;
+            andes::global_free(cur);
+            cur = next_chunk;
+        }
+        auto* parent_view = chain->parent_view;
+        uint64_t subtree_idx = chain->subtree_slot_idx;
+        parent_view->slots()[subtree_idx] =
+            ReducerType::combine(parent_view->slots()[subtree_idx], acc);
+        __threadfence();
+        uint32_t prev = atomicSub(&parent_view->pending, 1u);
+        andes::global_free(chain);
+        if (prev == 1u) {
+            spawn_join_on(parent_view, round);
+        }
+    }
+
+    /// Helper: launch a JoinTask on `next_view` (which has its own slot
+    /// storage). Used when cascading up to a parent DetView whose pending
+    /// has just hit 0.
+    __device__ void spawn_join_on(DetView<value_type>* next_view, uint32_t round) {
+        uint64_t in_n  = next_view->slot_count();
+        uint64_t out_n = (in_n + TILE - 1) / TILE;
+
+        void* partials_mem = andes::global_malloc(out_n * sizeof(value_type));
+        andes_assert(partials_mem != nullptr,
+                     "DeterministicJoinTask: failed to allocate parent-pass partials\n");
+        auto* partials = static_cast<value_type*>(partials_mem);
+
+        using SelfTask = DeterministicJoinTask;
+        void* task_mem = andes::global_malloc(sizeof(SelfTask));
+        andes_assert(task_mem != nullptr,
+                     "DeterministicJoinTask: failed to allocate parent JoinTask\n");
+        auto* next_task = new (task_mem) SelfTask(
+            next_view,
+            /*slots_in*/  next_view->slots(),
+            /*slots_out*/ partials,
+            /*n_in*/      in_n,
+            /*n_out*/     out_n,
+            /*in_is_view_storage*/ true,
+            meta, task_path_ptr, executor, init_args, guaranteed_first);
+
+        next_task->reducer_ptr        = this->reducer_ptr;
+        next_task->future_ptr         = this->future_ptr;
+        next_task->carry_ptr          = this->carry_ptr;
+        next_task->parent_reducer_ptr = this->parent_reducer_ptr;
+        next_task->is_first           = this->is_first;
+        next_task->n_threads_in_task  = static_cast<uint32_t>(out_n);
+
+        __threadfence();
+        executor->submit(next_task, round);
+    }
+
+    __device__ void inherit_det_view(GpuTaskBase* t) {
+        // After the root fold, the EXTRACT_REDUCER_RESULT continuation
+        // doesn't write any further slots — clear det_view to be hygienic.
+        t->det_view_array   = nullptr;
+        t->det_view_slot_idx = 0;
+        t->det_subtask_count = 0;
+    }
+
+    __device__ void destroy() override {}
+
+    __device__ bool ready() const override { return true; }
+
+    __device__ uint64_t get_total_threads() const override {
+        return n_out * TILE;
+    }
+};
+
+}  // namespace andes
+
+#endif  // ANDES_DET_REDUCE_JOIN_CUH

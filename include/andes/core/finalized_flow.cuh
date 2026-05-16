@@ -198,33 +198,39 @@ struct ComputeIntermediateResultImpl<Context, operator_type::REDUCE, Holder, Arg
         "ERROR: Reduce functor is not callable with the given signature.\n"
         "================================================================================\033[0m\n"
         "\n"
-        "Your reducer must accept Context&, accumulator pointer, and value.\n"
+        "Your reducer needs three static methods: identity, combine, commit.\n"
+        ".reduce() auto-wraps a bare struct that has them — you don't type\n"
+        "ReducerWrapper<> at the call site.\n"
         "\n"
-        "\033[1;32mOPTION 1 - Simple API (wrap with ReducerWrapper):\033[0m\n"
-        "  struct SumReducer {\n"
-        "    __device__ int operator()(int* a, int b) const { return atomicAdd(a, b); }\n"
-        "    __device__ static int get_default() { return 0; }\n"
+        "\033[1;32mOPTION 1 - Use a canned helper (sum / max / min / bitwise):\033[0m\n"
+        "  #include <andes/operations/lambda_reducer.cuh>\n"
+        "  flow.reduce(andes::sum_reducer<int>());\n"
+        "\n"
+        "\033[1;32mOPTION 2 - Define a struct with the three methods:\033[0m\n"
+        "  struct MyReducer {\n"
+        "    __host__ __device__ static int identity()                 { return 0; }\n"
+        "    __device__         static int  combine(int a, int b)      { return a + b; }\n"
+        "    __device__         static void commit(int* acc, int v)    { atomicAdd(acc, v); }\n"
         "  };\n"
-        "  \n"
-        "  .reduce(ReducerWrapper<SumReducer>{})  // <-- Wrap it!\n"
+        "  flow.reduce(MyReducer{});  // auto-wrapped in ReducerWrapper<>\n"
         "\n"
-        "\033[1;32mOPTION 2 - Advanced API (direct):\033[0m\n"
-        "  struct SumReducer {\n"
-        "    template<typename Context>\n"
-        "    __device__ int operator()(Context& ctx, int* acc, int value) const {\n"
-        "      return atomicAdd(acc, value);\n"
-        "    }\n"
-        "    __device__ static constexpr int default_value() { return 0; }\n"
-        "  };\n"
-        "\n"
-        "\033[1;33mCommon mistakes:\033[0m\n"
-        "  \033[31m✗\033[0m Forgot to wrap simple reducer with ReducerWrapper<>\n"
-        "  \033[31m✗\033[0m Missing Context& parameter as first argument\n"
-        "  \033[31m✗\033[0m Accumulator should be a pointer (int* acc)\n"
+        "\033[1;32mOPTION 3 - Inline with make_reducer (three lambdas):\033[0m\n"
+        "  flow.reduce(andes::make_reducer(\n"
+        "      []__host__ __device__()                { return 0; },\n"
+        "      []__host__ __device__(int a, int b)    { return a + b; },\n"
+        "      []__device__         (int* p, int v)   { atomicAdd(p, v); }));\n"
         "\n"
         "================================================================================\n"
     );
     
+    using type = CudaTuple<>;
+};
+
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::DETERMINISTIC_REDUCE, Holder, Args...> {
+    static_assert(Holder::template is_callable_with_context<Context, Args...>,
+        "deterministic_reduce: reducer not callable with the given signature. "
+        "Same interface as reduce(): provide identity / combine / commit (or use a lambda_reducer helper).");
     using type = CudaTuple<>;
 };
 
@@ -406,7 +412,23 @@ struct ComputeIntermediateResultImpl<Context, operator_type::READD, Holder, Args
 
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::RECURSE, Holder, Args...> {
-    using type = CudaTuple<Args...>;
+    // Derive output from the body's return type (matches TRANSFORM). A
+    // recurse body taking N args still produces a single result tuple, so
+    // downstream ops see the body's return shape — not the input arity.
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    template<typename UnwrappedTuple>
+    struct ComputeResult;
+
+    template<typename... UnwrappedArgs>
+    struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
+        static_assert(Holder::template is_callable_with_context<Context, UnwrappedArgs...>,
+            "recurse: body functor is not callable with (Context&, args...) for the chain's args at this point");
+        using raw_result = typename Holder::template result_type_with_args<Context, UnwrappedArgs...>;
+        using type = typename EnsureCudaTuple<raw_result>::type;
+    };
+
+    using type = typename ComputeResult<UnwrappedArgsTuple>::type;
 };
 
 template<typename Context, typename Holder, typename... Args>

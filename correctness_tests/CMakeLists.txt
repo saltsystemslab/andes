@@ -160,6 +160,12 @@ ConfigureTestExecutable(lambda_reducer_tests
     ${WRAPPER_DIR}/lambda_reducer_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(deterministic_reduce_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_reduce_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/deterministic_reduce_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(close_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -283,6 +289,7 @@ gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(wave_in_while_loop_tests)
 gtest_discover_tests(reducer_tests)
 gtest_discover_tests(lambda_reducer_tests)
+gtest_discover_tests(deterministic_reduce_tests)
 gtest_discover_tests(close_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
@@ -312,6 +319,7 @@ add_dependencies(all_tests
     wave_in_while_loop_tests
     reducer_tests
     lambda_reducer_tests
+    deterministic_reduce_tests
     close_tests
     local_vector_tests
     recurse_tests

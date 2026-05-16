@@ -31,13 +31,9 @@ struct AllocAndWrite {
 };
 
 struct SumReducerU32 {
-    __device__ uint32_t accumulate(uint32_t* acc, uint32_t value) {
-        return atomicAdd(acc, value);
-    }
-    
-    __device__ static uint32_t get_default() {
-        return 0;
-    }
+    __host__ __device__ static uint32_t identity() { return 0; }
+    __device__ static uint32_t combine(uint32_t a, uint32_t b) { return a + b; }
+    __device__ static void commit(uint32_t* acc, uint32_t v) { atomicAdd(acc, v); }
 };
 
 int test_ctx_allocate_basic() {

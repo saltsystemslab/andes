@@ -49,76 +49,52 @@ struct GetTidUint64 {
     }
 };
 
-// Sum reducers
+// Sum reducers (modern interface: identity + combine + commit).
 struct SumReducerInt {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicAdd(acc, value);
-    }
-    
-    __device__ static int get_default() {
-        return 0;
-    }
+    __host__ __device__ static int identity() { return 0; }
+    __device__ static int combine(int a, int b) { return a + b; }
+    __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
 struct SumReducerUint32 {
-    __device__ uint32_t accumulate(uint32_t* acc, uint32_t value) {
-        return atomicAdd(acc, value);
-    }
-    
-    __device__ static uint32_t get_default() {
-        return 0;
-    }
+    __host__ __device__ static uint32_t identity() { return 0; }
+    __device__ static uint32_t combine(uint32_t a, uint32_t b) { return a + b; }
+    __device__ static void commit(uint32_t* acc, uint32_t v) { atomicAdd(acc, v); }
 };
 
 struct SumReducerUint64 {
-    __device__ uint64_t accumulate(uint64_t* acc, uint64_t value) {
-        return (uint64_t)atomicAdd((unsigned long long*)acc, (unsigned long long)value);
-    }
-    
-    __device__ static uint64_t get_default() {
-        return 0;
+    __host__ __device__ static uint64_t identity() { return 0; }
+    __device__ static uint64_t combine(uint64_t a, uint64_t b) { return a + b; }
+    __device__ static void commit(uint64_t* acc, uint64_t v) {
+        atomicAdd((unsigned long long*)acc, (unsigned long long)v);
     }
 };
 
-// Min reducers
+// Min reducers.
 struct MinReducerInt {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicMin(acc, value);
-    }
-    
-    __device__ static int get_default() {
-        return INT_MAX;
-    }
+    __host__ __device__ static int identity() { return INT_MAX; }
+    __device__ static int combine(int a, int b) { return a < b ? a : b; }
+    __device__ static void commit(int* acc, int v) { atomicMin(acc, v); }
 };
 
 struct MinReducerUint32 {
-    __device__ uint32_t accumulate(uint32_t* acc, uint32_t value) {
-        return atomicMin(acc, value);
-    }
-    
-    __device__ static uint32_t get_default() {
-        return UINT32_MAX;
-    }
+    __host__ __device__ static uint32_t identity() { return UINT32_MAX; }
+    __device__ static uint32_t combine(uint32_t a, uint32_t b) { return a < b ? a : b; }
+    __device__ static void commit(uint32_t* acc, uint32_t v) { atomicMin(acc, v); }
 };
 
-// Max reducers
+// Max reducers.
 struct MaxReducerInt {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicMax(acc, value);
-    }
-    
-    __device__ static int get_default() {
-        return INT_MIN;
-    }
+    __host__ __device__ static int identity() { return INT_MIN; }
+    __device__ static int combine(int a, int b) { return a > b ? a : b; }
+    __device__ static void commit(int* acc, int v) { atomicMax(acc, v); }
 };
 
 struct MaxReducerUint64 {
-    __device__ uint64_t accumulate(uint64_t* acc, uint64_t value) {
-        return (uint64_t)atomicMax((unsigned long long*)acc, (unsigned long long)value);
-    }
-    
-    __device__ static uint64_t get_default() {
-        return 0;
+    __host__ __device__ static uint64_t identity() { return 0; }
+    __device__ static uint64_t combine(uint64_t a, uint64_t b) { return a > b ? a : b; }
+    __device__ static void commit(uint64_t* acc, uint64_t v) {
+        atomicMax((unsigned long long*)acc, (unsigned long long)v);
     }
 };
 

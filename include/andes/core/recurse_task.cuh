@@ -3,6 +3,7 @@
 
 #include <andes/core/task_base.cuh>
 #include <andes/core/reducer_base.cuh>
+#include <andes/core/det_reduce_view.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_assert.cuh>
@@ -52,6 +53,8 @@ struct RecurseTask : GpuTaskBase {
 
         auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id);
         ctx.in_recurse = true;
+        ctx.det_subtask_count = 0;  // reset per-body (per-tid); ctx.subtask increments
+        ctx.det_subtask_chain = nullptr;  // chain is lazily allocated by first ctx.subtask
 
         auto result = args.apply_with_context(func, ctx);
 
@@ -67,6 +70,16 @@ struct RecurseTask : GpuTaskBase {
                     false
                 );
                 if (next != nullptr) {
+                    // Propagate hyperreducer state to the continuation. The
+                    // RecurseTask's det_view_array is the shared view for all
+                    // its tids; each tid's body slot lives at
+                    // (det_view_slot_idx + tid * SLOTS_PER_CHILD), with
+                    // subtree slots immediately after. det_subtask_count is
+                    // per-tid — copy from ctx, not from this->det_subtask_count.
+                    next->det_view_array    = this->det_view_array;
+                    next->det_view_slot_idx = this->det_view_slot_idx + tid * SLOTS_PER_CHILD;
+                    next->det_subtask_count = ctx.det_subtask_count;
+                    next->det_subtask_chain = ctx.det_subtask_chain;
                     executor->submit(next, round);
                 }
             }

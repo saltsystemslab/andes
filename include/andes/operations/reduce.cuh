@@ -11,6 +11,7 @@
 
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/aggregate_hash_table.cuh>
+#include <andes/utils/global_allocator.cuh>
 #include <gpu_error/loads.cuh>
 
 namespace andes {
@@ -83,21 +84,41 @@ struct AggregateByKeyMetadata : AggregateByKeyMetadataBase {
 
 /**
  * @brief Typed reducer metadata storage
- * 
+ *
  * Stores a reducer instance with its specific type preserved.
- * 
+ *
  * @tparam ReducerType Type of the reducer
  */
 template<typename ReducerType>
 struct ReducerMetadata : ReducerMetadataBase {
     ReducerType reducer;  ///< The reducer instance
-    
+
     /**
      * @brief Construct reducer metadata
-     * 
+     *
      * @param r Reducer instance to store
      */
     __device__ ReducerMetadata(ReducerType r) : reducer(r) {}
+};
+
+/**
+ * @brief Metadata for deterministic (hyperreducer-style) reductions.
+ *
+ * Owns the user reducer (so the final accumulated value can be retrieved by
+ * EXTRACT_REDUCER_RESULT) and tags the metadata type at runtime so the FOR_EACH
+ * and ctx.subtask spawn-site logic in task.cuh can recognise this reducer kind
+ * and allocate DetView<T> arrays. The actual slot storage lives in per-spawn
+ * DetView<T> instances reached through each task's det_view_array pointer.
+ */
+template<typename ReducerType>
+struct DeterministicReducerMetadata : ReducerMetadataBase {
+    using value_type = typename ReducerType::value_type;
+
+    ReducerType reducer;            ///< Holds the final folded value in reducer.accumulator
+    uint32_t finalized_flag;        ///< 0/1: set by the JoinTask thread that commits the root fold
+
+    __device__ DeterministicReducerMetadata(ReducerType r)
+        : reducer(r), finalized_flag(0) {}
 };
 
 /**

@@ -61,9 +61,10 @@ struct SegmentChain<H> {
 template<typename H1, typename H2, typename... Rest>
 struct SegmentChain<H1, H2, Rest...> {
 private:
-    /// Check if H1 ends a segment (is REDUCE, AGGREGATE, AGGREGATE_BY_KEY, CLOSE, or SET_TABLE_SIZE)
-    static constexpr bool h1_needs_meta = 
-        H1::operation == operator_type::REDUCE || 
+    /// Check if H1 ends a segment (is REDUCE, DETERMINISTIC_REDUCE, AGGREGATE, AGGREGATE_BY_KEY, CLOSE, or SET_TABLE_SIZE)
+    static constexpr bool h1_needs_meta =
+        H1::operation == operator_type::REDUCE ||
+        H1::operation == operator_type::DETERMINISTIC_REDUCE ||
         H1::operation == operator_type::AGGREGATE ||
         H1::operation == operator_type::AGGREGATE_BY_KEY ||
         H1::operation == operator_type::CLOSE ||
@@ -237,15 +238,17 @@ private:
     
 public:
     // If last holder is EXTRACT_REDUCER_RESULT, no metadata needed (already added)
-    static constexpr bool value = 
+    static constexpr bool value =
         LastHolder::operation != operator_type::EXTRACT_REDUCER_RESULT &&
         (LastHolder::operation == operator_type::REDUCE ||
+         LastHolder::operation == operator_type::DETERMINISTIC_REDUCE ||
          LastHolder::operation == operator_type::AGGREGATE ||
          LastHolder::operation == operator_type::AGGREGATE_BY_KEY ||
          LastHolder::operation == operator_type::CLOSE);
-    
-    static constexpr metadata_type meta_type = 
+
+    static constexpr metadata_type meta_type =
         LastHolder::operation == operator_type::REDUCE ? metadata_type::REDUCE :
+        LastHolder::operation == operator_type::DETERMINISTIC_REDUCE ? metadata_type::DETERMINISTIC_REDUCE :
         LastHolder::operation == operator_type::AGGREGATE ? metadata_type::AGGREGATE :
         LastHolder::operation == operator_type::AGGREGATE_BY_KEY ? metadata_type::AGGREGATE_BY_KEY :
         metadata_type::CLOSE;
@@ -394,9 +397,10 @@ private:
 public:
     using type = std::conditional_t<
         SegmentInfo::value,
-        // For REDUCE: prepend BUILD_METADATA and append EXTRACT_REDUCER_RESULT
+        // For REDUCE / DETERMINISTIC_REDUCE: prepend BUILD_METADATA and append EXTRACT_REDUCER_RESULT
         std::conditional_t<
-            SegmentInfo::meta_type == metadata_type::REDUCE,
+            SegmentInfo::meta_type == metadata_type::REDUCE ||
+                SegmentInfo::meta_type == metadata_type::DETERMINISTIC_REDUCE,
             typename AppendToChain<
                 typename PrependToChain<
                     metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type, 1, guaranteed_first>,

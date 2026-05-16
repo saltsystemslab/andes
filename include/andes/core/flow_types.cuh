@@ -228,10 +228,26 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync,
     using type = CudaTuple<Args...>;
 };
 
-// Specialization for RECURSE: forwards arguments unchanged
+// Specialization for RECURSE: derive output from the body's return type
+// (same shape as the default TRANSFORM path). The body may take any
+// arity of args but always produces a single tuple of results that feeds
+// the next op, so multi-arg recurse bodies don't propagate input arity
+// to downstream reducers.
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
-    using type = CudaTuple<Args...>;
+    using holder_type = lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    template<typename UnwrappedTuple>
+    struct ComputeResult;
+
+    template<typename... UnwrappedArgs>
+    struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
+        using raw_result = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+        using type = typename EnsureCudaTuple<raw_result>::type;
+    };
+
+    using type = typename ComputeResult<UnwrappedArgsTuple>::type;
 };
 
 // Specialization for WAVE: forwards arguments unchanged (same as RECURSE)
@@ -439,13 +455,28 @@ private:
     // Check if Lambda has get_result() method
     template<typename T, typename = void>
     struct has_get_result : std::false_type {};
-    
+
     template<typename T>
     struct has_get_result<T, std::void_t<decltype(std::declval<T>().get_result())>> : std::true_type {};
-    
-    static_assert(has_get_result<Lambda>::value, 
+
+    static_assert(has_get_result<Lambda>::value,
                   "REDUCE operation requires the reducer to have a get_result() method. "
                   "Please add: __device__ YourReturnType get_result() const { return your_accumulated_result; }");
+public:
+    using type = CudaTuple<decltype(std::declval<Lambda>().get_result())>;
+};
+
+// Specialization for DETERMINISTIC_REDUCE: same shape as REDUCE — returns get_result() type.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::DETERMINISTIC_REDUCE, IsAsync, SourceIndex, BlockSize>, Context, Args...> {
+private:
+    template<typename T, typename = void>
+    struct has_get_result : std::false_type {};
+    template<typename T>
+    struct has_get_result<T, std::void_t<decltype(std::declval<T>().get_result())>> : std::true_type {};
+
+    static_assert(has_get_result<Lambda>::value,
+                  "DETERMINISTIC_REDUCE requires the reducer to expose get_result() — same contract as reduce().");
 public:
     using type = CudaTuple<decltype(std::declval<Lambda>().get_result())>;
 };

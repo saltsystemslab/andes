@@ -28,6 +28,8 @@
 #include <andes/utils/local_vector.cuh>
 #include <andes/operations/for_each.cuh>
 #include <andes/operations/reduce.cuh>
+#include <andes/core/det_reduce_view.cuh>
+#include <andes/core/det_reduce_join.cuh>
 #include <andes/core/wave.cuh>
 #include <andes/core/frontier.cuh>
 
@@ -95,6 +97,10 @@ using FindAggregateIndex = FindOperationIndex<operator_type::AGGREGATE, HolderCh
 /// Convenience alias for finding REDUCE operations
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindReduceIndex = FindOperationIndex<operator_type::REDUCE, HolderChain, StartIdx, NumHolders>;
+
+/// Convenience alias for finding DETERMINISTIC_REDUCE operations
+template<typename HolderChain, size_t StartIdx, size_t NumHolders>
+using FindDeterministicReduceIndex = FindOperationIndex<operator_type::DETERMINISTIC_REDUCE, HolderChain, StartIdx, NumHolders>;
 
 /// Convenience alias for finding CARRY operations
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
@@ -243,37 +249,60 @@ struct GetInjectedChain<TaskPathType, std::enable_if_t<!std::is_void_v<TaskPathT
     using type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
 };
 
-/// Detect whether a HolderChain ends with a REDUCE whose reducer supports fast-path tree reduction
+/// Detect whether a HolderChain is eligible for the typed_reduce_kernel fast
+/// path. typed_reduce_kernel only handles chains of length 1 ([REDUCE]) or 2
+/// ([TRANSFORM, REDUCE]) — longer chains (e.g. with a FILTER, AGGREGATE, or
+/// multiple TRANSFORMs preceding the REDUCE) must fall back to FlowTask::run
+/// with TaskPathContext, which walks the full execute_chain pipeline.
 template<typename HolderChainType>
 struct LastHolderIsFastReduce {
     static constexpr size_t N = HolderChainType::num_holders;
-    
+
     template<size_t Num, typename = void>
     struct check : std::false_type {};
-    
+
     template<size_t Num>
     struct check<Num, std::enable_if_t<(Num > 0)>> {
         using last_holder = typename HolderChainType::template holder_at<Num - 1>;
-        
+
         template<typename H, typename = void>
         struct has_supports_fast : std::false_type {};
-        
+
         template<typename H>
         struct has_supports_fast<H, std::void_t<decltype(H::lambda_type::supports_fast_reduce)>>
             : std::bool_constant<H::lambda_type::supports_fast_reduce> {};
-        
-        static constexpr bool value = 
-            (last_holder::operation == operator_type::REDUCE) && has_supports_fast<last_holder>::value;
+
+        // For chains of length 2, the first holder must be a TRANSFORM
+        // (no FILTER/AGGREGATE/etc) — typed_reduce_kernel runs holder[0]
+        // unconditionally as if it were a transform.
+        template<size_t M, typename = void>
+        struct first_is_transform_compatible : std::true_type {};
+
+        template<size_t M>
+        struct first_is_transform_compatible<M, std::enable_if_t<(M >= 2)>>
+            : std::bool_constant<
+                HolderChainType::template holder_at<0>::operation == operator_type::TRANSFORM> {};
+
+        static constexpr bool value =
+            (Num <= 2) &&
+            (last_holder::operation == operator_type::REDUCE) &&
+            has_supports_fast<last_holder>::value &&
+            first_is_transform_compatible<Num>::value;
     };
-    
+
     static constexpr bool value = check<N>::value;
 };
 
 
-// Lightweight context for typed kernels — minimal register footprint
-template<uint32_t BS>
+// Lightweight context for typed kernels — minimal register footprint.
+// Templated on the executor type so we can expose defer_free without a vtable
+// indirection: typed kernels already carry the executor pointer as a kernel
+// argument, so storing one extra pointer in LightCtx is the cheapest possible
+// way to forward defer_free to the per-executor queue.
+template<uint32_t BS, typename ExecutorType = void>
 struct LightCtx {
     smem_allocator& alloc;
+    ExecutorType* executor;
     uint64_t tid;
     uint32_t block_rank_val;
     bool filter_passed = true;
@@ -304,6 +333,11 @@ struct LightCtx {
         return ptr;
     }
     __device__ void kill_task() { filter_passed = false; }
+
+    template<typename T>
+    __device__ void defer_free(T* allocation) {
+        executor->defer_free((void*)allocation);
+    }
 };
 
 // POD struct for typed kernels — no vtable, decoupled from FlowTask
@@ -362,7 +396,7 @@ __device__ auto run_holder_chain(HolderChainType& holders, Ctx& ctx, ArgPackType
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS>;
+    using LCtx = LightCtx<BS, ExecutorType>;
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t N = HCT::num_holders;
     constexpr bool last_is_close = (HCT::template holder_at<N - 1>::operation == operator_type::CLOSE);
@@ -379,7 +413,7 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
     for (uint64_t base = blockIdx.x * tasks_per_cuda_block; base < n_logical_tasks; base += gridDim.x * tasks_per_cuda_block) {
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
-        LCtx ctx{allocator, valid ? logical_tid : 0, block_rank};
+        LCtx ctx{allocator, executor, valid ? logical_tid : 0, block_rank};
         if (valid) {
             if constexpr (run_count == 0) {
                 // CLOSE-only group: thread 0 writes input args directly
@@ -408,7 +442,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     using reducer_wrapper_type = typename HCT::template holder_at<HCT::num_holders - 1>::lambda_type;
     using value_type = typename reducer_wrapper_type::value_type;
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS>;
+    using LCtx = LightCtx<BS, ExecutorType>;
 
     // Detect the standalone-reduce case: the holder chain contains only the
     // reducer (no upstream transform fused in). This happens when an upstream
@@ -436,7 +470,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
         if (valid) {
-            LCtx ctx{allocator, logical_tid, block_rank};
+            LCtx ctx{allocator, executor, logical_tid, block_rank};
             if constexpr (first_is_reducer) {
                 // Standalone reduce: args already hold the per-task value(s).
                 // Pull the value out directly and combine, without invoking the
@@ -1081,13 +1115,149 @@ public:
                     // propagation in run() gates on was_skipped so it only
                     // fires for actual user-filter rejection.
                     ctx.was_skipped = true;
+
+                    // Hyperreducer cleanup: when the chain has a downstream
+                    // DETERMINISTIC_REDUCE, our DET_REDUCE op would have
+                    // claimed this thread's body + subtree slots in the
+                    // DetView. Since we're returning early, do that claim
+                    // here. If our decrement brings the view's pending to
+                    // zero, kick off the JoinTask so the eventual root fold
+                    // still fires.
+                    if (ctx.get_block_rank() == 0) {
+                        using injected_ft = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                        using full_ft = typename ConvertTupleToHolderChain<injected_ft>::type;
+                        constexpr size_t det_idx_ft =
+                            FindDeterministicReduceIndex<full_ft, 0, full_ft::num_holders>::value;
+                        if constexpr (det_idx_ft < full_ft::num_holders) {
+                            using det_holder_ft = typename full_ft::template holder_at<det_idx_ft>;
+                            using det_reducer_ft = std::decay_t<decltype(det_holder_ft::lambda)>;
+                            using det_value_ft = typename det_reducer_ft::value_type;
+                            auto* view = static_cast<DetView<det_value_ft>*>(ctx.current_task->det_view_array);
+                            auto* chain = static_cast<SubtreeChain<det_value_ft>*>(ctx.det_subtask_chain);
+                            // Two cases — mirror DET_REDUCE op's logic but skip the body
+                            // value write (slot stays at identity, since filter rejected):
+                            //   (a) No subtasks (chain == nullptr): claim body+subtree
+                            //       in one atomicSub by SLOTS_PER_CHILD.
+                            //   (b) Subtasks present (chain != nullptr): claim only the
+                            //       body slot (1) and release the body token on the chain.
+                            //       Subtask folds + chain merge fill the subtree slot.
+                            uint32_t dec = (chain == nullptr) ? static_cast<uint32_t>(SLOTS_PER_CHILD) : 1u;
+                            bool view_done = false;
+                            if (view != nullptr) {
+                                uint32_t prev = atomicSub(&view->pending, dec);
+                                view_done = (prev == dec);
+                            }
+                            if (chain != nullptr) {
+                                uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                                if (prev_chain == 1u) {
+                                    // We released the last chain token — run the inline
+                                    // merge: fold chain slots into the subtree slot,
+                                    // then atomicSub view.pending by 1.
+                                    uint64_t body_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                                    det_value_ft acc = chain->identity;
+                                    uint32_t total = chain->count;
+                                    SubtreeChunk<det_value_ft>* cur = chain->head;
+                                    uint32_t i = 0;
+                                    while (cur != nullptr && i < total) {
+                                        uint32_t in_chunk = total - i;
+                                        if (in_chunk > SubtreeChunk<det_value_ft>::CAPACITY) {
+                                            in_chunk = SubtreeChunk<det_value_ft>::CAPACITY;
+                                        }
+                                        for (uint32_t k = 0; k < in_chunk; ++k) {
+                                            acc = det_reducer_ft::combine(acc, cur->slots[k]);
+                                        }
+                                        i += in_chunk;
+                                        auto* next_chunk = cur->next;
+                                        andes::global_free(cur);
+                                        cur = next_chunk;
+                                    }
+                                    view->slots()[body_slot_idx + 1u] =
+                                        det_reducer_ft::combine(view->slots()[body_slot_idx + 1u], acc);
+                                    __threadfence();
+                                    uint32_t prev_subtree = atomicSub(&view->pending, 1u);
+                                    if (prev_subtree == 1u) view_done = true;
+                                    andes::global_free(chain);
+                                }
+                            }
+                            if (view != nullptr && view_done) {
+                                // We brought view->pending to 0 — fire the JoinTask on
+                                // this view (same path as the last DET_REDUCE writer
+                                // would have taken). TaskIndex+1 = next *group*, which
+                                // is the EXTRACT_REDUCER_RESULT group (since filter
+                                // is fused into the same group as DET_REDUCE).
+                                using JoinTask = DeterministicJoinTask<
+                                    det_reducer_ft,
+                                    std::remove_reference_t<TaskPathType>,
+                                    TaskIndex + 1,
+                                    InitialArgsTuple,
+                                    std::decay_t<decltype(current_args)>,
+                                    std::remove_reference_t<decltype(*ctx.executor)>>;
+                                constexpr uint64_t TILE = JoinTask::TILE;
+                                uint64_t n_in = view->slot_count();
+                                uint64_t n_out = (n_in + TILE - 1) / TILE;
+                                void* partials_mem = andes::global_malloc(n_out * sizeof(det_value_ft));
+                                andes_assert(partials_mem != nullptr,
+                                             "filter/det_reduce: failed to allocate join partials\n");
+                                auto* partials = static_cast<det_value_ft*>(partials_mem);
+                                void* task_mem = andes::global_malloc(sizeof(JoinTask));
+                                andes_assert(task_mem != nullptr,
+                                             "filter/det_reduce: failed to allocate JoinTask\n");
+                                auto* join_task = new (task_mem) JoinTask(
+                                    view, view->slots(), partials, n_in, n_out,
+                                    /*in_is_view_storage=*/true,
+                                    /*meta=*/static_cast<DeterministicReducerMetadata<det_reducer_ft>*>(ctx.current_task->reducer_ptr),
+                                    task_path_ptr, ctx.executor,
+                                    current_args, /*guaranteed_first=*/ctx.is_first);
+                                join_task->reducer_ptr        = this->reducer_ptr;
+                                join_task->future_ptr         = this->future_ptr;
+                                join_task->carry_ptr          = this->carry_ptr;
+                                join_task->parent_reducer_ptr = this->parent_reducer_ptr;
+                                join_task->is_first           = ctx.is_first;
+                                __threadfence();
+                                ctx.executor->submit(join_task, ctx.round);
+                            }
+                        }
+                    }
+
                     using success_type = decltype(execute_chain<Index + 1>(current_args, ctx));
                     return success_type{};
                 }
                 return execute_chain<Index + 1>(current_args, ctx);
             }
             else if constexpr (holder.operation == operator_type::RECURSE) {
+                // Hyperreducer hook: if a DETERMINISTIC_REDUCE sits downstream
+                // of this RECURSE and no upstream FOR_EACH has already set
+                // det_view_array on this task, allocate a fanout=1 root
+                // DetView so the recurse body's value has a slot to land in.
+                // (parent=nullptr signals "cascade directly to
+                // meta->reducer.accumulator" at the join.)
+                using injected_chain_type_r = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                using full_holder_chain_r = typename ConvertTupleToHolderChain<injected_chain_type_r>::type;
+                constexpr size_t det_reduce_idx_r =
+                    FindDeterministicReduceIndex<full_holder_chain_r, 0, full_holder_chain_r::num_holders>::value;
+                constexpr bool has_downstream_det_reduce_r = det_reduce_idx_r < full_holder_chain_r::num_holders;
+
+                if constexpr (has_downstream_det_reduce_r) {
+                    using det_reduce_holder_type_r = typename full_holder_chain_r::template holder_at<det_reduce_idx_r>;
+                    using det_reducer_type_r = std::decay_t<decltype(det_reduce_holder_type_r::lambda)>;
+                    using det_value_type_r = typename det_reducer_type_r::value_type;
+                    if (ctx.current_task->det_view_array == nullptr && ctx.get_block_rank() == 0) {
+                        auto* root = DetView<det_value_type_r>::allocate(
+                            /*fanout=*/1u,
+                            /*parent=*/nullptr,
+                            /*parent_slot=*/nullptr,
+                            /*parent_pending=*/nullptr,
+                            det_reducer_type_r::default_value());
+                        andes_assert(root != nullptr,
+                                     "RECURSE/deterministic_reduce: failed to allocate root DetView\n");
+                        ctx.current_task->det_view_array   = static_cast<void*>(root);
+                        ctx.current_task->det_view_slot_idx = 0;
+                        __threadfence();
+                    }
+                }
+
                 ctx.in_recurse = true;
+                ctx.det_subtask_count = 0;  // reset per body invocation (per-tid)
                 auto result = apply_holder(holder, current_args, ctx);
                 ctx.in_recurse = false;
                 // Only wrap in ArgPack if it's not already an ArgPack
@@ -1245,6 +1415,13 @@ public:
 
                     andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for SUBFLOW continuation (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
+                    // Propagate deterministic_reduce view + chain state so the
+                    // downstream DET_REDUCE can find its slot.
+                    continuation_task->det_view_array    = ctx.current_task->det_view_array;
+                    continuation_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                    continuation_task->det_subtask_count = ctx.det_subtask_count;
+                    continuation_task->det_subtask_chain = ctx.det_subtask_chain;
+
                     ctx.executor->defer(continuation_task);
 
                 } else {
@@ -1296,6 +1473,11 @@ public:
                         ctx.is_first
                     );
                     andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for DEVICE_SUBFLOW continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+                    // Propagate hyperreducer state for downstream DET_REDUCE.
+                    continuation_task->det_view_array    = ctx.current_task->det_view_array;
+                    continuation_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                    continuation_task->det_subtask_count = ctx.det_subtask_count;
+                    continuation_task->det_subtask_chain = ctx.det_subtask_chain;
                     ctx.executor->defer(continuation_task);
                 } else {
                     // Last task in flow — chain device_future to output future so
@@ -1335,6 +1517,13 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
+                        // The loop just exited — its successor (typically a
+                        // det_reduce or further chain) inherits this task's
+                        // hyperreducer slot.
+                        skip_task->det_view_array    = ctx.current_task->det_view_array;
+                        skip_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                        skip_task->det_subtask_count = ctx.det_subtask_count;
+                        skip_task->det_subtask_chain = ctx.det_subtask_chain;
                         andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WHILE_CONDITION skip task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->submit(skip_task, ctx.round);
                     } else if (this->future_ptr != nullptr) {
@@ -1425,12 +1614,20 @@ public:
                     ctx.is_first
                 );
                 andes_assert(condition_task != nullptr, "global_malloc returned nullptr for WHILE_BODY condition re-check task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
-                
+
+                // Carry hyperreducer state across loop iterations so the
+                // eventual loop-exit (WHILE_CONDITION skip branch) hands the
+                // det_view to the downstream det_reduce.
+                condition_task->det_view_array    = ctx.current_task->det_view_array;
+                condition_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                condition_task->det_subtask_count = ctx.det_subtask_count;
+                condition_task->det_subtask_chain = ctx.det_subtask_chain;
+
                 // If this task has a reducer, increment pending_defers
                 if (ctx.current_task->reducer_ptr != nullptr) {
                     atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
                 }
-                
+
                 ctx.executor->defer(condition_task);
                 
                 // Mark filter_passed=false so current task doesn't create continuation
@@ -1440,9 +1637,9 @@ public:
             }
             else if constexpr (holder.operation == operator_type::FOR_EACH) {
                 // FOR_EACH always spawns a multi-threaded task for the next group
-                static_assert(TaskIndex + 1 < TaskPathType::task_count, 
+                static_assert(TaskIndex + 1 < TaskPathType::task_count,
                              "FOR_EACH must not be the last operation in a flow");
-                
+
                 // Get dims from the holder
                 auto dims = apply_holder(holder, current_args, ctx);
                 uint64_t total_size = dims.get_size();
@@ -1451,12 +1648,70 @@ public:
                     andes_assert(total_size != 0, "for_each returned 0 dimensions without .may_be_empty() annotation\n");
                 }
 
+                // Hyperreducer hook: if the downstream reducer is deterministic, allocate
+                // a per-spawn DetView<T> for this FOR_EACH's children. Each child
+                // inherits det_view_array=this_view, det_view_slot_idx=2*logical_tid
+                // (slot 2k is body, slot 2k+1 is subtree fold). When no subtasks are
+                // spawned in this segment, the subtree slot stays at identity; the
+                // DETERMINISTIC_REDUCE op decrements pending by 2 to claim both
+                // slots in one shot. parent_slot/parent_pending are inherited from
+                // the current task: the FOR_EACH-task itself sits in some parent
+                // view (or, at the top level, the root view allocated by BUILD_METADATA).
+                using injected_chain_type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+                constexpr size_t det_reduce_idx =
+                    FindDeterministicReduceIndex<full_holder_chain, 0, full_holder_chain::num_holders>::value;
+                constexpr bool has_downstream_det_reduce = det_reduce_idx < full_holder_chain::num_holders;
+
                 if (total_size != 0){
+                    void* spawned_view_ptr = nullptr;
+                    if constexpr (has_downstream_det_reduce) {
+                        using det_reduce_holder_type = typename full_holder_chain::template holder_at<det_reduce_idx>;
+                        using det_reducer_type = std::decay_t<decltype(det_reduce_holder_type::lambda)>;
+                        using det_value_type = typename det_reducer_type::value_type;
+
+                        // Resolve where THIS FOR_EACH-task's spawning thread writes:
+                        // its body slot is at (slot_idx + my_tid*SLOTS_PER_CHILD) in
+                        // the parent view (if any). The grandchildren's fold cascades
+                        // into the first subtree slot at (base + 1).
+                        auto* cur_view = static_cast<DetView<det_value_type>*>(ctx.current_task->det_view_array);
+                        det_value_type* parent_slot   = nullptr;
+                        uint32_t*       parent_pending = nullptr;
+                        if (cur_view != nullptr) {
+                            uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                            parent_slot   = &cur_view->slots()[base + 1];
+                            parent_pending = &cur_view->pending;
+                            // FOR_EACH-spawning thread has no body and uses exactly
+                            // one subtree slot (the one its grandchildren will
+                            // cascade into). Claim body + (MAX-1) unused subtree
+                            // slots in one atomicSub. The 1 used subtree slot is
+                            // claimed when the sub-DetView fold lands there.
+                            atomicSub(parent_pending, SLOTS_PER_CHILD - 1u);
+                        }
+
+                        auto* new_view = DetView<det_value_type>::allocate(
+                            total_size, cur_view, parent_slot, parent_pending,
+                            det_reducer_type::default_value());
+                        andes_assert(new_view != nullptr,
+                                     "FOR_EACH/deterministic_reduce: DetView allocation failed (fanout=", total_size, ")\n");
+                        spawned_view_ptr = static_cast<void*>(new_view);
+                        __threadfence();
+                    }
 
                     // Create next task with the dims (N_DIMS deduced from dims)
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
                     next_task->n_threads_in_task = total_size;
+
+                    if constexpr (has_downstream_det_reduce) {
+                        // Wire the children's shared DetView<T>. The DETERMINISTIC_REDUCE
+                        // op computes per-thread slot index from logical_tid, so the
+                        // task-level det_view_slot_idx stays 0 (it's only meaningful
+                        // for single-thread tasks like a recurse continuation).
+                        next_task->det_view_array = spawned_view_ptr;
+                        next_task->det_view_slot_idx = 0;
+                        next_task->det_subtask_count = 0;
+                    }
 
                     // Ensure task is fully initialized before submitting
                     __threadfence();
@@ -1542,24 +1797,46 @@ public:
             }
             else if constexpr (holder.operation == operator_type::BUILD_METADATA) {
                 // BUILD_METADATA: allocate reducer/vector for upcoming REDUCE/AGGREGATE operation
-                
+
                 if constexpr (holder.meta_type == metadata_type::REDUCE) {
                     // Find the REDUCE holder in the FULL flow (before fusion)
                     // BUILD_METADATA and REDUCE may be in different fused groups
                     using injected_chain_type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
                     using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
-                    
+
                     // Find REDUCE in the full chain (search from current index forward)
                     constexpr size_t reduce_index = FindReduceIndex<full_holder_chain, Index, full_holder_chain::num_holders>::value;
                     static_assert(reduce_index < full_holder_chain::num_holders, "REDUCE not found in flow");
-                    
+
                     // Get the reduce holder type
                     using reduce_holder_type = typename full_holder_chain::template holder_at<reduce_index>;
                     using reducer_type = std::decay_t<decltype(reduce_holder_type::lambda)>;
-                    
+
                     // Allocate and construct reducer
                     void* mem = andes::global_malloc(sizeof(ReducerMetadata<reducer_type>));
                     auto* meta = new(mem) ReducerMetadata<reducer_type>(reducer_type{});
+                    meta->guaranteed_first = holder.guaranteed_first;
+                    meta->chained_free_ptr = ctx.current_task->reducer_ptr;
+                    ctx.current_task->reducer_ptr = meta;
+                } else if constexpr (holder.meta_type == metadata_type::DETERMINISTIC_REDUCE) {
+                    // Hyperreducer metadata. Same lookup pattern as REDUCE, but allocate
+                    // DeterministicReducerMetadata — the upstream spawn site (FOR_EACH)
+                    // will fill in view_slots / fanout / pending before children run.
+                    using injected_chain_type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                    using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+
+                    constexpr size_t det_reduce_index =
+                        FindDeterministicReduceIndex<full_holder_chain, Index, full_holder_chain::num_holders>::value;
+                    static_assert(det_reduce_index < full_holder_chain::num_holders,
+                                  "DETERMINISTIC_REDUCE not found in flow");
+
+                    using det_reduce_holder_type = typename full_holder_chain::template holder_at<det_reduce_index>;
+                    using reducer_type = std::decay_t<decltype(det_reduce_holder_type::lambda)>;
+
+                    void* mem = andes::global_malloc(sizeof(DeterministicReducerMetadata<reducer_type>));
+                    andes_assert(mem != nullptr,
+                                 "global_malloc returned nullptr for DeterministicReducerMetadata; allocator likely exhausted\n");
+                    auto* meta = new(mem) DeterministicReducerMetadata<reducer_type>(reducer_type{});
                     meta->guaranteed_first = holder.guaranteed_first;
                     meta->chained_free_ptr = ctx.current_task->reducer_ptr;
                     ctx.current_task->reducer_ptr = meta;
@@ -1686,7 +1963,7 @@ public:
                 // Only one thread per block should reduce
                 if (ctx.get_block_rank() == 0) {
                     auto old_value = current_args.apply_with_context(reducer, ctx);
-                    
+
                     // Determine if this thread should spawn continuation
                     bool should_finalize;
                     if (meta->guaranteed_first) {
@@ -1694,7 +1971,7 @@ public:
                     } else {
                         should_finalize = (old_value == reducer_type::default_value()) && reducer.try_finalize();
                     }
-                    
+
                     if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             current_args,
@@ -1709,8 +1986,145 @@ public:
                     }
                 }
                 ctx.filter_passed = false;
-                
+
                 // REDUCE returns empty - result extracted by EXTRACT_REDUCER_RESULT
+                return make_arg_pack();
+            }
+            else if constexpr (holder.operation == operator_type::DETERMINISTIC_REDUCE) {
+                static_assert(Index + 1 >= num_holders,
+                             "DETERMINISTIC_REDUCE must be the last operation in a fused group");
+
+                using reducer_type = std::decay_t<decltype(holder.lambda)>;
+                using det_value_type = typename reducer_type::value_type;
+
+                auto* meta = static_cast<DeterministicReducerMetadata<reducer_type>*>(ctx.current_task->reducer_ptr);
+                auto* view = static_cast<DetView<det_value_type>*>(ctx.current_task->det_view_array);
+                andes_assert(view != nullptr,
+                             "DETERMINISTIC_REDUCE: det_view_array is null — upstream spawn site missing?\n");
+
+                // One contribution per logical task (block_rank 0).
+                if (ctx.get_block_rank() == 0) {
+                    // Pull the per-task value. Use apply_with_context with a
+                    // passthrough so DeviceFuture<T>* args (from subflow,
+                    // while_loop, etc.) get unwrapped + CudaTuple-flattened,
+                    // matching how the regular REDUCE op consumes its args.
+                    auto val = current_args.apply_with_context(
+                        [] __device__ (auto& /*ctx_*/, auto v) { return v; }, ctx);
+
+                    // Body slot index. Two sources contribute:
+                    //   - det_view_slot_idx on the task itself: meaningful for
+                    //     single-thread tasks (recurse continuations) where the
+                    //     spawn site stamped the index at task creation.
+                    //   - SLOTS_PER_CHILD * ctx.get_task_id(): meaningful for
+                    //     multi-thread tasks (FOR_EACH children) where every
+                    //     CUDA thread maps to a distinct logical_tid;
+                    //     det_view_slot_idx is 0 on those tasks since one task
+                    //     object backs many slots.
+                    // The two never both contribute, so we just add them.
+                    uint64_t body_slot = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                    andes_assert(body_slot + 1u < view->slot_count(),
+                                 "DETERMINISTIC_REDUCE: slot index out of bounds (logical_tid=",
+                                 ctx.get_task_id(), ", slot_count=", view->slot_count(), ")\n");
+                    view->slots()[body_slot] = static_cast<det_value_type>(val);
+                    __threadfence();
+
+                    // Two cases:
+                    //  (a) No ctx.subtask was called by this tid's body. The
+                    //      subtree slot stays at identity — claim both slots
+                    //      with a 2-decrement.
+                    //  (b) ctx.subtask was called K>=1 times. A SubtreeChain
+                    //      exists; claim the body slot now (1-decrement) and
+                    //      release the body token on the chain. Whoever drains
+                    //      chain.pending to 0 will run the chain merge, write
+                    //      the folded value into the subtree slot, and
+                    //      atomicSub the parent_view.pending by 1 for the
+                    //      subtree slot.
+                    auto* chain = static_cast<SubtreeChain<det_value_type>*>(ctx.det_subtask_chain);
+                    uint32_t dec = (chain == nullptr) ? 2u : 1u;
+                    uint32_t prev_view = atomicSub(&view->pending, dec);
+                    bool view_done = (prev_view == dec);
+
+                    if (chain != nullptr) {
+                        // Release the body token on the chain. If we're the
+                        // last one (all sub-DetView folds already completed),
+                        // run the merge here.
+                        uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                        if (prev_chain == 1u) {
+                            det_value_type acc = chain->identity;
+                            uint32_t total = chain->count;
+                            SubtreeChunk<det_value_type>* cur = chain->head;
+                            uint32_t i = 0;
+                            while (cur != nullptr && i < total) {
+                                uint32_t in_chunk = total - i;
+                                if (in_chunk > SubtreeChunk<det_value_type>::CAPACITY) {
+                                    in_chunk = SubtreeChunk<det_value_type>::CAPACITY;
+                                }
+                                for (uint32_t k = 0; k < in_chunk; ++k) {
+                                    acc = reducer_type::combine(acc, cur->slots[k]);
+                                }
+                                i += in_chunk;
+                                auto* next_chunk = cur->next;
+                                andes::global_free(cur);
+                                cur = next_chunk;
+                            }
+                            view->slots()[body_slot + 1u] =
+                                reducer_type::combine(view->slots()[body_slot + 1u], acc);
+                            __threadfence();
+                            uint32_t prev_subtree = atomicSub(&view->pending, 1u);
+                            if (prev_subtree == 1u) view_done = true;
+                            andes::global_free(chain);
+                        }
+                    }
+
+                    if (view_done) {
+                        // I'm the last writer for this DetView — launch the
+                        // parallel ordered fold.
+                        using JoinTask = DeterministicJoinTask<
+                            reducer_type,
+                            std::remove_reference_t<TaskPathType>,
+                            TaskIndex + 1,
+                            InitialArgsTuple,
+                            std::decay_t<decltype(current_args)>,
+                            std::remove_reference_t<decltype(*ctx.executor)>>;
+
+                        constexpr uint64_t TILE = JoinTask::TILE;
+                        uint64_t n_in = view->slot_count();
+                        uint64_t n_out = (n_in + TILE - 1) / TILE;
+
+                        void* partials_mem = andes::global_malloc(n_out * sizeof(det_value_type));
+                        andes_assert(partials_mem != nullptr,
+                                     "DETERMINISTIC_REDUCE: failed to allocate join partials (n_out=", n_out, ")\n");
+                        auto* partials = static_cast<det_value_type*>(partials_mem);
+
+                        void* task_mem = andes::global_malloc(sizeof(JoinTask));
+                        andes_assert(task_mem != nullptr,
+                                     "DETERMINISTIC_REDUCE: failed to allocate JoinTask\n");
+                        auto* join_task = new (task_mem) JoinTask(
+                            view,
+                            /*slots_in*/         view->slots(),
+                            /*slots_out*/        partials,
+                            /*n_in*/             n_in,
+                            /*n_out*/            n_out,
+                            /*in_is_view_storage*/ true,
+                            /*meta*/             meta,
+                            /*task_path_ptr*/    task_path_ptr,
+                            /*executor*/         ctx.executor,
+                            /*init_args*/        current_args,
+                            /*guaranteed_first*/ meta->guaranteed_first);
+
+                        join_task->reducer_ptr        = this->reducer_ptr;
+                        join_task->future_ptr         = this->future_ptr;
+                        join_task->carry_ptr          = this->carry_ptr;
+                        join_task->parent_reducer_ptr = this->parent_reducer_ptr;
+                        join_task->is_first           = ctx.is_first;
+
+                        __threadfence();
+                        ctx.executor->submit(join_task, ctx.round);
+                    }
+                }
+                ctx.filter_passed = false;
+
+                // Result is extracted by EXTRACT_REDUCER_RESULT downstream.
                 return make_arg_pack();
             }
             else if constexpr (holder.operation == operator_type::AGGREGATE) {

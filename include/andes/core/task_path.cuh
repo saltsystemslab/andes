@@ -290,6 +290,16 @@ public:
         bool was_skipped;
         bool is_first;       // True if this thread is the designated "first" (tid==0)
         bool in_recurse;     // True when executing inside a recurse functor
+        // Per-tid hyperreducer subtask counter. ctx.subtask() increments this
+        // and the downstream DETERMINISTIC_REDUCE op uses it to tell "no
+        // subtasks" from "has subtasks — chain merge owes the subtree slot".
+        // Lives on ctx rather than current_task because a single RecurseTask
+        // is shared across multiple tids.
+        uint32_t det_subtask_count = 0;
+        // Per-tid SubtreeChain<T>*, allocated lazily by the first ctx.subtask
+        // call in the body. Type-erased so TaskPathContext stays non-templated
+        // on T. Propagated to the continuation FlowTask at body end.
+        void*    det_subtask_chain = nullptr;
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
 
@@ -323,9 +333,19 @@ public:
         __device__ void submit_next_task(ArgPack<Args...> results) {
             // Only block_id=0 should spawn the next task
             if (block_id != 0) return;
-            
+
             auto* next = current_task->getNextTask(is_first, results);
             if (next != nullptr) {
+                // Hyperreducer plumbing: the current task may sit inside a
+                // DetView (top-level FOR_EACH allocated it, or a recurse body
+                // received it via ctx.subtask). The next FlowTask in the
+                // chain — typically the DETERMINISTIC_REDUCE task — needs
+                // the same view + per-tid slot offset + subtask count to
+                // write its contribution to the right slot.
+                next->det_view_array    = current_task->det_view_array;
+                next->det_view_slot_idx  = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                next->det_subtask_count  = det_subtask_count;
+                next->det_subtask_chain  = det_subtask_chain;
                 if constexpr (!std::is_same_v<ExecutorType, void>) {
                     executor->submit(next, round);
                 }
@@ -336,6 +356,91 @@ public:
         __device__ void kill_task() {
             filter_passed = false;
         }
+
+    private:
+        // Hyperreducer spawn-site setup, shared between the two subtask()
+        // overloads. The body's subtask contributions are accumulated through
+        // a lazily-allocated SubtreeChain<T>: the first ctx.subtask call in a
+        // body allocates the chain (rooted at the caller's subtree slot in
+        // its parent_view); each subsequent call reserves another slot in the
+        // chunked chain. Whoever drains chain.pending to 0 walks the chain
+        // in order, folds, and writes the result into the caller's subtree
+        // slot. This lifts the previous fixed cap on subtask calls per body —
+        // additional chunks are allocated on demand via global_malloc.
+        template<typename NewTaskType>
+        __device__ void det_view_setup_for_subtask(NewTaskType* new_task, uint64_t spawn_count) {
+            if constexpr (!std::is_void_v<FlowTaskType>) {
+                using TP_local = typename FlowTaskType::task_path_type;
+                using injected_chain_local = typename std::remove_reference_t<TP_local>::injected_chain_type;
+                using full_chain_local = typename ConvertTupleToHolderChain<injected_chain_local>::type;
+                constexpr size_t det_idx_local =
+                    FindDeterministicReduceIndex<full_chain_local, 0, full_chain_local::num_holders>::value;
+                constexpr bool has_det_local = det_idx_local < full_chain_local::num_holders;
+
+                if constexpr (has_det_local) {
+                    using det_holder_local = typename full_chain_local::template holder_at<det_idx_local>;
+                    using det_reducer_local = std::decay_t<decltype(det_holder_local::lambda)>;
+                    using det_value_local = typename det_reducer_local::value_type;
+
+                    auto* parent_view = static_cast<DetView<det_value_local>*>(current_task->det_view_array);
+                    andes_assert(parent_view != nullptr,
+                                 "ctx.subtask: parent task has no det_view_array — recurse body running outside a deterministic_reduce flow?\n");
+
+                    // Caller's body slot in parent_view; subtree slot is at body_slot + 1.
+                    uint64_t body_slot = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                    uint64_t subtree_slot = body_slot + 1u;
+
+                    // Allocate the chain on the first call inside this body.
+                    auto* chain = static_cast<SubtreeChain<det_value_local>*>(det_subtask_chain);
+                    if (chain == nullptr) {
+                        void* cmem = andes::global_malloc(sizeof(SubtreeChain<det_value_local>));
+                        andes_assert(cmem != nullptr,
+                                     "ctx.subtask: failed to allocate SubtreeChain\n");
+                        chain = static_cast<SubtreeChain<det_value_local>*>(cmem);
+                        chain->parent_view      = parent_view;
+                        chain->subtree_slot_idx = subtree_slot;
+                        chain->count            = 0u;
+                        // Start at 1 — the body's DETERMINISTIC_REDUCE op
+                        // will release this token after writing the body
+                        // slot. Each ctx.subtask call below atomicAdds 1.
+                        chain->pending          = 1u;
+                        chain->head             = nullptr;
+                        chain->tail             = nullptr;
+                        chain->identity         = det_reducer_local::default_value();
+                        det_subtask_chain = static_cast<void*>(chain);
+                    }
+
+                    // Reserve a chain slot for this call's sub-DetView fold.
+                    det_value_local* slot_ptr = subtree_chain_reserve_slot<det_value_local>(chain);
+                    andes_assert(slot_ptr != nullptr,
+                                 "ctx.subtask: failed to allocate SubtreeChunk\n");
+
+                    // Outstanding contributions += 1 (this sub-DetView's fold
+                    // is now owed). Decremented when the fold lands.
+                    atomicAdd(&chain->pending, 1u);
+
+                    auto* sub_view = DetView<det_value_local>::allocate(
+                        spawn_count,
+                        /*parent=*/nullptr,            // cascade is into the chain, not a DetView
+                        /*parent_slot=*/slot_ptr,
+                        /*parent_pending=*/&chain->pending,
+                        chain->identity,
+                        /*parent_chain=*/chain);
+                    andes_assert(sub_view != nullptr,
+                                 "ctx.subtask: failed to allocate sub-DetView (M=", spawn_count, ")\n");
+
+                    new_task->det_view_array    = static_cast<void*>(sub_view);
+                    new_task->det_view_slot_idx = 0;
+                    new_task->det_subtask_count = 0;
+                    new_task->det_subtask_chain = nullptr;
+
+                    det_subtask_count = static_cast<uint32_t>(chain->count);
+                    __threadfence();
+                }
+            }
+        }
+
+    public:
 
         // Spawn a recursive subtask with a lambda and args
         // The subtask acts as the same chain position and enqueues the next group on completion
@@ -360,6 +465,8 @@ public:
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
+
+                det_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
 
                 __threadfence();
                 executor->submit(new_task, round);
@@ -388,6 +495,8 @@ public:
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
+
+                det_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
 
                 __threadfence();
                 executor->submit(new_task, round);
@@ -478,6 +587,13 @@ public:
         // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false, in_recurse=false
         auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false, false};
         ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
+        // Carry the task-level det_subtask_count into ctx so the per-tid path
+        // in DETERMINISTIC_REDUCE op sees it. RecurseTask propagates the count
+        // on the continuation task; without this copy, the continuation's
+        // freshly-made ctx would always show 0 and the op would
+        // over-decrement, finalizing the view before the subtasks land.
+        ctx.det_subtask_count = task->det_subtask_count;
+        ctx.det_subtask_chain = task->det_subtask_chain;
         return ctx;
     }
     

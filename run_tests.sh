@@ -29,6 +29,9 @@ if [ -n "$CUSTOM_BUILD_DIR" ]; then
 else
     BUILD_DIR="${SCRIPT_DIR}/build"
 fi
+# Strip trailing slash so RESULTS_FILE doesn't end up with "build//file.txt",
+# which some `tee` implementations refuse to open.
+BUILD_DIR="${BUILD_DIR%/}"
 mkdir -p "$BUILD_DIR"
 RESULTS_FILE="${BUILD_DIR}/test_results_$(date +%Y%m%d_%H%M%S).txt"
 
@@ -68,6 +71,7 @@ TEST_TARGETS=(
     "wave_in_while_loop_tests"
     "reducer_tests"
     "lambda_reducer_tests"
+    "deterministic_reduce_tests"
     "close_tests"
     "local_vector_tests"
     "carry_readd_tests"

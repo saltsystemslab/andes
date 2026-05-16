@@ -1103,3 +1103,9 @@ int test_det_reduce_nested_det_reduce_in_subflow() {
     }
     return TEST_SUCCESS;
 }
+
+// Stability and performance tests live in det_reduce_stability_wrapper.cu
+// and det_reduce_perf_wrapper.cu respectively — kept in separate TUs because
+// process_tasks_kernel is instantiated in an anonymous namespace per TU and
+// shared memory is budgeted per kernel; adding more pipelines here pushes
+// the kernel over nvlink's 48 KiB static-shared limit.

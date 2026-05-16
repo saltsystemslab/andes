@@ -80,7 +80,11 @@ struct ReducerWrapper {
     value_type accumulator;
     uint32_t finalized = 0;
 
-    __device__ ReducerWrapper() : accumulator(UserReducer::identity()) {}
+    // Default ctor is __host__ __device__ so flow.reduce()'s host-side
+    // auto-wrap (`ReducerWrapper<F>{}`) compiles. UserReducer::identity()
+    // is itself __host__ __device__ static, so it's safe to call from
+    // either side.
+    __host__ __device__ ReducerWrapper() : accumulator(UserReducer::identity()) {}
 
     /// Called by the flow system's REDUCE operation for each thread.
     template<typename Context>

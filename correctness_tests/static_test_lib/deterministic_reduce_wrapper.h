@@ -118,4 +118,31 @@ int test_det_reduce_filter_after_recurse_with_subtasks();
 // independent deterministic_reduce operations; verifies metadata isolation.
 int test_det_reduce_nested_det_reduce_in_subflow();
 
+// ─── Stability tests ─────────────────────────────────────────────────────
+// Each runs the same pipeline N=16 times and asserts the result is
+// bitwise-identical across all runs. For float pipelines this is a strong
+// determinism check — non-associative float addition would diverge if any
+// combination order shifted from one run to the next.
+
+// Float values across a 10x10x10 nested for_each (1000 leaves).
+int test_det_reduce_stability_float_nested_for_each();
+// for_each(16) → subflow(value-producer with floats) → det_reduce.
+int test_det_reduce_stability_float_subflow();
+// for_each(N) → transform → filter(keep half) → det_reduce.
+int test_det_reduce_stability_float_filter();
+// (carry_readd, for_each_then_recurse, struct, and affine stability
+// variants are omitted — their pipeline shapes pushed this TU past
+// nvlink's 48 KiB static-shared limit. Main wrapper TU covers correctness
+// for those paths.)
+
+// ─── Performance benchmarks ───────────────────────────────────────────────
+// Print average wall-clock ms for N runs of `.deterministic_reduce(...)`
+// vs `.reduce(...)` on the same pipeline. Informational — always returns
+// TEST_SUCCESS — but the PERF: line is captured in test logs for tracking.
+
+// 1M-element flat for_each sum: det_reduce vs reduce.
+int test_det_reduce_perf_for_each_1m();
+// D=18 binary tree (262144 leaves): det_reduce vs reduce.
+int test_det_reduce_perf_tree_d18();
+
 #endif // DETERMINISTIC_REDUCE_WRAPPER_H

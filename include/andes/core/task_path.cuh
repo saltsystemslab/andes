@@ -321,7 +321,46 @@ public:
         __device__ void defer_free(T * allocation){
             executor->defer_free((void *) allocation);
         };
-        
+
+        // Task-scoped global-memory scratch. Allocates N elements of T from
+        // Gallatin and registers the buffer for defer_free, so the allocation
+        // is reclaimed at the end of the current round automatically. Returns
+        // nullptr on allocator exhaustion (caller decides how to handle).
+        //
+        // Use this for per-task temporary buffers that are too large for the
+        // smem bump allocator (ctx.allocate). Lifetime is "until end of this
+        // round" — do NOT return the pointer to the next task in the chain.
+        template <typename T>
+        __device__ T* allocate_scratch(uint64_t n) {
+            T* p = static_cast<T*>(andes::global_malloc(n * sizeof(T)));
+            if (p != nullptr) {
+                executor->defer_free(static_cast<void*>(p));
+            }
+            return p;
+        }
+
+        // Block-wide (task-team-wide) tree reduction. See
+        // andes/utils/block_reduce.cuh for the contract. The Reducer type
+        // must expose static identity()/combine(); commit() is unused.
+        template <typename Reducer, typename T>
+        __device__ T reduce_block(T value) {
+            return ::andes::reduce_block<Reducer>(*this, value);
+        }
+
+        /// Block-wide inclusive prefix scan. See andes/utils/block_scan.cuh.
+        template <typename Reducer, typename T>
+        __device__ T scan_block(T value) {
+            return ::andes::scan_block<Reducer>(*this, value);
+        }
+
+        /// Block-wide exclusive prefix scan. See andes/utils/block_scan.cuh.
+        template <typename Reducer, typename T>
+        __device__ T exclusive_scan_block(T value) {
+            return ::andes::exclusive_scan_block<Reducer>(*this, value);
+        }
+
+
+
         // Convenience accessor for user metadata (futures, etc)
         __device__ void* metadata() const {
             void* ptr = current_task->future_ptr;

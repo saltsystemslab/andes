@@ -15,6 +15,7 @@
 #include <andes/core/flow.cuh>
 #include <andes/core/task_path.cuh>
 #include <andes/core/submission_handle.cuh>
+#include <andes/core/timed_flow.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/tuple.cuh>
 
@@ -703,7 +704,16 @@ public:
     using fused_groups_type = typename task_path_type::fused_groups_type;
     
     FinalizedFlowWithResult(FlowType f, ExecutorType* exec) : flow(f), executor(exec) {}
-    
+
+    /// Wrap this finalized flow with a cudaEvent timer. The returned object
+    /// has its own `.submit(...)` that records the start event, delegates to
+    /// the underlying submit, and returns a TimedSubmissionHandle whose first
+    /// `.get()` records the stop event and computes elapsed time. Pass a
+    /// non-null `name` to print "[andes timer] <name>: <ms> ms" automatically.
+    auto with_timer(const char* name = nullptr) {
+        return TimedFinalizedFlow<FinalizedFlowWithResult>{*this, name};
+    }
+
     // Create device TaskPath for this flow (Step 3)
     // Returns transformed TaskPath type (with subflows replaced by TaskPath pointers)
     __host__ auto create_device_taskpath() {

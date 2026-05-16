@@ -65,6 +65,10 @@ struct DummyContext {
     //memory defer
     __device__ void defer_free(void * allocation){ return; }
 
+    /// Task-scoped global scratch (no-op for type deduction).
+    template<typename T>
+    __device__ T* allocate_scratch(uint64_t /*n*/) { return nullptr; }
+
     /// Cooperative group access (returns dummy thread)
     __device__ auto get_block_team() const {
         return cooperative_groups::this_thread();

@@ -24,6 +24,8 @@
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/dummy_context.cuh>
+#include <andes/utils/block_reduce.cuh>
+#include <andes/utils/block_scan.cuh>
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/local_vector.cuh>
 #include <andes/operations/for_each.cuh>
@@ -337,6 +339,38 @@ struct LightCtx {
     template<typename T>
     __device__ void defer_free(T* allocation) {
         executor->defer_free((void*)allocation);
+    }
+
+    // Task-scoped global-memory scratch — see TaskPathContext::allocate_scratch
+    // for the contract. Lives here too so functors that may run under either
+    // context (TaskPathContext for heavy tasks, LightCtx for typed kernels)
+    // can use the same call site.
+    template<typename T>
+    __device__ T* allocate_scratch(uint64_t n) {
+        T* p = static_cast<T*>(andes::global_malloc(n * sizeof(T)));
+        if (p != nullptr) {
+            executor->defer_free(static_cast<void*>(p));
+        }
+        return p;
+    }
+
+    // Block-wide (task-team-wide) tree reduction — see TaskPathContext for
+    // the contract. Reducer needs identity()/combine() statics.
+    template<typename Reducer, typename T>
+    __device__ T reduce_block(T value) {
+        return ::andes::reduce_block<Reducer>(*this, value);
+    }
+
+    /// Block-wide inclusive prefix scan.
+    template<typename Reducer, typename T>
+    __device__ T scan_block(T value) {
+        return ::andes::scan_block<Reducer>(*this, value);
+    }
+
+    /// Block-wide exclusive prefix scan.
+    template<typename Reducer, typename T>
+    __device__ T exclusive_scan_block(T value) {
+        return ::andes::exclusive_scan_block<Reducer>(*this, value);
     }
 };
 

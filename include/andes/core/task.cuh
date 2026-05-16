@@ -2111,8 +2111,11 @@ public:
                     }
 
                     if (view_done) {
-                        // I'm the last writer for this DetView — launch the
-                        // parallel ordered fold.
+                        // I'm the last writer for this DetView — fold inline
+                        // if small, else launch a parallel JoinTask. The
+                        // helper walks the cascade up the parent chain inline,
+                        // eliminating per-level JoinTask launches for
+                        // tree-recurse pipelines.
                         using JoinTask = DeterministicJoinTask<
                             reducer_type,
                             std::remove_reference_t<TaskPathType>,
@@ -2121,39 +2124,11 @@ public:
                             std::decay_t<decltype(current_args)>,
                             std::remove_reference_t<decltype(*ctx.executor)>>;
 
-                        constexpr uint64_t TILE = JoinTask::TILE;
-                        uint64_t n_in = view->slot_count();
-                        uint64_t n_out = (n_in + TILE - 1) / TILE;
-
-                        void* partials_mem = andes::global_malloc(n_out * sizeof(det_value_type));
-                        andes_assert(partials_mem != nullptr,
-                                     "DETERMINISTIC_REDUCE: failed to allocate join partials (n_out=", n_out, ")\n");
-                        auto* partials = static_cast<det_value_type*>(partials_mem);
-
-                        void* task_mem = andes::global_malloc(sizeof(JoinTask));
-                        andes_assert(task_mem != nullptr,
-                                     "DETERMINISTIC_REDUCE: failed to allocate JoinTask\n");
-                        auto* join_task = new (task_mem) JoinTask(
-                            view,
-                            /*slots_in*/         view->slots(),
-                            /*slots_out*/        partials,
-                            /*n_in*/             n_in,
-                            /*n_out*/            n_out,
-                            /*in_is_view_storage*/ true,
-                            /*meta*/             meta,
-                            /*task_path_ptr*/    task_path_ptr,
-                            /*executor*/         ctx.executor,
-                            /*init_args*/        current_args,
-                            /*guaranteed_first*/ meta->guaranteed_first);
-
-                        join_task->reducer_ptr        = this->reducer_ptr;
-                        join_task->future_ptr         = this->future_ptr;
-                        join_task->carry_ptr          = this->carry_ptr;
-                        join_task->parent_reducer_ptr = this->parent_reducer_ptr;
-                        join_task->is_first           = ctx.is_first;
-
-                        __threadfence();
-                        ctx.executor->submit(join_task, ctx.round);
+                        JoinTask::fold_view_or_spawn(
+                            view, meta, task_path_ptr, ctx.executor,
+                            current_args, meta->guaranteed_first, ctx.round,
+                            this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                            this->parent_reducer_ptr, ctx.is_first);
                     }
                 }
                 ctx.filter_passed = false;

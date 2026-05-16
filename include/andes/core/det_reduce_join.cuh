@@ -70,6 +70,13 @@ struct DeterministicJoinTask : GpuTaskBase {
 
     static constexpr uint32_t TILE = 256;
 
+    /// Inline-fold threshold for the cascade walk. Views with this many slots
+    /// or fewer get folded sequentially in `fold_view_or_spawn` instead of via
+    /// a separate JoinTask kernel launch. Tuned so that small recurse spawn
+    /// sites (fanout 1–16 → 2–32 slots) and small for_each fanouts hit the
+    /// inline path. Above this, parallel tile-fold pays off vs sequential.
+    static constexpr uint64_t INLINE_FOLD_THRESHOLD = 32;
+
     DetView<value_type>* view;      ///< the DetView being folded; freed at the end of the terminal pass
     value_type* slots_in;            ///< slot array we're reading; first pass: view->slots(); later passes: previous partials
     value_type* slots_out;           ///< partials array we write to this pass
@@ -229,23 +236,45 @@ struct DeterministicJoinTask : GpuTaskBase {
         if (parent_prev == 1u) {
             if (parent_chain != nullptr) {
                 // We cascaded into a SubtreeChain. Drain its body-token + per-call
-                // contributions and run the chain merge inline.
-                merge_chain_then_cascade(parent_chain, round);
+                // contributions inline and continue the cascade.
+                drain_chain_then_cascade(parent_chain,
+                                          meta, task_path_ptr, executor, init_args,
+                                          guaranteed_first, round,
+                                          this->reducer_ptr, this->future_ptr,
+                                          this->carry_ptr, this->parent_reducer_ptr,
+                                          this->is_first);
             } else {
-                // Parent is a DetView — kick off its fold.
-                spawn_join_on(parent, round);
+                // Parent is a DetView — fold it inline if small, else launch a
+                // JoinTask. Cascade walks up further from inside the helper.
+                fold_view_or_spawn(parent,
+                                    meta, task_path_ptr, executor, init_args,
+                                    guaranteed_first, round,
+                                    this->reducer_ptr, this->future_ptr,
+                                    this->carry_ptr, this->parent_reducer_ptr,
+                                    this->is_first);
             }
         }
         return true;
     }
 
-    /// Walk the chunked chain in slot order, fold inline (single-thread),
-    /// write the result into the chain's parent_view subtree slot, decrement
-    /// parent_view.pending by 1, and free the chunks + chain. If the
-    /// parent_view's pending hits 0 here, spawn its JoinTask. If the parent_view
-    /// is itself the root (its parent_slot is nullptr), commit directly to the
-    /// reducer accumulator.
-    __device__ void merge_chain_then_cascade(SubtreeChain<value_type>* chain, uint32_t round) {
+    /// Drain a settled `SubtreeChain` inline (single-thread fold of its
+    /// chunked slots in insertion order), write the result into the
+    /// grandparent's subtree slot, atomicSub the grandparent's pending
+    /// counter, and — if we're the last writer there — continue the cascade
+    /// via `fold_view_or_spawn`. Frees the chain + chunks along the way.
+    /// All `chain->pending` decrements must already have settled (caller is
+    /// the last writer) before calling this.
+    static __device__ void drain_chain_then_cascade(
+        SubtreeChain<value_type>* chain,
+        DeterministicReducerMetadata<ReducerType>* meta,
+        CleanTaskPathType* task_path_ptr,
+        ExecutorType* executor,
+        CurrentArgsPack init_args,
+        bool guaranteed_first,
+        uint32_t round,
+        ReducerMetadataBase* reducer_ptr, void* future_ptr, void* carry_ptr,
+        ReducerMetadataBase* parent_reducer_ptr, bool is_first)
+    {
         value_type acc = chain->identity;
         uint32_t total = chain->count;
         SubtreeChunk<value_type>* cur = chain->head;
@@ -263,52 +292,139 @@ struct DeterministicJoinTask : GpuTaskBase {
             andes::global_free(cur);
             cur = next_chunk;
         }
-        auto* parent_view = chain->parent_view;
-        uint64_t subtree_idx = chain->subtree_slot_idx;
-        parent_view->slots()[subtree_idx] =
-            ReducerType::combine(parent_view->slots()[subtree_idx], acc);
-        __threadfence();
-        uint32_t prev = atomicSub(&parent_view->pending, 1u);
+        DetView<value_type>* gp_view = chain->parent_view;
+        uint64_t gp_subtree_idx = chain->subtree_slot_idx;
         andes::global_free(chain);
-        if (prev == 1u) {
-            spawn_join_on(parent_view, round);
-        }
+
+        gp_view->slots()[gp_subtree_idx] =
+            ReducerType::combine(gp_view->slots()[gp_subtree_idx], acc);
+        __threadfence();
+        uint32_t prev = atomicSub(&gp_view->pending, 1u);
+        if (prev != 1u) return;
+
+        fold_view_or_spawn(gp_view, meta, task_path_ptr, executor, init_args,
+                            guaranteed_first, round,
+                            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr,
+                            is_first);
     }
 
-    /// Helper: launch a JoinTask on `next_view` (which has its own slot
-    /// storage). Used when cascading up to a parent DetView whose pending
-    /// has just hit 0.
-    __device__ void spawn_join_on(DetView<value_type>* next_view, uint32_t round) {
-        uint64_t in_n  = next_view->slot_count();
-        uint64_t out_n = (in_n + TILE - 1) / TILE;
+    /// Inline-fold-or-spawn entry point.
+    ///
+    /// `view` is assumed fully settled (its `pending` has drained to 0). One
+    /// of two paths:
+    ///   - `view->slot_count() <= INLINE_FOLD_THRESHOLD`: fold the slots
+    ///     sequentially in slot-index order (matches the JoinTask tile
+    ///     reduction's left-leaning parenthesization), free the view, then
+    ///     cascade up the parent chain. The cascade keeps walking until it
+    ///     hits a parent whose `atomicSub` returned >1 (someone else still
+    ///     writing), or a too-big view (spawn a JoinTask there), or the root
+    ///     (commit the accumulator + spawn EXTRACT_REDUCER_RESULT).
+    ///   - Otherwise: allocate a JoinTask + partials buffer and submit.
+    ///
+    /// This is the single dispatch point for "fold this settled view";
+    /// `DETERMINISTIC_REDUCE`'s handler and the JoinTask terminal cascade
+    /// both go through it. Walking the cascade inline replaces O(N)
+    /// JoinTask launches with a single thread's combine loop — the dominant
+    /// speed-up for tree-recurse pipelines.
+    static __device__ void fold_view_or_spawn(
+        DetView<value_type>* view,
+        DeterministicReducerMetadata<ReducerType>* meta,
+        CleanTaskPathType* task_path_ptr,
+        ExecutorType* executor,
+        CurrentArgsPack init_args,
+        bool guaranteed_first,
+        uint32_t round,
+        ReducerMetadataBase* reducer_ptr, void* future_ptr, void* carry_ptr,
+        ReducerMetadataBase* parent_reducer_ptr, bool is_first)
+    {
+        while (view != nullptr) {
+            // Big view → parallel JoinTask path
+            if (view->slot_count() > INLINE_FOLD_THRESHOLD) {
+                uint64_t in_n  = view->slot_count();
+                uint64_t out_n = (in_n + TILE - 1) / TILE;
 
-        void* partials_mem = andes::global_malloc(out_n * sizeof(value_type));
-        andes_assert(partials_mem != nullptr,
-                     "DeterministicJoinTask: failed to allocate parent-pass partials\n");
-        auto* partials = static_cast<value_type*>(partials_mem);
+                void* partials_mem = andes::global_malloc(out_n * sizeof(value_type));
+                andes_assert(partials_mem != nullptr,
+                             "DeterministicJoinTask::fold_view_or_spawn: partials alloc failed\n");
+                auto* partials = static_cast<value_type*>(partials_mem);
 
-        using SelfTask = DeterministicJoinTask;
-        void* task_mem = andes::global_malloc(sizeof(SelfTask));
-        andes_assert(task_mem != nullptr,
-                     "DeterministicJoinTask: failed to allocate parent JoinTask\n");
-        auto* next_task = new (task_mem) SelfTask(
-            next_view,
-            /*slots_in*/  next_view->slots(),
-            /*slots_out*/ partials,
-            /*n_in*/      in_n,
-            /*n_out*/     out_n,
-            /*in_is_view_storage*/ true,
-            meta, task_path_ptr, executor, init_args, guaranteed_first);
+                void* task_mem = andes::global_malloc(sizeof(DeterministicJoinTask));
+                andes_assert(task_mem != nullptr,
+                             "DeterministicJoinTask::fold_view_or_spawn: JoinTask alloc failed\n");
+                auto* next_task = new (task_mem) DeterministicJoinTask(
+                    view,
+                    /*slots_in*/             view->slots(),
+                    /*slots_out*/            partials,
+                    /*n_in*/                 in_n,
+                    /*n_out*/                out_n,
+                    /*in_is_view_storage*/   true,
+                    meta, task_path_ptr, executor, init_args, guaranteed_first);
 
-        next_task->reducer_ptr        = this->reducer_ptr;
-        next_task->future_ptr         = this->future_ptr;
-        next_task->carry_ptr          = this->carry_ptr;
-        next_task->parent_reducer_ptr = this->parent_reducer_ptr;
-        next_task->is_first           = this->is_first;
-        next_task->n_threads_in_task  = static_cast<uint32_t>(out_n);
+                next_task->reducer_ptr        = reducer_ptr;
+                next_task->future_ptr         = future_ptr;
+                next_task->carry_ptr          = carry_ptr;
+                next_task->parent_reducer_ptr = parent_reducer_ptr;
+                next_task->is_first           = is_first;
+                next_task->n_threads_in_task  = static_cast<uint32_t>(out_n);
 
-        __threadfence();
-        executor->submit(next_task, round);
+                __threadfence();
+                executor->submit(next_task, round);
+                return;
+            }
+
+            // Small view → sequential inline fold (slot-index ordered)
+            value_type fold = ReducerType::default_value();
+            const uint64_t n = view->slot_count();
+            value_type* slots = view->slots();
+            for (uint64_t i = 0; i < n; ++i) {
+                fold = ReducerType::combine(fold, slots[i]);
+            }
+
+            // Capture parent metadata before freeing the view
+            DetView<value_type>* parent        = view->parent;
+            SubtreeChain<value_type>* parent_chain = view->parent_chain;
+            value_type* parent_slot            = view->parent_slot;
+            uint32_t* parent_pending           = view->parent_pending;
+            andes::global_free(view);
+
+            // Root: commit fold to accumulator and queue EXTRACT_REDUCER_RESULT
+            if (parent_slot == nullptr) {
+                meta->reducer.accumulator = fold;
+                __threadfence();
+                auto* next_task = task_path_ptr->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                    init_args, reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, guaranteed_first);
+                andes_assert(next_task != nullptr,
+                             "DeterministicJoinTask::fold_view_or_spawn: EXTRACT continuation alloc failed\n");
+                next_task->det_view_array    = nullptr;
+                next_task->det_view_slot_idx = 0;
+                next_task->det_subtask_count = 0;
+                next_task->det_subtask_chain = nullptr;
+                executor->defer(next_task);
+                return;
+            }
+
+            // Non-root: combine fold into parent slot, then decrement parent's pending
+            *parent_slot = ReducerType::combine(*parent_slot, fold);
+            __threadfence();
+            andes_assert(parent_pending != nullptr,
+                         "DeterministicJoinTask::fold_view_or_spawn: non-root view has null parent_pending\n");
+            uint32_t prev = atomicSub(parent_pending, 1u);
+            if (prev != 1u) return;  // not last writer on parent
+
+            // I'm last on parent. Continue cascade.
+            if (parent_chain != nullptr) {
+                // parent_pending pointed into a SubtreeChain — drain it
+                // inline, write into grandparent's subtree slot, and continue
+                // the cascade from the grandparent if we're its last writer.
+                drain_chain_then_cascade(parent_chain, meta, task_path_ptr, executor,
+                                          init_args, guaranteed_first, round,
+                                          reducer_ptr, future_ptr, carry_ptr,
+                                          parent_reducer_ptr, is_first);
+                return;
+            }
+            // parent_pending pointed into a DetView — loop and fold it next.
+            view = parent;
+        }
     }
 
     __device__ void inherit_det_view(GpuTaskBase* t) {

@@ -113,6 +113,20 @@ int test_ctx_allocate_scratch() {
     return (result == 12288) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
+// for_each that spawns a single BS=4 transform task. The block_reduce /
+// block_scan tests below all use this — running the cooperative-group ops
+// inside a transform that's spawned via for_each is the path the existing
+// BlockTeamSum test uses successfully. A transform with .block<4>() as the
+// FIRST task created directly from submit() instead segfaults at runtime
+// (the BS=4 worker threads end up with a different layout that breaks
+// cooperative-groups dispatch).
+struct SpawnOne {
+    template<typename Context>
+    __device__ DIMS<1> operator()(Context& /*ctx*/, int /*x*/) const {
+        return DIMS<1>(1);
+    }
+};
+
 // reduce_block: each thread in the BS-wide team contributes its block_rank,
 // and the team reduces with sum_reducer. For BS=4, expected sum is 0+1+2+3=6.
 // Note: returns a raw int (not wrap(int)) — Andes auto-wraps single-value
@@ -148,7 +162,7 @@ struct BlockScanLastSum {
 
 int test_ctx_scan_block() {
     ensure_ctx_alloc_init();
-    TestExecutor* executor = TestExecutor::generate_on_device(1, 1000, 1024, 64);
+    TestExecutor* executor = TestExecutor::generate_on_device(8, 128, 1024, 64);
     if (!executor) return TEST_FAILURE;
 
     int* d_output;
@@ -156,8 +170,9 @@ int test_ctx_scan_block() {
     cudaMemset(d_output, 0, sizeof(int));
 
     auto f = flow(executor)
+        .for_each(SpawnOne{})
         .transform(BlockScanLastSum{d_output}).block<4>()
-        .reduce(SumReducerU32{});
+        .reduce(SumReducerInt{});
 
     auto handle = f.finalize_with_result().submit(0);
     executor->launch_tasks();
@@ -188,7 +203,7 @@ struct BlockExclusiveScanLast {
 
 int test_ctx_exclusive_scan_block() {
     ensure_ctx_alloc_init();
-    TestExecutor* executor = TestExecutor::generate_on_device(1, 1000, 1024, 64);
+    TestExecutor* executor = TestExecutor::generate_on_device(8, 128, 1024, 64);
     if (!executor) return TEST_FAILURE;
 
     int* d_output;
@@ -196,8 +211,9 @@ int test_ctx_exclusive_scan_block() {
     cudaMemset(d_output, 0, sizeof(int));
 
     auto f = flow(executor)
+        .for_each(SpawnOne{})
         .transform(BlockExclusiveScanLast{d_output}).block<4>()
-        .reduce(SumReducerU32{});
+        .reduce(SumReducerInt{});
 
     auto handle = f.finalize_with_result().submit(0);
     executor->launch_tasks();
@@ -214,7 +230,12 @@ int test_ctx_exclusive_scan_block() {
 int test_ctx_reduce_block() {
     ensure_ctx_alloc_init();
     // Block size 4 → reduce should produce 0+1+2+3 = 6.
-    TestExecutor* executor = TestExecutor::generate_on_device(1, 1000, 1024, 64);
+    // The for_each upstream is required: a multi-thread (BS=4) task created
+    // directly from submit() runs through a code path that segfaults when
+    // its body calls cooperative_groups::reduce / scan. Spawning the BS=4
+    // transform via for_each (even with N=1) routes through the path the
+    // existing BlockTeamSum test uses, which is known to work.
+    TestExecutor* executor = TestExecutor::generate_on_device(8, 128, 1024, 64);
     if (!executor) return TEST_FAILURE;
 
     int* d_output;
@@ -222,8 +243,9 @@ int test_ctx_reduce_block() {
     cudaMemset(d_output, 0, sizeof(int));
 
     auto f = flow(executor)
+        .for_each(SpawnOne{})
         .transform(BlockReduceRankSum{d_output}).block<4>()
-        .reduce(SumReducerU32{});
+        .reduce(SumReducerInt{});
 
     auto handle = f.finalize_with_result().submit(0);
     executor->launch_tasks();

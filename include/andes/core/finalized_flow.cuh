@@ -245,6 +245,28 @@ struct ComputeIntermediateResultImpl<Context, operator_type::AGGREGATE_PASSTHROU
     using type = CudaTuple<Args...>;
 };
 
+// DETERMINISTIC_AGGREGATE: compile-time tracing projects to the final
+// `ConcurrentVector<T>*` so downstream operators see the right input arg.
+// (At runtime the handler returns an empty arg pack and the assembled vector
+// is actually produced by EXTRACT_AGGREGATE_RESULT, which reads it from
+// metadata — but downstream type tracing only needs the eventual shape.)
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::DETERMINISTIC_AGGREGATE, Holder, Args...> {
+    static_assert(Holder::template is_callable_with_context<Context, Args...>,
+        "deterministic_aggregate: lambda not callable with the given signature. "
+        "Phase 1 expects a transform-style functor: (ctx, args...) -> T.");
+    using element_type = decltype(std::declval<decltype(Holder::lambda)>()(
+        std::declval<Context&>(), std::declval<Args>()...));
+    using type = CudaTuple<ConcurrentVector<element_type>*>;
+};
+
+// EXTRACT_AGGREGATE_RESULT just forwards its input args — the upstream
+// DETERMINISTIC_AGGREGATE already projected to the vector pointer shape.
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::EXTRACT_AGGREGATE_RESULT, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 // CLOSE specialization - forwards input args unchanged
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::CLOSE, Holder, Args...> {

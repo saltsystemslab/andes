@@ -61,11 +61,13 @@ struct SegmentChain<H> {
 template<typename H1, typename H2, typename... Rest>
 struct SegmentChain<H1, H2, Rest...> {
 private:
-    /// Check if H1 ends a segment (is REDUCE, DETERMINISTIC_REDUCE, AGGREGATE, AGGREGATE_BY_KEY, CLOSE, or SET_TABLE_SIZE)
+    /// Check if H1 ends a segment (REDUCE, DETERMINISTIC_REDUCE, AGGREGATE,
+    /// DETERMINISTIC_AGGREGATE, AGGREGATE_BY_KEY, CLOSE, or SET_TABLE_SIZE)
     static constexpr bool h1_needs_meta =
         H1::operation == operator_type::REDUCE ||
         H1::operation == operator_type::DETERMINISTIC_REDUCE ||
         H1::operation == operator_type::AGGREGATE ||
+        H1::operation == operator_type::DETERMINISTIC_AGGREGATE ||
         H1::operation == operator_type::AGGREGATE_BY_KEY ||
         H1::operation == operator_type::CLOSE ||
         H1::operation == operator_type::SET_TABLE_SIZE;
@@ -237,12 +239,15 @@ private:
     };
     
 public:
-    // If last holder is EXTRACT_REDUCER_RESULT, no metadata needed (already added)
+    // If last holder is EXTRACT_REDUCER_RESULT or EXTRACT_AGGREGATE_RESULT, no
+    // metadata is needed (it's already been added in a prior injection pass).
     static constexpr bool value =
         LastHolder::operation != operator_type::EXTRACT_REDUCER_RESULT &&
+        LastHolder::operation != operator_type::EXTRACT_AGGREGATE_RESULT &&
         (LastHolder::operation == operator_type::REDUCE ||
          LastHolder::operation == operator_type::DETERMINISTIC_REDUCE ||
          LastHolder::operation == operator_type::AGGREGATE ||
+         LastHolder::operation == operator_type::DETERMINISTIC_AGGREGATE ||
          LastHolder::operation == operator_type::AGGREGATE_BY_KEY ||
          LastHolder::operation == operator_type::CLOSE);
 
@@ -250,9 +255,10 @@ public:
         LastHolder::operation == operator_type::REDUCE ? metadata_type::REDUCE :
         LastHolder::operation == operator_type::DETERMINISTIC_REDUCE ? metadata_type::DETERMINISTIC_REDUCE :
         LastHolder::operation == operator_type::AGGREGATE ? metadata_type::AGGREGATE :
+        LastHolder::operation == operator_type::DETERMINISTIC_AGGREGATE ? metadata_type::DETERMINISTIC_AGGREGATE :
         LastHolder::operation == operator_type::AGGREGATE_BY_KEY ? metadata_type::AGGREGATE_BY_KEY :
         metadata_type::CLOSE;
-    
+
     // Extract the reducer/aggregator type from the last holder (only if it has lambda)
     using reducer_type = typename ExtractLambdaType<LastHolder, value>::type;
 };
@@ -418,6 +424,18 @@ public:
                     >::type,
                     aggregate_passthrough_holder<>
                 >::type,
+            // For DETERMINISTIC_AGGREGATE: prepend BUILD_METADATA, append the
+            // typed extract holder. T (element type) is recovered from the
+            // chain at handler runtime, so the holder itself is untyped here.
+            std::conditional_t<
+                SegmentInfo::meta_type == metadata_type::DETERMINISTIC_AGGREGATE,
+                typename AppendToChain<
+                    typename PrependToChain<
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, guaranteed_first>,
+                        UpdatedHolders
+                    >::type,
+                    extract_aggregate_result_holder<>
+                >::type,
                 // For AGGREGATE_BY_KEY: prepend BUILD_METADATA and init flow before the segment
                 std::conditional_t<
                     SegmentInfo::meta_type == metadata_type::AGGREGATE_BY_KEY,
@@ -431,6 +449,7 @@ public:
                         close_passthrough_holder<>
                     >::type
                 >
+            >
             >
         >,
         HolderChain<Holders...>
@@ -659,6 +678,8 @@ private:
             }
         } else if constexpr (InjHolder::operation == operator_type::EXTRACT_REDUCER_RESULT) {
             return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::EXTRACT_AGGREGATE_RESULT) {
+            return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::WHILE_CONDITION) {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& holder_data = orig.template get<orig_idx>();
@@ -707,6 +728,7 @@ private:
     template<size_t InjIdx, size_t... Is>
     static constexpr size_t count_impl(std::index_sequence<Is...>) {
         return (((TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_REDUCER_RESULT &&
+                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_AGGREGATE_RESULT &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::AGGREGATE_PASSTHROUGH &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::CLOSE_PASSTHROUGH &&
                   !is_metadata_builder<typename TypeAt<Is, InjectedHolders...>::type>() &&

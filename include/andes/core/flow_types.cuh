@@ -374,6 +374,14 @@ struct ComputeHolderOutput<aggregate_passthrough_holder<BlockSize>, Context, Arg
     using type = CudaTuple<Args...>;
 };
 
+// Specialization for EXTRACT_AGGREGATE_RESULT: passthrough. The upstream
+// DETERMINISTIC_AGGREGATE already projected to CudaTuple<vec*>; this holder
+// just forwards them after freeing metadata.
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<extract_aggregate_result_holder<BlockSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 // Specialization for SET_TABLE_SIZE: passes through args unchanged
 template<typename DimsFunctor, uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<set_table_size_holder<DimsFunctor, BlockSize>, Context, Args...> {
@@ -479,6 +487,16 @@ private:
                   "DETERMINISTIC_REDUCE requires the reducer to expose get_result() — same contract as reduce().");
 public:
     using type = CudaTuple<decltype(std::declval<Lambda>().get_result())>;
+};
+
+// Specialization for DETERMINISTIC_AGGREGATE: the lambda is a transform-style
+// (ctx, args...) -> T producer; the operator's effective output is a pointer
+// to the assembled `ConcurrentVector<T>` that downstream consumers see (via
+// EXTRACT_AGGREGATE_RESULT). Match the chain-injection's segment shape.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::DETERMINISTIC_AGGREGATE, IsAsync, SourceIndex, BlockSize>, Context, Args...> {
+    using element_type = decltype(std::declval<Lambda>()(std::declval<Context&>(), std::declval<Args>()...));
+    using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 
 // Helper to extract args from CudaTuple

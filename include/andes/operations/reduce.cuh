@@ -131,8 +131,29 @@ struct DeterministicReducerMetadata : ReducerMetadataBase {
 template<typename T>
 struct AggregateMetadata : ReducerMetadataBase {
     ConcurrentVector<T>* vector;  ///< The concurrent vector instance
-    
+
     __device__ AggregateMetadata(ConcurrentVector<T>* v) : vector(v) {}
+};
+
+/**
+ * @brief Deterministic-aggregate metadata storage.
+ *
+ * Like `AggregateMetadata`, holds a `ConcurrentVector<T>*` for downstream
+ * consumption — but the vector is populated by the deterministic-aggregate
+ * cascade (slot-index ordered copy from per-leaf DetAggregateView slots),
+ * not by concurrent push_back. The vector pointer is null until the cascade
+ * finalises; consumers should only read it via the EXTRACT_AGGREGATE_RESULT
+ * continuation that the cascade queues.
+ *
+ * @tparam T Element type of the vector.
+ */
+template<typename T>
+struct DeterministicAggregateMetadata : ReducerMetadataBase {
+    ConcurrentVector<T>* vector;  ///< Set by the cascade's terminal pass.
+    bool guaranteed_first;        ///< Mirrors REDUCE metadata; threaded through createNextTask.
+
+    __device__ DeterministicAggregateMetadata()
+        : vector(nullptr), guaranteed_first(false) {}
 };
 
 /// Metadata for close operation - stores one thread's args

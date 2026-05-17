@@ -57,6 +57,13 @@ struct GpuTaskBase {
   /// the body. Type-erased so non-templated GpuTaskBase can carry it.
   void*    det_subtask_chain = nullptr;
 
+  /// DetAggregateView<T>* — parallels det_view_array but for the
+  /// deterministic_aggregate operator. Type-erased; nullptr when the flow
+  /// doesn't use deterministic_aggregate. Kept separate from det_view_array
+  /// so a single flow could in principle use both side-by-side (not exercised
+  /// in Phase 1 but the field placement makes that extension free).
+  void*    det_aggregate_view = nullptr;
+
   /// Function pointer type for devirtualized run calls
   using run_fn_t = bool (*)(GpuTaskBase*, smem_allocator, uint32_t, uint64_t, uint32_t);
 

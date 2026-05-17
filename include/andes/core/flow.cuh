@@ -481,6 +481,8 @@ enum class operator_type {
   FILTER,                       ///< Conditional filtering operation
   REDUCE,                       ///< Parallel reduction operation
   DETERMINISTIC_REDUCE,         ///< Hyperreducer: ordered fold of per-strand views (serial-equivalent)
+  DETERMINISTIC_AGGREGATE,      ///< Deterministic aggregate: per-leaf slot collection in spawn-index order
+  EXTRACT_AGGREGATE_RESULT,     ///< Injected op that pulls the deterministic aggregate vector from metadata
   FOR_EACH,                     ///< Parallel iteration operation
   AGGREGATE,                    ///< Aggregation operation
   AGGREGATE_BY_KEY,             ///< Aggregate into hash table by key
@@ -545,6 +547,8 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::FILTER: return "FILTER";
         case operator_type::REDUCE: return "REDUCE";
         case operator_type::DETERMINISTIC_REDUCE: return "DETERMINISTIC_REDUCE";
+        case operator_type::DETERMINISTIC_AGGREGATE: return "DETERMINISTIC_AGGREGATE";
+        case operator_type::EXTRACT_AGGREGATE_RESULT: return "EXTRACT_AGGREGATE_RESULT";
         case operator_type::FOR_EACH: return "FOR_EACH";
         case operator_type::AGGREGATE: return "AGGREGATE";
         case operator_type::RECURSE: return "RECURSE";
@@ -578,6 +582,7 @@ enum class metadata_type {
   REDUCE,                  ///< Metadata for reduction operations
   DETERMINISTIC_REDUCE,    ///< Metadata for deterministic (ordered) reductions
   AGGREGATE,               ///< Metadata for aggregation operations
+  DETERMINISTIC_AGGREGATE, ///< Metadata for deterministic (spawn-index ordered) aggregation
   AGGREGATE_BY_KEY,        ///< Metadata for aggregate by key operations
   FOR_EACH,                ///< Metadata for parallel iteration
   CLOSE                    ///< Metadata for close operation
@@ -744,6 +749,27 @@ struct extract_reducer_result_holder {
     }
 
     constexpr extract_reducer_result_holder() = default;
+};
+
+/**
+ * @brief Injected continuation that pulls the deterministic aggregate vector
+ *        from metadata and forwards it downstream.
+ *
+ * Type-erased at chain-construction time. The element type T is recovered
+ * by the runtime handler in `task.cuh execute_chain` via a chain scan of
+ * `flow_type_pairs`. For compile-time type tracing, the upstream
+ * DETERMINISTIC_AGGREGATE holder's ComputeIntermediateResultImpl emits a
+ * `CudaTuple<ConcurrentVector<T>*>` as its output, and this holder then
+ * forwards those args unchanged — so downstream transforms see the vector
+ * pointer at the expected position.
+ */
+template<uint32_t BlockSize = 1>
+struct extract_aggregate_result_holder {
+    static constexpr operator_type operation = operator_type::EXTRACT_AGGREGATE_RESULT;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+
+    constexpr extract_aggregate_result_holder() = default;
 };
 
 // Passthrough holder for aggregate continuation
@@ -1892,6 +1918,36 @@ public:
     template<typename F>
     __host__ __device__ auto aggregate(F func) {
         auto holder = lambda_holder<F, operator_type::AGGREGATE, false>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Spawn-index-ordered aggregation (deterministic aggregate).
+     *
+     * Like `.aggregate(F)` but the output `ConcurrentVector<T>*` is populated
+     * in slot-index order — i.e. element k always comes from the leaf whose
+     * spawn position is k. Across runs the vector is bitwise-identical (up to
+     * element type semantics), so downstream consumers can rely on a stable
+     * permutation of inputs.
+     *
+     * Phase 1 surface: F has the same shape as `.transform()` — takes a
+     * `Context&` and the upstream args, returns a single value of type T.
+     * That value lands in the leaf's slot. After every leaf settles, the
+     * cascade allocates a `ConcurrentVector<T>` sized to the slot count and
+     * copies slots into it in order; the next operator receives the vector
+     * pointer through EXTRACT_AGGREGATE_RESULT.
+     *
+     * Variable-count contributions per leaf and recurse-spawned subtree
+     * ordering will be added in subsequent phases.
+     */
+    template<typename F>
+    __host__ __device__ auto deterministic_aggregate(F func) {
+        auto holder = lambda_holder<F, operator_type::DETERMINISTIC_AGGREGATE, false>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {

@@ -314,7 +314,14 @@ __global__ void graph_probe_setup(Executor* exec) {
     // `live_kernel_launches==0` gate on the holder drain so we don't ever
     // drain when the executor still has work in the main queues (CDP2's
     // assert_tasks_drained invariant only holds under that gate).
-    bool any_live_this_round = false;
+    //
+    // Pending frontier/wave dispatcher items also count as "live": their
+    // resolution will (a) submit reduce/continuation tasks to the main
+    // queues and/or (b) flip futures that gate currently-deferred tasks.
+    // If we drain the holder queue before the dispatchers run, deferred
+    // tasks waiting on those futures are guaranteed to re-defer and the
+    // graph_swap_holder assertion fires under ANDES_DEBUG.
+    bool any_live_this_round = (g_andes_pending_dispatcher_items != 0);
 
     for (uint32_t q = 0; q < n_queues; ++q) {
         uint64_t n_tasks = exec->get_n_live_tasks(round, q);

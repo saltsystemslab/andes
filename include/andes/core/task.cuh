@@ -1214,10 +1214,10 @@ public:
                                 }
                             }
                             if (view != nullptr && view_done) {
-                                // We brought view->pending to 0 — fire the JoinTask on
-                                // this view (same path as the last DET_REDUCE writer
-                                // would have taken). TaskIndex+1 = next *group*, which
-                                // is the EXTRACT_REDUCER_RESULT group (since filter
+                                // We brought view->pending to 0 — fire the inline-fold-
+                                // or-JoinTask cascade on this view, same as the main
+                                // DETERMINISTIC_REDUCE handler. TaskIndex+1 = next *group*,
+                                // which is the EXTRACT_REDUCER_RESULT group (since filter
                                 // is fused into the same group as DET_REDUCE).
                                 using JoinTask = DeterministicJoinTask<
                                     det_reducer_ft,
@@ -1226,29 +1226,14 @@ public:
                                     InitialArgsTuple,
                                     std::decay_t<decltype(current_args)>,
                                     std::remove_reference_t<decltype(*ctx.executor)>>;
-                                constexpr uint64_t TILE = JoinTask::TILE;
-                                uint64_t n_in = view->slot_count();
-                                uint64_t n_out = (n_in + TILE - 1) / TILE;
-                                void* partials_mem = andes::global_malloc(n_out * sizeof(det_value_ft));
-                                andes_assert(partials_mem != nullptr,
-                                             "filter/det_reduce: failed to allocate join partials\n");
-                                auto* partials = static_cast<det_value_ft*>(partials_mem);
-                                void* task_mem = andes::global_malloc(sizeof(JoinTask));
-                                andes_assert(task_mem != nullptr,
-                                             "filter/det_reduce: failed to allocate JoinTask\n");
-                                auto* join_task = new (task_mem) JoinTask(
-                                    view, view->slots(), partials, n_in, n_out,
-                                    /*in_is_view_storage=*/true,
-                                    /*meta=*/static_cast<DeterministicReducerMetadata<det_reducer_ft>*>(ctx.current_task->reducer_ptr),
-                                    task_path_ptr, ctx.executor,
-                                    current_args, /*guaranteed_first=*/ctx.is_first);
-                                join_task->reducer_ptr        = this->reducer_ptr;
-                                join_task->future_ptr         = this->future_ptr;
-                                join_task->carry_ptr          = this->carry_ptr;
-                                join_task->parent_reducer_ptr = this->parent_reducer_ptr;
-                                join_task->is_first           = ctx.is_first;
-                                __threadfence();
-                                ctx.executor->submit(join_task, ctx.round);
+                                auto* det_meta = static_cast<DeterministicReducerMetadata<det_reducer_ft>*>(
+                                    ctx.current_task->reducer_ptr);
+                                JoinTask::fold_view_or_spawn(
+                                    view, det_meta, task_path_ptr, ctx.executor,
+                                    current_args, /*guaranteed_first=*/ctx.is_first,
+                                    ctx.round,
+                                    this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr, ctx.is_first);
                             }
                         }
                     }
@@ -2103,6 +2088,9 @@ public:
                             }
                             view->slots()[body_slot + 1u] =
                                 reducer_type::combine(view->slots()[body_slot + 1u], acc);
+                            // Flag the view so its eventual fold knows to iterate
+                            // subtree slots (not just body slots).
+                            atomicOr(&view->has_subtree, 1u);
                             __threadfence();
                             uint32_t prev_subtree = atomicSub(&view->pending, 1u);
                             if (prev_subtree == 1u) view_done = true;

@@ -92,7 +92,11 @@ struct DetView {
     uint32_t*         parent_pending;  ///< atomicSub this after writing parent_slot; nullptr for root
     uint64_t          fanout;          ///< number of direct children at this spawn site
     uint32_t          pending;         ///< starts at fanout * SLOTS_PER_CHILD; drains to 0 when settled
-    uint32_t          _pad;
+    uint32_t          has_subtree;     ///< 0 until any child writes its subtree slot via chain merge;
+                                       ///< atomicOr'd to 1 by chain-drain sites. When 0 at fold time
+                                       ///< the cascade can skip the (identity-only) subtree slots and
+                                       ///< fold body slots with stride 2 — halves work for for_each
+                                       ///< pipelines where no body calls ctx.subtask.
     // [fanout * SLOTS_PER_CHILD] T slots follow this header in the same allocation.
 
     __device__ T* slots() {
@@ -128,7 +132,7 @@ struct DetView {
         v->parent_pending = parent_pending;
         v->fanout         = fanout;
         v->pending        = static_cast<uint32_t>(n_slots);
-        v->_pad           = 0;
+        v->has_subtree    = 0;
         T* s = v->slots();
         for (uint64_t i = 0; i < n_slots; ++i) {
             s[i] = identity;

@@ -83,6 +83,9 @@ struct DeterministicJoinTask : GpuTaskBase {
     uint64_t n_in;
     uint64_t n_out;
     bool slots_in_is_view_storage;   ///< true on the first pass — slots_in lives inside view's allocation, freed via the view
+    bool body_only_stride;           ///< first pass with `has_subtree==0` only: read body slots
+                                     ///< (stride 2) so we skip the identity-only subtree
+                                     ///< slots. Always false for subsequent passes.
     DeterministicReducerMetadata<ReducerType>* meta;
     CleanTaskPathType* task_path_ptr;
     ExecutorType* executor;
@@ -94,6 +97,7 @@ struct DeterministicJoinTask : GpuTaskBase {
                                       value_type* in, value_type* out,
                                       uint64_t nin, uint64_t nout,
                                       bool in_is_view_storage,
+                                      bool body_only,
                                       DeterministicReducerMetadata<ReducerType>* m,
                                       CleanTaskPathType* tp,
                                       ExecutorType* exec,
@@ -101,7 +105,9 @@ struct DeterministicJoinTask : GpuTaskBase {
                                       bool gf)
         : GpuTaskBase(static_cast<uint32_t>(nout), TILE),
           view(v), slots_in(in), slots_out(out), n_in(nin), n_out(nout),
-          slots_in_is_view_storage(in_is_view_storage), meta(m),
+          slots_in_is_view_storage(in_is_view_storage),
+          body_only_stride(body_only),
+          meta(m),
           task_path_ptr(tp), executor(exec),
           init_args(ia), guaranteed_first(gf),
           pending_partials(static_cast<uint32_t>(nout))
@@ -120,11 +126,14 @@ struct DeterministicJoinTask : GpuTaskBase {
 
         // Manual interleaved-addressing tree reduction in shared memory.
         // Strict left-leaning parenthesization preserves slot-index order
-        // for non-commutative associative combines.
+        // for non-commutative associative combines. With `body_only_stride`,
+        // we read `slots_in[idx * 2]` to skip identity-only subtree slots —
+        // n_in is set to `view->fanout` (not slot_count) in that case.
         __shared__ value_type tile_buf[TILE];
 
         uint64_t slot_idx = logical_tid * TILE + block_id;
-        tile_buf[block_id] = (slot_idx < n_in) ? slots_in[slot_idx]
+        uint64_t access_idx = body_only_stride ? (slot_idx * SLOTS_PER_CHILD) : slot_idx;
+        tile_buf[block_id] = (slot_idx < n_in) ? slots_in[access_idx]
                                                : ReducerType::default_value();
         __syncthreads();
 
@@ -155,8 +164,12 @@ struct DeterministicJoinTask : GpuTaskBase {
             andes::global_free(slots_in);
         }
 
-        if (n_out > 1) {
-            // Need another pass on the partials we just produced.
+        // Decide between another parallel pass and inline-folding the
+        // partials right here. Small follow-on passes (n_out ≤
+        // INLINE_FOLD_THRESHOLD) are cheaper folded sequentially than
+        // re-launched as a sparsely-occupied kernel.
+        value_type fold;
+        if (n_out > INLINE_FOLD_THRESHOLD) {
             uint64_t next_n_in  = n_out;
             uint64_t next_n_out = (next_n_in + TILE - 1) / TILE;
             void* mem = andes::global_malloc(next_n_out * sizeof(value_type));
@@ -170,11 +183,12 @@ struct DeterministicJoinTask : GpuTaskBase {
                          "DeterministicJoinTask: failed to allocate intra-view follow-on task\n");
             auto* next_task = new (task_mem) SelfTask(
                 view,
-                /*slots_in*/  slots_out,
-                /*slots_out*/ next_partials,
-                /*n_in*/      next_n_in,
-                /*n_out*/     next_n_out,
-                /*in_is_view_storage*/ false,
+                /*slots_in*/             slots_out,
+                /*slots_out*/            next_partials,
+                /*n_in*/                 next_n_in,
+                /*n_out*/                next_n_out,
+                /*in_is_view_storage*/   false,
+                /*body_only*/            false,
                 meta, task_path_ptr, executor, init_args, guaranteed_first);
 
             next_task->reducer_ptr        = this->reducer_ptr;
@@ -189,11 +203,20 @@ struct DeterministicJoinTask : GpuTaskBase {
             return true;
         }
 
-        // Terminal pass for this DetView. slots_out[0] is the view's fold.
-        value_type fold = slots_out[0];
+        if (n_out == 1) {
+            fold = slots_out[0];
+        } else {
+            // Sequential fold of the small partials array (slot-index order).
+            fold = ReducerType::default_value();
+            for (uint64_t i = 0; i < n_out; ++i) {
+                fold = ReducerType::combine(fold, slots_out[i]);
+            }
+        }
         andes::global_free(slots_out);
 
+        // Capture parent info before freeing view.
         DetView<value_type>* parent = view->parent;
+        SubtreeChain<value_type>* parent_chain = view->parent_chain;
         value_type* parent_slot = view->parent_slot;
         uint32_t*   parent_pending = view->parent_pending;
         andes::global_free(view);
@@ -222,16 +245,19 @@ struct DeterministicJoinTask : GpuTaskBase {
         // Non-root: merge into parent's slot. The parent slot may already
         // hold a body value written by the spawning task; combine in.
         // Reads/writes here are single-thread (one per terminal pass), so
-        // a plain combine + store is safe.
+        // a plain combine + store is safe. When the parent slot lives in
+        // a DetView (not a chain), flag the parent so its eventual fold
+        // iterates subtree slots — sub-DetView cascades always land in a
+        // subtree slot of the parent view.
         *parent_slot = ReducerType::combine(*parent_slot, fold);
+        if (parent_chain == nullptr) {
+            atomicOr(&parent->has_subtree, 1u);
+        }
         __threadfence();
 
         andes_assert(parent_pending != nullptr,
                      "DeterministicJoinTask: non-root view has null parent_pending\n");
         uint32_t parent_prev = atomicSub(parent_pending, 1u);
-
-        // Captured before we potentially free the chain.
-        auto* parent_chain = view->parent_chain;
 
         if (parent_prev == 1u) {
             if (parent_chain != nullptr) {
@@ -298,6 +324,8 @@ struct DeterministicJoinTask : GpuTaskBase {
 
         gp_view->slots()[gp_subtree_idx] =
             ReducerType::combine(gp_view->slots()[gp_subtree_idx], acc);
+        // Flag the grandparent: its fold needs to iterate subtree slots now.
+        atomicOr(&gp_view->has_subtree, 1u);
         __threadfence();
         uint32_t prev = atomicSub(&gp_view->pending, 1u);
         if (prev != 1u) return;
@@ -338,9 +366,17 @@ struct DeterministicJoinTask : GpuTaskBase {
         ReducerMetadataBase* parent_reducer_ptr, bool is_first)
     {
         while (view != nullptr) {
+            // Choose iteration mode based on whether any chain merge wrote a
+            // subtree slot. When `has_subtree == 0` we know every subtree slot
+            // is still at identity → iterate body slots only (stride 2).
+            const bool has_subtree = (view->has_subtree != 0);
+            const uint64_t effective_n = has_subtree
+                                            ? view->slot_count()
+                                            : view->fanout;
+
             // Big view → parallel JoinTask path
-            if (view->slot_count() > INLINE_FOLD_THRESHOLD) {
-                uint64_t in_n  = view->slot_count();
+            if (effective_n > INLINE_FOLD_THRESHOLD) {
+                uint64_t in_n  = effective_n;
                 uint64_t out_n = (in_n + TILE - 1) / TILE;
 
                 void* partials_mem = andes::global_malloc(out_n * sizeof(value_type));
@@ -358,6 +394,7 @@ struct DeterministicJoinTask : GpuTaskBase {
                     /*n_in*/                 in_n,
                     /*n_out*/                out_n,
                     /*in_is_view_storage*/   true,
+                    /*body_only*/            !has_subtree,
                     meta, task_path_ptr, executor, init_args, guaranteed_first);
 
                 next_task->reducer_ptr        = reducer_ptr;
@@ -372,12 +409,13 @@ struct DeterministicJoinTask : GpuTaskBase {
                 return;
             }
 
-            // Small view → sequential inline fold (slot-index ordered)
+            // Small view → sequential inline fold (slot-index ordered).
+            // Skip subtree slots when none were written.
             value_type fold = ReducerType::default_value();
-            const uint64_t n = view->slot_count();
             value_type* slots = view->slots();
-            for (uint64_t i = 0; i < n; ++i) {
-                fold = ReducerType::combine(fold, slots[i]);
+            const uint64_t stride = has_subtree ? 1u : SLOTS_PER_CHILD;
+            for (uint64_t i = 0; i < effective_n; ++i) {
+                fold = ReducerType::combine(fold, slots[i * stride]);
             }
 
             // Capture parent metadata before freeing the view
@@ -403,8 +441,18 @@ struct DeterministicJoinTask : GpuTaskBase {
                 return;
             }
 
-            // Non-root: combine fold into parent slot, then decrement parent's pending
+            // Non-root: combine fold into parent slot, then decrement parent's pending.
+            //
+            // When parent_chain is null, parent_slot lives inside parent's slot
+            // array (always a subtree slot — sub-DetView spawn sites never
+            // write to a body slot of their parent). Flag the parent so its
+            // eventual fold iterates subtree slots. When parent_chain is non-
+            // null, parent_slot lives in a chain; drain_chain_then_cascade ORs
+            // the flag on the chain's grandparent when it writes there.
             *parent_slot = ReducerType::combine(*parent_slot, fold);
+            if (parent_chain == nullptr) {
+                atomicOr(&parent->has_subtree, 1u);
+            }
             __threadfence();
             andes_assert(parent_pending != nullptr,
                          "DeterministicJoinTask::fold_view_or_spawn: non-root view has null parent_pending\n");

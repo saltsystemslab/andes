@@ -366,13 +366,15 @@ struct DeterministicJoinTask : GpuTaskBase {
         ReducerMetadataBase* parent_reducer_ptr, bool is_first)
     {
         while (view != nullptr) {
-            // Choose iteration mode based on whether any chain merge wrote a
-            // subtree slot. When `has_subtree == 0` we know every subtree slot
-            // is still at identity → iterate body slots only (stride 2).
-            const bool has_subtree = (view->has_subtree != 0);
-            const uint64_t effective_n = has_subtree
-                                            ? view->slot_count()
-                                            : view->fanout;
+            // Skip identity-only subtree slots when:
+            //   - slots_per_child == 2 (subtree slots exist at all), AND
+            //   - no chain merge ever fired (has_subtree == 0).
+            // For slots_per_child == 1 every slot is a body slot and we fold
+            // straight through; for slots_per_child == 2 with has_subtree set
+            // we must read every slot.
+            const bool skip_subtree = (view->slots_per_child == 2u)
+                                      && (view->has_subtree == 0u);
+            const uint64_t effective_n = skip_subtree ? view->fanout : view->slot_count();
 
             // Big view → parallel JoinTask path
             if (effective_n > INLINE_FOLD_THRESHOLD) {
@@ -394,7 +396,7 @@ struct DeterministicJoinTask : GpuTaskBase {
                     /*n_in*/                 in_n,
                     /*n_out*/                out_n,
                     /*in_is_view_storage*/   true,
-                    /*body_only*/            !has_subtree,
+                    /*body_only*/            skip_subtree,
                     meta, task_path_ptr, executor, init_args, guaranteed_first);
 
                 next_task->reducer_ptr        = reducer_ptr;
@@ -410,10 +412,11 @@ struct DeterministicJoinTask : GpuTaskBase {
             }
 
             // Small view → sequential inline fold (slot-index ordered).
-            // Skip subtree slots when none were written.
+            // Stride is 2 only when we're skipping identity subtree slots in a
+            // SLOTS_PER_CHILD == 2 view; otherwise the slot array is dense.
             value_type fold = ReducerType::default_value();
             value_type* slots = view->slots();
-            const uint64_t stride = has_subtree ? 1u : SLOTS_PER_CHILD;
+            const uint64_t stride = skip_subtree ? SLOTS_PER_CHILD : 1u;
             for (uint64_t i = 0; i < effective_n; ++i) {
                 fold = ReducerType::combine(fold, slots[i * stride]);
             }

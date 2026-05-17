@@ -108,6 +108,44 @@ using FindDeterministicReduceIndex = FindOperationIndex<operator_type::DETERMINI
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindCarryIndex = FindOperationIndex<operator_type::CARRY, HolderChain, StartIdx, NumHolders>;
 
+/// Is the closed range `[StartIdx, EndIdx]` of `HolderChain` made up entirely
+/// of operations that never write a subtree slot of an upstream DetView?
+///
+/// "Simple" ops are the ones that pass values through without spawning a
+/// nested DetView or starting a SubtreeChain:
+///   TRANSFORM, FILTER, CARRY, READD, BUILD_METADATA, INIT_AGGREGATE_TABLE,
+///   AGGREGATE_PASSTHROUGH, DETERMINISTIC_REDUCE (the terminal op itself).
+/// Everything else — FOR_EACH, RECURSE, SUBFLOW/DEVICE_SUBFLOW, WHILE_*,
+/// AGGREGATE, WAVE, FRONTIER, CLOSE — can either spawn a sub-DetView whose
+/// fold lands in a subtree slot, or trigger a chain-merge into one.
+///
+/// Used at the FOR_EACH spawn site: when the segment from this FOR_EACH up
+/// through the downstream DETERMINISTIC_REDUCE is simple, the new view's
+/// children only ever write their body slot, so the view can be allocated
+/// with slots_per_child=1 (halving slot memory + init traffic).
+template<typename HolderChain, size_t StartIdx, size_t EndIdx>
+struct SegmentIsSubtreeFree {
+    template<size_t I>
+    static constexpr bool holder_is_simple() {
+        constexpr auto op = HolderChain::template holder_at<I>::operation;
+        return op == operator_type::TRANSFORM
+            || op == operator_type::FILTER
+            || op == operator_type::CARRY
+            || op == operator_type::READD
+            || op == operator_type::BUILD_METADATA
+            || op == operator_type::INIT_AGGREGATE_TABLE
+            || op == operator_type::AGGREGATE_PASSTHROUGH
+            || op == operator_type::DETERMINISTIC_REDUCE;
+    }
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_is_simple<StartIdx + Is>() && ...);
+    }
+    static constexpr bool value =
+        (StartIdx <= EndIdx)
+        && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
+};
+
 /**
  * @brief Convert CudaTuple to DeviceFuture pointer type
  * 
@@ -1171,11 +1209,15 @@ public:
                             // Two cases — mirror DET_REDUCE op's logic but skip the body
                             // value write (slot stays at identity, since filter rejected):
                             //   (a) No subtasks (chain == nullptr): claim body+subtree
-                            //       in one atomicSub by SLOTS_PER_CHILD.
+                            //       in one atomicSub by view->slots_per_child.
                             //   (b) Subtasks present (chain != nullptr): claim only the
                             //       body slot (1) and release the body token on the chain.
                             //       Subtask folds + chain merge fill the subtree slot.
-                            uint32_t dec = (chain == nullptr) ? static_cast<uint32_t>(SLOTS_PER_CHILD) : 1u;
+                            //       This case only fires with slots_per_child==2 — a
+                            //       simple-segment view (slots_per_child==1) has no
+                            //       RECURSE between FOR_EACH and DET_REDUCE.
+                            const uint32_t spc = (view != nullptr) ? view->slots_per_child : 2u;
+                            uint32_t dec = (chain == nullptr) ? spc : 1u;
                             bool view_done = false;
                             if (view != nullptr) {
                                 uint32_t prev = atomicSub(&view->pending, dec);
@@ -1187,7 +1229,7 @@ public:
                                     // We released the last chain token — run the inline
                                     // merge: fold chain slots into the subtree slot,
                                     // then atomicSub view.pending by 1.
-                                    uint64_t body_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                                    uint64_t body_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
                                     det_value_ft acc = chain->identity;
                                     uint32_t total = chain->count;
                                     SubtreeChunk<det_value_ft>* cur = chain->head;
@@ -1689,6 +1731,16 @@ public:
                         using det_reducer_type = std::decay_t<decltype(det_reduce_holder_type::lambda)>;
                         using det_value_type = typename det_reducer_type::value_type;
 
+                        // Compile-time check: if every holder between this
+                        // FOR_EACH and the DETERMINISTIC_REDUCE is simple (no
+                        // RECURSE / nested FOR_EACH / SUBFLOW / WHILE_LOOP),
+                        // none of the children can ever write a subtree slot.
+                        // Allocate the view with slots_per_child=1.
+                        constexpr bool simple_segment =
+                            SegmentIsSubtreeFree<full_holder_chain,
+                                                 Index + 1, det_reduce_idx>::value;
+                        constexpr uint32_t this_slots_per_child = simple_segment ? 1u : 2u;
+
                         // Resolve where THIS FOR_EACH-task's spawning thread writes:
                         // its body slot is at (slot_idx + my_tid*SLOTS_PER_CHILD) in
                         // the parent view (if any). The grandchildren's fold cascades
@@ -1697,6 +1749,10 @@ public:
                         det_value_type* parent_slot   = nullptr;
                         uint32_t*       parent_pending = nullptr;
                         if (cur_view != nullptr) {
+                            // cur_view is a nested-spawn parent — it must have
+                            // slots_per_child=2 since its segment contains this
+                            // FOR_EACH (not simple). The constant 2 here matches
+                            // cur_view->slots_per_child by construction.
                             uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
                             parent_slot   = &cur_view->slots()[base + 1];
                             parent_pending = &cur_view->pending;
@@ -1710,7 +1766,9 @@ public:
 
                         auto* new_view = DetView<det_value_type>::allocate(
                             total_size, cur_view, parent_slot, parent_pending,
-                            det_reducer_type::default_value());
+                            det_reducer_type::default_value(),
+                            /*parent_chain=*/nullptr,
+                            /*slots_per_child=*/this_slots_per_child);
                         andes_assert(new_view != nullptr,
                                      "FOR_EACH/deterministic_reduce: DetView allocation failed (fanout=", total_size, ")\n");
                         spawned_view_ptr = static_cast<void*>(new_view);
@@ -2033,33 +2091,44 @@ public:
                     // Body slot index. Two sources contribute:
                     //   - det_view_slot_idx on the task itself: meaningful for
                     //     single-thread tasks (recurse continuations) where the
-                    //     spawn site stamped the index at task creation.
-                    //   - SLOTS_PER_CHILD * ctx.get_task_id(): meaningful for
+                    //     spawn site stamped the index at task creation. Those
+                    //     spawn sites always use slots_per_child=2 (recurse can
+                    //     re-call ctx.subtask), so the stride baked into
+                    //     det_view_slot_idx is 2.
+                    //   - slots_per_child * ctx.get_task_id(): meaningful for
                     //     multi-thread tasks (FOR_EACH children) where every
                     //     CUDA thread maps to a distinct logical_tid;
                     //     det_view_slot_idx is 0 on those tasks since one task
-                    //     object backs many slots.
+                    //     object backs many slots. Read the stride from the
+                    //     view itself so the FOR_EACH stride-1 case works.
                     // The two never both contribute, so we just add them.
-                    uint64_t body_slot = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                    andes_assert(body_slot + 1u < view->slot_count(),
+                    const uint32_t spc = view->slots_per_child;
+                    uint64_t body_slot = ctx.current_task->det_view_slot_idx
+                                         + ctx.get_task_id() * spc;
+                    andes_assert(body_slot < view->slot_count(),
                                  "DETERMINISTIC_REDUCE: slot index out of bounds (logical_tid=",
                                  ctx.get_task_id(), ", slot_count=", view->slot_count(), ")\n");
                     view->slots()[body_slot] = static_cast<det_value_type>(val);
                     __threadfence();
 
                     // Two cases:
-                    //  (a) No ctx.subtask was called by this tid's body. The
-                    //      subtree slot stays at identity — claim both slots
-                    //      with a 2-decrement.
+                    //  (a) No ctx.subtask was called by this tid's body. With
+                    //      slots_per_child=2 the subtree slot stays at identity
+                    //      and we claim both slots in one atomicSub by 2; with
+                    //      slots_per_child=1 there's only the body slot to
+                    //      claim — atomicSub by 1.
                     //  (b) ctx.subtask was called K>=1 times. A SubtreeChain
                     //      exists; claim the body slot now (1-decrement) and
                     //      release the body token on the chain. Whoever drains
-                    //      chain.pending to 0 will run the chain merge, write
-                    //      the folded value into the subtree slot, and
-                    //      atomicSub the parent_view.pending by 1 for the
-                    //      subtree slot.
+                    //      chain.pending to 0 runs the chain merge, writes the
+                    //      folded value into the subtree slot, and atomicSubs
+                    //      parent_view.pending by 1 for the subtree slot. This
+                    //      case only arises when slots_per_child==2 — a
+                    //      simple-segment FOR_EACH (slots_per_child=1) has no
+                    //      RECURSE between it and DETERMINISTIC_REDUCE, so no
+                    //      ctx.subtask can ever fire here.
                     auto* chain = static_cast<SubtreeChain<det_value_type>*>(ctx.det_subtask_chain);
-                    uint32_t dec = (chain == nullptr) ? 2u : 1u;
+                    uint32_t dec = (chain == nullptr) ? spc : 1u;
                     uint32_t prev_view = atomicSub(&view->pending, dec);
                     bool view_done = (prev_view == dec);
 

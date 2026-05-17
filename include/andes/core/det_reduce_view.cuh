@@ -32,15 +32,19 @@
 
 namespace andes {
 
-/// Per-child slot footprint in a DetView. Each direct child of a spawn site
-/// gets:
-///   - 1 body slot at index `base` (the child's body return value lands here)
-///   - 1 subtree slot at index `base+1` (the fold of the child's spawned
-///     subtasks, if any, lands here)
+/// Maximum slots a single child can consume at a spawn site:
+///   - 1 body slot (the child's return value)
+///   - 1 subtree slot (where chain merges / nested-spawn cascades land)
 /// Multiple ctx.subtask calls within a single body are accumulated through a
 /// dynamically-allocated SubtreeChain (declared below) whose final fold is
 /// written into this single subtree slot. That way the parent_view layout
 /// stays compact even for bodies that spawn arbitrarily many subtasks.
+///
+/// Spawn sites whose downstream chain can't write any subtree slot (a FOR_EACH
+/// whose remaining chain only contains TRANSFORM/FILTER/CARRY/READD/DET_REDUCE
+/// — no RECURSE, no nested FOR_EACH, no SUBFLOW, no WHILE_LOOP) allocate with
+/// `slots_per_child=1` instead, halving slot memory + write traffic. See
+/// DetView::slots_per_child below.
 static constexpr uint32_t SLOTS_PER_CHILD = 2u;
 
 template<typename T>
@@ -91,19 +95,26 @@ struct DetView {
     T*                parent_slot;     ///< where my fold writes up; for root: &meta->reducer.accumulator
     uint32_t*         parent_pending;  ///< atomicSub this after writing parent_slot; nullptr for root
     uint64_t          fanout;          ///< number of direct children at this spawn site
-    uint32_t          pending;         ///< starts at fanout * SLOTS_PER_CHILD; drains to 0 when settled
+    uint32_t          pending;         ///< starts at fanout * slots_per_child; drains to 0 when settled
     uint32_t          has_subtree;     ///< 0 until any child writes its subtree slot via chain merge;
                                        ///< atomicOr'd to 1 by chain-drain sites. When 0 at fold time
                                        ///< the cascade can skip the (identity-only) subtree slots and
                                        ///< fold body slots with stride 2 — halves work for for_each
                                        ///< pipelines where no body calls ctx.subtask.
-    // [fanout * SLOTS_PER_CHILD] T slots follow this header in the same allocation.
+    uint32_t          slots_per_child; ///< 1 or 2 — set at allocate time. 1 when the segment between
+                                       ///< this spawn site and the downstream DETERMINISTIC_REDUCE is
+                                       ///< statically known to never write a subtree slot (no RECURSE
+                                       ///< / nested FOR_EACH / SUBFLOW / WHILE_LOOP). 2 otherwise.
+    uint32_t          _pad;            ///< pad to keep slot array 8-byte aligned for T up to 8 bytes
+    // [fanout * slots_per_child] T slots follow this header in the same allocation.
 
     __device__ T* slots() {
         return reinterpret_cast<T*>(reinterpret_cast<char*>(this) + sizeof(DetView<T>));
     }
 
-    __device__ uint64_t slot_count() const { return fanout * SLOTS_PER_CHILD; }
+    __device__ uint64_t slot_count() const {
+        return fanout * static_cast<uint64_t>(slots_per_child);
+    }
 
     /**
      * @brief Allocate a DetView and initialise all slots to `identity`.
@@ -112,27 +123,33 @@ struct DetView {
      * writes directly into the reducer metadata's accumulator). `parent_slot`
      * is the address in `parent->slots()` where this view's fold lands, and
      * `parent_pending` is the address of `parent->pending` to atomicSub when
-     * writing finishes — or nullptr at the root.
+     * writing finishes — or nullptr at the root. `slots_per_child` defaults
+     * to the conservative `SLOTS_PER_CHILD` (= 2); pass 1 only when the
+     * caller has statically established no child of this spawn site will
+     * ever write a subtree slot.
      */
     static __device__ DetView<T>* allocate(uint64_t fanout,
                                             DetView<T>* parent,
                                             T* parent_slot,
                                             uint32_t* parent_pending,
                                             T identity,
-                                            SubtreeChain<T>* parent_chain = nullptr) {
-        const uint64_t n_slots = fanout * SLOTS_PER_CHILD;
+                                            SubtreeChain<T>* parent_chain = nullptr,
+                                            uint32_t slots_per_child = SLOTS_PER_CHILD) {
+        const uint64_t n_slots = fanout * static_cast<uint64_t>(slots_per_child);
         const uint64_t slot_bytes = n_slots * sizeof(T);
         const uint64_t total_bytes = sizeof(DetView<T>) + slot_bytes;
         void* mem = andes::global_malloc(total_bytes);
         if (mem == nullptr) return nullptr;
         auto* v = static_cast<DetView<T>*>(mem);
-        v->parent         = parent;
-        v->parent_chain   = parent_chain;
-        v->parent_slot    = parent_slot;
-        v->parent_pending = parent_pending;
-        v->fanout         = fanout;
-        v->pending        = static_cast<uint32_t>(n_slots);
-        v->has_subtree    = 0;
+        v->parent           = parent;
+        v->parent_chain     = parent_chain;
+        v->parent_slot      = parent_slot;
+        v->parent_pending   = parent_pending;
+        v->fanout           = fanout;
+        v->pending          = static_cast<uint32_t>(n_slots);
+        v->has_subtree      = 0;
+        v->slots_per_child  = slots_per_child;
+        v->_pad             = 0;
         T* s = v->slots();
         for (uint64_t i = 0; i < n_slots; ++i) {
             s[i] = identity;

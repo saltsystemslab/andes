@@ -521,82 +521,10 @@ register_frontier_dispatcher(Lambda lambda, uint32_t smem_bytes,
         });
 }
 
-// ---------------------------------------------------------------------------
-// Compile-time walker: scans a flow's holder chain (CudaTuple<Holders...>)
-// and, for each frontier_holder, builds + registers a dispatcher and
-// populates the holder's `graph_dispatcher` field.
-//
-// Simplified model: ArgPackType at the frontier position is taken to be
-// ArgPack<UnpackedInitialArgs...>. This is correct when the upstream chain
-// passes types through unchanged (the common case in the frontier test
-// suite). A general implementation would re-trace types per-position as
-// TraceFlowTypes does.
-// ---------------------------------------------------------------------------
-template<typename Tuple>
-struct UnpackInitialArgsToArgPack;
-
-template<typename... Ts>
-struct UnpackInitialArgsToArgPack<CudaTuple<Ts...>> {
-    using type = ArgPack<Ts...>;
-};
-
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple, size_t Index, typename... Holders>
-struct FrontierWalkerImpl;
-
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple, size_t Index>
-struct FrontierWalkerImpl<FlowType, TaskPathType, ExecutorType,
-                          InitialArgsTuple, Index> {
-    static void run(FlowType&, ExecutorType*) {}
-};
-
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple, size_t Index,
-         typename FirstH, typename... RestH>
-struct FrontierWalkerImpl<FlowType, TaskPathType, ExecutorType,
-                          InitialArgsTuple, Index, FirstH, RestH...> {
-    static void run(FlowType& flow, ExecutorType* exec) {
-        if constexpr (FirstH::operation == operator_type::FRONTIER) {
-            using AP = typename UnpackInitialArgsToArgPack<InitialArgsTuple>::type;
-            auto& holder = flow.template get_mutable_holder<Index>();
-            using Lambda = typename FirstH::lambda_type;
-            constexpr uint32_t BS  = FirstH::block_size;
-            constexpr uint32_t EBS = ExecutorType::ExecutorBlockSize;
-            constexpr size_t   CI  = Index + 1;
-            // NOTE: `exec` is a device pointer; dereferencing from host is UB.
-            // Use fixed-but-safe defaults — smem and grid sizing don't need
-            // to match the executor exactly for the dispatcher's kernels.
-            (void)exec;
-            const uint32_t default_smem_bytes = 4096;
-            const uint32_t default_max_blocks = 256;
-            auto* d = register_frontier_dispatcher<Lambda, BS, AP, EBS,
-                                                   TaskPathType, ExecutorType,
-                                                   CI, InitialArgsTuple>(
-                holder.lambda, default_smem_bytes, default_max_blocks);
-            holder.graph_dispatcher = static_cast<void*>(d);
-        }
-        FrontierWalkerImpl<FlowType, TaskPathType, ExecutorType,
-                           InitialArgsTuple, Index + 1, RestH...>::run(flow, exec);
-    }
-};
-
-// Entry point given a flow<ET, Holders...>.
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple>
-struct FrontierWalker;
-
-template<typename ExecutorType_, typename... Holders,
-         typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple>
-struct FrontierWalker<flow<ExecutorType_, Holders...>,
-                     TaskPathType, ExecutorType, InitialArgsTuple> {
-    static void run(flow<ExecutorType_, Holders...>& f, ExecutorType* exec) {
-        FrontierWalkerImpl<flow<ExecutorType_, Holders...>,
-                           TaskPathType, ExecutorType, InitialArgsTuple,
-                           0, Holders...>::run(f, exec);
-    }
-};
+// The chain walker that used to live here has been promoted to
+// andes/core/dispatcher_walker.cuh, where it re-traces types per chain
+// position (so frontiers downstream of type-changing transforms get the
+// correct ArgPack) and recurses into SUBFLOW / WHILE_BODY subflows.
 
 // ---------------------------------------------------------------------------
 // Enqueue from device: launch_frontier's graph-mode entry point.

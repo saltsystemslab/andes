@@ -317,90 +317,9 @@ register_wave_dispatcher(Lambda lambda, Selector selector,
         });
 }
 
-// ---------------------------------------------------------------------------
-// Walker: registers a WaveDispatcher for each wave_holder in a flow chain.
-// Mirrors FrontierWalker.
-// ---------------------------------------------------------------------------
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple, size_t Index, typename... Holders>
-struct WaveWalkerImpl;
-
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple, size_t Index>
-struct WaveWalkerImpl<FlowType, TaskPathType, ExecutorType,
-                      InitialArgsTuple, Index> {
-    static void run(FlowType&, ExecutorType*) {}
-};
-
-// Helper: get inner holder list from a flow<E, H...>.
-template<typename F>
-struct InnerHolders;
-
-template<typename E, typename... H>
-struct InnerHolders<flow<E, H...>> {
-    template<template<typename, typename, typename, typename, size_t, typename...> class W,
-             typename SubTaskPathType, typename SubExec, typename IA>
-    static void run(flow<E, H...>& f, SubExec* exec) {
-        W<flow<E, H...>, SubTaskPathType, SubExec, IA, 0, H...>::run(f, exec);
-    }
-};
-
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple, size_t Index,
-         typename FirstH, typename... RestH>
-struct WaveWalkerImpl<FlowType, TaskPathType, ExecutorType,
-                      InitialArgsTuple, Index, FirstH, RestH...> {
-    static void run(FlowType& flow, ExecutorType* exec) {
-        if constexpr (FirstH::operation == operator_type::WAVE) {
-            using AP = typename UnpackInitialArgsToArgPack<InitialArgsTuple>::type;
-            auto& holder = flow.template get_mutable_holder<Index>();
-            using Lambda   = typename FirstH::lambda_type;
-            using Selector = std::decay_t<decltype(holder.selector)>;
-            constexpr uint32_t BS  = FirstH::block_size;
-            constexpr uint32_t EBS = ExecutorType::ExecutorBlockSize;
-            constexpr size_t   CI  = Index + 1;
-            (void)exec;
-            const uint32_t default_smem_bytes = 4096;
-            const uint32_t default_max_blocks = 256;
-            auto* d = register_wave_dispatcher<Lambda, Selector, BS, AP, EBS,
-                                               TaskPathType, ExecutorType,
-                                               CI, InitialArgsTuple>(
-                holder.lambda, holder.selector,
-                default_smem_bytes, default_max_blocks);
-            holder.graph_dispatcher = static_cast<void*>(d);
-        } else if constexpr (FirstH::operation == operator_type::SUBFLOW ||
-                             FirstH::operation == operator_type::WHILE_BODY) {
-            // Recurse into the subflow's holders so wave-inside-subflow
-            // dispatchers get registered too. SubTaskPath = TaskPath<SubFlow,Exec>.
-            auto& holder = flow.template get_mutable_holder<Index>();
-            using SubFlowType = typename FirstH::SubFlowType_t;
-            using SubTaskPathType = TaskPath<SubFlowType, ExecutorType>;
-            InnerHolders<SubFlowType>::template run<WaveWalkerImpl,
-                                                    SubTaskPathType,
-                                                    ExecutorType,
-                                                    InitialArgsTuple>(
-                holder.subflow, exec);
-        }
-        WaveWalkerImpl<FlowType, TaskPathType, ExecutorType,
-                       InitialArgsTuple, Index + 1, RestH...>::run(flow, exec);
-    }
-};
-
-template<typename FlowType, typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple>
-struct WaveWalker;
-
-template<typename ExecutorType_, typename... Holders,
-         typename TaskPathType, typename ExecutorType,
-         typename InitialArgsTuple>
-struct WaveWalker<flow<ExecutorType_, Holders...>,
-                  TaskPathType, ExecutorType, InitialArgsTuple> {
-    static void run(flow<ExecutorType_, Holders...>& f, ExecutorType* exec) {
-        WaveWalkerImpl<flow<ExecutorType_, Holders...>,
-                       TaskPathType, ExecutorType, InitialArgsTuple,
-                       0, Holders...>::run(f, exec);
-    }
-};
+// The chain walker that used to live here has been promoted to
+// andes/core/dispatcher_walker.cuh, where it re-traces types per chain
+// position and recurses into SUBFLOW / WHILE_BODY subflows.
 
 // ---------------------------------------------------------------------------
 // Device-side enqueue: launch_wave's graph-mode entry point.

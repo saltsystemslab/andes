@@ -17,6 +17,9 @@
 #include <andes/core/submission_handle.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/tuple.cuh>
+#ifdef ANDES_BACKEND_GRAPH
+#include <andes/core/dispatcher_walker.cuh>
+#endif
 
 namespace andes {
 
@@ -613,20 +616,19 @@ private:
         using FinalTaskPathType = TaskPath<FlowType, ExecutorType>;
 
 #ifdef ANDES_BACKEND_GRAPH
-        // Graph backend: walk the flow's holder chain and build per-template
-        // FrontierDispatcher graphs before the chain is snapshot'd to device.
-        // The dispatchers own host-side cudaGraphExec_t handles drained by
-        // Executor::launch_tasks between executor-graph rounds.
+        // Graph backend: walk the flow's holder chain and register
+        // FrontierDispatcher / WaveDispatcher instances at each FRONTIER /
+        // WAVE position. The walker re-traces argument types per chain
+        // position (handles TRANSFORM type changes, CARRY, READD, etc.) and
+        // recurses into SUBFLOW / WHILE_BODY so nested frontiers and waves
+        // are registered too.
         {
             using TmpArgPack = decltype(make_arg_pack(
                 convert_arg_to_device(std::declval<Args>())...));
             using RawTuple = typename TmpArgPack::as_tuple_type;
-            // InitialArgsTuple convention is CudaTuple<...> (see submit_with_future_kernel).
             using IATuple = typename UnwrapFutureTypes<RawTuple>::type;
-            FrontierWalker<FlowType, FinalTaskPathType, ExecutorType,
-                           IATuple>::run(flow, executor);
-            WaveWalker<FlowType, FinalTaskPathType, ExecutorType,
-                       IATuple>::run(flow, executor);
+            DispatcherWalker<FlowType, FinalTaskPathType, ExecutorType,
+                             IATuple>::run(flow, executor);
         }
 #endif
 
@@ -817,18 +819,18 @@ public:
         (store_if_handle(args), ...);
 
 #ifdef ANDES_BACKEND_GRAPH
-        // Register frontier dispatchers for this flow's holders. The first
-        // copy_to_device in the ctor snapshot'd holders with null dispatcher
-        // pointers; re-walk now that we know InitialArgsTuple, then re-copy.
+        // Register frontier/wave dispatchers for this flow's holders. The
+        // first copy_to_device in the ctor snapshot'd holders with null
+        // dispatcher pointers; re-walk now that we know InitialArgsTuple,
+        // then re-copy. The walker re-traces argument types per chain
+        // position and recurses into SUBFLOW / WHILE_BODY subflows.
         {
             using TmpArgPack = decltype(make_arg_pack(
                 convert_arg_to_device(std::declval<Args>())...));
             using RawTuple = typename TmpArgPack::as_tuple_type;
             using IATuple = typename UnwrapFutureTypes<RawTuple>::type;
-            FrontierWalker<flow_type, TaskPathType, ExecutorType,
-                           IATuple>::run(host_flow_, executor);
-            WaveWalker<flow_type, TaskPathType, ExecutorType,
-                       IATuple>::run(host_flow_, executor);
+            DispatcherWalker<flow_type, TaskPathType, ExecutorType,
+                             IATuple>::run(host_flow_, executor);
             TaskPathType* d_ptr = TaskPathType::copy_to_device(host_flow_);
             device_task_path.reset(d_ptr, [](TaskPathType*){});
         }

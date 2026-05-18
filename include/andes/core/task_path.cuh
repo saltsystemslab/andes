@@ -381,10 +381,11 @@ public:
                 // chain — typically the DETERMINISTIC_REDUCE task — needs
                 // the same view + per-tid slot offset + subtask count to
                 // write its contribution to the right slot.
-                next->det_view_array    = current_task->det_view_array;
-                next->det_view_slot_idx  = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
-                next->det_subtask_count  = det_subtask_count;
-                next->det_subtask_chain  = det_subtask_chain;
+                next->det_view_array      = current_task->det_view_array;
+                next->det_aggregate_view  = current_task->det_aggregate_view;
+                next->det_view_slot_idx   = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                next->det_subtask_count   = det_subtask_count;
+                next->det_subtask_chain   = det_subtask_chain;
                 if constexpr (!std::is_same_v<ExecutorType, void>) {
                     executor->submit(next, round);
                 }
@@ -479,6 +480,106 @@ public:
             }
         }
 
+        // deterministic_aggregate analog of det_view_setup_for_subtask.
+        // The chain stored on ctx (det_subtask_chain) is shared with the
+        // det_reduce path — at most one of det_reduce / det_aggregate
+        // appears in a flow (enforced by the FOR_EACH static_assert), so
+        // only one of these setup paths fires per ctx.subtask call.
+        template<typename NewTaskType>
+        __device__ void det_aggregate_view_setup_for_subtask(NewTaskType* new_task, uint64_t spawn_count) {
+            if constexpr (!std::is_void_v<FlowTaskType>) {
+                using TP_local = typename FlowTaskType::task_path_type;
+                using injected_chain_local = typename std::remove_reference_t<TP_local>::injected_chain_type;
+                using full_chain_local = typename ConvertTupleToHolderChain<injected_chain_local>::type;
+                constexpr size_t det_agg_idx_local =
+                    FindDeterministicAggregateIndex<full_chain_local, 0, full_chain_local::num_holders>::value;
+                constexpr bool has_det_agg_local = det_agg_idx_local < full_chain_local::num_holders;
+
+                if constexpr (has_det_agg_local) {
+                    // Recover the lambda return type → element type. Stride-2
+                    // sub-views always use LeafContrib<E> as their slot type
+                    // (matches the parent's slot type by construction — only
+                    // recurse-bearing chains spawn here, and AggregateNeeds-
+                    // SubtreeSlots forces LeafContrib<E> for those).
+                    using IAT_local = typename FlowTaskType::initial_args_tuple;
+                    using flow_type_pairs_local =
+                        typename GetFlowTypePairs<TP_local, IAT_local>::type;
+                    using det_agg_input_args_local =
+                        typename GetInputTypesAt<flow_type_pairs_local, det_agg_idx_local>::type;
+                    using original_flow_tuple_local =
+                        typename std::remove_reference_t<TP_local>::flow_chain_type;
+                    using original_flow_type_local =
+                        typename ConvertTupleToHolderChain<original_flow_tuple_local>::type;
+                    using det_agg_holder_local =
+                        typename original_flow_type_local::template holder_at<det_agg_idx_local>;
+                    using det_agg_lambda_return_local =
+                        typename ApplyArgsToHolderWithContext<det_agg_holder_local, DummyContext, det_agg_input_args_local>::type;
+                    using E_local = typename det_agg_element_of<det_agg_lambda_return_local>::type;
+                    using SlotT_local = LeafContrib<E_local>;
+
+                    auto* parent_view = static_cast<DetAggregateView<SlotT_local>*>(
+                        current_task->det_aggregate_view);
+                    andes_assert(parent_view != nullptr,
+                                 "ctx.subtask: parent task has no det_aggregate_view — recurse body running outside a deterministic_aggregate flow?\n");
+
+                    // Caller's body slot in parent_view; subtree slot is at body_slot + 1.
+                    uint64_t body_slot = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                    uint64_t subtree_slot = body_slot + 1u;
+
+                    // Lazy chain allocation on first ctx.subtask in this body.
+                    auto* chain = static_cast<AggregateSubtreeChain<E_local>*>(det_subtask_chain);
+                    if (chain == nullptr) {
+                        void* cmem = andes::global_malloc(sizeof(AggregateSubtreeChain<E_local>));
+                        andes_assert(cmem != nullptr,
+                                     "ctx.subtask: failed to allocate AggregateSubtreeChain\n");
+                        chain = static_cast<AggregateSubtreeChain<E_local>*>(cmem);
+                        chain->parent_view      = parent_view;
+                        chain->subtree_slot_idx = subtree_slot;
+                        chain->count            = 0u;
+                        // Start at 1 — body's DETERMINISTIC_AGGREGATE op
+                        // releases this token after writing its body slot.
+                        chain->pending          = 1u;
+                        chain->head             = nullptr;
+                        chain->tail             = nullptr;
+                        det_subtask_chain = static_cast<void*>(chain);
+                    }
+
+                    // Reserve a chain slot for this call's sub-view cascade.
+                    LeafContrib<E_local>* slot_ptr =
+                        aggregate_subtree_chain_reserve_slot<E_local>(chain);
+                    andes_assert(slot_ptr != nullptr,
+                                 "ctx.subtask: failed to allocate AggregateSubtreeChunk\n");
+
+                    // Outstanding sub-view cascades += 1; decremented when
+                    // the sub-view's cascade lands its LeafContrib in slot_ptr.
+                    atomicAdd(&chain->pending, 1u);
+
+                    // Allocate sub-DetAggregateView for the spawned subtask.
+                    // Always stride-2: a recurse body that calls ctx.subtask
+                    // can recurse further, so its sub-view needs body+subtree
+                    // slots too.
+                    auto* sub_view = DetAggregateView<SlotT_local>::allocate(
+                        /*fanout=*/spawn_count,
+                        /*parent=*/nullptr,             // cascade is into chain, not into a parent DAV
+                        /*parent_slot=*/slot_ptr,
+                        /*parent_pending=*/&chain->pending,
+                        /*slots_per_child=*/2u,
+                        /*parent_chain=*/static_cast<void*>(chain));
+                    andes_assert(sub_view != nullptr,
+                                 "ctx.subtask: failed to allocate sub-DetAggregateView (M=", spawn_count, ")\n");
+
+                    new_task->det_aggregate_view = static_cast<void*>(sub_view);
+                    new_task->det_view_array    = nullptr;
+                    new_task->det_view_slot_idx = 0;
+                    new_task->det_subtask_count = 0;
+                    new_task->det_subtask_chain = nullptr;
+
+                    det_subtask_count = static_cast<uint32_t>(chain->count);
+                    __threadfence();
+                }
+            }
+        }
+
     public:
 
         // Spawn a recursive subtask with a lambda and args
@@ -506,6 +607,7 @@ public:
                 new_task->carry_ptr = current_task->carry_ptr;
 
                 det_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
+                det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
 
                 __threadfence();
                 executor->submit(new_task, round);
@@ -536,6 +638,7 @@ public:
                 new_task->carry_ptr = current_task->carry_ptr;
 
                 det_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
+                det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
 
                 __threadfence();
                 executor->submit(new_task, round);

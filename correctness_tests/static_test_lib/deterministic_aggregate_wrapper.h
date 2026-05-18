@@ -36,4 +36,16 @@ int test_det_agg_some_empty_leaves();
 // Phase 2: bitwise stability across runs for a variable-count float pipeline.
 int test_det_agg_variable_float_bitwise_stable();
 
+// Phase 3b: for_each(N).recurse(single-subtask body).deterministic_aggregate(F).
+// Each tree node contributes its `depth` value. Per tree of depth D, the
+// concatenated contribution in slot order is [D, D-1, ..., 0]. Output vector
+// should be the N-fold concat of that per-tree pattern.
+int test_det_agg_recurse_single_depth();
+
+// Phase 3b: for_each(N).recurse(two-subtask body).deterministic_aggregate(F).
+// Binary-tree recurse where each internal node spawns two ctx.subtask calls.
+// Each node contributes its `depth`. Exercises the AggregateSubtreeChain
+// machinery (two chunks per body).
+int test_det_agg_recurse_binary_depth();
+
 #endif // DETERMINISTIC_AGGREGATE_WRAPPER_H

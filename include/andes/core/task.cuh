@@ -33,6 +33,7 @@
 #include <andes/core/det_reduce_view.cuh>
 #include <andes/core/det_reduce_join.cuh>
 #include <andes/core/det_aggregate_view.cuh>
+#include <andes/core/det_aggregate_join.cuh>
 #include <andes/core/wave.cuh>
 #include <andes/core/frontier.cuh>
 
@@ -150,6 +151,57 @@ struct SegmentIsSubtreeFree {
     static constexpr bool value =
         (StartIdx <= EndIdx)
         && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
+};
+
+/// Like SegmentIsSubtreeFree but permits RECURSE in addition to the simple
+/// ops. Used by deterministic_aggregate's Phase 3b gate: a chain is allowed
+/// between FOR_EACH and DETERMINISTIC_AGGREGATE if every holder in the
+/// segment is simple OR RECURSE. Nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW,
+/// and WHILE_LOOP remain gated until Phases 3c/3d.
+template<typename HolderChain, size_t StartIdx, size_t EndIdx>
+struct AggregateSegmentAllowed {
+    template<size_t I>
+    static constexpr bool holder_ok() {
+        constexpr auto op = HolderChain::template holder_at<I>::operation;
+        return op == operator_type::TRANSFORM
+            || op == operator_type::FILTER
+            || op == operator_type::CARRY
+            || op == operator_type::READD
+            || op == operator_type::BUILD_METADATA
+            || op == operator_type::INIT_AGGREGATE_TABLE
+            || op == operator_type::AGGREGATE_PASSTHROUGH
+            || op == operator_type::DETERMINISTIC_REDUCE
+            || op == operator_type::DETERMINISTIC_AGGREGATE
+            || op == operator_type::RECURSE;
+    }
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_ok<StartIdx + Is>() && ...);
+    }
+    static constexpr bool value =
+        (StartIdx <= EndIdx)
+        && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
+};
+
+/// Whether a deterministic_aggregate chain rooted before DetAggIdx needs the
+/// stride-2 (body + subtree) slot layout. Returns true if any holder in
+/// [0, DetAggIdx) is an op that can cascade a sub-DetAggregateView fold
+/// into a subtree slot — currently RECURSE for Phase 3b; SUBFLOW /
+/// DEVICE_SUBFLOW / WHILE_LOOP / nested-FOR_EACH detection will be added
+/// in Phases 3c/3d.
+template<typename HC, size_t DetAggIdx>
+struct AggregateNeedsSubtreeSlots {
+    template<size_t I>
+    static constexpr bool forces() {
+        constexpr auto op = HC::template holder_at<I>::operation;
+        return op == operator_type::RECURSE;
+    }
+    template<size_t... Is>
+    static constexpr bool any(std::index_sequence<Is...>) {
+        return (forces<Is>() || ...);
+    }
+    static constexpr bool value =
+        (DetAggIdx > 0) && any(std::make_index_sequence<DetAggIdx>{});
 };
 
 /**
@@ -1789,25 +1841,32 @@ public:
 
                     void* spawned_agg_view_ptr = nullptr;
                     if constexpr (has_downstream_det_aggregate) {
-                        // Phase 1: only the simple-segment case is supported.
-                        // The check matches det_reduce's stride-1 gating —
-                        // every holder between this FOR_EACH and the
-                        // DETERMINISTIC_AGGREGATE must pass values straight
-                        // through without spawning a sub-DetView or chain.
-                        // Recurse + nested for_each are Phase 2/3.
+                        // Phase 3b gate: chain may contain simple ops or
+                        // RECURSE; nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW,
+                        // and WHILE_LOOP are still gated until Phases 3c/3d.
                         static_assert(
-                            SegmentIsSubtreeFree<full_holder_chain,
-                                                 Index + 1, det_agg_idx>::value,
-                            "Phase 1 deterministic_aggregate only supports "
-                            "TRANSFORM/FILTER/CARRY/READD between FOR_EACH and "
-                            "DETERMINISTIC_AGGREGATE — recurse, nested for_each, "
-                            "subflow, and while_loop are not yet supported.");
+                            AggregateSegmentAllowed<full_holder_chain,
+                                                    Index + 1, det_agg_idx>::value,
+                            "deterministic_aggregate currently supports "
+                            "TRANSFORM/FILTER/CARRY/READD/RECURSE between "
+                            "FOR_EACH and DETERMINISTIC_AGGREGATE — nested "
+                            "for_each, subflow, and while_loop are not yet "
+                            "supported.");
+
+                        // Stride-2 when the chain may cascade a sub-view fold
+                        // into a subtree slot (currently RECURSE). Otherwise
+                        // stride-1 (the Phase 1/2 fast path).
+                        constexpr bool agg_needs_subtree =
+                            AggregateNeedsSubtreeSlots<full_holder_chain, det_agg_idx>::value;
+                        constexpr uint32_t agg_slots_per_child = agg_needs_subtree ? 2u : 1u;
 
                         // Deduce the lambda's raw return type and project to
-                        // (element type T, slot storage type). For Phase 1
-                        // (lambda returns T) slot type == T; for Phase 2
-                        // (lambda returns LocalVector<T>*) slot type ==
-                        // LeafContrib<T> so each leaf can store (data, count).
+                        // (element type T, slot storage type). Stride-1 with
+                        // scalar lambda return keeps slot type == T (Phase 1
+                        // fast path); stride-1 with LocalVector<T>* return
+                        // uses LeafContrib<T> (Phase 2); stride-2 always
+                        // uses LeafContrib<T> so subtree slots can hold
+                        // concatenated sub-view contributions.
                         using det_agg_input_args =
                             typename GetInputTypesAt<flow_type_pairs, det_agg_idx>::type;
                         using original_flow_tuple =
@@ -1822,11 +1881,17 @@ public:
                             typename det_agg_element_of<det_agg_lambda_return>::type;
                         constexpr bool det_agg_is_vec = is_local_vector_ptr<det_agg_lambda_return>::value;
                         using det_agg_slot_type = std::conditional_t<
-                            det_agg_is_vec,
+                            det_agg_is_vec || agg_needs_subtree,
                             LeafContrib<det_agg_element_type>,
                             det_agg_element_type>;
 
-                        auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(total_size);
+                        // Root view: no parent, no cascade target.
+                        auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
+                            total_size,
+                            /*parent=*/nullptr,
+                            /*parent_slot=*/nullptr,
+                            /*parent_pending=*/nullptr,
+                            /*slots_per_child=*/agg_slots_per_child);
                         andes_assert(new_agg_view != nullptr,
                                      "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
                         spawned_agg_view_ptr = static_cast<void*>(new_agg_view);
@@ -1848,10 +1913,16 @@ public:
                         next_task->det_subtask_count = 0;
                     }
                     if constexpr (has_downstream_det_aggregate) {
-                        // Phase 1 wiring: every leaf computes its slot index
-                        // from logical_tid directly, so no per-task slot index
-                        // to stamp here.
+                        // FOR_EACH children compute slot from logical_tid:
+                        //   slot = det_view_slot_idx + tid * slots_per_child
+                        // For the root FOR_EACH, det_view_slot_idx = 0 so the
+                        // children write at tid * spc. Recurse continuations
+                        // (set up by RecurseTask) will overwrite slot_idx with
+                        // the per-tid offset.
                         next_task->det_aggregate_view = spawned_agg_view_ptr;
+                        next_task->det_view_slot_idx = 0;
+                        next_task->det_subtask_count = 0;
+                        next_task->det_subtask_chain = nullptr;
                     }
 
                     // Ensure task is fully initialized before submitting
@@ -2284,14 +2355,28 @@ public:
                 return make_arg_pack();
             }
             else if constexpr (holder.operation == operator_type::DETERMINISTIC_AGGREGATE) {
-                // deterministic_aggregate handler. Two shapes:
-                //   Phase 1: lambda returns T — slot stores T directly.
-                //   Phase 2: lambda returns LocalVector<T>* — leaf copies
-                //            its contributions into a per-leaf global buffer
-                //            and stores (data, count) in its slot.
-                // Either way, the last writer assembles the output
-                // ConcurrentVector<T> in slot-index order and queues
-                // EXTRACT_AGGREGATE_RESULT.
+                // deterministic_aggregate handler. Three shapes (compile-time):
+                //   Phase 1 (stride-1, scalar lambda return T):
+                //       slot stores T directly; last writer walks slots into a CV.
+                //   Phase 2 (stride-1, LocalVector<T>* lambda return):
+                //       leaf copies LocalVector contents into a per-leaf global
+                //       buffer; slot stores LeafContrib<T>{data, count}; last
+                //       writer walks slots into a CV freeing per-leaf buffers.
+                //   Phase 3 (stride-2, RECURSE in segment):
+                //       slot type is LeafContrib<T> (even for scalar lambdas —
+                //       scalar leaves wrap their T in a 1-element buffer).
+                //       Each leaf writes a body slot at det_view_slot_idx +
+                //       tid*spc. ctx.subtask calls during a recurse body
+                //       attach AggregateSubtreeChain<T>; the chain drain
+                //       writes the concatenated subtree contribution into the
+                //       body's subtree slot at body_slot+1. When the view's
+                //       pending drains, the cascade walks slots → concat
+                //       buffer → writes LeafContrib into parent's slot or
+                //       parent chain slot → atomicSubs parent_pending →
+                //       repeats. At root (parent==nullptr && parent_chain==
+                //       nullptr) the concatenated buffer is copied into a
+                //       ConcurrentVector and EXTRACT_AGGREGATE_RESULT is
+                //       queued.
                 static_assert(Index + 1 >= num_holders,
                               "DETERMINISTIC_AGGREGATE must be the last operation in a fused group");
 
@@ -2301,8 +2386,21 @@ public:
                     typename det_agg_element_of<det_agg_lambda_return>::type;
                 constexpr bool det_agg_is_vec =
                     is_local_vector_ptr<det_agg_lambda_return>::value;
+
+                // Re-derive the same stride-2 decision the FOR_EACH spawn site
+                // used. Both sites observe the same TaskPathType and the same
+                // injected holder chain, so the answer agrees by construction.
+                using injected_chain_type_ah =
+                    typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                using full_holder_chain_ah =
+                    typename ConvertTupleToHolderChain<injected_chain_type_ah>::type;
+                constexpr size_t det_agg_idx_ah =
+                    FindDeterministicAggregateIndex<full_holder_chain_ah, 0, full_holder_chain_ah::num_holders>::value;
+                constexpr bool agg_needs_subtree =
+                    AggregateNeedsSubtreeSlots<full_holder_chain_ah, det_agg_idx_ah>::value;
+
                 using det_agg_slot_type = std::conditional_t<
-                    det_agg_is_vec,
+                    det_agg_is_vec || agg_needs_subtree,
                     LeafContrib<det_agg_element_type>,
                     det_agg_element_type>;
                 using det_agg_meta_type = DeterministicAggregateMetadata<det_agg_element_type>;
@@ -2316,17 +2414,23 @@ public:
                     andes_assert(view != nullptr,
                                  "DETERMINISTIC_AGGREGATE: det_aggregate_view is null — upstream spawn site missing?\n");
 
-                    const uint64_t slot = ctx.get_task_id();
-                    andes_assert(slot < view->slot_count(),
-                                 "DETERMINISTIC_AGGREGATE: slot index out of bounds (logical_tid=",
-                                 slot, ", slot_count=", view->slot_count(), ")\n");
+                    // Body slot. Phase 1/2: spc==1 and det_view_slot_idx==0
+                    // for FOR_EACH children, so body_slot == get_task_id(),
+                    // matching the original Phase 1 fast path. Phase 3: spc
+                    // ==2 and det_view_slot_idx is the per-task offset stamped
+                    // by recurse continuation plumbing (or 0 for the root
+                    // FOR_EACH); body_slot = det_view_slot_idx + tid*2.
+                    const uint32_t spc = view->slots_per_child;
+                    const uint64_t body_slot =
+                        ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                    andes_assert(body_slot < view->slot_count(),
+                                 "DETERMINISTIC_AGGREGATE: slot index out of bounds (body_slot=",
+                                 body_slot, ", slot_count=", view->slot_count(), ")\n");
 
+                    // Write the leaf's contribution into body_slot.
                     if constexpr (det_agg_is_vec) {
-                        // Phase 2: copy the LocalVector contents into a
-                        // per-leaf global buffer so the data survives past
-                        // the leaf's lifetime (the LocalVector header lives
-                        // in smem and dies with the task). Store (buf, count)
-                        // in the slot; release the source LocalVector.
+                        // Phase 2 / Phase 3 vector: copy LocalVector contents
+                        // into a per-leaf global buffer and stamp LeafContrib.
                         uint64_t count = (element != nullptr) ? element->size() : 0;
                         det_agg_element_type* buf = nullptr;
                         if (count > 0) {
@@ -2339,68 +2443,190 @@ public:
                                 buf[j] = (*element)[j];
                             }
                         }
-                        view->slots()[slot] = LeafContrib<det_agg_element_type>{buf, count};
+                        view->slots()[body_slot] = LeafContrib<det_agg_element_type>{buf, count};
                         if (element != nullptr) {
                             element->release();
                         }
+                    } else if constexpr (agg_needs_subtree) {
+                        // Phase 3 scalar: wrap the scalar in a 1-element
+                        // global buffer so all slots share one LeafContrib
+                        // shape (uniform with subtree slots).
+                        void* buf_mem = andes::global_malloc(sizeof(det_agg_element_type));
+                        andes_assert(buf_mem != nullptr,
+                                     "DETERMINISTIC_AGGREGATE: per-leaf scalar wrap alloc failed\n");
+                        auto* buf = static_cast<det_agg_element_type*>(buf_mem);
+                        buf[0] = static_cast<det_agg_element_type>(element);
+                        view->slots()[body_slot] = LeafContrib<det_agg_element_type>{buf, 1};
                     } else {
-                        // Phase 1: direct scalar store.
-                        view->slots()[slot] = static_cast<det_agg_element_type>(element);
+                        // Phase 1 fast path: direct scalar store.
+                        view->slots()[body_slot] = static_cast<det_agg_element_type>(element);
                     }
                     __threadfence();
 
-                    uint32_t prev = atomicSub(&view->pending, 1u);
-                    if (prev == 1u) {
-                        // Last writer — finalise. Allocate the output vector,
-                        // walk slots in spawn-index order, push each slot's
-                        // contribution (1 element for Phase 1, count elements
-                        // for Phase 2), free per-leaf buffers as we go.
-                        auto* meta = meta_for_return;
+                    // Decrement pending. Mirrors det_reduce: stride-2 with no
+                    // chain claims both slots in one atomicSub by spc;
+                    // stride-2 with chain claims only the body slot now (the
+                    // chain drain claims the subtree slot when it lands).
+                    bool view_done = false;
+                    if constexpr (agg_needs_subtree) {
+                        auto* chain = static_cast<AggregateSubtreeChain<det_agg_element_type>*>(
+                            ctx.det_subtask_chain);
+                        const uint32_t dec = (chain == nullptr) ? spc : 1u;
+                        uint32_t prev_view = atomicSub(&view->pending, dec);
+                        view_done = (prev_view == dec);
 
-                        void* vec_mem = andes::global_malloc(
-                            sizeof(ConcurrentVector<det_agg_element_type>));
-                        andes_assert(vec_mem != nullptr,
-                                     "DETERMINISTIC_AGGREGATE: ConcurrentVector alloc failed\n");
-                        auto* vec = new (vec_mem) ConcurrentVector<det_agg_element_type>();
-                        vec->init();
-
-                        const uint64_t n = view->slot_count();
-                        det_agg_slot_type* slots = view->slots();
-                        for (uint64_t i = 0; i < n; ++i) {
-                            if constexpr (det_agg_is_vec) {
-                                const auto& contrib = slots[i];
-                                for (uint64_t j = 0; j < contrib.count; ++j) {
-                                    vec->push_back(contrib.data[j]);
-                                }
-                                if (contrib.data != nullptr) {
-                                    andes::global_free(contrib.data);
-                                }
-                            } else {
-                                vec->push_back(slots[i]);
+                        if (chain != nullptr) {
+                            // Release the body token on the chain. If we're
+                            // the last (all sub-view cascades already landed),
+                            // drain the chain into the subtree slot now.
+                            uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                            if (prev_chain == 1u) {
+                                LeafContrib<det_agg_element_type> chain_contrib =
+                                    aggregate_chain_concat<det_agg_element_type>(chain);
+                                view->slots()[body_slot + 1u] = chain_contrib;
+                                atomicOr(&view->has_subtree, 1u);
+                                __threadfence();
+                                andes::global_free(chain);
+                                uint32_t prev_subtree = atomicSub(&view->pending, 1u);
+                                if (prev_subtree == 1u) view_done = true;
                             }
                         }
+                    } else {
+                        // Stride-1: simple atomicSub by 1, no chain involved.
+                        uint32_t prev = atomicSub(&view->pending, 1u);
+                        view_done = (prev == 1u);
+                    }
 
-                        meta->vector = vec;
-                        __threadfence();
+                    if (view_done) {
+                        if constexpr (agg_needs_subtree) {
+                            // Phase 3: cascade up the view tree, concatenating
+                            // at each level. When we reach the root, allocate
+                            // the result ConcurrentVector and queue
+                            // EXTRACT_AGGREGATE_RESULT.
+                            using E = det_agg_element_type;
+                            DetAggregateView<LeafContrib<E>>* cur_view = view;
+                            while (true) {
+                                LeafContrib<E> contrib =
+                                    aggregate_view_concat<E>(cur_view);
+                                auto* parent_view = cur_view->parent;
+                                auto* parent_chain_v = static_cast<AggregateSubtreeChain<E>*>(
+                                    cur_view->parent_chain);
+                                auto* parent_slot_ptr = cur_view->parent_slot;
+                                auto* parent_pending = cur_view->parent_pending;
+                                andes::global_free(cur_view);
 
-                        andes::global_free(view);
-                        ctx.current_task->det_aggregate_view = nullptr;
+                                if (parent_chain_v != nullptr) {
+                                    // Land in chain chunk slot.
+                                    *parent_slot_ptr = contrib;
+                                    __threadfence();
+                                    uint32_t prev = atomicSub(&parent_chain_v->pending, 1u);
+                                    if (prev != 1u) break;
+                                    // Chain drained — merge into grandparent's
+                                    // subtree slot, then cascade from there.
+                                    auto* gp_view = parent_chain_v->parent_view;
+                                    uint64_t gp_subtree_idx = parent_chain_v->subtree_slot_idx;
+                                    LeafContrib<E> chain_contrib =
+                                        aggregate_chain_concat<E>(parent_chain_v);
+                                    andes::global_free(parent_chain_v);
+                                    gp_view->slots()[gp_subtree_idx] = chain_contrib;
+                                    atomicOr(&gp_view->has_subtree, 1u);
+                                    __threadfence();
+                                    uint32_t gp_prev = atomicSub(&gp_view->pending, 1u);
+                                    if (gp_prev != 1u) break;
+                                    cur_view = gp_view;
+                                } else if (parent_view != nullptr) {
+                                    // Land in parent's subtree slot.
+                                    *parent_slot_ptr = contrib;
+                                    __threadfence();
+                                    uint32_t prev = atomicSub(parent_pending, 1u);
+                                    if (prev != 1u) break;
+                                    cur_view = parent_view;
+                                } else {
+                                    // ROOT — produce the result CV.
+                                    auto* meta = meta_for_return;
+                                    void* vec_mem = andes::global_malloc(
+                                        sizeof(ConcurrentVector<E>));
+                                    andes_assert(vec_mem != nullptr,
+                                                 "DETERMINISTIC_AGGREGATE: ConcurrentVector alloc failed\n");
+                                    auto* vec = new (vec_mem) ConcurrentVector<E>();
+                                    vec->init();
+                                    for (uint64_t i = 0; i < contrib.count; ++i) {
+                                        vec->push_back(contrib.data[i]);
+                                    }
+                                    if (contrib.data != nullptr) {
+                                        andes::global_free(contrib.data);
+                                    }
+                                    meta->vector = vec;
+                                    __threadfence();
+                                    ctx.current_task->det_aggregate_view = nullptr;
 
-                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                            make_arg_pack(vec),
-                            this->reducer_ptr,
-                            this->future_ptr,
-                            this->carry_ptr,
-                            this->parent_reducer_ptr,
-                            meta->guaranteed_first);
-                        andes_assert(next_task != nullptr,
-                                     "DETERMINISTIC_AGGREGATE: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
-                        next_task->det_view_array    = nullptr;
-                        next_task->det_view_slot_idx = 0;
-                        next_task->det_subtask_count = 0;
-                        next_task->det_subtask_chain = nullptr;
-                        next_task->det_aggregate_view = nullptr;
-                        ctx.executor->defer(next_task);
+                                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                        make_arg_pack(vec),
+                                        this->reducer_ptr,
+                                        this->future_ptr,
+                                        this->carry_ptr,
+                                        this->parent_reducer_ptr,
+                                        meta->guaranteed_first);
+                                    andes_assert(next_task != nullptr,
+                                                 "DETERMINISTIC_AGGREGATE: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
+                                    next_task->det_view_array     = nullptr;
+                                    next_task->det_view_slot_idx  = 0;
+                                    next_task->det_subtask_count  = 0;
+                                    next_task->det_subtask_chain  = nullptr;
+                                    next_task->det_aggregate_view = nullptr;
+                                    ctx.executor->defer(next_task);
+                                    break;
+                                }
+                            }
+                        } else {
+                            // Phase 1/2 stride-1 finalise: walk slots into a
+                            // fresh ConcurrentVector and queue the result.
+                            auto* meta = meta_for_return;
+                            void* vec_mem = andes::global_malloc(
+                                sizeof(ConcurrentVector<det_agg_element_type>));
+                            andes_assert(vec_mem != nullptr,
+                                         "DETERMINISTIC_AGGREGATE: ConcurrentVector alloc failed\n");
+                            auto* vec = new (vec_mem) ConcurrentVector<det_agg_element_type>();
+                            vec->init();
+
+                            const uint64_t n = view->slot_count();
+                            det_agg_slot_type* slots = view->slots();
+                            for (uint64_t i = 0; i < n; ++i) {
+                                if constexpr (det_agg_is_vec) {
+                                    const auto& contrib = slots[i];
+                                    for (uint64_t j = 0; j < contrib.count; ++j) {
+                                        vec->push_back(contrib.data[j]);
+                                    }
+                                    if (contrib.data != nullptr) {
+                                        andes::global_free(contrib.data);
+                                    }
+                                } else {
+                                    vec->push_back(slots[i]);
+                                }
+                            }
+
+                            meta->vector = vec;
+                            __threadfence();
+
+                            andes::global_free(view);
+                            ctx.current_task->det_aggregate_view = nullptr;
+
+                            auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                make_arg_pack(vec),
+                                this->reducer_ptr,
+                                this->future_ptr,
+                                this->carry_ptr,
+                                this->parent_reducer_ptr,
+                                meta->guaranteed_first);
+                            andes_assert(next_task != nullptr,
+                                         "DETERMINISTIC_AGGREGATE: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
+                            next_task->det_view_array    = nullptr;
+                            next_task->det_view_slot_idx = 0;
+                            next_task->det_subtask_count = 0;
+                            next_task->det_subtask_chain = nullptr;
+                            next_task->det_aggregate_view = nullptr;
+                            ctx.executor->defer(next_task);
+                        }
                     }
                 }
                 ctx.filter_passed = false;

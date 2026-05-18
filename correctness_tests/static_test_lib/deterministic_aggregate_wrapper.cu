@@ -413,3 +413,178 @@ int test_det_agg_variable_float_bitwise_stable() {
     cudaFree(first); cudaFree(curr); cudaFree(d_size);
     return ret;
 }
+
+// ─── Phase 3b Test: recurse with single subtask per body ──────────────────
+//
+// Chain: for_each(N).recurse(DepthSingleSubtask).deterministic_aggregate(F→int).
+//
+// Tree shape per FOR_EACH child at depth D: linear chain of D+1 nodes
+// (one ctx.subtask per body until depth==0). Each node's body returns its
+// `depth` value. The cascade walks slots in (body, subtree) order, so each
+// tree contributes [D, D-1, D-2, ..., 0] to the output. The N-fold concat
+// is the expected output.
+namespace {
+struct DepthSingleSubtask {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& ctx, int depth) const {
+        if (depth > 0) {
+            ctx.subtask(DepthSingleSubtask{}, depth - 1);
+        }
+        return depth;
+    }
+};
+struct InjectDepth {
+    int depth;
+    template<typename Ctx>
+    __device__ int operator()(Ctx& /*ctx*/, int /*tid*/) const { return depth; }
+};
+}  // namespace
+
+int test_det_agg_recurse_single_depth() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(16, 4096, 256, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 4;
+    constexpr int D = 3;
+    constexpr int per_tree = D + 1;
+    constexpr int TOTAL = N * per_tree;
+
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, TOTAL * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < TOTAL; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .transform(InjectDepth{D})
+        .recurse(DepthSingleSubtask{})
+        .deterministic_aggregate([] __device__ (auto& ctx, int depth) -> int {
+            return depth;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(TOTAL)) {
+        fprintf(stderr, "[det_agg_recurse_single_depth] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), TOTAL);
+        ret = TEST_FAILURE;
+    } else {
+        // Per tree: [D, D-1, ..., 0]. N-fold concat.
+        for (int t = 0; t < N; ++t) {
+            for (int k = 0; k <= D; ++k) {
+                const int idx = t * per_tree + k;
+                const int want = D - k;
+                if (d_buf[idx] != want) {
+                    fprintf(stderr, "[det_agg_recurse_single_depth] vec[%d]=%d, expected %d (tree=%d, pos=%d)\n",
+                            idx, d_buf[idx], want, t, k);
+                    ret = TEST_FAILURE;
+                    break;
+                }
+            }
+            if (ret != TEST_SUCCESS) break;
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}
+
+// ─── Phase 3b Test: recurse with TWO ctx.subtask calls per body ───────────
+//
+// Binary-tree recurse: each internal body calls ctx.subtask twice. Exercises
+// the AggregateSubtreeChain machinery (two chunks per body cascade).
+//
+// Tree shape: depth D, fanout 2 per body. Total nodes per tree = 2^(D+1) - 1.
+// Each body returns its `depth`. Per-tree concat in (body, subtree) order:
+//   T(D) = [D] ++ T(D-1) ++ T(D-1)      (pre-order, two subtrees concatenated)
+//   T(0) = [0]
+// So T(2) = [2, 1, 0, 0, 1, 0, 0] (7 elements = 2^3 - 1).
+namespace {
+struct DepthTwoSubtasks {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& ctx, int depth) const {
+        if (depth > 0) {
+            ctx.subtask(DepthTwoSubtasks{}, depth - 1);
+            ctx.subtask(DepthTwoSubtasks{}, depth - 1);
+        }
+        return depth;
+    }
+};
+
+// Recursive host-side computation of expected per-tree concat, for cross-check.
+static void expected_binary_tree(int depth, int* out, int& off) {
+    out[off++] = depth;
+    if (depth > 0) {
+        expected_binary_tree(depth - 1, out, off);
+        expected_binary_tree(depth - 1, out, off);
+    }
+}
+}  // namespace
+
+int test_det_agg_recurse_binary_depth() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(16, 4096, 256, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 2;
+    constexpr int D = 3;
+    constexpr int per_tree = 15;  // 2^(D+1) - 1 = 15 for D=3
+    constexpr int TOTAL = N * per_tree;
+
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, TOTAL * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < TOTAL; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .transform(InjectDepth{D})
+        .recurse(DepthTwoSubtasks{})
+        .deterministic_aggregate([] __device__ (auto& ctx, int depth) -> int {
+            return depth;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(TOTAL)) {
+        fprintf(stderr, "[det_agg_recurse_binary_depth] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), TOTAL);
+        ret = TEST_FAILURE;
+    } else {
+        int per_tree_buf[per_tree];
+        int off = 0;
+        expected_binary_tree(D, per_tree_buf, off);
+        for (int t = 0; t < N; ++t) {
+            for (int k = 0; k < per_tree; ++k) {
+                const int idx = t * per_tree + k;
+                if (d_buf[idx] != per_tree_buf[k]) {
+                    fprintf(stderr, "[det_agg_recurse_binary_depth] vec[%d]=%d, expected %d (tree=%d, pos=%d)\n",
+                            idx, d_buf[idx], per_tree_buf[k], t, k);
+                    ret = TEST_FAILURE;
+                    break;
+                }
+            }
+            if (ret != TEST_SUCCESS) break;
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}

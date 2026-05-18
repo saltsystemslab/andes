@@ -714,6 +714,15 @@ struct LightCtx {
     __device__ uint64_t get_task_id() const { return tid; }
     __device__ uint64_t get_tid() const { return tid; }
     __device__ uint32_t get_block_rank() const { return block_rank_val; }
+
+    // Single-dim coords for the typed-kernel path. The typed kernel is only
+    // dispatched for fused groups whose for_each producer flattens its DIMS<N>
+    // input into a logical_tid index, so returning DIMS<1>{tid} matches what
+    // TaskPathContext::get_coords() would yield for the common case. Multi-dim
+    // for_each fan-outs go through the heavy FlowTask::run path, where the
+    // TaskPathContext::get_coords() variant unpacks the per-task DIMS<N>.
+    __device__ auto get_coords() const { return DIMS<1>{tid}; }
+
     __device__ auto get_block_team() const {
         // CUDA 12: tiled_partition supports all power-of-2 sizes up to blockDim.x.
         // In typed kernels blockDim.x == BS so meta_group_size==1 folds to a constant,

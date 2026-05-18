@@ -901,8 +901,21 @@ public:
         // Lazy build on first launch — the device executor pointer (`this`)
         // is only known after generate_on_device returns, so we build once and
         // cache via the host-side graph registry.
+        //
+        // Multi-flow: if additional flows have been submitted against this
+        // executor since the cached graph was built (each flow registers its
+        // FRONTIER/WAVE dispatchers globally and bumps the registry
+        // generation), tear the graph down and rebuild so the new dispatchers
+        // are embedded as child graph nodes in the WHILE body.
         auto& reg = graph_host_registry();
-        if (reg.find((void*)this) == reg.end()) {
+        uint64_t cur_gen =
+            FrontierDispatcherGlobalRegistry::instance().current_generation();
+        auto cached = reg.find((void*)this);
+        if (cached != reg.end() && cached->second.built_generation != cur_gen) {
+            GraphBuilder<my_type>::destroy((void*)this);
+            cached = reg.end();
+        }
+        if (cached == reg.end()) {
             GraphBuilder<my_type>::build(this);
         }
         auto it = reg.find((void*)this);

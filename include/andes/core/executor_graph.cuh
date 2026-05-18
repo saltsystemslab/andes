@@ -135,6 +135,12 @@ struct GraphBackendHostState {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     uint32_t n_queues = 0;
+    // Set to FrontierDispatcherGlobalRegistry::current_generation() at build
+    // time. Executor::launch_tasks rebuilds the executor graph whenever the
+    // registry's generation advances — i.e., when a flow submitted between
+    // launch_tasks() calls registered new FRONTIER / WAVE dispatchers that
+    // the previously-built graph wouldn't have embedded.
+    uint64_t built_generation = (uint64_t)-1;
 };
 
 inline std::unordered_map<void*, GraphBackendHostState>& graph_host_registry() {
@@ -818,6 +824,11 @@ __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr
     st.graph = graph;
     st.graph_exec = exec_handle;
     st.n_queues = n_queues;
+    // Stamp the build with the registry's current generation so the next
+    // launch_tasks() can detect dispatcher set changes (multi-flow submit
+    // between launches) and rebuild the graph.
+    st.built_generation =
+        FrontierDispatcherGlobalRegistry::instance().current_generation();
     graph_host_registry()[(void*)device_executor_ptr] = st;
 
     // Copy populated graph_state into the device executor.

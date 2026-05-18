@@ -459,11 +459,23 @@ class FrontierDispatcherGlobalRegistry {
     std::vector<FrontierDispatcherBase*> dispatchers_;
     std::unordered_set<std::type_index> seen_;
     std::mutex mtx_;
+    // Bumped every time a NEW (uncached) dispatcher is registered.
+    // Executor::launch_tasks compares this against the generation stored at
+    // build time in GraphBackendHostState; a mismatch means the dispatcher
+    // set has grown since the executor graph was built, so the graph needs
+    // to be torn down and rebuilt to embed the new dispatchers as child
+    // graph nodes inside its WHILE body.
+    uint64_t generation_ = 0;
 
 public:
     static FrontierDispatcherGlobalRegistry& instance() {
         static FrontierDispatcherGlobalRegistry r;
         return r;
+    }
+
+    uint64_t current_generation() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return generation_;
     }
 
     template<typename Disp, typename BuildFn>
@@ -480,6 +492,7 @@ public:
         if (d != nullptr) {
             dispatchers_.push_back(d);
             seen_.insert(idx);
+            generation_++;
         }
         return d;
     }

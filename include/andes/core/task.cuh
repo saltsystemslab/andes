@@ -153,11 +153,11 @@ struct SegmentIsSubtreeFree {
         && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
 };
 
-/// Like SegmentIsSubtreeFree but permits RECURSE in addition to the simple
-/// ops. Used by deterministic_aggregate's Phase 3b gate: a chain is allowed
-/// between FOR_EACH and DETERMINISTIC_AGGREGATE if every holder in the
-/// segment is simple OR RECURSE. Nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW,
-/// and WHILE_LOOP remain gated until Phases 3c/3d.
+/// Like SegmentIsSubtreeFree but permits RECURSE and nested FOR_EACH in
+/// addition to the simple ops. Used by deterministic_aggregate's Phase 3b/3c
+/// gate: a chain is allowed between FOR_EACH and DETERMINISTIC_AGGREGATE if
+/// every holder in the segment is simple, RECURSE, or FOR_EACH. SUBFLOW /
+/// DEVICE_SUBFLOW / WHILE_LOOP remain gated until Phase 3d.
 template<typename HolderChain, size_t StartIdx, size_t EndIdx>
 struct AggregateSegmentAllowed {
     template<size_t I>
@@ -172,7 +172,8 @@ struct AggregateSegmentAllowed {
             || op == operator_type::AGGREGATE_PASSTHROUGH
             || op == operator_type::DETERMINISTIC_REDUCE
             || op == operator_type::DETERMINISTIC_AGGREGATE
-            || op == operator_type::RECURSE;
+            || op == operator_type::RECURSE
+            || op == operator_type::FOR_EACH;
     }
     template<size_t... Is>
     static constexpr bool check(std::index_sequence<Is...>) {
@@ -185,23 +186,38 @@ struct AggregateSegmentAllowed {
 
 /// Whether a deterministic_aggregate chain rooted before DetAggIdx needs the
 /// stride-2 (body + subtree) slot layout. Returns true if any holder in
-/// [0, DetAggIdx) is an op that can cascade a sub-DetAggregateView fold
-/// into a subtree slot — currently RECURSE for Phase 3b; SUBFLOW /
-/// DEVICE_SUBFLOW / WHILE_LOOP / nested-FOR_EACH detection will be added
-/// in Phases 3c/3d.
+/// [0, DetAggIdx) is an op that can cascade a sub-DetAggregateView contribution
+/// into a subtree slot:
+///   - RECURSE — ctx.subtask creates a sub-view that cascades via chain
+///     into the body's subtree slot.
+///   - Nested FOR_EACH — a FOR_EACH whose calling task already has a
+///     parent view allocates its sub-view with parent_slot pointing into
+///     that parent's subtree slot. Detected as "more than one FOR_EACH
+///     in [0, DetAggIdx)" — the outermost FOR_EACH is the spawn site
+///     itself, so additional FOR_EACHes are nested.
+/// SUBFLOW / DEVICE_SUBFLOW / WHILE_LOOP detection will be added in Phase 3d.
 template<typename HC, size_t DetAggIdx>
 struct AggregateNeedsSubtreeSlots {
     template<size_t I>
-    static constexpr bool forces() {
-        constexpr auto op = HC::template holder_at<I>::operation;
-        return op == operator_type::RECURSE;
+    static constexpr bool is_recurse() {
+        return HC::template holder_at<I>::operation == operator_type::RECURSE;
+    }
+    template<size_t I>
+    static constexpr int is_for_each() {
+        return HC::template holder_at<I>::operation == operator_type::FOR_EACH ? 1 : 0;
     }
     template<size_t... Is>
-    static constexpr bool any(std::index_sequence<Is...>) {
-        return (forces<Is>() || ...);
+    static constexpr bool any_recurse(std::index_sequence<Is...>) {
+        return (is_recurse<Is>() || ...);
+    }
+    template<size_t... Is>
+    static constexpr int for_each_count(std::index_sequence<Is...>) {
+        return (is_for_each<Is>() + ... + 0);
     }
     static constexpr bool value =
-        (DetAggIdx > 0) && any(std::make_index_sequence<DetAggIdx>{});
+        (DetAggIdx > 0)
+        && (any_recurse(std::make_index_sequence<DetAggIdx>{})
+            || for_each_count(std::make_index_sequence<DetAggIdx>{}) > 1);
 };
 
 /**
@@ -1841,21 +1857,21 @@ public:
 
                     void* spawned_agg_view_ptr = nullptr;
                     if constexpr (has_downstream_det_aggregate) {
-                        // Phase 3b gate: chain may contain simple ops or
-                        // RECURSE; nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW,
-                        // and WHILE_LOOP are still gated until Phases 3c/3d.
+                        // Phase 3b/3c gate: chain may contain simple ops,
+                        // RECURSE, or nested FOR_EACH. SUBFLOW/DEVICE_SUBFLOW
+                        // and WHILE_LOOP remain gated until Phase 3d.
                         static_assert(
                             AggregateSegmentAllowed<full_holder_chain,
                                                     Index + 1, det_agg_idx>::value,
                             "deterministic_aggregate currently supports "
-                            "TRANSFORM/FILTER/CARRY/READD/RECURSE between "
-                            "FOR_EACH and DETERMINISTIC_AGGREGATE — nested "
-                            "for_each, subflow, and while_loop are not yet "
-                            "supported.");
+                            "TRANSFORM/FILTER/CARRY/READD/RECURSE/nested "
+                            "FOR_EACH between FOR_EACH and "
+                            "DETERMINISTIC_AGGREGATE — subflow and "
+                            "while_loop are not yet supported.");
 
-                        // Stride-2 when the chain may cascade a sub-view fold
-                        // into a subtree slot (currently RECURSE). Otherwise
-                        // stride-1 (the Phase 1/2 fast path).
+                        // Stride-2 when the chain may cascade a sub-view
+                        // contribution into a subtree slot — RECURSE or
+                        // a second FOR_EACH in the prefix.
                         constexpr bool agg_needs_subtree =
                             AggregateNeedsSubtreeSlots<full_holder_chain, det_agg_idx>::value;
                         constexpr uint32_t agg_slots_per_child = agg_needs_subtree ? 2u : 1u;
@@ -1885,12 +1901,35 @@ public:
                             LeafContrib<det_agg_element_type>,
                             det_agg_element_type>;
 
-                        // Root view: no parent, no cascade target.
+                        // Nested case: this FOR_EACH-spawning thread already
+                        // sits inside a parent DetAggregateView (allocated
+                        // by an enclosing FOR_EACH). Its sub-view cascades
+                        // into the calling task's subtree slot at
+                        //   parent_slot = &parent_view->slots[body_slot + 1]
+                        // The calling thread itself has no body to write,
+                        // so it pre-claims the (unused) body slot in the
+                        // parent (atomicSub by slots_per_child - 1 = 1).
+                        // For Phase 3c the parent is always stride-2 with
+                        // slot type LeafContrib<E>, matching det_agg_slot_type.
+                        auto* cur_view_agg = static_cast<DetAggregateView<det_agg_slot_type>*>(
+                            ctx.current_task->det_aggregate_view);
+                        det_agg_slot_type* agg_parent_slot   = nullptr;
+                        uint32_t*          agg_parent_pending = nullptr;
+                        if (cur_view_agg != nullptr) {
+                            uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                            agg_parent_slot    = &cur_view_agg->slots()[base + 1];
+                            agg_parent_pending = &cur_view_agg->pending;
+                            // Claim the unused body slot at `base`. The
+                            // subtree slot at base+1 is claimed when this
+                            // new sub-view's cascade lands its LeafContrib.
+                            atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
+                        }
+
                         auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
                             total_size,
-                            /*parent=*/nullptr,
-                            /*parent_slot=*/nullptr,
-                            /*parent_pending=*/nullptr,
+                            /*parent=*/cur_view_agg,
+                            /*parent_slot=*/agg_parent_slot,
+                            /*parent_pending=*/agg_parent_pending,
                             /*slots_per_child=*/agg_slots_per_child);
                         andes_assert(new_agg_view != nullptr,
                                      "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");

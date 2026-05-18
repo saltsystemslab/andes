@@ -48,4 +48,11 @@ int test_det_agg_recurse_single_depth();
 // machinery (two chunks per body).
 int test_det_agg_recurse_binary_depth();
 
+// Phase 3c: for_each(N).for_each(M).deterministic_aggregate(F).
+// Each inner leaf returns its inner tid. Per outer child the cascade
+// concatenates inner [0, 1, ..., M-1]; N-fold concat gives the expected
+// length-N*M output. Outer body slots are unused (FOR_EACH-spawning
+// threads have no body value) and pre-claimed at the spawn site.
+int test_det_agg_nested_for_each();
+
 #endif // DETERMINISTIC_AGGREGATE_WRAPPER_H

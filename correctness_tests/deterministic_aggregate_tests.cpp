@@ -9,6 +9,7 @@ TEST(DeterministicAggregateTest, SomeEmptyLeaves)             { EXPECT_EQ(test_d
 TEST(DeterministicAggregateTest, VariableFloatBitwiseStable)  { EXPECT_EQ(test_det_agg_variable_float_bitwise_stable(),  TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, RecurseSingleDepth)          { EXPECT_EQ(test_det_agg_recurse_single_depth(),           TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, RecurseBinaryDepth)          { EXPECT_EQ(test_det_agg_recurse_binary_depth(),           TEST_SUCCESS); }
+TEST(DeterministicAggregateTest, NestedForEach)               { EXPECT_EQ(test_det_agg_nested_for_each(),                TEST_SUCCESS); }
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

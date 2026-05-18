@@ -588,3 +588,67 @@ int test_det_agg_recurse_binary_depth() {
     cudaFree(d_size);
     return ret;
 }
+
+// ─── Phase 3c Test: nested for_each ───────────────────────────────────────
+//
+// Chain: for_each(N).for_each(M).deterministic_aggregate(F→int).
+//
+// Each inner leaf returns its inner tid. Cascade per outer child:
+// inner sub-view holds [body0={[0],1}, subtree0=empty, body1={[1],1}, ...,
+// body_{M-1}={[M-1],1}, subtree_{M-1}=empty] → concat = [0, 1, ..., M-1].
+// Outer view holds [body0=empty, subtree0={inner concat for child 0},
+// body1=empty, subtree1={inner concat for child 1}, ...] →
+// concat = [0..M-1, 0..M-1, ..., 0..M-1]  (N copies).
+int test_det_agg_nested_for_each() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(16, 4096, 256, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 4;
+    constexpr int M = 3;
+    constexpr int TOTAL = N * M;
+
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, TOTAL * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < TOTAL; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(M); })
+        .deterministic_aggregate([] __device__ (auto& ctx, int) -> int {
+            return static_cast<int>(ctx.get_task_id());
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(TOTAL)) {
+        fprintf(stderr, "[det_agg_nested_for_each] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), TOTAL);
+        ret = TEST_FAILURE;
+    } else {
+        for (int o = 0; o < N; ++o) {
+            for (int i = 0; i < M; ++i) {
+                const int idx = o * M + i;
+                if (d_buf[idx] != i) {
+                    fprintf(stderr, "[det_agg_nested_for_each] vec[%d]=%d, expected %d (outer=%d, inner=%d)\n",
+                            idx, d_buf[idx], i, o, i);
+                    ret = TEST_FAILURE;
+                    break;
+                }
+            }
+            if (ret != TEST_SUCCESS) break;
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}

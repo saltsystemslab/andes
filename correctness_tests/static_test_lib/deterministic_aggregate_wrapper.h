@@ -20,4 +20,20 @@ int test_det_agg_for_each_doubled();
 // across every run. Any non-determinism in slot ordering would surface here.
 int test_det_agg_float_bitwise_stable();
 
+// Phase 2: leaf returns a LocalVector<int>* with 3 elements each.
+// for_each(N).deterministic_aggregate(lambda emits [k, k*10, k*100]).
+// Output: 3N elements; element 3*k + j == (k * 10^j) i.e. leaf-then-per-leaf order.
+int test_det_agg_constant_count_per_leaf();
+
+// Phase 2: leaf k pushes k elements (0..k-1). Total = N*(N-1)/2. Verify
+// that the output packs them in order: vec = [0; 0,1; 0,1,2; 0,1,2,3; ...].
+int test_det_agg_variable_count_per_leaf();
+
+// Phase 2: some leaves emit zero elements, others emit many. Verify the
+// output simply skips the empty leaves (no holes).
+int test_det_agg_some_empty_leaves();
+
+// Phase 2: bitwise stability across runs for a variable-count float pipeline.
+int test_det_agg_variable_float_bitwise_stable();
+
 #endif // DETERMINISTIC_AGGREGATE_WRAPPER_H

@@ -12,6 +12,7 @@
 
 #include <andes/utils/dims.cuh>
 #include <andes/utils/arg_pack.cuh>
+#include <andes/utils/local_vector.cuh>
 #include <cooperative_groups.h>
 
 namespace andes {
@@ -68,6 +69,15 @@ struct DummyContext {
     /// Task-scoped global scratch (no-op for type deduction).
     template<typename T>
     __device__ T* allocate_scratch(uint64_t /*n*/) { return nullptr; }
+
+    /// Block-shared LocalVector access — used by aggregate / deterministic_aggregate
+    /// lambdas that want to push variable numbers of contributions per leaf.
+    /// During type deduction we just need the typed pointer back; the runtime
+    /// path on the real TaskPathContext does the actual smem allocation.
+    template<typename T>
+    __device__ LocalVector<T>* get_shared_vector(uint32_t /*default_capacity*/) {
+        return nullptr;
+    }
 
     /// Cooperative group access (returns dummy thread)
     __device__ auto get_block_team() const {

@@ -24,9 +24,41 @@
 
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_assert.cuh>
+#include <andes/utils/local_vector.cuh>
 #include <cstdint>
+#include <type_traits>
 
 namespace andes {
+
+/// Map a `deterministic_aggregate` lambda's raw return type to the output
+/// vector's element type. For Phase 1 (`R = T`), element is `R`. For Phase 2
+/// (`R = LocalVector<T>*`), element is `T`. Implemented as a partial
+/// specialisation so we don't try to access `::type` on the incomplete
+/// `local_vector_ptr_element_type` primary template when R isn't a LV ptr.
+template<typename R, bool IsVec = is_local_vector_ptr<R>::value>
+struct det_agg_element_of {
+    using type = R;
+};
+template<typename R>
+struct det_agg_element_of<R, true> {
+    using type = typename local_vector_ptr_element_type<R>::type;
+};
+
+/// Per-leaf contribution descriptor used by the Phase 2 (variable-count)
+/// path. Each leaf allocates a small global buffer holding its 0..K
+/// elements and stamps (data, count) into its slot. The cascade's
+/// last-writer finalisation walks slots in spawn-index order, push_backs
+/// each (data, count) into the output ConcurrentVector, and frees the
+/// per-leaf buffer.
+///
+/// For the Phase 1 single-value-per-leaf path, slots store the scalar T
+/// directly (DetAggregateView<T>); this struct is only used when the
+/// upstream `deterministic_aggregate(F)` lambda returns a LocalVector<T>*.
+template<typename T>
+struct LeafContrib {
+    T*       data;   ///< global-memory buffer of `count` Ts, owned by this slot
+    uint64_t count;  ///< number of elements at `data`
+};
 
 template<typename T>
 struct DetAggregateView {

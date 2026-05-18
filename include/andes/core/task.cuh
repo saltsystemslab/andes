@@ -1803,7 +1803,11 @@ public:
                             "DETERMINISTIC_AGGREGATE — recurse, nested for_each, "
                             "subflow, and while_loop are not yet supported.");
 
-                        // Deduce the lambda's return type T to size the view.
+                        // Deduce the lambda's raw return type and project to
+                        // (element type T, slot storage type). For Phase 1
+                        // (lambda returns T) slot type == T; for Phase 2
+                        // (lambda returns LocalVector<T>*) slot type ==
+                        // LeafContrib<T> so each leaf can store (data, count).
                         using det_agg_input_args =
                             typename GetInputTypesAt<flow_type_pairs, det_agg_idx>::type;
                         using original_flow_tuple =
@@ -1812,10 +1816,17 @@ public:
                             typename ConvertTupleToHolderChain<original_flow_tuple>::type;
                         using det_agg_holder_type =
                             typename original_flow_type::template holder_at<det_agg_idx>;
-                        using det_agg_value_type =
+                        using det_agg_lambda_return =
                             typename ApplyArgsToHolderWithContext<det_agg_holder_type, DummyContext, det_agg_input_args>::type;
+                        using det_agg_element_type =
+                            typename det_agg_element_of<det_agg_lambda_return>::type;
+                        constexpr bool det_agg_is_vec = is_local_vector_ptr<det_agg_lambda_return>::value;
+                        using det_agg_slot_type = std::conditional_t<
+                            det_agg_is_vec,
+                            LeafContrib<det_agg_element_type>,
+                            det_agg_element_type>;
 
-                        auto* new_agg_view = DetAggregateView<det_agg_value_type>::allocate(total_size);
+                        auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(total_size);
                         andes_assert(new_agg_view != nullptr,
                                      "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
                         spawned_agg_view_ptr = static_cast<void*>(new_agg_view);
@@ -1995,19 +2006,22 @@ public:
                     ctx.current_task->reducer_ptr = meta;
                 } else if constexpr (holder.meta_type == metadata_type::DETERMINISTIC_AGGREGATE) {
                     // Mirror of AGGREGATE's BUILD_METADATA path: deduce the
-                    // DETERMINISTIC_AGGREGATE lambda's return type T, allocate
-                    // a DeterministicAggregateMetadata<T> with vector=nullptr.
+                    // DETERMINISTIC_AGGREGATE lambda's element type T (stripping
+                    // the LocalVector wrapper if the lambda returns one for the
+                    // Phase 2 variable-count path), allocate
+                    // DeterministicAggregateMetadata<T> with vector=nullptr.
                     // The cascade's terminal pass populates the vector and
                     // queues EXTRACT_AGGREGATE_RESULT; we don't allocate the
-                    // vector here (it's sized to the final spawn fanout, which
-                    // isn't known until the FOR_EACH expands).
+                    // vector here (size isn't known until the FOR_EACH expands).
                     constexpr size_t det_agg_index = holder.source_index;
 
                     using det_agg_input_args = typename GetInputTypesAt<flow_type_pairs, det_agg_index>::type;
                     using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
                     using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
                     using det_agg_holder_type = typename original_flow_type::template holder_at<det_agg_index>;
-                    using result_type = typename ApplyArgsToHolderWithContext<det_agg_holder_type, DummyContext, det_agg_input_args>::type;
+                    using det_agg_lambda_return =
+                        typename ApplyArgsToHolderWithContext<det_agg_holder_type, DummyContext, det_agg_input_args>::type;
+                    using result_type = typename det_agg_element_of<det_agg_lambda_return>::type;
 
                     void* meta_mem = andes::global_malloc(sizeof(DeterministicAggregateMetadata<result_type>));
                     andes_assert(meta_mem != nullptr,
@@ -2270,34 +2284,34 @@ public:
                 return make_arg_pack();
             }
             else if constexpr (holder.operation == operator_type::DETERMINISTIC_AGGREGATE) {
-                // Phase 1 deterministic_aggregate: one value per leaf, no
-                // recurse, no chains. Each leaf computes its element by
-                // applying the lambda to upstream args, writes the result
-                // into its slot at logical_tid, and atomicSubs the view's
-                // pending counter. The last writer assembles the output
-                // ConcurrentVector in slot-index order and queues
+                // deterministic_aggregate handler. Two shapes:
+                //   Phase 1: lambda returns T — slot stores T directly.
+                //   Phase 2: lambda returns LocalVector<T>* — leaf copies
+                //            its contributions into a per-leaf global buffer
+                //            and stores (data, count) in its slot.
+                // Either way, the last writer assembles the output
+                // ConcurrentVector<T> in slot-index order and queues
                 // EXTRACT_AGGREGATE_RESULT.
                 static_assert(Index + 1 >= num_holders,
                               "DETERMINISTIC_AGGREGATE must be the last operation in a fused group");
 
-                // Statically deduce T = lambda's return type given current
-                // args. We use this both for the runtime cast and for the
-                // type of the auto-submit fallback return below — the latter
-                // must match what type tracing reports as DET_AGGREGATE's
-                // output (CudaTuple<ConcurrentVector<T>*>) so the
-                // FlowTask<TaskIndex+1, ..., Args=<vec*>> instantiation is
-                // well-formed even though the runtime path is gated off via
-                // filter_passed=false.
-                using det_agg_value_type =
+                using det_agg_lambda_return =
                     std::decay_t<decltype(current_args.apply_with_context(holder.lambda, ctx))>;
-                using det_agg_meta_type = DeterministicAggregateMetadata<det_agg_value_type>;
+                using det_agg_element_type =
+                    typename det_agg_element_of<det_agg_lambda_return>::type;
+                constexpr bool det_agg_is_vec =
+                    is_local_vector_ptr<det_agg_lambda_return>::value;
+                using det_agg_slot_type = std::conditional_t<
+                    det_agg_is_vec,
+                    LeafContrib<det_agg_element_type>,
+                    det_agg_element_type>;
+                using det_agg_meta_type = DeterministicAggregateMetadata<det_agg_element_type>;
                 auto* meta_for_return = static_cast<det_agg_meta_type*>(ctx.current_task->reducer_ptr);
 
                 if (ctx.get_block_rank() == 0) {
-                    // Compute the per-leaf element by applying the user lambda.
                     auto element = current_args.apply_with_context(holder.lambda, ctx);
 
-                    auto* view = static_cast<DetAggregateView<det_agg_value_type>*>(
+                    auto* view = static_cast<DetAggregateView<det_agg_slot_type>*>(
                         ctx.current_task->det_aggregate_view);
                     andes_assert(view != nullptr,
                                  "DETERMINISTIC_AGGREGATE: det_aggregate_view is null — upstream spawn site missing?\n");
@@ -2306,46 +2320,72 @@ public:
                     andes_assert(slot < view->slot_count(),
                                  "DETERMINISTIC_AGGREGATE: slot index out of bounds (logical_tid=",
                                  slot, ", slot_count=", view->slot_count(), ")\n");
-                    view->slots()[slot] = static_cast<det_agg_value_type>(element);
+
+                    if constexpr (det_agg_is_vec) {
+                        // Phase 2: copy the LocalVector contents into a
+                        // per-leaf global buffer so the data survives past
+                        // the leaf's lifetime (the LocalVector header lives
+                        // in smem and dies with the task). Store (buf, count)
+                        // in the slot; release the source LocalVector.
+                        uint64_t count = (element != nullptr) ? element->size() : 0;
+                        det_agg_element_type* buf = nullptr;
+                        if (count > 0) {
+                            void* buf_mem = andes::global_malloc(
+                                count * sizeof(det_agg_element_type));
+                            andes_assert(buf_mem != nullptr,
+                                         "DETERMINISTIC_AGGREGATE: per-leaf buffer alloc failed (count=", count, ")\n");
+                            buf = static_cast<det_agg_element_type*>(buf_mem);
+                            for (uint64_t j = 0; j < count; ++j) {
+                                buf[j] = (*element)[j];
+                            }
+                        }
+                        view->slots()[slot] = LeafContrib<det_agg_element_type>{buf, count};
+                        if (element != nullptr) {
+                            element->release();
+                        }
+                    } else {
+                        // Phase 1: direct scalar store.
+                        view->slots()[slot] = static_cast<det_agg_element_type>(element);
+                    }
                     __threadfence();
 
                     uint32_t prev = atomicSub(&view->pending, 1u);
                     if (prev == 1u) {
-                        // We're the last writer — finalise.
-                        auto* meta = static_cast<DeterministicAggregateMetadata<det_agg_value_type>*>(
-                            ctx.current_task->reducer_ptr);
+                        // Last writer — finalise. Allocate the output vector,
+                        // walk slots in spawn-index order, push each slot's
+                        // contribution (1 element for Phase 1, count elements
+                        // for Phase 2), free per-leaf buffers as we go.
+                        auto* meta = meta_for_return;
 
-                        const uint64_t n = view->slot_count();
-                        void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<det_agg_value_type>));
+                        void* vec_mem = andes::global_malloc(
+                            sizeof(ConcurrentVector<det_agg_element_type>));
                         andes_assert(vec_mem != nullptr,
                                      "DETERMINISTIC_AGGREGATE: ConcurrentVector alloc failed\n");
-                        auto* vec = new (vec_mem) ConcurrentVector<det_agg_value_type>();
+                        auto* vec = new (vec_mem) ConcurrentVector<det_agg_element_type>();
                         vec->init();
 
-                        // Copy slots in spawn-index order. push_back is fine
-                        // here — we're the single finaliser thread so contention
-                        // doesn't apply, and the resulting vector's element k
-                        // is exactly view->slots()[k].
-                        det_agg_value_type* slots = view->slots();
+                        const uint64_t n = view->slot_count();
+                        det_agg_slot_type* slots = view->slots();
                         for (uint64_t i = 0; i < n; ++i) {
-                            vec->push_back(slots[i]);
+                            if constexpr (det_agg_is_vec) {
+                                const auto& contrib = slots[i];
+                                for (uint64_t j = 0; j < contrib.count; ++j) {
+                                    vec->push_back(contrib.data[j]);
+                                }
+                                if (contrib.data != nullptr) {
+                                    andes::global_free(contrib.data);
+                                }
+                            } else {
+                                vec->push_back(slots[i]);
+                            }
                         }
 
                         meta->vector = vec;
                         __threadfence();
 
-                        // Free the view — slots have been drained.
                         andes::global_free(view);
                         ctx.current_task->det_aggregate_view = nullptr;
 
-                        // Queue EXTRACT_AGGREGATE_RESULT continuation. We
-                        // pass the assembled vector pointer as the
-                        // continuation's argument pack — mirroring how the
-                        // AGGREGATE handler returns make_arg_pack(vec) and
-                        // aggregate_passthrough_holder forwards it. Type
-                        // tracing in ComputeHolderOutput<DETERMINISTIC_AGGREGATE>
-                        // emits CudaTuple<vec*> so the continuation task's
-                        // template Args matches at compile time.
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             make_arg_pack(vec),
                             this->reducer_ptr,
@@ -2364,14 +2404,7 @@ public:
                     }
                 }
                 ctx.filter_passed = false;
-                // Return a typed arg pack so the compile-time auto-submit
-                // fallback at the end of run() can be instantiated with
-                // Args=<ConcurrentVector<T>*>, matching what type tracing
-                // says DETERMINISTIC_AGGREGATE outputs. The runtime
-                // auto-submit is gated off by filter_passed=false; the
-                // assembled vector is actually delivered to the next task
-                // through the explicit createNextTask call above.
-                ConcurrentVector<det_agg_value_type>* vec_for_return = nullptr;
+                ConcurrentVector<det_agg_element_type>* vec_for_return = nullptr;
                 if (meta_for_return != nullptr) {
                     vec_for_return = meta_for_return->vector;
                 }

@@ -42,6 +42,7 @@
 #include <andes/utils/dummy_context.cuh>
 #include <andes/core/flow.cuh>
 #include <andes/core/holder_chain.cuh>
+#include <andes/core/det_aggregate_view.cuh>  // for det_agg_element_of
 #include <andes/operations/for_each.cuh>
 #include <andes/operations/reduce.cuh>
 
@@ -489,13 +490,17 @@ public:
     using type = CudaTuple<decltype(std::declval<Lambda>().get_result())>;
 };
 
-// Specialization for DETERMINISTIC_AGGREGATE: the lambda is a transform-style
-// (ctx, args...) -> T producer; the operator's effective output is a pointer
-// to the assembled `ConcurrentVector<T>` that downstream consumers see (via
-// EXTRACT_AGGREGATE_RESULT). Match the chain-injection's segment shape.
+// Specialization for DETERMINISTIC_AGGREGATE. The lambda has two valid shapes:
+//   Phase 1: (ctx, args...) -> T               — one T per leaf
+//   Phase 2: (ctx, args...) -> LocalVector<T>* — 0..K Ts per leaf
+// In both cases the operator's effective output is a `ConcurrentVector<T>*`
+// that downstream consumers see (via EXTRACT_AGGREGATE_RESULT). Strip the
+// LocalVector wrapper if present so the projected element type is T either
+// way; the runtime handler then dispatches on the raw return type.
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::DETERMINISTIC_AGGREGATE, IsAsync, SourceIndex, BlockSize>, Context, Args...> {
-    using element_type = decltype(std::declval<Lambda>()(std::declval<Context&>(), std::declval<Args>()...));
+    using lambda_return = decltype(std::declval<Lambda>()(std::declval<Context&>(), std::declval<Args>()...));
+    using element_type = typename det_agg_element_of<lambda_return>::type;
     using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 

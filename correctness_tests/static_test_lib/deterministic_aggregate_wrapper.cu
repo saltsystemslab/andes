@@ -176,3 +176,240 @@ int test_det_agg_float_bitwise_stable() {
     cudaFree(first); cudaFree(curr); cudaFree(d_size);
     return ret;
 }
+
+// ─── Phase 2 tests ────────────────────────────────────────────────────────
+
+// Test 3: each leaf emits 3 elements via a LocalVector.
+int test_det_agg_constant_count_per_leaf() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 1000, 100, 64);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 16;
+    constexpr int K = 3;
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, N * K * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < N * K; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .deterministic_aggregate([] __device__ (auto& ctx, int) {
+            auto* v = ctx.template get_shared_vector<int>(K);
+            int tid = static_cast<int>(ctx.get_task_id());
+            v->push_back(tid);
+            v->push_back(tid * 10);
+            v->push_back(tid * 100);
+            return v;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(N * K)) {
+        fprintf(stderr, "[det_agg_constant_count] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), N * K);
+        ret = TEST_FAILURE;
+    } else {
+        for (int k = 0; k < N; ++k) {
+            int expected[K] = { k, k * 10, k * 100 };
+            for (int j = 0; j < K; ++j) {
+                int idx = k * K + j;
+                if (d_buf[idx] != expected[j]) {
+                    fprintf(stderr, "[det_agg_constant_count] vec[%d]=%d, expected %d (leaf=%d, j=%d)\n",
+                            idx, d_buf[idx], expected[j], k, j);
+                    ret = TEST_FAILURE;
+                    break;
+                }
+            }
+            if (ret == TEST_FAILURE) break;
+        }
+    }
+    cudaFree(d_buf); cudaFree(d_size);
+    return ret;
+}
+
+// Test 4: leaf k emits k elements (0..k-1). Output is packed in slot order.
+int test_det_agg_variable_count_per_leaf() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 1000, 100, 64);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 12;
+    constexpr int TOTAL = N * (N - 1) / 2;  // = 66
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, TOTAL * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < TOTAL; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .deterministic_aggregate([] __device__ (auto& ctx, int) {
+            uint64_t tid = ctx.get_task_id();
+            // Capacity hint: max N elements.
+            auto* v = ctx.template get_shared_vector<int>(N);
+            for (uint64_t j = 0; j < tid; ++j) {
+                v->push_back(static_cast<int>(j));
+            }
+            return v;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(TOTAL)) {
+        fprintf(stderr, "[det_agg_variable_count] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), TOTAL);
+        ret = TEST_FAILURE;
+    } else {
+        int idx = 0;
+        for (int k = 0; k < N && ret == TEST_SUCCESS; ++k) {
+            for (int j = 0; j < k; ++j, ++idx) {
+                if (d_buf[idx] != j) {
+                    fprintf(stderr, "[det_agg_variable_count] vec[%d]=%d, expected %d (leaf=%d, j=%d)\n",
+                            idx, d_buf[idx], j, k, j);
+                    ret = TEST_FAILURE;
+                    break;
+                }
+            }
+        }
+    }
+    cudaFree(d_buf); cudaFree(d_size);
+    return ret;
+}
+
+// Test 5: even-tid leaves emit nothing; odd-tid leaves emit their tid once.
+int test_det_agg_some_empty_leaves() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 1000, 100, 64);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 16;
+    constexpr int EXPECTED = N / 2;  // odd leaves contribute 1 each
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, N * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < N; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .deterministic_aggregate([] __device__ (auto& ctx, int) {
+            auto* v = ctx.template get_shared_vector<int>(1);
+            uint64_t tid = ctx.get_task_id();
+            if (tid & 1u) v->push_back(static_cast<int>(tid));
+            return v;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(EXPECTED)) {
+        fprintf(stderr, "[det_agg_some_empty] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), EXPECTED);
+        ret = TEST_FAILURE;
+    } else {
+        // Output: odd tids in order: 1, 3, 5, ..., N-1
+        for (int i = 0; i < EXPECTED; ++i) {
+            int expected = 2 * i + 1;
+            if (d_buf[i] != expected) {
+                fprintf(stderr, "[det_agg_some_empty] vec[%d]=%d, expected %d\n",
+                        i, d_buf[i], expected);
+                ret = TEST_FAILURE;
+                break;
+            }
+        }
+    }
+    cudaFree(d_buf); cudaFree(d_size);
+    return ret;
+}
+
+// Test 6: variable-count float pipeline; bitwise stability across runs.
+static bool run_det_agg_variable_float_once(float* out_buf, uint64_t* out_size_dev) {
+    TestExecutor* executor = TestExecutor::generate_on_device(
+        /*n_queues*/ 16, /*tasks_per_queue*/ 4096,
+        /*blocks_in_pool*/ 256, /*slots_per_block*/ 256);
+    if (!executor) return false;
+
+    constexpr int N = 128;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .deterministic_aggregate([] __device__ (auto& ctx, int) {
+            uint64_t tid = ctx.get_task_id();
+            // Each leaf pushes (tid % 4) elements, mixed magnitudes.
+            uint32_t k = static_cast<uint32_t>(tid % 4u);
+            auto* v = ctx.template get_shared_vector<float>(4);
+            for (uint32_t j = 0; j < k; ++j) {
+                float val = ((tid + j) & 1u)
+                    ? (1.0e-6f * static_cast<float>(tid + j))
+                    : (1.0e6f  + static_cast<float>(tid + j));
+                v->push_back(val);
+            }
+            return v;
+        })
+        .transform(CopyFloatVectorOut{out_buf, out_size_dev});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+    return true;
+}
+
+int test_det_agg_variable_float_bitwise_stable() {
+    ensure_allocator_initialized();
+    constexpr int kRuns = 16;
+    // Max possible size: N=128, each tid % 4 in {0,1,2,3}, sum ≈ N*1.5.
+    constexpr int kMaxOut = 256;
+    float* first;
+    float* curr;
+    uint64_t* d_size;
+    cudaMallocManaged(&first, kMaxOut * sizeof(float));
+    cudaMallocManaged(&curr,  kMaxOut * sizeof(float));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+
+    if (!run_det_agg_variable_float_once(first, d_size)) {
+        cudaFree(first); cudaFree(curr); cudaFree(d_size);
+        return TEST_FAILURE;
+    }
+    uint64_t first_size = *d_size;
+
+    int ret = TEST_SUCCESS;
+    for (int r = 1; r < kRuns; ++r) {
+        if (!run_det_agg_variable_float_once(curr, d_size) || *d_size != first_size) {
+            fprintf(stderr, "[det_agg_variable_float_bitwise_stable] run %d size mismatch (%llu vs %llu)\n",
+                    r, static_cast<unsigned long long>(*d_size), static_cast<unsigned long long>(first_size));
+            ret = TEST_FAILURE;
+            break;
+        }
+        if (std::memcmp(first, curr, first_size * sizeof(float)) != 0) {
+            fprintf(stderr, "[det_agg_variable_float_bitwise_stable] run %d byte mismatch\n", r);
+            ret = TEST_FAILURE;
+            break;
+        }
+    }
+    cudaFree(first); cudaFree(curr); cudaFree(d_size);
+    return ret;
+}

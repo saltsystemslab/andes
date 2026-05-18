@@ -103,6 +103,16 @@ struct ExtractFlowHoldersChain<flow<E, H...>> {
     using type = CudaTuple<H...>;
 };
 
+// Host params fetched once per submit and threaded through the recursion so
+// dispatchers get the actual executor's smem/max_blocks (not a hardcoded
+// default) and the device-side pointer to the executor's
+// pending_dispatcher_items counter.
+struct ExecParams {
+    uint32_t smem_bytes;
+    uint32_t max_blocks;
+    uint32_t* counter_ptr;
+};
+
 // Forward declaration of the walker; specialized below.
 template<typename Chain, typename Context, typename TaskPathType,
          typename ExecutorType, typename InitialArgsTuple,
@@ -115,7 +125,7 @@ template<typename Context, typename TaskPathType, typename ExecutorType,
 struct WalkerImpl<CudaTuple<>, Context, TaskPathType, ExecutorType,
                   InitialArgsTuple, CurrentArgsTuple, Index> {
     template<typename FlowType>
-    static void run(FlowType&, ExecutorType*) {}
+    static void run(FlowType&, ExecutorType*, const ExecParams&) {}
 };
 
 // Recursive case.
@@ -125,7 +135,8 @@ template<typename FirstH, typename... RestH, typename Context, typename TaskPath
 struct WalkerImpl<CudaTuple<FirstH, RestH...>, Context, TaskPathType,
                   ExecutorType, InitialArgsTuple, CurrentArgsTuple, Index> {
     template<typename FlowType>
-    static void run(FlowType& flow_inst, ExecutorType* exec) {
+    static void run(FlowType& flow_inst, ExecutorType* exec,
+                    const ExecParams& params) {
         if constexpr (FirstH::operation == operator_type::FRONTIER) {
             using AP = typename CudaTupleToArgPack<CurrentArgsTuple>::type;
             auto& holder = flow_inst.template get_mutable_holder<Index>();
@@ -133,12 +144,11 @@ struct WalkerImpl<CudaTuple<FirstH, RestH...>, Context, TaskPathType,
             constexpr uint32_t BS  = FirstH::block_size;
             constexpr uint32_t EBS = ExecutorType::ExecutorBlockSize;
             constexpr size_t   CI  = Index + 1;
-            const uint32_t default_smem_bytes = 4096;
-            const uint32_t default_max_blocks = 256;
             auto* d = register_frontier_dispatcher<Lambda, BS, AP, EBS,
                                                    TaskPathType, ExecutorType,
                                                    CI, InitialArgsTuple>(
-                holder.lambda, default_smem_bytes, default_max_blocks);
+                holder.lambda, params.smem_bytes, params.max_blocks,
+                params.counter_ptr);
             holder.graph_dispatcher = static_cast<void*>(d);
         } else if constexpr (FirstH::operation == operator_type::WAVE) {
             using AP = typename CudaTupleToArgPack<CurrentArgsTuple>::type;
@@ -148,13 +158,11 @@ struct WalkerImpl<CudaTuple<FirstH, RestH...>, Context, TaskPathType,
             constexpr uint32_t BS  = FirstH::block_size;
             constexpr uint32_t EBS = ExecutorType::ExecutorBlockSize;
             constexpr size_t   CI  = Index + 1;
-            const uint32_t default_smem_bytes = 4096;
-            const uint32_t default_max_blocks = 256;
             auto* d = register_wave_dispatcher<Lambda, Selector, BS, AP, EBS,
                                                TaskPathType, ExecutorType,
                                                CI, InitialArgsTuple>(
                 holder.lambda, holder.selector,
-                default_smem_bytes, default_max_blocks);
+                params.smem_bytes, params.max_blocks, params.counter_ptr);
             holder.graph_dispatcher = static_cast<void*>(d);
         } else if constexpr (FirstH::operation == operator_type::SUBFLOW ||
                              FirstH::operation == operator_type::WHILE_BODY) {
@@ -162,18 +170,17 @@ struct WalkerImpl<CudaTuple<FirstH, RestH...>, Context, TaskPathType,
             using SubFlowType = typename FirstH::SubFlowType_t;
             using SubTaskPathType = TaskPath<SubFlowType, ExecutorType>;
             using SubChain = typename ExtractFlowHoldersChain<SubFlowType>::type;
-            // The subflow inherits the current context and current args from
-            // the parent chain; its own holders may further mutate them.
             WalkerImpl<SubChain, Context, SubTaskPathType, ExecutorType,
                        InitialArgsTuple, CurrentArgsTuple, 0>::run(
-                holder.subflow, exec);
+                holder.subflow, exec, params);
         }
 
         using AdvanceInfo = AdvanceChain<FirstH, Context, CurrentArgsTuple>;
         WalkerImpl<CudaTuple<RestH...>,
                    typename AdvanceInfo::NextContext,
                    TaskPathType, ExecutorType, InitialArgsTuple,
-                   typename AdvanceInfo::NextArgsTuple, Index + 1>::run(flow_inst, exec);
+                   typename AdvanceInfo::NextArgsTuple, Index + 1>::run(
+            flow_inst, exec, params);
     }
 };
 
@@ -204,6 +211,41 @@ struct ChainHasDispatcher<CudaTuple<Holders...>> {
           Holders::operation == operator_type::WHILE_BODY) || ...);
 };
 
+// Kernel + helper: fetch the executor's smem_bytes / max_blocks() and the
+// device address of its graph_state.pending_dispatcher_items counter. The
+// host cannot dereference the executor pointer directly (it's a device
+// allocation), so a 1-thread kernel reads the fields and writes them to a
+// managed-memory buffer.
+template<typename ExecutorType>
+__global__ void fetch_exec_params_kernel(ExecutorType* exec,
+                                         uint32_t* smem_out,
+                                         uint32_t* max_blocks_out,
+                                         uint32_t** counter_out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *smem_out      = exec->smem_bytes;
+        *max_blocks_out = exec->max_blocks();
+        *counter_out   = &exec->graph_state.pending_dispatcher_items;
+    }
+}
+
+template<typename ExecutorType>
+__host__ ExecParams fetch_exec_params(ExecutorType* exec) {
+    uint32_t*  smem_buf;
+    uint32_t*  max_buf;
+    uint32_t** counter_buf;
+    cudaMallocManaged(&smem_buf,    sizeof(uint32_t));
+    cudaMallocManaged(&max_buf,     sizeof(uint32_t));
+    cudaMallocManaged(&counter_buf, sizeof(uint32_t*));
+    fetch_exec_params_kernel<ExecutorType><<<1, 1>>>(
+        exec, smem_buf, max_buf, counter_buf);
+    cudaDeviceSynchronize();
+    ExecParams p{*smem_buf, *max_buf, *counter_buf};
+    cudaFree(smem_buf);
+    cudaFree(max_buf);
+    cudaFree(counter_buf);
+    return p;
+}
+
 } // namespace dispatcher_walker_detail
 
 // Public entry point — call from FinalizedFlow{,WithResult}::submit before
@@ -221,9 +263,10 @@ struct DispatcherWalker<flow<ExecutorType_, Holders...>,
     using Chain = CudaTuple<Holders...>;
     static void run(flow<ExecutorType_, Holders...>& f, ExecutorType* exec) {
         if constexpr (dispatcher_walker_detail::ChainHasDispatcher<Chain>::value) {
+            auto params = dispatcher_walker_detail::fetch_exec_params(exec);
             dispatcher_walker_detail::WalkerImpl<
                 Chain, DummyContext, TaskPathType, ExecutorType,
-                InitialArgsTuple, InitialArgsTuple, 0>::run(f, exec);
+                InitialArgsTuple, InitialArgsTuple, 0>::run(f, exec, params);
         }
     }
 };

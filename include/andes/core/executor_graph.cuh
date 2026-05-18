@@ -117,6 +117,14 @@ struct ExecutorGraphState {
     GraphDrainArgs*    holder_args;  // single
 
     uint32_t current_round;
+
+    // In-flight frontier/wave dispatcher items for THIS executor. Atomically
+    // incremented by frontier_dispatcher_enqueue / wave_dispatcher_enqueue and
+    // decremented when the dispatcher's controller drains an item; read by
+    // graph_probe_setup (gates holder drain) and graph_probe_finalize (gates
+    // WHILE termination). Per-executor — moved off the process-global counter
+    // it used to share with other Executor instances in the same process.
+    uint32_t pending_dispatcher_items;
 };
 
 // ---------------------------------------------------------------------------
@@ -321,7 +329,7 @@ __global__ void graph_probe_setup(Executor* exec) {
     // If we drain the holder queue before the dispatchers run, deferred
     // tasks waiting on those futures are guaranteed to re-defer and the
     // graph_swap_holder assertion fires under ANDES_DEBUG.
-    bool any_live_this_round = (g_andes_pending_dispatcher_items != 0);
+    bool any_live_this_round = (g.pending_dispatcher_items != 0);
 
     for (uint32_t q = 0; q < n_queues; ++q) {
         uint64_t n_tasks = exec->get_n_live_tasks(round, q);
@@ -466,7 +474,7 @@ __global__ void graph_probe_finalize(Executor* exec) {
     // resolves entirely on-device.
     if (!any_live) {
         if (exec->get_deferred_tasks_count() != 0) any_live = true;
-        else if (g_andes_pending_dispatcher_items != 0) any_live = true;
+        else if (g.pending_dispatcher_items != 0) any_live = true;
     }
 
 #ifdef ANDES_GRAPH_DEBUG
@@ -565,6 +573,7 @@ __host__ inline void GraphBuilder<Executor>::build(Executor* device_executor_ptr
     cudaMemset(gs.free_args, 0, sizeof(GraphDrainArgs));
     cudaMemset(gs.holder_args, 0, sizeof(GraphDrainArgs));
     gs.current_round = 0;
+    gs.pending_dispatcher_items = 0;
 
     std::vector<cudaGraphConditionalHandle> h_dispatch_multi(n_queues), h_dispatch_single(n_queues),
                                             h_dispatch_custom(n_queues, 0), h_cleanup(n_queues);

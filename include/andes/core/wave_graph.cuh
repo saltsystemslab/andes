@@ -66,6 +66,9 @@ struct WaveDispatcher : public WaveDispatcherBase {
     uint32_t smem_bytes;
     uint32_t max_blocks;
 
+    // Per-executor pending-items counter; see FrontierDispatcher::counter_ptr.
+    uint32_t* counter_ptr;
+
     cudaGraph_t                  graph;
     cudaGraphExec_t              exec;
     cudaGraphConditionalHandle   continue_handle;
@@ -85,6 +88,17 @@ struct WaveDispatcher : public WaveDispatcherBase {
 
     __host__ cudaGraph_t get_drain_graph() const override {
         return graph;
+    }
+
+    __host__ void destroy_cuda() override {
+        if (exec != nullptr) {
+            cudaGraphExecDestroy(exec);
+            exec = nullptr;
+        }
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+            graph = nullptr;
+        }
     }
 };
 
@@ -182,7 +196,9 @@ __global__ void wave_graph_controller(
 
             andes::global_free(control);
             state->current_control = nullptr;
-            atomicSub(&g_andes_pending_dispatcher_items, 1u);
+            if (state->counter_ptr != nullptr) {
+                atomicSub(state->counter_ptr, 1u);
+            }
         }
     }
 }
@@ -217,6 +233,7 @@ __host__ Disp* allocate_wave_dispatcher_managed() {
     d->queue_head      = 0;
     d->queue_tail      = 0;
     d->current_control = nullptr;
+    d->counter_ptr     = nullptr;
     d->graph           = nullptr;
     d->exec            = nullptr;
     return d;
@@ -280,11 +297,11 @@ __host__ void build_wave_dispatcher_graph(
     cudaGraphExec_t e = nullptr;
     auto ir = cudaGraphInstantiateWithParams(&e, g, &ip);
     if (ir != cudaSuccess) {
-        printf("Wave dispatcher instantiate failed: %s (result=%d)\n",
-               cudaGetErrorString(ir), (int)ip.result_out);
-        d->graph = g;
-        d->exec  = nullptr;
-        return;
+        fprintf(stderr,
+                "[andes] Wave dispatcher cudaGraphInstantiate failed: "
+                "%s (result_out=%d).\n",
+                cudaGetErrorString(ir), (int)ip.result_out);
+        std::abort();
     }
     d->graph = g;
     d->exec  = e;
@@ -297,15 +314,20 @@ __host__ WaveDispatcher<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
                         TaskPathType, ExecutorType, ContinuationIndex,
                         InitialArgsTuple>*
 register_wave_dispatcher(Lambda lambda, Selector selector,
-                         uint32_t smem_bytes, uint32_t max_blocks)
+                         uint32_t smem_bytes, uint32_t max_blocks,
+                         uint32_t* counter_ptr)
 {
     using Disp = WaveDispatcher<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
                                 TaskPathType, ExecutorType, ContinuationIndex,
                                 InitialArgsTuple>;
-    return FrontierDispatcherGlobalRegistry::instance().template get_or_create<Disp>(
+    Disp* d = FrontierDispatcherGlobalRegistry::instance().template get_or_create<Disp>(
         [=]() -> Disp* {
             Disp* d = allocate_wave_dispatcher_managed<Disp>();
-            if (d == nullptr) return nullptr;
+            if (d == nullptr) {
+                fprintf(stderr,
+                        "[andes] WaveDispatcher cudaMallocManaged failed.\n");
+                std::abort();
+            }
             d->lambda     = lambda;
             d->selector   = selector;
             d->smem_bytes = smem_bytes;
@@ -315,6 +337,8 @@ register_wave_dispatcher(Lambda lambda, Selector selector,
                                         ContinuationIndex, InitialArgsTuple>(d);
             return d;
         });
+    if (d != nullptr) d->counter_ptr = counter_ptr;
+    return d;
 }
 
 // The chain walker that used to live here has been promoted to
@@ -333,7 +357,9 @@ __device__ void wave_dispatcher_enqueue(
                    InitialArgsTuple>* state,
     WaveControlBlock<ArgPackType>* control
 ) {
-    atomicAdd(&g_andes_pending_dispatcher_items, 1u);
+    if (state->counter_ptr != nullptr) {
+        atomicAdd(state->counter_ptr, 1u);
+    }
     uint32_t pos = atomicAdd(&state->queue_tail, 1u);
     uint32_t idx = pos % WaveDispatcher<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
                                         TaskPathType, ExecutorType, ContinuationIndex,

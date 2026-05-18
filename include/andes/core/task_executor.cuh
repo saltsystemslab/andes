@@ -907,8 +907,12 @@ public:
         }
         auto it = reg.find((void*)this);
         if (it == reg.end() || it->second.graph_exec == nullptr) {
-            printf("Executor graph build failed — no fallback in this build.\n");
-            return;
+            fprintf(stderr,
+                    "[andes] Executor graph instantiate failed — no CDP2 "
+                    "fallback in this build. Inspect the graph topology for "
+                    "anything that still tail-launches CDP2 inside a "
+                    "conditional body.\n");
+            std::abort();
         }
 
         // Single graph launch: the executor's WHILE body contains the

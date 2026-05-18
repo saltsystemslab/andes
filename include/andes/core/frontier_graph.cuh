@@ -48,12 +48,6 @@
 
 namespace andes {
 
-// Global counter of in-flight dispatcher items (frontier + wave). Incremented
-// on device enqueue, decremented when the dispatcher's controller drains an
-// item. probe_finalize in executor_graph.cuh reads this to decide whether to
-// yield back to the host loop instead of spinning on deferred-only state.
-__device__ inline uint32_t g_andes_pending_dispatcher_items = 0;
-
 struct ReducerMetadataBase;
 
 // Forward declare from frontier.cuh.
@@ -81,6 +75,11 @@ public:
         executor's WHILE body so the whole flow runs from a single host
         cudaGraphLaunch. */
     virtual cudaGraph_t get_drain_graph() const = 0;
+    /** Tear down CUDA resources owned by this dispatcher (graph_exec, graph)
+        — called by the registry on cleanup. Does NOT free the managed-memory
+        object itself; that's done by the registry which knows the type and
+        can match the cudaMallocManaged allocation. */
+    virtual void destroy_cuda() = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -115,6 +114,12 @@ struct FrontierDispatcher : public FrontierDispatcherBase {
     // Worker grid dimension cap.
     uint32_t max_blocks;
 
+    // Device pointer to the owning Executor's
+    // `ExecutorGraphState::pending_dispatcher_items`. atomicAdd/atomicSub'd
+    // by enqueue/controller; per-executor (not a process-global) so
+    // multiple Executor instances don't share a counter.
+    uint32_t* counter_ptr;
+
     // ---- host-side handles (graph plumbing) ----
     cudaGraph_t                  graph;
     cudaGraphExec_t              exec;
@@ -142,6 +147,17 @@ struct FrontierDispatcher : public FrontierDispatcherBase {
 
     __host__ cudaGraph_t get_drain_graph() const override {
         return graph;
+    }
+
+    __host__ void destroy_cuda() override {
+        if (exec != nullptr) {
+            cudaGraphExecDestroy(exec);
+            exec = nullptr;
+        }
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+            graph = nullptr;
+        }
     }
 };
 
@@ -302,7 +318,9 @@ __global__ void frontier_graph_controller(
         andes::global_free(control->buffers[1]);
         andes::global_free(control);
         state->current_control = nullptr;
-        atomicSub(&g_andes_pending_dispatcher_items, 1u);
+        if (state->counter_ptr != nullptr) {
+            atomicSub(state->counter_ptr, 1u);
+        }
     }
 }
 
@@ -347,6 +365,7 @@ __host__ Dispatcher* allocate_dispatcher_managed() {
     d->queue_head      = 0;
     d->queue_tail      = 0;
     d->current_control = nullptr;
+    d->counter_ptr     = nullptr;
     d->graph           = nullptr;
     d->exec            = nullptr;
     return d;
@@ -418,11 +437,14 @@ __host__ void build_frontier_dispatcher_graph(
     cudaGraphExec_t e = nullptr;
     auto ir = cudaGraphInstantiateWithParams(&e, g, &ip);
     if (ir != cudaSuccess) {
-        printf("Frontier dispatcher instantiate failed: %s (result=%d)\n",
-               cudaGetErrorString(ir), (int)ip.result_out);
-        d->graph = g;
-        d->exec  = nullptr;
-        return;
+        // Fail loud — silently producing a nullptr exec would cause the
+        // device-side enqueue to drop work without warning. The graph
+        // validator's result_out enum tells the user exactly what's wrong.
+        fprintf(stderr,
+                "[andes] Frontier dispatcher cudaGraphInstantiate failed: "
+                "%s (result_out=%d).\n",
+                cudaGetErrorString(ir), (int)ip.result_out);
+        std::abort();
     }
     d->graph = g;
     d->exec  = e;
@@ -488,6 +510,32 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         return dispatchers_;
     }
+
+    /** Tear down every registered dispatcher's CUDA resources and free its
+        managed-memory storage. Call before CUDA context teardown (e.g. from
+        andes_close) — calling cudaGraphExecDestroy / cudaFree after the
+        primary context has been destroyed is undefined. */
+    void cleanup() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto* d : dispatchers_) {
+            if (d == nullptr) continue;
+            d->destroy_cuda();
+            // The dispatcher object itself was placement-newed into managed
+            // memory; call the virtual destructor explicitly, then free.
+            d->~FrontierDispatcherBase();
+            cudaFree(d);
+        }
+        dispatchers_.clear();
+        seen_.clear();
+    }
+
+    ~FrontierDispatcherGlobalRegistry() {
+        // Best-effort: at static-destruction time the CUDA context may
+        // already be gone, in which case CUDA APIs no-op or fail silently.
+        // Users who care about clean teardown should call cleanup()
+        // explicitly before andes_close().
+        cleanup();
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -501,15 +549,19 @@ __host__ FrontierDispatcher<Lambda, BlockSize, ArgPackType, ExecBlockSize,
                             TaskPathType, ExecutorType, ContinuationIndex,
                             InitialArgsTuple>*
 register_frontier_dispatcher(Lambda lambda, uint32_t smem_bytes,
-                             uint32_t max_blocks)
+                             uint32_t max_blocks, uint32_t* counter_ptr)
 {
     using Disp = FrontierDispatcher<Lambda, BlockSize, ArgPackType, ExecBlockSize,
                                     TaskPathType, ExecutorType, ContinuationIndex,
                                     InitialArgsTuple>;
-    return FrontierDispatcherGlobalRegistry::instance().template get_or_create<Disp>(
+    Disp* d = FrontierDispatcherGlobalRegistry::instance().template get_or_create<Disp>(
         [=]() -> Disp* {
             Disp* d = allocate_dispatcher_managed<Disp>();
-            if (d == nullptr) return nullptr;
+            if (d == nullptr) {
+                fprintf(stderr,
+                        "[andes] FrontierDispatcher cudaMallocManaged failed.\n");
+                std::abort();
+            }
             d->lambda     = lambda;
             d->smem_bytes = smem_bytes;
             d->max_blocks = max_blocks;
@@ -519,6 +571,11 @@ register_frontier_dispatcher(Lambda lambda, uint32_t smem_bytes,
                                             InitialArgsTuple>(d);
             return d;
         });
+    // Update the per-executor counter pointer each call — the same dispatcher
+    // instance may be re-registered for a fresh executor (cached by type),
+    // so we always re-wire it to the current executor's counter.
+    if (d != nullptr) d->counter_ptr = counter_ptr;
+    return d;
 }
 
 // The chain walker that used to live here has been promoted to
@@ -538,7 +595,9 @@ __device__ void frontier_dispatcher_enqueue(
                        InitialArgsTuple>* state,
     FrontierControlBlock<ArgPackType>* control
 ) {
-    atomicAdd(&g_andes_pending_dispatcher_items, 1u);
+    if (state->counter_ptr != nullptr) {
+        atomicAdd(state->counter_ptr, 1u);
+    }
     uint32_t pos = atomicAdd(&state->queue_tail, 1u);
     uint32_t idx = pos % FrontierDispatcher<Lambda, BlockSize, ArgPackType, ExecBlockSize,
                                             TaskPathType, ExecutorType, ContinuationIndex,

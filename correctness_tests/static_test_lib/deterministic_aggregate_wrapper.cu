@@ -652,3 +652,123 @@ int test_det_agg_nested_for_each() {
     cudaFree(d_size);
     return ret;
 }
+
+// ─── Phase 3d Test: subflow producing single value, outer concat ──────────
+// Chain: for_each(N).subflow(inner→constant K).deterministic_aggregate(F→int).
+// Each outer child runs an inner subflow returning K = 7. The aggregate
+// collects N copies of 7 in slot order.
+int test_det_agg_subflow() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(16, 4096, 256, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 8;
+    constexpr int K = 7;
+
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, N * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < N; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto inner = flow(executor)
+        .transform([] __device__ (auto& ctx, int) -> CudaTuple<int> {
+            return wrap(K);
+        });
+
+    auto outer = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .subflow(inner)
+        .deterministic_aggregate([] __device__ (auto& ctx, int v) -> int { return v; })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = outer.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(N)) {
+        fprintf(stderr, "[det_agg_subflow] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), N);
+        ret = TEST_FAILURE;
+    } else {
+        for (int i = 0; i < N; ++i) {
+            if (d_buf[i] != K) {
+                fprintf(stderr, "[det_agg_subflow] vec[%d]=%d, expected %d\n", i, d_buf[i], K);
+                ret = TEST_FAILURE;
+                break;
+            }
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}
+
+// ─── Phase 3d Test: while_loop in the middle, then deterministic_aggregate ─
+// Chain: for_each(N).transform(tid+1).while_loop(>0, decrement)
+//        .deterministic_aggregate. Each child counts down from tid+1 to 0;
+// the aggregate collects N copies of 0.
+namespace {
+struct DetAggGreaterThanZero {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx& ctx, int v) const { return v > 0; }
+};
+struct DetAggDecrementOnce {
+    template<typename Ctx>
+    __device__ CudaTuple<int> operator()(Ctx& ctx, int v) const { return wrap(v - 1); }
+};
+}  // namespace
+
+int test_det_agg_while_loop() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(16, 4096, 256, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 8;
+
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, N * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < N; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto loop_body = flow(executor).transform(DetAggDecrementOnce{});
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .transform([] __device__ (auto& ctx, int) -> CudaTuple<int> {
+            return wrap(static_cast<int>(ctx.get_task_id()) + 1);
+        })
+        .while_loop(DetAggGreaterThanZero{}, loop_body)
+        .deterministic_aggregate([] __device__ (auto& ctx, int v) -> int { return v; })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(N)) {
+        fprintf(stderr, "[det_agg_while_loop] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), N);
+        ret = TEST_FAILURE;
+    } else {
+        for (int i = 0; i < N; ++i) {
+            if (d_buf[i] != 0) {
+                fprintf(stderr, "[det_agg_while_loop] vec[%d]=%d, expected 0\n", i, d_buf[i]);
+                ret = TEST_FAILURE;
+                break;
+            }
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}

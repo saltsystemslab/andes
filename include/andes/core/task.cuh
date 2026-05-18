@@ -153,11 +153,10 @@ struct SegmentIsSubtreeFree {
         && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
 };
 
-/// Like SegmentIsSubtreeFree but permits RECURSE and nested FOR_EACH in
-/// addition to the simple ops. Used by deterministic_aggregate's Phase 3b/3c
-/// gate: a chain is allowed between FOR_EACH and DETERMINISTIC_AGGREGATE if
-/// every holder in the segment is simple, RECURSE, or FOR_EACH. SUBFLOW /
-/// DEVICE_SUBFLOW / WHILE_LOOP remain gated until Phase 3d.
+/// Permits simple ops, RECURSE, nested FOR_EACH, SUBFLOW / DEVICE_SUBFLOW,
+/// and WHILE_LOOP between FOR_EACH and DETERMINISTIC_AGGREGATE. Used by
+/// the Phase 3 gate; effectively any holder besides AGGREGATE / WAVE /
+/// FRONTIER / CLOSE (which would terminate the aggregate segment).
 template<typename HolderChain, size_t StartIdx, size_t EndIdx>
 struct AggregateSegmentAllowed {
     template<size_t I>
@@ -173,7 +172,11 @@ struct AggregateSegmentAllowed {
             || op == operator_type::DETERMINISTIC_REDUCE
             || op == operator_type::DETERMINISTIC_AGGREGATE
             || op == operator_type::RECURSE
-            || op == operator_type::FOR_EACH;
+            || op == operator_type::FOR_EACH
+            || op == operator_type::SUBFLOW
+            || op == operator_type::DEVICE_SUBFLOW
+            || op == operator_type::WHILE_CONDITION
+            || op == operator_type::WHILE_BODY;
     }
     template<size_t... Is>
     static constexpr bool check(std::index_sequence<Is...>) {
@@ -186,29 +189,34 @@ struct AggregateSegmentAllowed {
 
 /// Whether a deterministic_aggregate chain rooted before DetAggIdx needs the
 /// stride-2 (body + subtree) slot layout. Returns true if any holder in
-/// [0, DetAggIdx) is an op that can cascade a sub-DetAggregateView contribution
-/// into a subtree slot:
-///   - RECURSE — ctx.subtask creates a sub-view that cascades via chain
-///     into the body's subtree slot.
-///   - Nested FOR_EACH — a FOR_EACH whose calling task already has a
-///     parent view allocates its sub-view with parent_slot pointing into
-///     that parent's subtree slot. Detected as "more than one FOR_EACH
-///     in [0, DetAggIdx)" — the outermost FOR_EACH is the spawn site
-///     itself, so additional FOR_EACHes are nested.
-/// SUBFLOW / DEVICE_SUBFLOW / WHILE_LOOP detection will be added in Phase 3d.
+/// [0, DetAggIdx) is an op that can cascade a sub-DetAggregateView
+/// contribution into a subtree slot:
+///   - RECURSE — ctx.subtask creates a sub-view that cascades via chain.
+///   - Nested FOR_EACH — detected as more than one FOR_EACH in the prefix
+///     (the outermost is the spawn site; extras are nested).
+///   - SUBFLOW / DEVICE_SUBFLOW — the subflow continuation runs its own
+///     chain that ends at DETERMINISTIC_AGGREGATE, with parent_slot in
+///     the outer view's subtree slot.
+///   - WHILE_LOOP — the loop body / condition tasks reuse the parent
+///     view's subtree slot across iterations.
 template<typename HC, size_t DetAggIdx>
 struct AggregateNeedsSubtreeSlots {
     template<size_t I>
-    static constexpr bool is_recurse() {
-        return HC::template holder_at<I>::operation == operator_type::RECURSE;
+    static constexpr bool is_recurse_or_subflow_or_while() {
+        constexpr auto op = HC::template holder_at<I>::operation;
+        return op == operator_type::RECURSE
+            || op == operator_type::SUBFLOW
+            || op == operator_type::DEVICE_SUBFLOW
+            || op == operator_type::WHILE_CONDITION
+            || op == operator_type::WHILE_BODY;
     }
     template<size_t I>
     static constexpr int is_for_each() {
         return HC::template holder_at<I>::operation == operator_type::FOR_EACH ? 1 : 0;
     }
     template<size_t... Is>
-    static constexpr bool any_recurse(std::index_sequence<Is...>) {
-        return (is_recurse<Is>() || ...);
+    static constexpr bool any_subtree_spawn(std::index_sequence<Is...>) {
+        return (is_recurse_or_subflow_or_while<Is>() || ...);
     }
     template<size_t... Is>
     static constexpr int for_each_count(std::index_sequence<Is...>) {
@@ -216,7 +224,7 @@ struct AggregateNeedsSubtreeSlots {
     }
     static constexpr bool value =
         (DetAggIdx > 0)
-        && (any_recurse(std::make_index_sequence<DetAggIdx>{})
+        && (any_subtree_spawn(std::make_index_sequence<DetAggIdx>{})
             || for_each_count(std::make_index_sequence<DetAggIdx>{}) > 1);
 };
 
@@ -1550,12 +1558,15 @@ public:
 
                     andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for SUBFLOW continuation (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
-                    // Propagate deterministic_reduce view + chain state so the
-                    // downstream DET_REDUCE can find its slot.
-                    continuation_task->det_view_array    = ctx.current_task->det_view_array;
-                    continuation_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                    continuation_task->det_subtask_count = ctx.det_subtask_count;
-                    continuation_task->det_subtask_chain = ctx.det_subtask_chain;
+                    // Propagate deterministic_reduce/aggregate view + chain
+                    // state so the downstream DET_REDUCE/DET_AGGREGATE can
+                    // find its slot. At most one of det_view_array /
+                    // det_aggregate_view is non-null in any given flow.
+                    continuation_task->det_view_array     = ctx.current_task->det_view_array;
+                    continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                    continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                    continuation_task->det_subtask_count  = ctx.det_subtask_count;
+                    continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
 
                     ctx.executor->defer(continuation_task);
 
@@ -1608,11 +1619,13 @@ public:
                         ctx.is_first
                     );
                     andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for DEVICE_SUBFLOW continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
-                    // Propagate hyperreducer state for downstream DET_REDUCE.
-                    continuation_task->det_view_array    = ctx.current_task->det_view_array;
-                    continuation_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                    continuation_task->det_subtask_count = ctx.det_subtask_count;
-                    continuation_task->det_subtask_chain = ctx.det_subtask_chain;
+                    // Propagate hyperreducer state for downstream DET_REDUCE
+                    // / DET_AGGREGATE.
+                    continuation_task->det_view_array     = ctx.current_task->det_view_array;
+                    continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                    continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                    continuation_task->det_subtask_count  = ctx.det_subtask_count;
+                    continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
                     ctx.executor->defer(continuation_task);
                 } else {
                     // Last task in flow — chain device_future to output future so
@@ -1653,12 +1666,13 @@ public:
                             ctx.is_first
                         );
                         // The loop just exited — its successor (typically a
-                        // det_reduce or further chain) inherits this task's
-                        // hyperreducer slot.
-                        skip_task->det_view_array    = ctx.current_task->det_view_array;
-                        skip_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                        skip_task->det_subtask_count = ctx.det_subtask_count;
-                        skip_task->det_subtask_chain = ctx.det_subtask_chain;
+                        // det_reduce/det_aggregate or further chain) inherits
+                        // this task's hyperreducer slot.
+                        skip_task->det_view_array     = ctx.current_task->det_view_array;
+                        skip_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                        skip_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                        skip_task->det_subtask_count  = ctx.det_subtask_count;
+                        skip_task->det_subtask_chain  = ctx.det_subtask_chain;
                         andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WHILE_CONDITION skip task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->submit(skip_task, ctx.round);
                     } else if (this->future_ptr != nullptr) {
@@ -1752,11 +1766,12 @@ public:
 
                 // Carry hyperreducer state across loop iterations so the
                 // eventual loop-exit (WHILE_CONDITION skip branch) hands the
-                // det_view to the downstream det_reduce.
-                condition_task->det_view_array    = ctx.current_task->det_view_array;
-                condition_task->det_view_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                condition_task->det_subtask_count = ctx.det_subtask_count;
-                condition_task->det_subtask_chain = ctx.det_subtask_chain;
+                // det_view / det_aggregate_view to the downstream operator.
+                condition_task->det_view_array     = ctx.current_task->det_view_array;
+                condition_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                condition_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                condition_task->det_subtask_count  = ctx.det_subtask_count;
+                condition_task->det_subtask_chain  = ctx.det_subtask_chain;
 
                 // If this task has a reducer, increment pending_defers
                 if (ctx.current_task->reducer_ptr != nullptr) {
@@ -1857,17 +1872,18 @@ public:
 
                     void* spawned_agg_view_ptr = nullptr;
                     if constexpr (has_downstream_det_aggregate) {
-                        // Phase 3b/3c gate: chain may contain simple ops,
-                        // RECURSE, or nested FOR_EACH. SUBFLOW/DEVICE_SUBFLOW
-                        // and WHILE_LOOP remain gated until Phase 3d.
+                        // Phase 3 gate: chain may contain simple ops, RECURSE,
+                        // nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW, or
+                        // WHILE_LOOP. AGGREGATE / WAVE / FRONTIER / CLOSE
+                        // would terminate the segment and are rejected here.
                         static_assert(
                             AggregateSegmentAllowed<full_holder_chain,
                                                     Index + 1, det_agg_idx>::value,
-                            "deterministic_aggregate currently supports "
-                            "TRANSFORM/FILTER/CARRY/READD/RECURSE/nested "
-                            "FOR_EACH between FOR_EACH and "
-                            "DETERMINISTIC_AGGREGATE — subflow and "
-                            "while_loop are not yet supported.");
+                            "deterministic_aggregate does not support the "
+                            "given segment between FOR_EACH and "
+                            "DETERMINISTIC_AGGREGATE — only simple ops, "
+                            "RECURSE, nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW, "
+                            "and WHILE_LOOP are permitted.");
 
                         // Stride-2 when the chain may cascade a sub-view
                         // contribution into a subtree slot — RECURSE or

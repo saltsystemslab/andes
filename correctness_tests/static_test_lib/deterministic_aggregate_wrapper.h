@@ -55,4 +55,14 @@ int test_det_agg_recurse_binary_depth();
 // threads have no body value) and pre-claimed at the spawn site.
 int test_det_agg_nested_for_each();
 
+// Phase 3d: for_each(N).subflow(inner producing K).deterministic_aggregate(F).
+// Each outer child runs an inner subflow that produces a constant value;
+// the outer aggregate collects them in slot order — N copies of K.
+int test_det_agg_subflow();
+
+// Phase 3d: for_each(N).transform(tid+1).while_loop(decrement-to-zero)
+//          .deterministic_aggregate(F). Each child counts down to 0;
+// the aggregate gets N copies of 0.
+int test_det_agg_while_loop();
+
 #endif // DETERMINISTIC_AGGREGATE_WRAPPER_H

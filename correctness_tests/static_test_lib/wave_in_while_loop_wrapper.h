@@ -17,4 +17,8 @@ int test_wave_multiple_relaunches_body();
 // inside wave_kernel than the sync mode.
 int test_light_selector_wave_body();
 
+// Static-wrapped selector (wave_static): exercises the wave_static_kernel
+// template instantiation chain, including its recursive self-launch.
+int test_static_selector_wave_body();
+
 #endif

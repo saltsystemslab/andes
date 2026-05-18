@@ -290,8 +290,15 @@ __global__ void wave_static_kernel(
             uint64_t bn = ((uint64_t)next_n + tpb2 - 1) / tpb2;
             uint32_t nb = bn < control->max_blocks ? (uint32_t)bn : control->max_blocks;
             bool last = (b == MAX_BATCH - 1);
-            wave_static_kernel<<<nb, ExecBlockSize, control->smem_bytes, cudaStreamTailLaunch>>>(
-                func, selector, control, batch_args, next_n, nb, last);
+            // Explicit template args required — the kernel has 9 template
+            // parameters, only Lambda/Selector/ArgPackType are deducible
+            // from the call arguments. Mirrors the explicit list at line 181
+            // for wave_kernel.
+            wave_static_kernel<Lambda, Selector, BlockSize, ArgPackType,
+                               ExecBlockSize, TaskPathType, ExecutorType,
+                               ContinuationIndex, InitialArgsTuple>
+                <<<nb, ExecBlockSize, control->smem_bytes, cudaStreamTailLaunch>>>(
+                    func, selector, control, batch_args, next_n, nb, last);
         }
         if (terminated) andes::global_free(control);
     }

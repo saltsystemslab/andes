@@ -2,21 +2,29 @@
  * @file det_aggregate_view.cuh
  * @brief Per-spawn-site view array for `deterministic_aggregate`.
  *
- * Phase 1 shape (1 element per leaf, no recurse): each FOR_EACH spawn site
- * with a downstream DETERMINISTIC_AGGREGATE allocates one DetAggregateView<T>
- * sized to `fanout` body slots. Each leaf's transform-style F lands a single
- * T into its slot at index `logical_tid`. After every leaf settles, the
- * cascade walks slots in slot-index order and copies them into a freshly
- * allocated ConcurrentVector<T> exposed via DeterministicAggregateMetadata.
+ * Layout mirrors DetView (det_reduce_view.cuh): a header followed by a
+ * `fanout * slots_per_child` slot array, with optional back-pointers
+ * (parent, parent_slot, parent_pending) for the upward cascade when this
+ * view is nested under a recurse / nested-for-each / subflow / while_loop
+ * spawn site. Simple-segment chains (only TRANSFORM/FILTER/CARRY/READD
+ * between FOR_EACH and DETERMINISTIC_AGGREGATE) allocate with
+ * `slots_per_child=1` and `parent==nullptr` — those are the Phase 1 / Phase 2
+ * paths and the cascade fields go unused.
  *
- * Determinism contract: the output vector's element at index k is exactly
- * the value F produced for spawn-position k. Across runs the vector is a
- * bitwise-identical permutation of the inputs — i.e. the same permutation
- * every run.
+ * Per-leaf shapes:
+ *   Phase 1: lambda returns T — slot stores T directly. `DetAggregateView<T>`.
+ *   Phase 2: lambda returns LocalVector<T>* — leaf copies its contributions
+ *            into a per-leaf global buffer and stores (data, count) in its
+ *            slot. `DetAggregateView<LeafContrib<T>>`.
  *
- * Variable-count contributions per leaf and recurse-spawned subtree slots
- * (Phase 2 / Phase 3) will extend this layout; for now the slot array is
- * flat (one slot per leaf) and there is no SubtreeChain analogue.
+ * Determinism contract: the output vector is the in-order concatenation of
+ * slot contributions, walking the spawn tree in slot-index order. Across
+ * runs it is bitwise identical.
+ *
+ * The cascade fields (parent, parent_slot, parent_pending, has_subtree,
+ * slots_per_child) are populated by Phase 3 spawn sites that allocate
+ * nested DetAggregateViews. Phase 1/2 sites leave them at their defaults
+ * (nullptr / 0 / 1) and the last-writer finalisation runs unchanged.
  */
 
 #ifndef ANDES_DET_AGGREGATE_VIEW_CUH
@@ -62,37 +70,70 @@ struct LeafContrib {
 
 template<typename T>
 struct DetAggregateView {
-    uint64_t fanout;    ///< number of direct children at this spawn site
-    uint32_t pending;   ///< starts at fanout; drains to 0 when every leaf has written
-    uint32_t _pad;
-    // [fanout] T slots follow this header in the same allocation.
+    DetAggregateView<T>* parent;         ///< Cascade-up target. nullptr at the root.
+    T*                   parent_slot;    ///< Where this view's cascade writes up — points
+                                          ///< into parent->slots(). nullptr at the root.
+    uint32_t*            parent_pending; ///< atomicSub this after writing parent_slot;
+                                          ///< nullptr at the root.
+    uint64_t             fanout;         ///< Number of direct children at this spawn site.
+    uint32_t             pending;        ///< Starts at fanout * slots_per_child; drains to 0
+                                          ///< when every body and (live) subtree slot has settled.
+    uint32_t             has_subtree;    ///< 0 until any child writes a subtree slot. atomicOr'd
+                                          ///< to 1 by the chain-drain site. Lets the cascade
+                                          ///< skip identity subtree slots in the stride-1 case.
+    uint32_t             slots_per_child;///< 1 (simple segment: no subtree slot ever written)
+                                          ///< or 2 (body + subtree slots, set when the chain
+                                          ///< between this spawn site and the downstream
+                                          ///< DETERMINISTIC_AGGREGATE may contain RECURSE /
+                                          ///< nested FOR_EACH / SUBFLOW / WHILE_LOOP).
+    uint32_t             _pad;            ///< Pad to keep slot array 8-byte aligned.
+    // [fanout * slots_per_child] T slots follow this header in the same allocation.
 
     __device__ T* slots() {
         return reinterpret_cast<T*>(reinterpret_cast<char*>(this) + sizeof(DetAggregateView<T>));
     }
 
-    __device__ uint64_t slot_count() const { return fanout; }
+    __device__ uint64_t slot_count() const {
+        return fanout * static_cast<uint64_t>(slots_per_child);
+    }
 
     /**
      * @brief Allocate a DetAggregateView and zero-initialise its slots.
      *
-     * Slots are written exactly once each (by the DETERMINISTIC_AGGREGATE
-     * handler on the corresponding leaf), so the initial slot values don't
-     * actually affect correctness — but we zero them to keep memory-safety
-     * tooling (poison, sanitizer) happy when something goes wrong upstream
-     * and a slot is left unwritten.
+     * Slots are written exactly once each (body slots by the
+     * DETERMINISTIC_AGGREGATE leaf handler, subtree slots by the cascade
+     * from a nested view) so the initial slot values don't affect
+     * correctness — but we zero them so unwritten slots look like empty
+     * LeafContrib{nullptr, 0} contributions and so memory-safety tooling
+     * stays quiet.
+     *
+     * Defaults match the Phase 1 / Phase 2 root-view shape: no parent,
+     * stride-1 layout. Phase 3 spawn sites pass non-null cascade fields.
      */
-    static __device__ DetAggregateView<T>* allocate(uint64_t fanout) {
-        const uint64_t slot_bytes = fanout * sizeof(T);
+    static __device__ DetAggregateView<T>* allocate(
+        uint64_t fanout,
+        DetAggregateView<T>* parent         = nullptr,
+        T*                   parent_slot    = nullptr,
+        uint32_t*            parent_pending = nullptr,
+        uint32_t             slots_per_child = 1u)
+    {
+        const uint64_t n_slots     = fanout * static_cast<uint64_t>(slots_per_child);
+        const uint64_t slot_bytes  = n_slots * sizeof(T);
         const uint64_t total_bytes = sizeof(DetAggregateView<T>) + slot_bytes;
         void* mem = andes::global_malloc(total_bytes);
         if (mem == nullptr) return nullptr;
         auto* v = static_cast<DetAggregateView<T>*>(mem);
-        v->fanout  = fanout;
-        v->pending = static_cast<uint32_t>(fanout);
-        v->_pad    = 0;
+        v->parent          = parent;
+        v->parent_slot     = parent_slot;
+        v->parent_pending  = parent_pending;
+        v->fanout          = fanout;
+        v->pending         = static_cast<uint32_t>(n_slots);
+        v->has_subtree     = 0u;
+        v->slots_per_child = slots_per_child;
+        v->_pad            = 0u;
         // Best-effort zero of the slot bytes. The handler will overwrite
-        // every slot before the cascade reads it.
+        // every body slot before the cascade reads it; subtree slots stay
+        // zeroed (LeafContrib{nullptr, 0}) when has_subtree==0.
         char* raw = reinterpret_cast<char*>(v) + sizeof(DetAggregateView<T>);
         for (uint64_t i = 0; i < slot_bytes; ++i) raw[i] = 0;
         return v;

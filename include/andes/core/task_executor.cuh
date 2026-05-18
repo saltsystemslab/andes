@@ -54,7 +54,6 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
 
     auto allocator = executor->init_allocator(&smem[0], smem_bytes);
 
-
     __threadfence();
 
     uint64_t tid = gpu_error::get_tid();
@@ -446,6 +445,28 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
 
             process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
+#ifdef ANDES_DEBUG
+            {
+                // cudaGetLastError works in device code under CDP2 (CUDA 12+).
+                // Surface CDP launch failures (e.g. cudaErrorInvalidConfiguration
+                // when per-block smem exceeds the device cap) that the runtime
+                // otherwise drops silently for fire-and-forget kernels.
+                cudaError_t err_after = cudaGetLastError();
+                if (err_after != cudaSuccess) {
+                    printf("CDP launch FAILED: process_tasks_kernel "
+                           "queue=%u n_tasks=%llu n_blocks=%llu block=%u smem=%u "
+                           "round=%u -> cudaError=%d (%s)\n",
+                           queue_id,
+                           (unsigned long long)n_tasks_in_round,
+                           (unsigned long long)n_blocks,
+                           Executor::ExecutorBlockSize,
+                           executor->smem_bytes,
+                           round,
+                           (int)err_after,
+                           cudaGetErrorString(err_after));
+                }
+            }
+#endif
             ANDES_STATS_INC(stats_cdp_launches);
             live_kernel_launches = 1;
 
@@ -701,6 +722,36 @@ public:
         host_version->n_queues = ext_n_queues;
 
         host_version->smem_bytes = ext_smem_bytes;
+
+#ifdef ANDES_DEBUG
+        // Sanity-check process_tasks_kernel's STATIC __shared__ budget. If it
+        // exceeds 256 B per template instantiation in this TU, user code is
+        // likely allocating __shared__ statically inside a task body; that
+        // memory aggregates into process_tasks_kernel's per-block smem and
+        // can push the kernel past the device cap on per-block smem (notably
+        // 48 KB by default on cc 9.x+), which the CDP runtime rejects as
+        // cudaErrorInvalidConfiguration with a silent kernel drop on fire-
+        // and-forget streams. Route allocations through ctx.allocate() /
+        // smem_allocator instead (i.e. DYNAMIC shared memory).
+        //
+        // Both this function and process_tasks_kernel live in the same TU's
+        // anonymous namespace, so we can take the kernel's address directly.
+        {
+            cudaFuncAttributes _attr{};
+            cudaError_t _err = cudaFuncGetAttributes(
+                &_attr, process_tasks_kernel<my_type>);
+            if (_err == cudaSuccess && _attr.sharedSizeBytes > 256) {
+                fprintf(stderr,
+                        "[andes warning] process_tasks_kernel<Executor> uses "
+                        "%zu B of STATIC __shared__ memory (>256 B threshold). "
+                        "Long-lived static __shared__ in task bodies aggregates "
+                        "across template instantiations and can exceed the "
+                        "device's per-block smem cap. Allocate via ctx.allocate() "
+                        "/ smem_allocator (dynamic smem) instead.\n",
+                        _attr.sharedSizeBytes);
+            }
+        }
+#endif
 
         int device = 0;
         cudaGetDevice(&device);

@@ -120,7 +120,7 @@ struct DeterministicJoinTask : GpuTaskBase {
         return static_cast<DeterministicJoinTask*>(base)->run(allocator, round, tid, block_id);
     }
 
-    __device__ bool run(smem_allocator /*allocator*/, uint32_t round,
+    __device__ bool run(smem_allocator allocator, uint32_t round,
                         uint64_t logical_tid, uint32_t block_id) override {
         if (logical_tid >= n_out) return true;
 
@@ -129,7 +129,20 @@ struct DeterministicJoinTask : GpuTaskBase {
         // for non-commutative associative combines. With `body_only_stride`,
         // we read `slots_in[idx * 2]` to skip identity-only subtree slots —
         // n_in is set to `view->fanout` (not slot_count) in that case.
-        __shared__ value_type tile_buf[TILE];
+        //
+        // tile_buf lives in DYNAMIC smem (allocated via smem_allocator), not
+        // static __shared__. Static __shared__ on this array would land in
+        // process_tasks_kernel's per-block smem requirement, and with several
+        // DeterministicJoinTask template instantiations per test TU the total
+        // crosses Blackwell sm_120's 48 KB default cap and the CDP launch
+        // fails with cudaErrorInvalidConfiguration. One pointer in static
+        // __shared__ keeps the static budget at sizeof(void*) per template.
+        __shared__ value_type* tile_buf;
+        if (block_id == 0) {
+            tile_buf = static_cast<value_type*>(
+                allocator.allocate(TILE * sizeof(value_type)));
+        }
+        __syncthreads();
 
         uint64_t slot_idx = logical_tid * TILE + block_id;
         uint64_t access_idx = body_only_stride ? (slot_idx * SLOTS_PER_CHILD) : slot_idx;

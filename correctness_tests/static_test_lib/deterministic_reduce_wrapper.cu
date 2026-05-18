@@ -16,9 +16,11 @@ static void ensure_allocator_initialized() {
     static bool initialized = false;
     if (!initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
-        #ifndef NDEBUG
+        // This TU compiles many FlowTask instantiations whose call graph
+        // through process_tasks_kernel's vtable can't be statically bounded
+        // (nvlink warns). Reserve generous per-thread stack in both Debug
+        // and Release so device-side recursion doesn't trample.
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
-        #endif
         initialized = true;
     }
 }

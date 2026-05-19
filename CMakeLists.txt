@@ -156,9 +156,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_COMPILER $ENV{CC})
 set(CMAKE_CXX_COMPILER $ENV{CXX})
 #disable for dcpt
-#set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --time timing.txt -res-usage --expt-relaxed-constexpr")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}") 
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -rdc=true -lcudadevrt -lcudart --extended-lambda")
+#set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --time timing.txt -res-usage")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+# `--expt-relaxed-constexpr` is on the default nvcc invocation so downstream
+# users (notably the andes_fuzz harnesses) building single-TU against andes'
+# headers exercise the same template paths the cmake suite does. Without it,
+# template-heavy paths that route a `<type_traits>` constexpr through device
+# code only fail in downstream builds — see andes_fuzz bug #10 for the
+# motivating regression.
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -rdc=true -lcudadevrt -lcudart --extended-lambda --expt-relaxed-constexpr")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set_target_properties(andes PROPERTIES CMAKE_CUDA_RUNTIME_LIBRARY Static)

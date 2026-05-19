@@ -21,6 +21,8 @@
 #include <andes/utils/dims.cuh>
 #include <cooperative_groups.h>
 #include <andes/utils/dims.cuh>
+#include <stdexcept>
+#include <string>
 
 /// Debug print macro
 #ifdef ANDES_DEBUG
@@ -560,21 +562,46 @@ public:
 
         assert(d_out_ptr != nullptr);
 
-        // Allocate and construct in a single kernel using global allocator
+        // Allocate and construct in a single kernel using global allocator.
+        // We deliberately surface both kinds of failure as exceptions instead
+        // of returning nullptr: any later kernel launch (submit_with_future_kernel,
+        // …) takes `this` by pointer and dereferences it unconditionally, so a
+        // silent null here gets masked downstream by a cudaErrorIllegalAddress
+        // on `task_path->set_executor(...)` — hiding the real cause.
+        //   1. Kernel launch / sync error: e.g. cudaErrorSymbolNotFound when
+        //      the global allocator's boot kernel symbol can't be resolved
+        //      (broken Gallatin patch, anon-namespace TU mismatch under
+        //      -rdc=true + -O>0). Anything that makes the synchronize return
+        //      non-success.
+        //   2. global_malloc returning null inside the kernel: the allocator
+        //      either ran out of headroom or wasn't initialised. The kernel
+        //      writes nullptr to out_ptr in that case.
         allocate_and_construct_taskpath_kernel<TaskPath, injected_chain_type><<<1, 1>>>(d_out_ptr, injected);
-        cudaDeviceSynchronize();
-        
-        // Copy the result back to host
+        cudaError_t setup_err = cudaDeviceSynchronize();
+
         TaskPath* d_task_path = nullptr;
         cudaMemcpy(&d_task_path, d_out_ptr, sizeof(TaskPath*), cudaMemcpyDeviceToHost);
-        
-        // Free the temporary pointer storage
         cudaFree(d_out_ptr);
-        
-        if (d_task_path == nullptr) {
-            printf("ERROR: Failed to allocate TaskPath on device\n");
+
+        if (setup_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("TaskPath setup kernel failed: ") +
+                cudaGetErrorString(setup_err) +
+                ". Check that init_global_allocator() succeeded — if its boot "
+                "kernel returned cudaErrorSymbolNotFound, the allocator was "
+                "not fully initialised (a common cause is an anonymous-"
+                "namespace mismatch in the allocator header under -rdc=true "
+                "+ -O>0).");
         }
-        
+        if (d_task_path == nullptr) {
+            throw std::runtime_error(
+                "TaskPath allocation returned nullptr from "
+                "allocate_and_construct_taskpath_kernel: global_malloc() "
+                "failed on device. Ensure init_global_allocator() ran "
+                "before submitting a flow, and that the allocator has "
+                "enough headroom for the TaskPath instance.");
+        }
+
         return d_task_path;
     }
     

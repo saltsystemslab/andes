@@ -287,13 +287,17 @@ __device__ inline void aggregate_cascade_finalize(
             if (prev != 1u) return;
             cur_view = parent_view;
         } else {
-            // ROOT — produce result ConcurrentVector.
+            // ROOT — produce result ConcurrentVector. Use bulk_init from the
+            // already-concatenated contrib buffer (one big memcpy via
+            // directory backings, no per-element atomicAdd on size_).
             void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<E>));
             andes_assert(vec_mem != nullptr,
                          "aggregate_cascade_finalize: ConcurrentVector alloc failed\n");
             auto* vec = new (vec_mem) ConcurrentVector<E>();
             vec->init();
-            for (uint64_t i = 0; i < contrib.count; ++i) vec->push_back(contrib.data[i]);
+            if (contrib.count > 0) {
+                vec->bulk_init(contrib.data, contrib.count);
+            }
             if (contrib.data != nullptr) andes::global_free(contrib.data);
             meta->vector = vec;
             __threadfence();
@@ -466,13 +470,15 @@ struct AggregateConcatTask : GpuTaskBase {
                         this->parent_reducer_ptr, /*is_first=*/false, guaranteed_first, round);
                 }
             } else {
-                // ROOT — produce result CV.
+                // ROOT — produce result CV via bulk_init (no per-element atomics).
                 void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<E>));
                 andes_assert(vec_mem != nullptr,
                              "AggregateConcatTask: ConcurrentVector alloc failed\n");
                 auto* vec = new (vec_mem) ConcurrentVector<E>();
                 vec->init();
-                for (uint64_t i = 0; i < contrib.count; ++i) vec->push_back(contrib.data[i]);
+                if (contrib.count > 0) {
+                    vec->bulk_init(contrib.data, contrib.count);
+                }
                 if (contrib.data != nullptr) andes::global_free(contrib.data);
                 meta->vector = vec;
                 __threadfence();

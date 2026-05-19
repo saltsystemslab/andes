@@ -2571,8 +2571,14 @@ public:
                                 this->parent_reducer_ptr, ctx.is_first,
                                 meta_for_return->guaranteed_first, ctx.round);
                         } else {
-                            // Phase 1/2 stride-1 finalise: walk slots into a
-                            // fresh ConcurrentVector and queue the result.
+                            // Phase 1/2 stride-1 finalise: assemble the result
+                            // ConcurrentVector. Phase 1 (scalar slots) fast-
+                            // paths through bulk_init since the slot array is
+                            // already a contiguous T*. Phase 2 (LeafContrib
+                            // slots) keeps the push_back loop for now — a
+                            // bulk-init variant introduced a regression in
+                            // VariableFloatBitwiseStable across 16-run state
+                            // (under investigation).
                             auto* meta = meta_for_return;
                             void* vec_mem = andes::global_malloc(
                                 sizeof(ConcurrentVector<det_agg_element_type>));
@@ -2583,8 +2589,11 @@ public:
 
                             const uint64_t n = view->slot_count();
                             det_agg_slot_type* slots = view->slots();
-                            for (uint64_t i = 0; i < n; ++i) {
-                                if constexpr (det_agg_is_vec) {
+
+                            if constexpr (det_agg_is_vec) {
+                                // Phase 2: per-leaf push_back. To revisit
+                                // once the bulk_init regression is rooted out.
+                                for (uint64_t i = 0; i < n; ++i) {
                                     const auto& contrib = slots[i];
                                     for (uint64_t j = 0; j < contrib.count; ++j) {
                                         vec->push_back(contrib.data[j]);
@@ -2592,9 +2601,14 @@ public:
                                     if (contrib.data != nullptr) {
                                         andes::global_free(contrib.data);
                                     }
-                                } else {
-                                    vec->push_back(slots[i]);
                                 }
+                            } else {
+                                // Phase 1 scalar fast path: the slot array is
+                                // already a contiguous det_agg_element_type[n],
+                                // so bulk_init directly from it. Saves the
+                                // per-element atomicAdd on size_ + directory
+                                // navigation that push_back incurs.
+                                vec->bulk_init(reinterpret_cast<const det_agg_element_type*>(slots), n);
                             }
 
                             meta->vector = vec;

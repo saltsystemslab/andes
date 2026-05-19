@@ -160,15 +160,22 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
 
 /// Threshold (in elements) below which the cascade concat at one level runs
 /// inline in the last-writer thread, above which it spawns a parallel
-/// AggregateConcatTask. Tuned so spawn overhead (~global_malloc + a CDP
-/// launch) only pays off when there's enough work to amortise it.
+/// AggregateConcatTask.
 ///
-/// TEMPORARY: set to a sentinel-large value (effectively disables spawn)
-/// while a Release-mode race in AggregateConcatTask at high cascade depth
-/// is investigated. Phase 3a–3d serial cascade alone passes all tests at
-/// the scales we benchmark. The spawn path is correct under sanitizer and
-/// at smaller scales (LargeScaleRecurse) but fails in Release at
-/// LargeRoot's N=1024, D=12 shape. See follow-up issue.
+/// CURRENT STATE: gated to ~UINT64_MAX (effectively disables spawn).
+/// AggregateConcatTask is correct for small cascades (LargeScaleRecurse
+/// N=1024, D=1 + sanitizer-clean) but exhibits a `Trace/breakpoint trap`
+/// inside gallatin::free() at LargeRoot's scale (N=1024, D=12). Sanitizer
+/// trace says tree_id > num_trees on the subtree-slot buffers when freed
+/// by the parallel task — the slot pointers look valid going INTO the
+/// task but appear to belong to a recycled gallatin segment by the time
+/// the task runs. Root cause likely an interaction between heavy
+/// alloc/free churn during the deep inline cascade and the spawned task
+/// reading those buffers after a kernel boundary. Needs deeper Gallatin
+/// inspection to root out.
+///
+/// All other Phase 1/2/3 paths use the inline cascade (now bulk_init'd
+/// at root); we lose the parallel concat speedup until the race lands.
 inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = ~uint64_t{0};
 
 // Forward declaration: defined below.

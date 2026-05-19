@@ -29,6 +29,10 @@ TEST(ReducerTest, MaxUint64) {
     EXPECT_EQ(test_max_reducer_uint64(), TEST_SUCCESS);
 }
 
+TEST(ReducerTest, Bug8FanOutTransformFilterReduce) {
+    EXPECT_EQ(test_bug8_fanout_transform_filter_reduce(), TEST_SUCCESS);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

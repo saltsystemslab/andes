@@ -92,6 +92,43 @@ struct FindOperationIndex {
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindAggregateIndex = FindOperationIndex<operator_type::AGGREGATE, HolderChain, StartIdx, NumHolders>;
 
+/// Variadic core: returns the first arg from any parameter pack of size
+/// >= 1. CudaTuple uses `.apply()` to spread its elements into this
+/// functor; non-tuple values call it directly with a single arg (so the
+/// pack-of-one trivially returns the value itself). Wrapped in a struct
+/// rather than a lambda because nvcc disallows generic extended
+/// __host__ __device__ lambdas — and the struct keeps the parameter
+/// pack scaling to tuples of any arity.
+struct FirstOfPack {
+    template<typename First, typename... Rest>
+    __host__ __device__ constexpr auto operator()(First first, Rest...) const {
+        return first;
+    }
+};
+
+/// Extract the FIRST field of a value type for the reducer-first-writer
+/// check. The REDUCE handler compares `first_field_of(old_value)` to
+/// `first_field_of(default_value())` to decide whether the calling thread
+/// was the unique first writer of the accumulator. Using the whole value
+/// is unsafe for multi-field reducers because separate per-field atomics
+/// can race — see the comment at the call site (andes_fuzz bug #8).
+///
+/// Multi-field reducers must return a CudaTuple from `accumulate()` (the
+/// natural way to model "old value of each atomic write" anyway); the
+/// tuple gets unpacked via `.apply()` into the variadic `FirstOfPack`,
+/// which returns its first arg. Single-field reducers return a scalar
+/// directly — that scalar IS the single-element pack, so the variadic
+/// trivially returns it unchanged. Safe for built-in types and any
+/// user struct alike — no decomposition of opaque structs is attempted.
+template<typename T>
+__host__ __device__ constexpr auto first_field_of(const T& v) {
+    if constexpr (is_cuda_tuple_v<T>) {
+        return v.apply(FirstOfPack{});
+    } else {
+        return FirstOfPack{}(v);
+    }
+}
+
 /// Convenience alias for finding REDUCE operations
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindReduceIndex = FindOperationIndex<operator_type::REDUCE, HolderChain, StartIdx, NumHolders>;
@@ -1686,13 +1723,39 @@ public:
                 // Only one thread per block should reduce
                 if (ctx.get_block_rank() == 0) {
                     auto old_value = current_args.apply_with_context(reducer, ctx);
-                    
-                    // Determine if this thread should spawn continuation
+
+                    // Determine if this thread should spawn continuation.
+                    //
+                    // The optimization is: the unique thread whose `accumulate`
+                    // returned the accumulator's pre-add identity is the "first
+                    // writer", so only it needs to call the atomicCAS-based
+                    // try_finalize() — late contributors short-circuit out
+                    // cheaply via the value compare.
+                    //
+                    // For a multi-field reducer (e.g. Pair{a,b} with two separate
+                    // atomicAdds), comparing the WHOLE old_value to default is
+                    // unsafe: two threads can each win exactly one field and lose
+                    // the other, so neither sees both fields at identity and
+                    // NEITHER enters try_finalize(). The future then stays
+                    // unfinalized, `finalize_all()` marks it skipped, and the
+                    // caller silently sees an identity-valued result for a flow
+                    // that actually accumulated every input (andes_fuzz bug #8).
+                    //
+                    // Fix: compare only the FIRST FIELD of old_value. The first
+                    // atomic op inside accumulate() serialises strictly per-
+                    // address, so exactly one thread sees old_first_field ==
+                    // default_first_field — that thread is the unique winner
+                    // even when subsequent fields race. For built-in scalar
+                    // types the helper trivially returns the value itself, so
+                    // existing single-field reducers behave unchanged.
                     bool should_finalize;
                     if (meta->guaranteed_first) {
                         should_finalize = ctx.is_first;
                     } else {
-                        should_finalize = (old_value == reducer_type::default_value()) && reducer.try_finalize();
+                        const auto old_first = first_field_of(old_value);
+                        const auto default_first =
+                            first_field_of(reducer_type::default_value());
+                        should_finalize = (old_first == default_first) && reducer.try_finalize();
                     }
                     
                     if (should_finalize) {

@@ -154,7 +154,18 @@ struct CudaTuple : TupleImpl<std::index_sequence_for<Ts...>, Ts...> {
   using Base = TupleImpl<std::index_sequence_for<Ts...>, Ts...>;
 
   __host__ __device__ CudaTuple(Ts... args) : Base(args...) {}
-  
+
+  // Default ctor for non-empty CudaTuple — value-initialises each
+  // element. Gated by `requires` so it does NOT collide with the
+  // variadic CudaTuple() instantiation for an empty Ts pack (which is
+  // the canonical "no-args" ctor). Required so multi-field reducers
+  // can keep a CudaTuple as their accumulator type: the ReducerWrapper
+  // relies on default-construction of its value_type (member-init
+  // breaks NVCC 12.8 — see reducer_wrapper.cuh).
+  __host__ __device__ CudaTuple()
+      requires (sizeof...(Ts) > 0 && (std::is_default_constructible_v<Ts> && ...))
+      : Base(Ts{}...) {}
+
   // Explicit copy and move constructors
   CudaTuple(const CudaTuple& other) = default;
   CudaTuple(CudaTuple&& other) = default;

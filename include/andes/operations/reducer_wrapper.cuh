@@ -61,6 +61,13 @@ struct ReducerWrapper {
     value_type accumulator;
     uint32_t finalized = 0;
 
+    // Body-init (rather than member-init) is load-bearing: NVCC 12.8
+    // miscompiles a member-init that names anything other than a
+    // constant — silent runtime crash on the first launch, even when
+    // value_type is a trivial scalar. value_type must therefore be
+    // default-constructible; CudaTuple<Ts...> provides a default ctor
+    // (Ts{}...) for non-empty Ts, so multi-field reducers can still use
+    // it as their accumulator type.
     __device__ ReducerWrapper() {
         if constexpr (has_identity<UserReducer>::value) {
             accumulator = UserReducer::identity();
@@ -69,17 +76,55 @@ struct ReducerWrapper {
         }
     }
 
-    /// Called by the flow system's REDUCE operation for each thread
-    template<typename Context>
-    __device__ value_type operator()(Context& ctx, value_type value) {
+    // Detect whether UserReducer::accumulate accepts (value_type*, Vs...)
+    // verbatim. Plain SFINAE via void_t — avoids the C++20 `requires` form
+    // inside `if constexpr` (NVCC 12.8 silently miscompiles that into a
+    // crash on the first launch).
+    template<typename U, typename = void, typename... Vs>
+    struct accumulate_takes_pack : std::false_type {};
+
+    template<typename U, typename... Vs>
+    struct accumulate_takes_pack<U, std::void_t<
+        decltype(std::declval<U&>().accumulate(std::declval<value_type*>(), std::declval<Vs>()...))
+    >, Vs...> : std::true_type {};
+
+    /// Called by the flow system's REDUCE operation for each thread.
+    ///
+    /// Variadic to support two ways of writing the same multi-field
+    /// reducer:
+    ///   - PACKED: accumulate takes a single value_type arg
+    ///     (e.g. `(CudaTuple<int,int>* acc, CudaTuple<int,int> value)`).
+    ///     The wrapper packs the N upstream scalars into value_type
+    ///     via the SFINAE fallback below.
+    ///   - DUAL VALUE / N-ARG: accumulate takes N scalar args directly
+    ///     (e.g. `(CudaTuple<int,int>* acc, int a, int b)`). The
+    ///     wrapper forwards the scalars verbatim.
+    ///
+    /// The flow system recursively flattens CudaTuples at every stage
+    /// boundary (see arg_pack.cuh:apply_flattened_impl), so both reducer
+    /// shapes see the SAME upstream arg pack — the difference lives in
+    /// the reducer's accumulate signature, which we dispatch on via
+    /// `accumulate_takes_pack`. Single-scalar reducers (SumReducerInt,
+    /// MinReducerInt, …) trivially fit the `Vs... = {scalar}` verbatim
+    /// case.
+    template<typename Context, typename... Vs>
+    __device__ auto operator()(Context& ctx, Vs... vs) {
         if constexpr (has_commit<UserReducer>::value) {
+            static_assert(sizeof...(Vs) == 1,
+                "fast-path reducers (commit + combine) require a single "
+                "value_type input — multi-arg upstream shapes need the "
+                "legacy accumulate() API");
             value_type old = accumulator;
-            UserReducer::commit(&accumulator, value);
+            UserReducer::commit(&accumulator, vs...);
             return old;
         } else {
-            // Legacy path: user provides accumulate as a member function
             UserReducer user;
-            return user.accumulate(&accumulator, value);
+            if constexpr (accumulate_takes_pack<UserReducer, void, Vs...>::value) {
+                return user.accumulate(&accumulator, vs...);
+            } else {
+                value_type packed{vs...};
+                return user.accumulate(&accumulator, packed);
+            }
         }
     }
 

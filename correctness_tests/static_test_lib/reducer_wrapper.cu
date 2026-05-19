@@ -6,6 +6,7 @@
 #include <andes/operations/reducer_wrapper.cuh>
 #include <stdio.h>
 #include <limits>
+#include <tuple>
 
 using namespace andes;
 using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
@@ -338,10 +339,317 @@ int test_max_reducer_uint64() {
     
     auto result = handle.get();
     uint64_t value = result;
-    
+
     bool success = (value == 10);  // Max of 1..10
-    
+
     TestExecutor::free_on_device(executor);
-    
+
     return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ─── Regression: bug #8 — illegal memory access / silent identity result
+//     on non-trivial fan-out + multi-field reduce ───
+// andes_fuzz/flow_harness regen campaign discovered cudaErrorIllegalAddress
+// in submit_with_future_kernel on the shape:
+//   for_each(N) -> transform(MakeInput) -> transform(UT) -> filter(UF) -> reduce(R)
+// where the value carries multiple fields and the reducer does one
+// atomicAdd per field. N≈150 reproduces deterministically.
+//
+// Root cause: REDUCE's first-writer check used `old_value == default_value()`
+// across the WHOLE value. For an N-field reducer with N independent atomics,
+// two threads can each win one field and lose the others, so neither thread
+// sees the accumulator at full identity — NO thread calls try_finalize(),
+// the future stays unfinalised, and the caller silently sees an identity
+// result. Fix: compare only the FIRST FIELD via a variadic `first_field_of`
+// helper that unpacks tuple elements through CudaTuple::apply(). The first
+// atomic op serialises strictly per-address, so exactly one thread sees
+// old_first == default_first regardless of how subsequent fields race.
+//
+// We exercise THREE shapes here:
+//   1. PACKED N=2   — reducer.accumulate takes a single CudaTuple<int,int>
+//                     arg; the wrapper packs the upstream scalars before
+//                     calling. Note that andes flattens nested CudaTuples
+//                     at every stage boundary (arg_pack.cuh:apply_flattened),
+//                     so the upstream arg shape is identical to (2) — the
+//                     two shapes differ only in the user reducer's signature.
+//   2. DUAL VALUE   — reducer.accumulate takes two scalar args (int, int).
+//                     Wrapper forwards verbatim.
+//   3. TRIPLE VALUE — reducer.accumulate takes three scalar args
+//                     (int, int, int). The load-bearing n-dim test:
+//                     catches helpers that hard-code pair-shaped
+//                     destructuring (the structured-binding ladder we
+//                     wrote and discarded).
+
+// Device-side instrumentation counters — declared up front so the
+// operator structs below can reference them. Reset between iterations
+// from the host. Diagnoses whether a wrong-result iter is "chain killed
+// before reducer ran" (all counts at 0) vs "reducer ran but with no
+// inputs" (upstream counts non-zero, reducer count at 0).
+__device__ uint32_t bug8_make_input_count = 0;
+__device__ uint32_t bug8_noop_count       = 0;
+__device__ uint32_t bug8_filter_count     = 0;
+__device__ uint32_t bug8_reducer_count    = 0;
+
+struct Bug8FanOut {
+    template<typename Ctx>
+    __device__ DIMS<1> operator()(Ctx&, uint32_t /*seed*/, uint32_t count) const {
+        return DIMS<1>(count);
+    }
+};
+
+// Shared 2-scalar upstream — both PACKED and DUAL reducers consume the
+// same arg-pack shape (the flow flattens any inner CudaTuple before it
+// reaches the reducer).
+struct Bug8TwoMakeInput {
+    template<typename Ctx>
+    __device__ CudaTuple<int32_t, int32_t> operator()(Ctx& ctx, uint32_t seed, uint32_t /*count*/) const {
+        atomicAdd(&bug8_make_input_count, 1u);
+        int32_t tid = (int32_t)ctx.get_task_id();
+        return wrap(tid + (int32_t)seed, tid - (int32_t)seed);
+    }
+};
+
+struct Bug8TwoNoOp {
+    template<typename Ctx>
+    __device__ CudaTuple<int32_t, int32_t> operator()(Ctx&, int32_t a, int32_t b) const {
+        atomicAdd(&bug8_noop_count, 1u);
+        return wrap(a, b);
+    }
+};
+
+struct Bug8TwoFilter {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx&, int32_t /*a*/, int32_t /*b*/) const {
+        atomicAdd(&bug8_filter_count, 1u);
+        return true;
+    }
+};
+
+// ─── Shape 1: PACKED ─── accumulate takes a single CudaTuple value.
+// ReducerWrapper packs the upstream scalars into a CudaTuple before
+// calling, via the `if constexpr (requires ...)` fallback path.
+struct Bug8PackedReducer {
+    using value_type = CudaTuple<int32_t, int32_t>;
+    __device__ value_type accumulate(value_type* acc, value_type value) {
+        atomicAdd(&bug8_reducer_count, 1u);
+        int32_t old_a = atomicAdd(&acc->template get<0>(), value.template get<0>());
+        int32_t old_b = atomicAdd(&acc->template get<1>(), value.template get<1>());
+        return value_type{old_a, old_b};
+    }
+    __host__ __device__ static value_type get_default() { return value_type{0, 0}; }
+};
+
+// ─── Shape 2: DUAL VALUE ─── accumulate takes scalar args directly.
+struct Bug8DualReducer {
+    using value_type = CudaTuple<int32_t, int32_t>;
+    __device__ value_type accumulate(value_type* acc, int32_t a_in, int32_t b_in) {
+        atomicAdd(&bug8_reducer_count, 1u);
+        int32_t old_a = atomicAdd(&acc->template get<0>(), a_in);
+        int32_t old_b = atomicAdd(&acc->template get<1>(), b_in);
+        return value_type{old_a, old_b};
+    }
+    __host__ __device__ static value_type get_default() { return value_type{0, 0}; }
+};
+
+// ─── Shape 3: TRIPLE VALUE ─── value spread as three scalar args. The
+// load-bearing test: confirms the variadic first_field_of scales past 2.
+struct Bug8TripleMakeInput {
+    template<typename Ctx>
+    __device__ CudaTuple<int32_t, int32_t, int32_t> operator()(Ctx& ctx, uint32_t seed, uint32_t /*count*/) const {
+        atomicAdd(&bug8_make_input_count, 1u);
+        int32_t tid = (int32_t)ctx.get_task_id();
+        return wrap(tid + (int32_t)seed,
+                    tid - (int32_t)seed,
+                    tid * 2 + (int32_t)seed);
+    }
+};
+
+struct Bug8TripleNoOp {
+    template<typename Ctx>
+    __device__ CudaTuple<int32_t, int32_t, int32_t> operator()(Ctx&, int32_t a, int32_t b, int32_t c) const {
+        atomicAdd(&bug8_noop_count, 1u);
+        return wrap(a, b, c);
+    }
+};
+
+struct Bug8TripleFilter {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx&, int32_t /*a*/, int32_t /*b*/, int32_t /*c*/) const {
+        atomicAdd(&bug8_filter_count, 1u);
+        return true;
+    }
+};
+
+struct Bug8TripleReducer {
+    using value_type = CudaTuple<int32_t, int32_t, int32_t>;
+    __device__ value_type accumulate(value_type* acc, int32_t a_in, int32_t b_in, int32_t c_in) {
+        atomicAdd(&bug8_reducer_count, 1u);
+        int32_t old_a = atomicAdd(&acc->template get<0>(), a_in);
+        int32_t old_b = atomicAdd(&acc->template get<1>(), b_in);
+        int32_t old_c = atomicAdd(&acc->template get<2>(), c_in);
+        return value_type{old_a, old_b, old_c};
+    }
+    __host__ __device__ static value_type get_default() { return value_type{0, 0, 0}; }
+};
+
+int test_bug8_fanout_transform_filter_reduce() {
+    ensure_reducer_allocator_initialized();
+
+    TestExecutor* executor = TestExecutor::generate_on_device(
+        /*n_queues*/ 32, /*tasks_per_queue*/ 4096,
+        /*blocks_in_pool*/ 1024, /*slots_per_block*/ 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    constexpr uint32_t seed  = 1;
+    constexpr uint32_t count = 150;
+    constexpr int kIters     = 200;
+
+    int expected_a = 0, expected_b = 0, expected_c = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        expected_a += (int)i + (int)seed;
+        expected_b += (int)i - (int)seed;
+        expected_c += (int)i * 2 + (int)seed;
+    }
+
+    auto report_wrong = [](const char* shape, int iter,
+                           int got_a, int got_b, int got_c,
+                           int exp_a, int exp_b, int exp_c,
+                           bool ready, bool skipped, uint32_t count_) {
+        uint32_t hc_make = 0, hc_noop = 0, hc_filt = 0, hc_red = 0;
+        cudaMemcpyFromSymbol(&hc_make, bug8_make_input_count, sizeof(uint32_t));
+        cudaMemcpyFromSymbol(&hc_noop, bug8_noop_count,       sizeof(uint32_t));
+        cudaMemcpyFromSymbol(&hc_filt, bug8_filter_count,     sizeof(uint32_t));
+        cudaMemcpyFromSymbol(&hc_red,  bug8_reducer_count,    sizeof(uint32_t));
+        fprintf(stderr,
+                "bug8(%s): WRONG SUM on iter %d\n"
+                "  got {%d,%d,%d}  expected {%d,%d,%d}\n"
+                "  future: is_ready=%d  was_skipped=%d\n"
+                "  counts: make_input=%u noop=%u filter=%u reducer=%u (expected each = %u)\n",
+                shape, iter, got_a, got_b, got_c, exp_a, exp_b, exp_c,
+                (int)ready, (int)skipped,
+                hc_make, hc_noop, hc_filt, hc_red, count_);
+    };
+
+    // Shape 1: PACKED — reducer.accumulate takes a single CudaTuple arg
+    {
+        auto pipeline = flow(executor)
+            .for_each(Bug8FanOut{})
+            .transform(Bug8TwoMakeInput{})
+            .transform(Bug8TwoNoOp{})
+            .filter(Bug8TwoFilter{})
+            .reduce(ReducerWrapper<Bug8PackedReducer>{});
+
+        for (int iter = 0; iter < kIters; ++iter) {
+            uint32_t zero = 0;
+            cudaMemcpyToSymbol(bug8_make_input_count, &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_noop_count,       &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_filter_count,     &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_reducer_count,    &zero, sizeof(uint32_t));
+
+            auto handle = pipeline.finalize_with_result().submit(seed, count);
+            executor->launch_tasks();
+            cudaDeviceSynchronize();
+
+            if (cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+                fprintf(stderr, "bug8(packed): CUDA err iter %d: %s\n", iter, cudaGetErrorString(err));
+                TestExecutor::free_on_device(executor);
+                return TEST_FAILURE;
+            }
+            bool ready   = handle.is_ready();
+            bool skipped = handle.was_skipped();
+            // N-result handle.get() returns std::tuple<...> on the host side
+            // (CudaTuple is unpacked at the kernel/host boundary).
+            auto got = handle.get();
+            int32_t got_a = std::get<0>(got);
+            int32_t got_b = std::get<1>(got);
+            if (got_a != expected_a || got_b != expected_b) {
+                report_wrong("packed", iter, got_a, got_b, 0,
+                             expected_a, expected_b, 0, ready, skipped, count);
+                TestExecutor::free_on_device(executor);
+                return TEST_FAILURE;
+            }
+        }
+    }
+
+    // Shape 2: DUAL VALUE — reducer.accumulate takes (int, int) scalar args
+    {
+        auto pipeline = flow(executor)
+            .for_each(Bug8FanOut{})
+            .transform(Bug8TwoMakeInput{})
+            .transform(Bug8TwoNoOp{})
+            .filter(Bug8TwoFilter{})
+            .reduce(ReducerWrapper<Bug8DualReducer>{});
+
+        for (int iter = 0; iter < kIters; ++iter) {
+            uint32_t zero = 0;
+            cudaMemcpyToSymbol(bug8_make_input_count, &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_noop_count,       &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_filter_count,     &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_reducer_count,    &zero, sizeof(uint32_t));
+
+            auto handle = pipeline.finalize_with_result().submit(seed, count);
+            executor->launch_tasks();
+            cudaDeviceSynchronize();
+
+            if (cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+                fprintf(stderr, "bug8(dual): CUDA err iter %d: %s\n", iter, cudaGetErrorString(err));
+                TestExecutor::free_on_device(executor);
+                return TEST_FAILURE;
+            }
+            bool ready   = handle.is_ready();
+            bool skipped = handle.was_skipped();
+            auto got = handle.get();  // std::tuple<int32_t, int32_t>
+            int32_t got_a = std::get<0>(got);
+            int32_t got_b = std::get<1>(got);
+            if (got_a != expected_a || got_b != expected_b) {
+                report_wrong("dual", iter, got_a, got_b, 0,
+                             expected_a, expected_b, 0, ready, skipped, count);
+                TestExecutor::free_on_device(executor);
+                return TEST_FAILURE;
+            }
+        }
+    }
+
+    // Shape 3: TRIPLE VALUE — three scalar args (n-dim sanity check)
+    {
+        auto pipeline = flow(executor)
+            .for_each(Bug8FanOut{})
+            .transform(Bug8TripleMakeInput{})
+            .transform(Bug8TripleNoOp{})
+            .filter(Bug8TripleFilter{})
+            .reduce(ReducerWrapper<Bug8TripleReducer>{});
+
+        for (int iter = 0; iter < kIters; ++iter) {
+            uint32_t zero = 0;
+            cudaMemcpyToSymbol(bug8_make_input_count, &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_noop_count,       &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_filter_count,     &zero, sizeof(uint32_t));
+            cudaMemcpyToSymbol(bug8_reducer_count,    &zero, sizeof(uint32_t));
+
+            auto handle = pipeline.finalize_with_result().submit(seed, count);
+            executor->launch_tasks();
+            cudaDeviceSynchronize();
+
+            if (cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+                fprintf(stderr, "bug8(triple): CUDA err iter %d: %s\n", iter, cudaGetErrorString(err));
+                TestExecutor::free_on_device(executor);
+                return TEST_FAILURE;
+            }
+            bool ready   = handle.is_ready();
+            bool skipped = handle.was_skipped();
+            auto got = handle.get();  // std::tuple<int32_t, int32_t, int32_t>
+            int32_t got_a = std::get<0>(got);
+            int32_t got_b = std::get<1>(got);
+            int32_t got_c = std::get<2>(got);
+            if (got_a != expected_a || got_b != expected_b || got_c != expected_c) {
+                report_wrong("triple", iter, got_a, got_b, got_c,
+                             expected_a, expected_b, expected_c, ready, skipped, count);
+                TestExecutor::free_on_device(executor);
+                return TEST_FAILURE;
+            }
+        }
+    }
+
+    TestExecutor::free_on_device(executor);
+    return TEST_SUCCESS;
 }

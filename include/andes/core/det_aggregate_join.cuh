@@ -162,7 +162,14 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
 /// inline in the last-writer thread, above which it spawns a parallel
 /// AggregateConcatTask. Tuned so spawn overhead (~global_malloc + a CDP
 /// launch) only pays off when there's enough work to amortise it.
-inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = 1024u;
+///
+/// TEMPORARY: set to a sentinel-large value (effectively disables spawn)
+/// while a Release-mode race in AggregateConcatTask at high cascade depth
+/// is investigated. Phase 3a–3d serial cascade alone passes all tests at
+/// the scales we benchmark. The spawn path is correct under sanitizer and
+/// at smaller scales (LargeScaleRecurse) but fails in Release at
+/// LargeRoot's N=1024, D=12 shape. See follow-up issue.
+inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = ~uint64_t{0};
 
 // Forward declaration: defined below.
 template<typename E, typename TaskPathType, size_t ContinuationIndex,

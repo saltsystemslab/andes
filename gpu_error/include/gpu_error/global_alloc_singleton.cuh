@@ -25,8 +25,10 @@ using gallatin_type =
 using host_mem_allocator_type = gpu_singleton<gallatin_type *>;
 
 static __host__ void init_log_allocator(uint64_t n_bytes) {
+  // Upstream gallatin (origin/inlined_commands) dropped the seed +
+  // running_calloc parameters from generate_on_device_host.
   gallatin_type *allocator = gallatin_type::generate_on_device_host(
-      n_bytes, 15321666607839316903ULL, false, false);
+      n_bytes, /*print_info=*/false);
 
   host_mem_allocator_type::write_instance(allocator);
 }

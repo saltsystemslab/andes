@@ -772,3 +772,71 @@ int test_det_agg_while_loop() {
     cudaFree(d_size);
     return ret;
 }
+
+// ─── Phase 3e Test: large-scale recurse, crosses the spawn threshold ──────
+//
+// Chain: for_each(N=1024).transform(InjectDepth=1).recurse(DepthSingleSubtask).
+//        deterministic_aggregate(F→int).
+//
+// Each tree at depth D=1 contributes [1, 0] (body + single subtask). N=1024
+// trees → 2048 total elements. The root cascade's total exceeds the
+// AGG_INLINE_CONCAT_THRESHOLD (1024), so the cascade spawns an
+// AggregateConcatTask that copies the slot array in parallel.
+//
+// Expected output: N copies of [1, 0] = [1,0, 1,0, ..., 1,0] (2048 ints).
+int test_det_agg_large_scale_recurse() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 65536, 1024, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 1024;
+    constexpr int D = 1;
+    constexpr int per_tree = D + 1;       // 2 elements per tree
+    constexpr int TOTAL = N * per_tree;   // 2048 elements — crosses threshold
+
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, TOTAL * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < TOTAL; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .transform(InjectDepth{D})
+        .recurse(DepthSingleSubtask{})
+        .deterministic_aggregate([] __device__ (auto& ctx, int depth) -> int {
+            return depth;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(TOTAL)) {
+        fprintf(stderr, "[det_agg_large_scale_recurse] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), TOTAL);
+        ret = TEST_FAILURE;
+    } else {
+        // Per tree: [D, D-1, ..., 0] = [1, 0]. N-fold concat.
+        for (int t = 0; t < N && ret == TEST_SUCCESS; ++t) {
+            for (int k = 0; k <= D; ++k) {
+                const int idx = t * per_tree + k;
+                const int want = D - k;
+                if (d_buf[idx] != want) {
+                    fprintf(stderr, "[det_agg_large_scale_recurse] vec[%d]=%d, expected %d (tree=%d, pos=%d)\n",
+                            idx, d_buf[idx], want, t, k);
+                    ret = TEST_FAILURE;
+                    break;
+                }
+            }
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}

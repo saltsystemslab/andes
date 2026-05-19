@@ -11,18 +11,36 @@
  * nullptr and parent_chain == nullptr) the concatenated buffer is copied
  * into the result ConcurrentVector and EXTRACT_AGGREGATE_RESULT is queued.
  *
- * The concat is serial (single thread, the last-writer). Mirrors
- * `drain_chain_then_cascade` and the inline-fold path in
- * `det_reduce_join.cuh`; parallelisation parallel to JoinTask is deferred
- * to Phase 3e.
+ * Dispatch (Phase 3e):
+ *   - For small per-level concat work (< AGG_INLINE_CONCAT_THRESHOLD
+ *     elements) the cascade runs inline in the last-writer thread — same
+ *     as Phase 3a–3d.
+ *   - For larger work, `aggregate_cascade_finalize` spawns an
+ *     `AggregateConcatTask` that runs one block of TILE=256 threads in
+ *     parallel: thread 0 sums slot counts and allocates the output
+ *     buffer; all threads copy their slot ranges cooperatively; thread 0
+ *     of the block then writes the parent slot, atomicSubs parent
+ *     pending, and (if the parent is now drained) recursively invokes
+ *     `aggregate_cascade_finalize` on the parent — which may itself
+ *     decide inline or spawn at that level.
+ *
+ * The parallel path mirrors `det_reduce_join.cuh`'s
+ * `fold_view_or_spawn`. Per-slot per-thread strided copy is used (each
+ * thread processes slot indices in stride-TILE pattern). For typical
+ * usage with roughly uniform slot sizes this is well balanced.
  */
 
 #ifndef ANDES_DET_AGGREGATE_JOIN_CUH
 #define ANDES_DET_AGGREGATE_JOIN_CUH
 
 #include <andes/core/det_aggregate_view.cuh>
+#include <andes/core/task_base.cuh>
+#include <andes/core/reducer_base.cuh>
+#include <andes/operations/reduce.cuh>   // DeterministicAggregateMetadata<T>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_assert.cuh>
+#include <andes/utils/arg_pack.cuh>
+#include <andes/utils/concurrent_vector.cuh>
 #include <cstdint>
 
 namespace andes {
@@ -139,6 +157,350 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
     }
     return LeafContrib<E>{buf, total};
 }
+
+/// Threshold (in elements) below which the cascade concat at one level runs
+/// inline in the last-writer thread, above which it spawns a parallel
+/// AggregateConcatTask. Tuned so spawn overhead (~global_malloc + a CDP
+/// launch) only pays off when there's enough work to amortise it.
+inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = 1024u;
+
+// Forward declaration: defined below.
+template<typename E, typename TaskPathType, size_t ContinuationIndex,
+         typename InitialArgsTuple, typename CurrentArgsPack, typename ExecutorType>
+struct AggregateConcatTask;
+
+/// Cascade entry point. Called by:
+///   - the DET_AGGREGATE handler when a view's pending just drained, and
+///   - AggregateConcatTask's epilogue when the parallel concat at one
+///     level finished and its parent just drained.
+///
+/// Walks the cascade UP from `view`, deciding at each level whether to
+/// concat inline (small total) or spawn a parallel task (large total).
+/// When the root is reached the result ConcurrentVector is allocated, the
+/// concatenated data is copied into it, and EXTRACT_AGGREGATE_RESULT is
+/// queued via `task_path_ptr->createNextTask<ContinuationIndex, InitialArgsTuple>`.
+template<typename E,
+         typename TaskPathType,
+         size_t ContinuationIndex,
+         typename InitialArgsTuple,
+         typename CurrentArgsPack,
+         typename ExecutorType>
+__device__ inline void aggregate_cascade_finalize(
+    DetAggregateView<LeafContrib<E>>*        view,
+    DeterministicAggregateMetadata<E>*       meta,
+    std::remove_reference_t<TaskPathType>*   task_path_ptr,
+    ExecutorType*                            executor,
+    CurrentArgsPack                          init_args,
+    ReducerMetadataBase*                     reducer_ptr,
+    void*                                    future_ptr,
+    void*                                    carry_ptr,
+    ReducerMetadataBase*                     parent_reducer_ptr,
+    bool                                     is_first,
+    bool                                     guaranteed_first,
+    uint32_t                                 round)
+{
+    using SlotT = LeafContrib<E>;
+    DetAggregateView<SlotT>* cur_view = view;
+
+    while (true) {
+        SlotT* slots = cur_view->slots();
+        const uint64_t n_slots = cur_view->slot_count();
+
+        // Compute total_count by walking slots once. Cheap (O(n_slots)).
+        uint64_t total = 0;
+        for (uint64_t i = 0; i < n_slots; ++i) total += slots[i].count;
+
+        // Spawn parallel task if work is large enough to amortise launch.
+        if (total >= AGG_INLINE_CONCAT_THRESHOLD) {
+            using TaskT = AggregateConcatTask<E, TaskPathType, ContinuationIndex,
+                                              InitialArgsTuple, CurrentArgsPack, ExecutorType>;
+            void* mem = andes::global_malloc(sizeof(TaskT));
+            andes_assert(mem != nullptr, "aggregate_cascade_finalize: AggregateConcatTask alloc failed\n");
+            auto* task = new (mem) TaskT(
+                cur_view, meta, task_path_ptr, executor, init_args, guaranteed_first, total);
+            task->reducer_ptr        = reducer_ptr;
+            task->future_ptr         = future_ptr;
+            task->carry_ptr          = carry_ptr;
+            task->parent_reducer_ptr = parent_reducer_ptr;
+            // is_first / round propagate via executor->submit.
+            __threadfence();
+            executor->submit(task, round);
+            return;
+        }
+
+        // Inline concat (small total).
+        SlotT contrib;
+        if (total == 0) {
+            for (uint64_t i = 0; i < n_slots; ++i) {
+                if (slots[i].data != nullptr) andes::global_free(slots[i].data);
+            }
+            contrib = SlotT{nullptr, 0};
+        } else {
+            void* buf_mem = andes::global_malloc(total * sizeof(E));
+            andes_assert(buf_mem != nullptr,
+                         "aggregate_cascade_finalize: result buffer alloc failed (total=", total, ")\n");
+            E* buf = static_cast<E*>(buf_mem);
+            uint64_t off = 0;
+            for (uint64_t i = 0; i < n_slots; ++i) {
+                const SlotT& s = slots[i];
+                for (uint64_t j = 0; j < s.count; ++j) buf[off + j] = s.data[j];
+                off += s.count;
+                if (s.data != nullptr) andes::global_free(s.data);
+            }
+            contrib = SlotT{buf, total};
+        }
+
+        // Cascade up: write parent slot, atomicSub parent_pending, etc.
+        auto* parent_view    = cur_view->parent;
+        auto* parent_chain_v = static_cast<AggregateSubtreeChain<E>*>(cur_view->parent_chain);
+        auto* parent_slot    = cur_view->parent_slot;
+        auto* parent_pending = cur_view->parent_pending;
+        andes::global_free(cur_view);
+
+        if (parent_chain_v != nullptr) {
+            *parent_slot = contrib;
+            __threadfence();
+            uint32_t prev = atomicSub(&parent_chain_v->pending, 1u);
+            if (prev != 1u) return;  // someone else will drive cascade from here
+            // Chain drained — merge chunks into grandparent's subtree slot.
+            auto* gp_view = parent_chain_v->parent_view;
+            uint64_t gp_subtree_idx = parent_chain_v->subtree_slot_idx;
+            SlotT chain_contrib = aggregate_chain_concat<E>(parent_chain_v);
+            andes::global_free(parent_chain_v);
+            gp_view->slots()[gp_subtree_idx] = chain_contrib;
+            atomicOr(&gp_view->has_subtree, 1u);
+            __threadfence();
+            uint32_t gp_prev = atomicSub(&gp_view->pending, 1u);
+            if (gp_prev != 1u) return;
+            cur_view = gp_view;
+        } else if (parent_view != nullptr) {
+            *parent_slot = contrib;
+            __threadfence();
+            uint32_t prev = atomicSub(parent_pending, 1u);
+            if (prev != 1u) return;
+            cur_view = parent_view;
+        } else {
+            // ROOT — produce result ConcurrentVector.
+            void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<E>));
+            andes_assert(vec_mem != nullptr,
+                         "aggregate_cascade_finalize: ConcurrentVector alloc failed\n");
+            auto* vec = new (vec_mem) ConcurrentVector<E>();
+            vec->init();
+            for (uint64_t i = 0; i < contrib.count; ++i) vec->push_back(contrib.data[i]);
+            if (contrib.data != nullptr) andes::global_free(contrib.data);
+            meta->vector = vec;
+            __threadfence();
+
+            auto* next_task = task_path_ptr->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                make_arg_pack(vec),
+                reducer_ptr,
+                future_ptr,
+                carry_ptr,
+                parent_reducer_ptr,
+                guaranteed_first);
+            andes_assert(next_task != nullptr,
+                         "aggregate_cascade_finalize: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
+            next_task->det_view_array     = nullptr;
+            next_task->det_view_slot_idx  = 0;
+            next_task->det_subtask_count  = 0;
+            next_task->det_subtask_chain  = nullptr;
+            next_task->det_aggregate_view = nullptr;
+            executor->defer(next_task);
+            return;
+        }
+    }
+}
+
+/// Single-block multi-threaded task that concatenates one DetAggregateView's
+/// slot array in parallel. Spawned by `aggregate_cascade_finalize` when the
+/// level's total element count is large enough to amortise the CDP launch.
+///
+/// Run() lifecycle (single block of TILE threads):
+///   - Thread 0: walk slots, allocate the output buffer.
+///   - All threads: copy slots in stride-TILE pattern (each thread takes
+///     slot indices t, t+TILE, t+2*TILE, ...). Each slot's `data` buffer
+///     is freed by its assigned thread after the copy.
+///   - Thread 0 epilogue: free the view, write parent slot or chain slot,
+///     atomicSub the parent's pending, and (if drained) call
+///     `aggregate_cascade_finalize` on the parent — which may itself
+///     decide inline or spawn at the next level.
+template<typename E,
+         typename TaskPathType,
+         size_t ContinuationIndex,
+         typename InitialArgsTuple,
+         typename CurrentArgsPack,
+         typename ExecutorType>
+struct AggregateConcatTask : GpuTaskBase {
+    using CleanTaskPathType = std::remove_reference_t<TaskPathType>;
+    static constexpr uint32_t TILE = 256;
+
+    DetAggregateView<LeafContrib<E>>*   view;
+    DeterministicAggregateMetadata<E>*  meta;
+    CleanTaskPathType*                  task_path_ptr;
+    ExecutorType*                       executor;
+    CurrentArgsPack                     init_args;
+    bool                                guaranteed_first;
+    uint64_t                            total_count;   ///< set by spawner; total elements in this view
+    E*                                  out_buf;       ///< set by thread 0 in run() phase 0
+
+    __device__ AggregateConcatTask(
+        DetAggregateView<LeafContrib<E>>* v,
+        DeterministicAggregateMetadata<E>* m,
+        CleanTaskPathType* tp,
+        ExecutorType* exec,
+        CurrentArgsPack args,
+        bool gf,
+        uint64_t total)
+        : GpuTaskBase(TILE, TILE),
+          view(v), meta(m),
+          task_path_ptr(tp), executor(exec),
+          init_args(args), guaranteed_first(gf),
+          total_count(total), out_buf(nullptr)
+    {
+        run_direct = &AggregateConcatTask::run_trampoline;
+    }
+
+    __device__ static bool run_trampoline(GpuTaskBase* base, smem_allocator allocator,
+                                          uint32_t round, uint64_t tid, uint32_t block_id) {
+        return static_cast<AggregateConcatTask*>(base)->run(allocator, round, tid, block_id);
+    }
+
+    __device__ bool run(smem_allocator /*allocator*/, uint32_t round,
+                        uint64_t logical_tid, uint32_t block_id) override {
+        // Single-block task: n_threads_in_task == TILE, block_size == TILE.
+        // The within-block thread index is `block_id` (see map_to_block_id below).
+        const uint32_t t = block_id;
+
+        LeafContrib<E>* slots = view->slots();
+        const uint64_t n_slots = view->slot_count();
+
+        // Phase 0: thread 0 allocates output buffer (total_count was set by spawner).
+        if (t == 0) {
+            if (total_count > 0) {
+                void* mem = andes::global_malloc(total_count * sizeof(E));
+                andes_assert(mem != nullptr,
+                             "AggregateConcatTask: out_buf alloc failed (total=", total_count, ")\n");
+                out_buf = static_cast<E*>(mem);
+            } else {
+                out_buf = nullptr;
+            }
+        }
+        __syncthreads();
+
+        // Phase 1: each thread copies its assigned slots (stride-TILE pattern).
+        // To compute its destination offset, each thread scans prior slots'
+        // counts cumulatively as it walks its strided range. The strided
+        // pattern means thread t handles slots t, t+TILE, t+2*TILE, ...
+        // We can't use a single global prefix-sum array without another
+        // allocation; per-thread cumulative scan over O(n_slots) divided by
+        // TILE work is fine since n_slots is bounded by 2 * fanout.
+        if (out_buf != nullptr) {
+            // Precompute offset[t]: sum of counts for slots [0..t).
+            uint64_t off = 0;
+            for (uint64_t i = 0; i < t && i < n_slots; ++i) off += slots[i].count;
+            // Walk strided slots.
+            for (uint64_t i = t; i < n_slots; i += TILE) {
+                const LeafContrib<E>& s = slots[i];
+                for (uint64_t j = 0; j < s.count; ++j) {
+                    out_buf[off + j] = s.data[j];
+                }
+                off += s.count;
+                if (s.data != nullptr) andes::global_free(s.data);
+                // Skip forward by the counts of slots between i and i+TILE.
+                for (uint64_t k = i + 1; k < i + TILE && k < n_slots; ++k) {
+                    off += slots[k].count;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: thread 0 frees view, cascades up.
+        if (t == 0) {
+            LeafContrib<E> contrib{out_buf, total_count};
+
+            auto* parent_view    = view->parent;
+            auto* parent_chain_v = static_cast<AggregateSubtreeChain<E>*>(view->parent_chain);
+            auto* parent_slot    = view->parent_slot;
+            auto* parent_pending = view->parent_pending;
+            andes::global_free(view);
+
+            if (parent_chain_v != nullptr) {
+                *parent_slot = contrib;
+                __threadfence();
+                uint32_t prev = atomicSub(&parent_chain_v->pending, 1u);
+                if (prev == 1u) {
+                    // Chain drained — drain into grandparent subtree slot,
+                    // then continue cascade from there.
+                    auto* gp_view = parent_chain_v->parent_view;
+                    uint64_t gp_subtree_idx = parent_chain_v->subtree_slot_idx;
+                    LeafContrib<E> chain_contrib = aggregate_chain_concat<E>(parent_chain_v);
+                    andes::global_free(parent_chain_v);
+                    gp_view->slots()[gp_subtree_idx] = chain_contrib;
+                    atomicOr(&gp_view->has_subtree, 1u);
+                    __threadfence();
+                    uint32_t gp_prev = atomicSub(&gp_view->pending, 1u);
+                    if (gp_prev == 1u) {
+                        aggregate_cascade_finalize<E, TaskPathType, ContinuationIndex,
+                                                   InitialArgsTuple, CurrentArgsPack, ExecutorType>(
+                            gp_view, meta, task_path_ptr, executor, init_args,
+                            this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                            this->parent_reducer_ptr, /*is_first=*/false, guaranteed_first, round);
+                    }
+                }
+            } else if (parent_view != nullptr) {
+                *parent_slot = contrib;
+                __threadfence();
+                uint32_t prev = atomicSub(parent_pending, 1u);
+                if (prev == 1u) {
+                    aggregate_cascade_finalize<E, TaskPathType, ContinuationIndex,
+                                               InitialArgsTuple, CurrentArgsPack, ExecutorType>(
+                        parent_view, meta, task_path_ptr, executor, init_args,
+                        this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                        this->parent_reducer_ptr, /*is_first=*/false, guaranteed_first, round);
+                }
+            } else {
+                // ROOT — produce result CV.
+                void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<E>));
+                andes_assert(vec_mem != nullptr,
+                             "AggregateConcatTask: ConcurrentVector alloc failed\n");
+                auto* vec = new (vec_mem) ConcurrentVector<E>();
+                vec->init();
+                for (uint64_t i = 0; i < contrib.count; ++i) vec->push_back(contrib.data[i]);
+                if (contrib.data != nullptr) andes::global_free(contrib.data);
+                meta->vector = vec;
+                __threadfence();
+
+                auto* next_task = task_path_ptr->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                    make_arg_pack(vec),
+                    this->reducer_ptr,
+                    this->future_ptr,
+                    this->carry_ptr,
+                    this->parent_reducer_ptr,
+                    guaranteed_first);
+                andes_assert(next_task != nullptr,
+                             "AggregateConcatTask: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
+                next_task->det_view_array     = nullptr;
+                next_task->det_view_slot_idx  = 0;
+                next_task->det_subtask_count  = 0;
+                next_task->det_subtask_chain  = nullptr;
+                next_task->det_aggregate_view = nullptr;
+                executor->defer(next_task);
+            }
+        }
+        return true;
+    }
+
+    __device__ uint64_t get_total_threads() const override { return TILE; }
+
+    // Single-block task: tid 0..TILE-1 maps to a single logical slot with
+    // block_id == within-block thread index. Mirrors DeterministicJoinTask's
+    // mapping for cooperative single-block work.
+    __device__ uint64_t map_to_logical_tid(uint64_t /*internal_tid*/) const override { return 0; }
+    __device__ uint64_t map_to_block_id(uint64_t internal_tid) const override { return internal_tid; }
+
+    __device__ void destroy() override {}
+    __device__ bool ready() const override { return true; }
+};
 
 }  // namespace andes
 

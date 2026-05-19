@@ -12,6 +12,7 @@ TEST(DeterministicAggregateTest, RecurseBinaryDepth)          { EXPECT_EQ(test_d
 TEST(DeterministicAggregateTest, NestedForEach)               { EXPECT_EQ(test_det_agg_nested_for_each(),                TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, Subflow)                     { EXPECT_EQ(test_det_agg_subflow(),                        TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, WhileLoop)                   { EXPECT_EQ(test_det_agg_while_loop(),                     TEST_SUCCESS); }
+TEST(DeterministicAggregateTest, LargeScaleRecurse)           { EXPECT_EQ(test_det_agg_large_scale_recurse(),            TEST_SUCCESS); }
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

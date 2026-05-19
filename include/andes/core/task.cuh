@@ -2554,85 +2554,22 @@ public:
 
                     if (view_done) {
                         if constexpr (agg_needs_subtree) {
-                            // Phase 3: cascade up the view tree, concatenating
-                            // at each level. When we reach the root, allocate
-                            // the result ConcurrentVector and queue
-                            // EXTRACT_AGGREGATE_RESULT.
+                            // Phase 3: dispatch to aggregate_cascade_finalize,
+                            // which walks the cascade UP from this view and
+                            // decides inline vs parallel-spawn at each level
+                            // (AGG_INLINE_CONCAT_THRESHOLD = 1024 elements).
+                            // At the root it allocates the result CV and
+                            // queues EXTRACT_AGGREGATE_RESULT.
                             using E = det_agg_element_type;
-                            DetAggregateView<LeafContrib<E>>* cur_view = view;
-                            while (true) {
-                                LeafContrib<E> contrib =
-                                    aggregate_view_concat<E>(cur_view);
-                                auto* parent_view = cur_view->parent;
-                                auto* parent_chain_v = static_cast<AggregateSubtreeChain<E>*>(
-                                    cur_view->parent_chain);
-                                auto* parent_slot_ptr = cur_view->parent_slot;
-                                auto* parent_pending = cur_view->parent_pending;
-                                andes::global_free(cur_view);
-
-                                if (parent_chain_v != nullptr) {
-                                    // Land in chain chunk slot.
-                                    *parent_slot_ptr = contrib;
-                                    __threadfence();
-                                    uint32_t prev = atomicSub(&parent_chain_v->pending, 1u);
-                                    if (prev != 1u) break;
-                                    // Chain drained — merge into grandparent's
-                                    // subtree slot, then cascade from there.
-                                    auto* gp_view = parent_chain_v->parent_view;
-                                    uint64_t gp_subtree_idx = parent_chain_v->subtree_slot_idx;
-                                    LeafContrib<E> chain_contrib =
-                                        aggregate_chain_concat<E>(parent_chain_v);
-                                    andes::global_free(parent_chain_v);
-                                    gp_view->slots()[gp_subtree_idx] = chain_contrib;
-                                    atomicOr(&gp_view->has_subtree, 1u);
-                                    __threadfence();
-                                    uint32_t gp_prev = atomicSub(&gp_view->pending, 1u);
-                                    if (gp_prev != 1u) break;
-                                    cur_view = gp_view;
-                                } else if (parent_view != nullptr) {
-                                    // Land in parent's subtree slot.
-                                    *parent_slot_ptr = contrib;
-                                    __threadfence();
-                                    uint32_t prev = atomicSub(parent_pending, 1u);
-                                    if (prev != 1u) break;
-                                    cur_view = parent_view;
-                                } else {
-                                    // ROOT — produce the result CV.
-                                    auto* meta = meta_for_return;
-                                    void* vec_mem = andes::global_malloc(
-                                        sizeof(ConcurrentVector<E>));
-                                    andes_assert(vec_mem != nullptr,
-                                                 "DETERMINISTIC_AGGREGATE: ConcurrentVector alloc failed\n");
-                                    auto* vec = new (vec_mem) ConcurrentVector<E>();
-                                    vec->init();
-                                    for (uint64_t i = 0; i < contrib.count; ++i) {
-                                        vec->push_back(contrib.data[i]);
-                                    }
-                                    if (contrib.data != nullptr) {
-                                        andes::global_free(contrib.data);
-                                    }
-                                    meta->vector = vec;
-                                    __threadfence();
-                                    ctx.current_task->det_aggregate_view = nullptr;
-
-                                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                                        make_arg_pack(vec),
-                                        this->reducer_ptr,
-                                        this->future_ptr,
-                                        this->carry_ptr,
-                                        this->parent_reducer_ptr,
-                                        meta->guaranteed_first);
-                                    andes_assert(next_task != nullptr,
-                                                 "DETERMINISTIC_AGGREGATE: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
-                                    next_task->det_view_array     = nullptr;
-                                    next_task->det_view_slot_idx  = 0;
-                                    next_task->det_subtask_count  = 0;
-                                    next_task->det_subtask_chain  = nullptr;
-                                    next_task->det_aggregate_view = nullptr;
-                                    ctx.executor->defer(next_task);
-                                    break;
-                                }
-                            }
+                            ctx.current_task->det_aggregate_view = nullptr;
+                            aggregate_cascade_finalize<E, TaskPathType, TaskIndex + 1,
+                                                       InitialArgsTuple,
+                                                       std::decay_t<decltype(current_args)>,
+                                                       std::remove_reference_t<decltype(*ctx.executor)>>(
+                                view, meta_for_return, task_path_ptr, ctx.executor, current_args,
+                                this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr, ctx.is_first,
+                                meta_for_return->guaranteed_first, ctx.round);
                         } else {
                             // Phase 1/2 stride-1 finalise: walk slots into a
                             // fresh ConcurrentVector and queue the result.

@@ -65,4 +65,11 @@ int test_det_agg_subflow();
 // the aggregate gets N copies of 0.
 int test_det_agg_while_loop();
 
+// Phase 3e: large-scale recurse chain that crosses the inline-vs-spawn
+// concat threshold (AGG_INLINE_CONCAT_THRESHOLD = 1024 elements). Exercises
+// AggregateConcatTask's parallel block-cooperative concat path.
+// for_each(N=1024).transform(D=1).recurse(single-subtask).det_aggregate.
+// Per-tree concat: [1, 0]; root view holds 2048 elements → spawns.
+int test_det_agg_large_scale_recurse();
+
 #endif // DETERMINISTIC_AGGREGATE_WRAPPER_H

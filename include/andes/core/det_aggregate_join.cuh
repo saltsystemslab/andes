@@ -49,6 +49,10 @@ namespace andes {
 /// LeafContrib<E>) into a single freshly allocated buffer. Returns the
 /// merged LeafContrib; the per-slot `data` buffers are freed as we go.
 /// `out_buf` is nullptr when `out_count == 0`.
+///
+/// Spins past sentinel (~0u) values in slot.count — these mark "writer
+/// has not yet committed visibly" under the Phase 3e race investigation
+/// (Step 2 in docs/issues/phase3e-cascade-race-diagnosis-plan.md).
 template<typename E>
 __device__ inline LeafContrib<E> aggregate_view_concat(
     DetAggregateView<LeafContrib<E>>* view)
@@ -56,10 +60,24 @@ __device__ inline LeafContrib<E> aggregate_view_concat(
     using SlotT = LeafContrib<E>;
     SlotT* slots = view->slots();
     const uint64_t n_slots = view->slot_count();
+    constexpr uint64_t SENTINEL = ~uint64_t{0};
+
+    // Helper: load slot count, spinning past sentinel up to a budget.
+    auto load_count = [&](uint64_t idx) -> uint64_t {
+        uint64_t c = slots[idx].count;
+        int spins = 0;
+        while (c == SENTINEL && spins < 4096) {
+            __nanosleep(100);
+            __threadfence();
+            c = slots[idx].count;
+            ++spins;
+        }
+        return (c == SENTINEL) ? 0 : c;
+    };
 
     // First pass: total count.
     uint64_t total = 0;
-    for (uint64_t i = 0; i < n_slots; ++i) total += slots[i].count;
+    for (uint64_t i = 0; i < n_slots; ++i) total += load_count(i);
 
     if (total == 0) {
         // Free per-slot buffers (defensive — should all be nullptr).
@@ -75,13 +93,15 @@ __device__ inline LeafContrib<E> aggregate_view_concat(
     E* buf = static_cast<E*>(buf_mem);
 
     // Second pass: copy slot contributions in spawn order, free per-slot.
+    // Use the same load_count helper so we don't reread a stale sentinel.
     uint64_t off = 0;
     for (uint64_t i = 0; i < n_slots; ++i) {
-        const SlotT& s = slots[i];
-        for (uint64_t j = 0; j < s.count; ++j) {
+        SlotT& s = slots[i];
+        const uint64_t c = load_count(i);
+        for (uint64_t j = 0; j < c; ++j) {
             buf[off + j] = s.data[j];
         }
-        off += s.count;
+        off += c;
         if (s.data != nullptr) andes::global_free(s.data);
     }
     return LeafContrib<E>{buf, total};
@@ -160,27 +180,9 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
 
 /// Threshold (in elements) below which the cascade concat at one level runs
 /// inline in the last-writer thread, above which it spawns a parallel
-/// AggregateConcatTask.
-///
-/// CURRENT STATE: gated to ~UINT64_MAX (effectively disables spawn).
-/// AggregateConcatTask + cascade dispatch is correct at modest scale (small
-/// N, shallow D) and sanitizer-clean, but exhibits a non-deterministic
-/// correctness race at high concurrency × deep cascade (e.g. N=1024 × D≥10
-/// — and even D=10 fails intermittently depending on GPU-side scheduling
-/// timing). The failure signature is always a deficit that's an exact
-/// multiple of the body value, i.e. some FOR_EACH-child body slots are
-/// observed as `count==0` by the cascade reader even though the producer
-/// thread wrote `{buf, 1}` and fenced before its atomicSub on view->pending.
-/// Consumer-side `__threadfence`, `__threadfence_system`, `volatile`
-/// loads, and `atomicAdd(ptr, 0)` reads all FAIL to close the race at
-/// the LargeRoot scale. The bug is documented in
-/// docs/issues/gallatin-segment-recycle-trap.md (now superseded by a
-/// follow-up: the original gallatin memory-trap is FIXED in
-/// origin/inlined_commands, but exposes this correctness race).
-///
-/// Inline cascade alone (Phase 3a–3d) passes every correctness test and
-/// perf bench; only the spawn-task root concat is gated.
-inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = ~uint64_t{0};
+/// AggregateConcatTask. See docs/issues/phase3e-cascade-race-diagnosis-plan.md
+/// for the ongoing investigation.
+inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = 1024u;
 
 // Forward declaration: defined below.
 template<typename E, typename TaskPathType, size_t ContinuationIndex,
@@ -236,8 +238,27 @@ __device__ inline void aggregate_cascade_finalize(
         const uint64_t n_slots = cur_view->slot_count();
 
         // Compute total_count by walking slots once. Cheap (O(n_slots)).
+        // Step 2 of the Phase 3e race diagnosis: body slots are
+        // sentinel-init'd to ~0u; if we read UINT64_MAX, the producer
+        // hasn't committed visibly yet — spin with a bounded budget.
         uint64_t total = 0;
-        for (uint64_t i = 0; i < n_slots; ++i) total += slots[i].count;
+        constexpr uint64_t SENTINEL = ~uint64_t{0};
+        constexpr int kMaxSpin = 4096;
+        for (uint64_t i = 0; i < n_slots; ++i) {
+            uint64_t c = slots[i].count;
+            int spins = 0;
+            while (c == SENTINEL && spins < kMaxSpin) {
+                __nanosleep(100);
+                __threadfence();
+                c = slots[i].count;
+                ++spins;
+            }
+            // If still sentinel after the spin budget, treat as missing
+            // (count==0). This shouldn't happen if the producer/consumer
+            // synchronisation is correct.
+            if (c == SENTINEL) c = 0;
+            total += c;
+        }
 
         // Spawn parallel task if work is large enough to amortise launch.
         if (total >= AGG_INLINE_CONCAT_THRESHOLD) {
@@ -441,20 +462,35 @@ struct AggregateConcatTask : GpuTaskBase {
         // allocation; per-thread cumulative scan over O(n_slots) divided by
         // TILE work is fine since n_slots is bounded by 2 * fanout.
         if (out_buf != nullptr) {
+            // Step 2 spin-past-sentinel: body slots are sentinel-init'd
+            // to ~0u; a stale read returns the sentinel, not 0.
+            constexpr uint64_t SENTINEL = ~uint64_t{0};
+            auto load_count = [&](uint64_t idx) -> uint64_t {
+                uint64_t c = slots[idx].count;
+                int spins = 0;
+                while (c == SENTINEL && spins < 4096) {
+                    __nanosleep(100);
+                    __threadfence();
+                    c = slots[idx].count;
+                    ++spins;
+                }
+                return (c == SENTINEL) ? 0 : c;
+            };
             // Precompute offset[t]: sum of counts for slots [0..t).
             uint64_t off = 0;
-            for (uint64_t i = 0; i < t && i < n_slots; ++i) off += slots[i].count;
+            for (uint64_t i = 0; i < t && i < n_slots; ++i) off += load_count(i);
             // Walk strided slots.
             for (uint64_t i = t; i < n_slots; i += TILE) {
-                const LeafContrib<E>& s = slots[i];
-                for (uint64_t j = 0; j < s.count; ++j) {
+                LeafContrib<E>& s = slots[i];
+                const uint64_t c = load_count(i);
+                for (uint64_t j = 0; j < c; ++j) {
                     out_buf[off + j] = s.data[j];
                 }
-                off += s.count;
+                off += c;
                 if (s.data != nullptr) andes::global_free(s.data);
                 // Skip forward by the counts of slots between i and i+TILE.
                 for (uint64_t k = i + 1; k < i + TILE && k < n_slots; ++k) {
-                    off += slots[k].count;
+                    off += load_count(k);
                 }
             }
         }

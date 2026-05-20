@@ -74,6 +74,14 @@ struct LeafContrib {
     uint64_t count;  ///< number of elements at `data`
 };
 
+/// Trait — is the slot type a LeafContrib<E>? Used in DetAggregateView::allocate
+/// to conditionally sentinel-init body-slot counts (only meaningful for the
+/// Phase 3 stride-2 layout, where the slot type is always LeafContrib<E>).
+template<typename T>
+struct is_leaf_contrib : std::false_type {};
+template<typename E>
+struct is_leaf_contrib<LeafContrib<E>> : std::true_type {};
+
 template<typename T>
 struct DetAggregateView;
 
@@ -227,6 +235,24 @@ struct DetAggregateView {
         // zeroed (LeafContrib{nullptr, 0}) when has_subtree==0.
         char* raw = reinterpret_cast<char*>(v) + sizeof(DetAggregateView<T>);
         for (uint64_t i = 0; i < slot_bytes; ++i) raw[i] = 0;
+
+        // Step 2 of the Phase 3e race diagnosis: for stride-2 views,
+        // initialise body-slot counts to the sentinel ~0u so the cascade
+        // reader can spin past UINT64_MAX-valued slots (= "writer has not
+        // yet committed visibly") instead of incorrectly reading them as
+        // empty. The slot type T is `LeafContrib<E>` when slots_per_child
+        // == 2 (enforced by the FOR_EACH spawn site). Subtree slots (odd
+        // index) stay at count==0 — a subtree-less body legitimately has
+        // no subtree contribution and the cascade reads 0 as "empty".
+        // See docs/issues/phase3e-cascade-race-diagnosis-plan.md Step 2.
+        if constexpr (is_leaf_contrib<T>::value) {
+            if (slots_per_child == 2u) {
+                T* s = v->slots();
+                for (uint64_t k = 0; k < fanout; ++k) {
+                    s[2 * k].count = ~uint64_t{0};   // body slot — must be written
+                }
+            }
+        }
         return v;
     }
 };

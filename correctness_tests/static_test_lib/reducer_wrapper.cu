@@ -653,3 +653,151 @@ int test_bug8_fanout_transform_filter_reduce() {
     TestExecutor::free_on_device(executor);
     return TEST_SUCCESS;
 }
+
+// ─── andes_fuzz bug #11 — racy SIGABRT during executor cleanup with legacy
+//     reducer API ───
+// Fuzzer reports SIGABRT at ~0.005% rate (~1 per 21k execs) in the
+// `flow_harness_bare_reduce` shape — same flow as `flow_harness` but with
+// a legacy `accumulate(Pair*, Pair)` / `get_default()` reducer instead of
+// the fast-path `identity/combine/commit` API. The crash message itself
+// is suppressed by AFL's fork-server child kill, so we only know "signal
+// 6 after the cleanup-check print fires". Single-shot replay 0/50,
+// short persistent-mode replay 0/66, compute-sanitizer clean.
+//
+// This test mirrors the harness shape with a plain-struct Pair (no
+// CudaTuple) and runs ~50k sequential submits against the same executor
+// to mimic the AFL persistent-loop pressure that surfaced the race. If
+// the abort reproduces in-tree we have a deterministic hook; if it
+// doesn't after the same exec count, the bug is environment-specific.
+//
+// The legacy path on a multi-field plain struct ALSO suffers the
+// first-writer race that bug #8's fix only addresses for CudaTuple-typed
+// reducers (`first_field_of` cannot decompose an opaque struct, so it
+// falls back to whole-value compare). We track `was_skipped` and
+// wrong-sum counts as diagnostic — they would be the bug #8 symptom for
+// non-tuple value types, not bug #11's SIGABRT.
+
+struct Bug11Pair {
+    int32_t a;
+    int32_t b;
+    __host__ __device__ bool operator==(const Bug11Pair& o) const {
+        return a == o.a && b == o.b;
+    }
+};
+
+struct Bug11FanOut {
+    template<typename Ctx>
+    __device__ DIMS<1> operator()(Ctx&, uint32_t /*seed*/, uint32_t count) const {
+        return DIMS<1>(count);
+    }
+};
+
+struct Bug11MakeInput {
+    template<typename Ctx>
+    __device__ CudaTuple<Bug11Pair> operator()(Ctx& ctx, uint32_t seed, uint32_t /*count*/) const {
+        int32_t tid = (int32_t)ctx.get_task_id();
+        return wrap(Bug11Pair{tid + (int32_t)seed, tid - (int32_t)seed});
+    }
+};
+
+struct Bug11Identity {
+    template<typename Ctx>
+    __device__ CudaTuple<Bug11Pair> operator()(Ctx&, Bug11Pair p) const {
+        return wrap(p);
+    }
+};
+
+struct Bug11Pass {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx&, Bug11Pair /*p*/) const {
+        return true;
+    }
+};
+
+// Legacy-API reducer — only `accumulate` + `get_default`, NO
+// identity/combine/commit. Routes through ReducerWrapper's legacy branch
+// and the standard process_tasks_kernel REDUCE handler (NOT the
+// typed_reduce_kernel fast path).
+struct Bug11LegacyPairSumReducer {
+    __device__ Bug11Pair accumulate(Bug11Pair* acc, Bug11Pair value) {
+        int32_t old_a = atomicAdd(&acc->a, value.a);
+        int32_t old_b = atomicAdd(&acc->b, value.b);
+        return Bug11Pair{old_a, old_b};
+    }
+    __host__ __device__ static Bug11Pair get_default() {
+        return Bug11Pair{0, 0};
+    }
+};
+
+int test_bug11_legacy_reducer_stress() {
+    ensure_reducer_allocator_initialized();
+
+    TestExecutor* executor = TestExecutor::generate_on_device(
+        /*n_queues*/ 32, /*tasks_per_queue*/ 4096,
+        /*blocks_in_pool*/ 1024, /*slots_per_block*/ 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    constexpr uint32_t seed  = 1;
+    constexpr uint32_t count = 150;
+    // 200k iters @ ~0.3 ms each ≈ 60 s wall. Matches the fuzzer's
+    // 187k-exec budget that surfaced 9 SIGABRTs at ~0.005% rate, so if
+    // the bug is reproducible in-tree with the same flow shape and
+    // reducer API we should see at least a handful of failures here.
+    constexpr int kIters = 200000;
+
+    int expected_a = 0, expected_b = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        expected_a += (int)i + (int)seed;
+        expected_b += (int)i - (int)seed;
+    }
+
+    auto pipeline_template = flow(executor)
+        .for_each(Bug11FanOut{})
+        .transform(Bug11MakeInput{})
+        .transform(Bug11Identity{})
+        .filter(Bug11Pass{})
+        .reduce(ReducerWrapper<Bug11LegacyPairSumReducer>{});
+
+    int skipped_count    = 0;
+    int wrong_sum_count  = 0;
+    cudaError_t last_err = cudaSuccess;
+
+    for (int iter = 0; iter < kIters; ++iter) {
+        auto handle = pipeline_template.finalize_with_result().submit(seed, count);
+        executor->launch_tasks();
+        cudaDeviceSynchronize();
+
+        last_err = cudaGetLastError();
+        if (last_err != cudaSuccess) {
+            fprintf(stderr, "bug11: CUDA error on iter %d: %s\n",
+                    iter, cudaGetErrorString(last_err));
+            TestExecutor::free_on_device(executor);
+            return TEST_FAILURE;
+        }
+
+        bool       skipped = handle.was_skipped();
+        Bug11Pair  got     = handle.get();
+
+        if (skipped) ++skipped_count;
+        if (got.a != expected_a || got.b != expected_b) ++wrong_sum_count;
+    }
+
+    fprintf(stderr,
+            "bug11 stress: %d iters | skipped=%d wrong_sum=%d (rates %.4f%% / %.4f%%)\n",
+            kIters, skipped_count, wrong_sum_count,
+            100.0 * skipped_count / kIters,
+            100.0 * wrong_sum_count / kIters);
+
+    TestExecutor::free_on_device(executor);
+
+    // Originally we only required "no SIGABRT" (bug #11's misdiagnosed
+    // symptom). The narrowed v8.1 fuzzer report — and our own stress
+    // run before the fix — confirmed the real failure is a wrong-sum
+    // from the first-writer race on a plain user struct (bug #8 class).
+    // With the slow-path try_finalize() fallback for non-decomposable
+    // value types, EVERY iter must yield the correct sum with a ready
+    // (non-skipped) future. Any non-zero count here is a regression.
+    return (skipped_count == 0 && wrong_sum_count == 0)
+        ? TEST_SUCCESS
+        : TEST_FAILURE;
+}

@@ -16,5 +16,6 @@ int test_sum_reducer_uint64();
 int test_min_reducer_uint32();
 int test_max_reducer_uint64();
 int test_bug8_fanout_transform_filter_reduce();
+int test_bug11_legacy_reducer_stress();
 
 #endif // REDUCER_WRAPPER_H

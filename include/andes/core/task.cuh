@@ -1724,38 +1724,54 @@ public:
                 if (ctx.get_block_rank() == 0) {
                     auto old_value = current_args.apply_with_context(reducer, ctx);
 
-                    // Determine if this thread should spawn continuation.
+                    // Determine which thread spawns the EXTRACT continuation.
+                    // Exactly one thread per task must call try_finalize() OR
+                    // pass the value-compare gate, otherwise the future stays
+                    // unset and finalize_all() flips it to skipped — the caller
+                    // silently sees zero-init (andes_fuzz bugs #8 and #11).
                     //
-                    // The optimization is: the unique thread whose `accumulate`
-                    // returned the accumulator's pre-add identity is the "first
-                    // writer", so only it needs to call the atomicCAS-based
-                    // try_finalize() — late contributors short-circuit out
-                    // cheaply via the value compare.
+                    // The value-compare is an optimisation: "the unique thread
+                    // whose accumulate() returned the accumulator's pre-add
+                    // identity is the first writer, so only it needs to call
+                    // the atomicCAS-based try_finalize()." It's safe for
+                    // value_types we can decompose to a single discriminator —
+                    // built-in scalars (the value IS its own first field), and
+                    // CudaTuple (extract get<0>() via first_field_of). For
+                    // those types every other thread short-circuits cheaply.
                     //
-                    // For a multi-field reducer (e.g. Pair{a,b} with two separate
-                    // atomicAdds), comparing the WHOLE old_value to default is
-                    // unsafe: two threads can each win exactly one field and lose
-                    // the other, so neither sees both fields at identity and
-                    // NEITHER enters try_finalize(). The future then stays
-                    // unfinalized, `finalize_all()` marks it skipped, and the
-                    // caller silently sees an identity-valued result for a flow
-                    // that actually accumulated every input (andes_fuzz bug #8).
+                    // For an OPAQUE USER STRUCT (e.g. Pair{int a, int b}) the
+                    // optimisation is unsafe: when accumulate() does N
+                    // independent atomicAdds, N different threads each "win"
+                    // one field's atomic. first_field_of() can't decompose the
+                    // struct, so it falls back to whole-value compare — and
+                    // NO thread sees the full identity. Result: race-window
+                    // produces a skipped future (bug #8) or a stale-looking
+                    // wrong sum if the EXTRACT chain runs from the wrong code
+                    // path (bug #11).
                     //
-                    // Fix: compare only the FIRST FIELD of old_value. The first
-                    // atomic op inside accumulate() serialises strictly per-
-                    // address, so exactly one thread sees old_first_field ==
-                    // default_first_field — that thread is the unique winner
-                    // even when subsequent fields race. For built-in scalar
-                    // types the helper trivially returns the value itself, so
-                    // existing single-field reducers behave unchanged.
+                    // Fix: when we can't decompose the value type, drop the
+                    // value-compare and have every block-rank-0 thread call
+                    // try_finalize() unconditionally. atomicCAS guarantees a
+                    // unique winner regardless of accumulate's per-field
+                    // race. Cost: one extra atomicCAS per block-rank-0 thread
+                    // per task (typically 32-256, negligible next to the
+                    // existing accumulator atomics).
                     bool should_finalize;
                     if (meta->guaranteed_first) {
                         should_finalize = ctx.is_first;
                     } else {
-                        const auto old_first = first_field_of(old_value);
-                        const auto default_first =
-                            first_field_of(reducer_type::default_value());
-                        should_finalize = (old_first == default_first) && reducer.try_finalize();
+                        using old_t = std::decay_t<decltype(old_value)>;
+                        if constexpr (is_cuda_tuple_v<old_t> ||
+                                      std::is_arithmetic_v<old_t>) {
+                            const auto old_first    = first_field_of(old_value);
+                            const auto default_first = first_field_of(reducer_type::default_value());
+                            should_finalize = (old_first == default_first) && reducer.try_finalize();
+                        } else {
+                            // Opaque user struct (or anything else first_field_of
+                            // can't see through). Rely on the atomicCAS in
+                            // try_finalize() for the unique-writer guarantee.
+                            should_finalize = reducer.try_finalize();
+                        }
                     }
                     
                     if (should_finalize) {

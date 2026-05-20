@@ -33,6 +33,15 @@ TEST(ReducerTest, Bug8FanOutTransformFilterReduce) {
     EXPECT_EQ(test_bug8_fanout_transform_filter_reduce(), TEST_SUCCESS);
 }
 
+// andes_fuzz bug #11 — racy SIGABRT during executor cleanup observed only
+// in the harness using the legacy accumulate/get_default reducer API
+// (fast-path commit/combine harness is clean). Stress run mirrors the
+// fuzzer's AFL persistent-loop pressure (50k iters of the same legacy
+// reducer flow against the same executor). Passes iff no SIGABRT.
+TEST(ReducerTest, Bug11LegacyReducerStress) {
+    EXPECT_EQ(test_bug11_legacy_reducer_stress(), TEST_SUCCESS);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

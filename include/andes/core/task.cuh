@@ -1931,8 +1931,6 @@ public:
                             ctx.current_task->det_aggregate_view);
                         det_agg_slot_type* agg_parent_slot   = nullptr;
                         uint32_t*          agg_parent_pending = nullptr;
-                        uint32_t           agg_new_depth      = 0u;
-                        void*              agg_new_ctx        = nullptr;
                         if (cur_view_agg != nullptr) {
                             uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
                             agg_parent_slot    = &cur_view_agg->slots()[base + 1];
@@ -1941,23 +1939,6 @@ public:
                             // subtree slot at base+1 is claimed when this
                             // new sub-view's cascade lands its LeafContrib.
                             atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
-                            agg_new_depth = cur_view_agg->depth + 1u;
-                            agg_new_ctx   = cur_view_agg->op_ctx;
-                        } else if constexpr (agg_needs_subtree) {
-                            // Root view of a Phase 3 (stride-2) cascade. Allocate
-                            // an AggregateOpContext that all sub-views will
-                            // inherit; Phase 2 dispatch reads from it.
-                            using det_agg_meta_t = DeterministicAggregateMetadata<det_agg_element_type>;
-                            auto* meta_at_spawn = reinterpret_cast<det_agg_meta_t*>(
-                                ctx.current_task->reducer_ptr);
-                            void* ctx_mem = andes::global_malloc(
-                                sizeof(AggregateOpContext<det_agg_element_type>));
-                            andes_assert(ctx_mem != nullptr,
-                                         "FOR_EACH/deterministic_aggregate: AggregateOpContext alloc failed\n");
-                            auto* op_ctx = static_cast<AggregateOpContext<det_agg_element_type>*>(ctx_mem);
-                            agg_op_ctx_init<det_agg_element_type>(op_ctx, meta_at_spawn);
-                            agg_new_ctx = static_cast<void*>(op_ctx);
-                            agg_new_depth = 0u;
                         }
 
                         auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
@@ -1965,21 +1946,9 @@ public:
                             /*parent=*/cur_view_agg,
                             /*parent_slot=*/agg_parent_slot,
                             /*parent_pending=*/agg_parent_pending,
-                            /*slots_per_child=*/agg_slots_per_child,
-                            /*parent_chain=*/nullptr,
-                            /*depth=*/agg_new_depth,
-                            /*op_ctx=*/agg_new_ctx);
+                            /*slots_per_child=*/agg_slots_per_child);
                         andes_assert(new_agg_view != nullptr,
                                      "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
-                        // Register stride-2 views in the op context for Phase 2 dispatch.
-                        if constexpr (agg_needs_subtree) {
-                            if (agg_new_ctx != nullptr) {
-                                agg_register_view<det_agg_element_type>(
-                                    static_cast<AggregateOpContext<det_agg_element_type>*>(agg_new_ctx),
-                                    reinterpret_cast<DetAggregateView<LeafContrib<det_agg_element_type>>*>(new_agg_view),
-                                    agg_new_depth);
-                            }
-                        }
                         spawned_agg_view_ptr = static_cast<void*>(new_agg_view);
                         __threadfence();
                     }

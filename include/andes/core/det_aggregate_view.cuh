@@ -95,40 +95,6 @@ struct LeafContrib {
 template<typename T>
 struct DetAggregateView;
 
-// ── Two-pass operation context ───────────────────────────────────────────
-//
-// One AggregateOpContext<E> is allocated per deterministic_aggregate flow
-// at the root view's spawn site, and a pointer to it is propagated through
-// every sub-view's `op_ctx` field as the cascade allocates them. Lifetime:
-// root allocation → epilogue task. Holds the per-level view registry that
-// Phase 2 (materialize) uses for dispatch.
-//
-// Type-erased plumbing for the epilogue (continuation task creation) is
-// stored as void* + a function pointer so the context isn't templated on
-// every cascade param.
-
-template<typename E>
-struct AggregateOpContext {
-    static constexpr uint32_t MAX_DEPTH = 32u;
-
-    // Per-depth view registry. Each level holds a growable array of view
-    // pointers; views append on allocation via atomic claim-slot + lazy
-    // doubling.
-    uint32_t  level_count    [MAX_DEPTH];     ///< atomic count of views appended at depth d
-    uint32_t  level_capacity [MAX_DEPTH];     ///< current capacity of level_views[d]
-    DetAggregateView<LeafContrib<E>>** level_views[MAX_DEPTH];
-    uint32_t  level_grow_lock[MAX_DEPTH];     ///< CAS lock for growing level_views[d]
-
-    uint32_t  max_depth;                      ///< atomic max of any registered view's depth
-
-    // Phase-3 output buffer + total. Set at root-cascade drain time.
-    E*        out_buf;
-    uint64_t  total_leaves;
-
-    // Epilogue plumbing (set when AggregateOpContext is allocated).
-    DeterministicAggregateMetadata<E>* meta;
-};
-
 /// Chunked linked list of LeafContrib slots used to collect cascades from
 /// multiple ctx.subtask calls inside a single recurse body. Mirrors
 /// SubtreeChunk in det_reduce_view.cuh — chunks are lazily allocated, each
@@ -332,14 +298,6 @@ struct DetAggregateView {
                                           ///< between this spawn site and the downstream
                                           ///< DETERMINISTIC_AGGREGATE may contain RECURSE /
                                           ///< nested FOR_EACH / SUBFLOW / WHILE_LOOP).
-    uint32_t             depth;          ///< 0 for root, set at allocation as parent.depth + 1.
-                                          ///< Used by Phase 2 per-level materialize dispatch.
-    uint64_t             base_offset;    ///< Phase 2 input: set by parent processing as
-                                          ///< parent.base_offset + parent.slot_offsets[my_slot].
-                                          ///< Phase 2 writes leaves at out_buf[base_offset + ...].
-    void*                op_ctx;         ///< AggregateOpContext<E>* (type-erased; only relevant
-                                          ///< when slots_per_child == 2 / slot type == LeafContrib<E>).
-                                          ///< Inherited from parent at allocation; root allocates.
     uint32_t             _pad;            ///< Pad to keep slot array 8-byte aligned.
     // [fanout * slots_per_child] T slots follow this header in the same allocation.
 
@@ -369,9 +327,7 @@ struct DetAggregateView {
         T*                   parent_slot     = nullptr,
         uint32_t*            parent_pending  = nullptr,
         uint32_t             slots_per_child = 1u,
-        void*                parent_chain    = nullptr,
-        uint32_t             depth           = 0u,
-        void*                op_ctx          = nullptr)
+        void*                parent_chain    = nullptr)
     {
         const uint64_t n_slots     = fanout * static_cast<uint64_t>(slots_per_child);
         const uint64_t slot_bytes  = n_slots * sizeof(T);
@@ -387,9 +343,6 @@ struct DetAggregateView {
         v->pending         = static_cast<uint32_t>(n_slots);
         v->has_subtree     = 0u;
         v->slots_per_child = slots_per_child;
-        v->depth           = depth;
-        v->base_offset     = 0;
-        v->op_ctx          = op_ctx;
         v->_pad            = 0u;
         // Zero the slot bytes so unwritten slots read as LeafContrib{nullptr,0}
         // (or as the zero T for Phase 1 scalar). The walker treats count==0
@@ -401,90 +354,6 @@ struct DetAggregateView {
         return v;
     }
 };
-
-// ── AggregateOpContext registry ops ──────────────────────────────────────
-//
-// View registration: each stride-2 view (slot type LeafContrib<E>) appends
-// itself into `ctx->level_views[depth]` at allocation time. Concurrent
-// growth uses a simple CAS-based spinlock per level to handle racing
-// resizes; in steady state appends are O(1) (atomicAdd to claim a slot).
-
-template<typename E>
-__device__ inline void agg_register_view(
-    AggregateOpContext<E>*               ctx,
-    DetAggregateView<LeafContrib<E>>*    view,
-    uint32_t                             depth)
-{
-    if (ctx == nullptr) return;  // Phase 1/2 stride-1 views don't register
-    if (depth >= AggregateOpContext<E>::MAX_DEPTH) {
-        // Out-of-range — caller assumed cascade was bounded; clamp & rely on
-        // andes_assert in Phase 2 if we actually hit this view.
-        return;
-    }
-    // Update max_depth atomically.
-    atomicMax(&ctx->max_depth, depth);
-
-    // Reserve a slot in level_views[depth]. If capacity insufficient, grow.
-    uint32_t idx;
-    while (true) {
-        idx = atomicAdd(&ctx->level_count[depth], 1u);
-        uint32_t cap = ctx->level_capacity[depth];
-        if (idx < cap) break;
-        // Need to grow. Use spinlock to serialise growth at this level.
-        while (atomicCAS(&ctx->level_grow_lock[depth], 0u, 1u) != 0u) {
-            __nanosleep(50);
-        }
-        // Recheck capacity inside lock — someone else may have grown.
-        uint32_t cur_cap = ctx->level_capacity[depth];
-        if (idx >= cur_cap) {
-            uint32_t new_cap = cur_cap == 0 ? 16u : cur_cap * 2u;
-            while (new_cap <= idx) new_cap *= 2u;
-            void* new_mem = andes::global_malloc(
-                static_cast<uint64_t>(new_cap) * sizeof(void*));
-            andes_assert(new_mem != nullptr,
-                         "agg_register_view: grow alloc failed (depth=", depth,
-                         ", new_cap=", new_cap, ")\n");
-            auto** new_arr = static_cast<DetAggregateView<LeafContrib<E>>**>(new_mem);
-            // Copy old entries.
-            auto** old_arr = ctx->level_views[depth];
-            for (uint32_t k = 0; k < cur_cap; ++k) new_arr[k] = old_arr[k];
-            ctx->level_views[depth]    = new_arr;
-            ctx->level_capacity[depth] = new_cap;
-            __threadfence();
-            if (old_arr != nullptr) andes::global_free(old_arr);
-        }
-        // Release lock and retry the index-vs-capacity check.
-        atomicExch(&ctx->level_grow_lock[depth], 0u);
-        // Re-read capacity; if our idx now fits we can store.
-        if (idx < ctx->level_capacity[depth]) break;
-        // If still out of range (very rare race), loop and re-claim. We
-        // accept the wasted index — level_count was bumped already.
-        // To keep invariants simple we just continue; this is a benign
-        // corner case under heavy contention.
-        break;
-    }
-    if (idx < ctx->level_capacity[depth]) {
-        ctx->level_views[depth][idx] = view;
-        __threadfence();
-    }
-}
-
-/// Initialise a freshly-allocated AggregateOpContext. Caller must global_malloc
-/// the context struct itself; this fills in the bookkeeping.
-template<typename E>
-__device__ inline void agg_op_ctx_init(AggregateOpContext<E>* ctx,
-                                       DeterministicAggregateMetadata<E>* meta) {
-    for (uint32_t d = 0; d < AggregateOpContext<E>::MAX_DEPTH; ++d) {
-        ctx->level_count[d]     = 0u;
-        ctx->level_capacity[d]  = 0u;
-        ctx->level_views[d]     = nullptr;
-        ctx->level_grow_lock[d] = 0u;
-    }
-    ctx->max_depth   = 0u;
-    ctx->out_buf     = nullptr;
-    ctx->total_leaves = 0;
-    ctx->meta        = meta;
-}
 
 }  // namespace andes
 

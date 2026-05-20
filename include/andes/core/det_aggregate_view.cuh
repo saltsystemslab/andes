@@ -16,6 +16,26 @@
  *   Phase 2: lambda returns LocalVector<T>* — leaf copies its contributions
  *            into a per-leaf global buffer and stores (data, count) in its
  *            slot. `DetAggregateView<LeafContrib<T>>`.
+ *   Phase 3: stride-2 layout with `DetAggregateView<LeafContrib<T>>`. Slots
+ *            hold tagged pointers (see "Slot tagging" below) so the cascade
+ *            can stay signal-only and the terminal finalize task does all
+ *            data movement in parallel.
+ *
+ * Slot tagging (Phase 2 / Phase 3 — slot type is LeafContrib<E>):
+ *   `LeafContrib<E>::data` is a pointer; the low 2 bits encode the slot
+ *   kind. All allocations come from gallatin which returns 16-byte aligned
+ *   buffers, so the low 4 bits of any pointer are guaranteed zero.
+ *
+ *     AGG_TAG_LEAF  (0) — `data` is a raw E* buffer of `count` elements.
+ *                         Final data; walker memcpys it and frees it.
+ *     AGG_TAG_VIEW  (1) — `data` is a DetAggregateView<LeafContrib<E>>*
+ *                         whose cascade has finalised. `count` is the
+ *                         total element count across that subtree. The
+ *                         walker recurses into the sub-view.
+ *     AGG_TAG_CHAIN (2) — `data` is an AggregateSubtreeChain<E>* whose
+ *                         drain has finalised. `count` is the total
+ *                         across the chain's chunks. The walker iterates
+ *                         the chain's chunk slots (each tagged again).
  *
  * Determinism contract: the output vector is the in-order concatenation of
  * slot contributions, walking the spawn tree in slot-index order. Across
@@ -52,35 +72,25 @@ struct det_agg_element_of<R, true> {
     using type = typename local_vector_ptr_element_type<R>::type;
 };
 
-/// Per-leaf / per-subtree contribution descriptor.
+/// Per-leaf / per-subtree contribution descriptor for Phase 2 / Phase 3.
 ///
 /// In Phase 1 (stride-1 simple segment, scalar lambda return) slots store
 /// the scalar T directly — `LeafContrib` isn't used.
 ///
-/// In Phase 2 (stride-1, variable-count lambda return) and Phase 3
-/// (stride-2 with recurse / nested for_each / subflow / while_loop), every
-/// slot stores a LeafContrib<T>:
-///   - body slot at index 2k: the leaf's contribution buffer (per-leaf
-///     `data` allocation owned by the slot).
-///   - subtree slot at index 2k+1: the concatenated contribution rolled
-///     up from any ctx.subtask cascade rooted at body k.
-///   - chain chunk slots: each ctx.subtask call's cascade lands one
-///     LeafContrib in a chunk slot; the chain drain concatenates them in
-///     call order and writes a single LeafContrib into the parent's
-///     subtree slot.
+/// In Phase 2 (stride-1, variable-count lambda return) every slot stores a
+/// LeafContrib<T> with `data` pointing at the per-leaf buffer and the low
+/// bits of `data` always zero (untagged — Phase 2 has no sub-views).
+///
+/// In Phase 3 (stride-2 with recurse / nested for_each / subflow / while_loop)
+/// every slot stores a LeafContrib<T> whose `data` field is a TAGGED pointer
+/// (see "Slot tagging" in the file header). The cascade writes tagged slots
+/// signal-only; no data concatenation happens until the terminal finalize
+/// task walks the tree.
 template<typename T>
 struct LeafContrib {
-    T*       data;   ///< global-memory buffer of `count` Ts, owned by this slot
-    uint64_t count;  ///< number of elements at `data`
+    T*       data;   ///< tagged pointer (Phase 3) or raw buffer (Phase 1/2)
+    uint64_t count;  ///< element count in this slot's subtree
 };
-
-/// Trait — is the slot type a LeafContrib<E>? Used in DetAggregateView::allocate
-/// to conditionally sentinel-init body-slot counts (only meaningful for the
-/// Phase 3 stride-2 layout, where the slot type is always LeafContrib<E>).
-template<typename T>
-struct is_leaf_contrib : std::false_type {};
-template<typename E>
-struct is_leaf_contrib<LeafContrib<E>> : std::true_type {};
 
 template<typename T>
 struct DetAggregateView;
@@ -104,22 +114,19 @@ struct AggregateSubtreeChunk {
 ///   - reserves the next chain slot;
 ///   - bumps `count`;
 ///   - atomicAdds `pending` by 1 (one more sub-view cascade owed).
-/// Each sub-view cascade writes its concatenated LeafContrib into its
-/// reserved chain slot and atomicSubs `pending`. The body's
-/// DETERMINISTIC_AGGREGATE op release-decrements `pending` once it has
-/// written the body slot — that release happens after every ctx.subtask
-/// has incremented. Whoever drains `pending` to 0 walks chunks in spawn
-/// order, concatenates all chunk-slot LeafContribs into one fresh global
-/// buffer, writes the resulting LeafContrib into
-/// `parent_view->slots()[subtree_slot_idx]`, atomicOrs `parent_view->has_subtree`,
-/// atomicSubs `parent_view->pending` by 1 (subtree slot claim), and frees
-/// the chain memory plus the per-chunk-slot data buffers.
+/// Each sub-view cascade writes a tagged LeafContrib into its reserved
+/// chain slot (data = tagged sub-view pointer, count = sub-view total) and
+/// atomicSubs `pending`. The body's DETERMINISTIC_AGGREGATE op release-
+/// decrements `pending` once it has written its body slot — that release
+/// happens after every ctx.subtask has incremented. Whoever drains
+/// `pending` to 0 computes chain_total (sum of chunk slot counts), writes
+/// a tagged-chain LeafContrib (data = tagged chain pointer, count =
+/// chain_total) into `parent_view->slots()[subtree_slot_idx]`, atomicOrs
+/// `parent_view->has_subtree`, atomicSubs `parent_view->pending` by 1
+/// (subtree slot claim). The chain and its chunks are NOT freed at drain
+/// time — the terminal finalize task walks them and frees as it goes.
 template<typename T>
 struct AggregateSubtreeChain {
-    // The parent view is always stride-2 with slot type LeafContrib<T>:
-    // chains are only allocated under recurse bodies (which force stride-2),
-    // and the chain's drain writes a LeafContrib<T> into parent_view->slots()
-    // at subtree_slot_idx.
     DetAggregateView<LeafContrib<T>>* parent_view;
     uint64_t                          subtree_slot_idx;  ///< body_slot_idx + 1 in parent_view
     uint32_t                          count;             ///< total ctx.subtask calls; final after body
@@ -155,6 +162,76 @@ __device__ inline LeafContrib<T>* aggregate_subtree_chain_reserve_slot(
     return &chunk->slots[in_chunk];
 }
 
+// ── Slot tagging ──────────────────────────────────────────────────────────
+//
+// LeafContrib<E>::data carries a 2-bit tag in its low bits indicating what
+// kind of payload the slot refers to. All allocations come from gallatin's
+// 16-byte-aligned pool, so the low 4 bits of any pointer are free.
+
+inline constexpr uintptr_t AGG_TAG_MASK  = 0x3ull;
+inline constexpr uintptr_t AGG_TAG_LEAF  = 0x0ull;
+inline constexpr uintptr_t AGG_TAG_VIEW  = 0x1ull;
+inline constexpr uintptr_t AGG_TAG_CHAIN = 0x2ull;
+
+template<typename E>
+__device__ inline E* agg_tag_view(DetAggregateView<LeafContrib<E>>* v) {
+    return reinterpret_cast<E*>(
+        reinterpret_cast<uintptr_t>(v) | AGG_TAG_VIEW);
+}
+
+template<typename E>
+__device__ inline E* agg_tag_chain(AggregateSubtreeChain<E>* c) {
+    return reinterpret_cast<E*>(
+        reinterpret_cast<uintptr_t>(c) | AGG_TAG_CHAIN);
+}
+
+template<typename E>
+__device__ inline uintptr_t agg_slot_tag(const LeafContrib<E>& s) {
+    return reinterpret_cast<uintptr_t>(s.data) & AGG_TAG_MASK;
+}
+
+template<typename E>
+__device__ inline E* agg_untag_leaf(const LeafContrib<E>& s) {
+    return reinterpret_cast<E*>(
+        reinterpret_cast<uintptr_t>(s.data) & ~AGG_TAG_MASK);
+}
+
+template<typename E>
+__device__ inline DetAggregateView<LeafContrib<E>>* agg_untag_view(const LeafContrib<E>& s) {
+    return reinterpret_cast<DetAggregateView<LeafContrib<E>>*>(
+        reinterpret_cast<uintptr_t>(s.data) & ~AGG_TAG_MASK);
+}
+
+template<typename E>
+__device__ inline AggregateSubtreeChain<E>* agg_untag_chain(const LeafContrib<E>& s) {
+    return reinterpret_cast<AggregateSubtreeChain<E>*>(
+        reinterpret_cast<uintptr_t>(s.data) & ~AGG_TAG_MASK);
+}
+
+/// Sum the chunk-slot counts in `chain`. Called at chain drain time to
+/// compute the total element count that the chain represents — written
+/// into the parent subtree slot's `count` field alongside the tagged
+/// chain pointer.
+template<typename E>
+__device__ inline uint64_t aggregate_chain_total(AggregateSubtreeChain<E>* chain) {
+    uint64_t total = 0;
+    AggregateSubtreeChunk<E>* cur = chain->head;
+    uint32_t i = 0;
+    const uint32_t n = chain->count;
+    while (cur != nullptr && i < n) {
+        uint32_t in_chunk = n - i;
+        if (in_chunk > AggregateSubtreeChunk<E>::CAPACITY) {
+            in_chunk = AggregateSubtreeChunk<E>::CAPACITY;
+        }
+        for (uint32_t k = 0; k < in_chunk; ++k) {
+            total += cur->slots[k].count;
+        }
+        i += in_chunk;
+        cur = cur->next;
+    }
+    return total;
+}
+
 template<typename T>
 struct DetAggregateView {
     DetAggregateView<T>* parent;          ///< Cascade-up target. nullptr at the root.
@@ -166,10 +243,10 @@ struct DetAggregateView {
                                           ///< but the chain template is parameterised on E,
                                           ///< not T. nullptr unless this view's cascade
                                           ///< lands in a chain chunk (ctx.subtask spawn).
-    T*                   parent_slot;     ///< Where this view's cascade writes its
-                                          ///< concatenated contribution. Points into
-                                          ///< parent->slots() or a chain chunk's slots.
-                                          ///< nullptr at the root.
+    T*                   parent_slot;     ///< Where this view's cascade writes its tagged
+                                          ///< LeafContrib (data = agg_tag_view(this),
+                                          ///< count = view total). Points into parent->slots()
+                                          ///< or a chain chunk's slots. nullptr at the root.
     uint32_t*            parent_pending;  ///< atomicSub this after writing parent_slot;
                                           ///< nullptr at the root.
     uint64_t             fanout;          ///< Number of direct children at this spawn site.
@@ -197,12 +274,11 @@ struct DetAggregateView {
     /**
      * @brief Allocate a DetAggregateView and zero-initialise its slots.
      *
-     * Slots are written exactly once each (body slots by the
-     * DETERMINISTIC_AGGREGATE leaf handler, subtree slots by the cascade
-     * from a nested view) so the initial slot values don't affect
-     * correctness — but we zero them so unwritten slots look like empty
-     * LeafContrib{nullptr, 0} contributions and so memory-safety tooling
-     * stays quiet.
+     * Slots are zero-initialised so unwritten slots look like empty
+     * LeafContrib{nullptr, 0} contributions to the cascade walker (count==0
+     * → skipped). Body slots are written exactly once by the
+     * DETERMINISTIC_AGGREGATE leaf handler; subtree slots are written
+     * exactly once by a sub-view cascade or chain drain.
      *
      * Defaults match the Phase 1 / Phase 2 root-view shape: no parent,
      * stride-1 layout. Phase 3 spawn sites pass non-null cascade fields.
@@ -230,29 +306,13 @@ struct DetAggregateView {
         v->has_subtree     = 0u;
         v->slots_per_child = slots_per_child;
         v->_pad            = 0u;
-        // Best-effort zero of the slot bytes. The handler will overwrite
-        // every body slot before the cascade reads it; subtree slots stay
-        // zeroed (LeafContrib{nullptr, 0}) when has_subtree==0.
+        // Zero the slot bytes so unwritten slots read as LeafContrib{nullptr,0}
+        // (or as the zero T for Phase 1 scalar). The walker treats count==0
+        // as "skip this slot" — covering both genuinely empty leaves and
+        // pre-claimed body slots (e.g. an outer FOR_EACH whose spawning
+        // thread has no body value).
         char* raw = reinterpret_cast<char*>(v) + sizeof(DetAggregateView<T>);
         for (uint64_t i = 0; i < slot_bytes; ++i) raw[i] = 0;
-
-        // Step 2 of the Phase 3e race diagnosis: for stride-2 views,
-        // initialise body-slot counts to the sentinel ~0u so the cascade
-        // reader can spin past UINT64_MAX-valued slots (= "writer has not
-        // yet committed visibly") instead of incorrectly reading them as
-        // empty. The slot type T is `LeafContrib<E>` when slots_per_child
-        // == 2 (enforced by the FOR_EACH spawn site). Subtree slots (odd
-        // index) stay at count==0 — a subtree-less body legitimately has
-        // no subtree contribution and the cascade reads 0 as "empty".
-        // See docs/issues/phase3e-cascade-race-diagnosis-plan.md Step 2.
-        if constexpr (is_leaf_contrib<T>::value) {
-            if (slots_per_child == 2u) {
-                T* s = v->slots();
-                for (uint64_t k = 0; k < fanout; ++k) {
-                    s[2 * k].count = ~uint64_t{0};   // body slot — must be written
-                }
-            }
-        }
         return v;
     }
 };

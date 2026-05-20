@@ -2533,24 +2533,29 @@ public:
                         if (chain != nullptr) {
                             // Release the body token on the chain. If we're
                             // the last (all sub-view cascades already landed),
-                            // drain the chain into the subtree slot now.
+                            // signal the chain into the parent subtree slot.
                             uint32_t prev_chain = atomicSub(&chain->pending, 1u);
                             if (prev_chain == 1u) {
                                 // Consumer-side fence: the other contributors
-                                // (sub-view cascades) all wrote their
+                                // (sub-view cascades) all wrote their tagged
                                 // LeafContrib into chunk slots then
                                 // __threadfence()'d before their atomicSub
-                                // on chain->pending. Fence here so our
-                                // read in aggregate_chain_concat picks up
-                                // those writes (CUDA atomics don't imply
-                                // ordering on other memory).
+                                // on chain->pending. Fence here so our reads
+                                // of chunk slot counts (in aggregate_chain_total)
+                                // see those writes.
                                 __threadfence();
-                                LeafContrib<det_agg_element_type> chain_contrib =
-                                    aggregate_chain_concat<det_agg_element_type>(chain);
-                                view->slots()[body_slot + 1u] = chain_contrib;
+                                // Deferred-flatten: write a tagged chain
+                                // pointer into the subtree slot. count =
+                                // total elements in the chain (sum of chunk
+                                // slot counts). The chain and its chunks are
+                                // freed by the AggregateFinalizeTask walker.
+                                uint64_t chain_total =
+                                    aggregate_chain_total<det_agg_element_type>(chain);
+                                view->slots()[body_slot + 1u] = LeafContrib<det_agg_element_type>{
+                                    agg_tag_chain<det_agg_element_type>(chain), chain_total
+                                };
                                 atomicOr(&view->has_subtree, 1u);
                                 __threadfence();
-                                andes::global_free(chain);
                                 uint32_t prev_subtree = atomicSub(&view->pending, 1u);
                                 if (prev_subtree == 1u) view_done = true;
                             }
@@ -2563,12 +2568,14 @@ public:
 
                     if (view_done) {
                         if constexpr (agg_needs_subtree) {
-                            // Phase 3: dispatch to aggregate_cascade_finalize,
-                            // which walks the cascade UP from this view and
-                            // decides inline vs parallel-spawn at each level
-                            // (AGG_INLINE_CONCAT_THRESHOLD = 1024 elements).
-                            // At the root it allocates the result CV and
-                            // queues EXTRACT_AGGREGATE_RESULT.
+                            // Phase 3: dispatch to aggregate_cascade_finalize.
+                            // The cascade is signal-only — at each intermediate
+                            // level it writes a tagged LeafContrib into the
+                            // parent slot, atomicSubs parent.pending, and
+                            // either stops or continues up. At root it
+                            // submits AggregateFinalizeTask (TILE=256 threads)
+                            // which walks subtrees in parallel and copies
+                            // leaf data into the output buffer.
                             using E = det_agg_element_type;
                             ctx.current_task->det_aggregate_view = nullptr;
                             aggregate_cascade_finalize<E, TaskPathType, TaskIndex + 1,

@@ -748,19 +748,9 @@ int test_bug11_legacy_reducer_stress() {
     ensure_reducer_allocator_initialized();
 
     // Compile-time coverage of every first_field_of `if constexpr` arm.
-    // These live INSIDE the function on purpose: at namespace scope they
-    // trigger eager instantiation that conflicts with later-defined
-    // flow machinery in the same TU (Bug8's flow_template instantiates
-    // TraceFlowTypes, and an early reference to
-    // `is_first_field_decomposable_v<CudaTuple<...>>` pulls the trace
-    // chain's private NextContext into scope before the surrounding
-    // class is complete). Function-body scope evaluates them at
-    // instantiation time, after the file's templates are stable.
-    //
-    // The Bug11Pair predicate asserts at namespace scope (above) are
-    // safe — they instantiate the predicate on a type defined LATER in
-    // this TU than any in-flight TraceFlowTypes instantiation, so the
-    // dependency is one-directional.
+    // Function-scope is fine — the NVCC two-phase-lookup bug that used to
+    // require this scoping was fixed by making TraceFlowTypes' helpers
+    // public (finalized_flow.cuh).
     {
         // Scalar arithmetic path
         static_assert(andes::is_first_field_decomposable_v<int>,
@@ -768,10 +758,9 @@ int test_bug11_legacy_reducer_stress() {
         static_assert(andes::is_first_field_decomposable_v<uint64_t>,
                       "uint64_t must take the fast path");
 
-        // CudaTuple path: covered by Bug8FanOutTransformFilterReduce
-        // (cannot add a predicate static_assert here without triggering
-        // an NVCC instantiation-order issue with TraceFlowTypes — see
-        // commit notes for bug11)
+        // CudaTuple path
+        static_assert(andes::is_cuda_tuple_v<CudaTuple<int32_t, int32_t>>);
+        static_assert(andes::is_first_field_decomposable_v<CudaTuple<int32_t, int32_t>>);
 
         // Aggregate paths with various field counts
         struct OneFieldAgg   { int a; };

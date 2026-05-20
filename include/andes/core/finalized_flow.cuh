@@ -454,42 +454,52 @@ struct ComputeIntermediateResult {
 
 template<typename Context, typename ExecutorType, typename FirstHolder, typename... RestHolders, typename... Args>
 struct TraceFlowTypes<Context, flow<ExecutorType, FirstHolder, RestHolders...>, Args...> {
-private:
+    // All helper members are public on purpose. They USED to be `private:`
+    // for hygiene, but with NVCC 12.8 that triggered a two-phase-lookup
+    // bug: if a TU first instantiates a flow that pulls TraceFlowTypes
+    // through its public `type` alias, and then later references one of
+    // the inner types (e.g. by mentioning the same CudaTuple<...>
+    // specialisation at namespace scope), the access check is re-run in
+    // external context and `NextContext` was no longer accessible —
+    // producing a `private within this context` error that surfaced at
+    // the *user's* later reference even though their code didn't touch
+    // NextContext. See andes/correctness_tests bug11 commit notes and
+    // debug/cudatuple_static_assert_repro.cu for the minimal triage.
     static constexpr bool is_carry = FirstHolder::operation == operator_type::CARRY;
     static constexpr bool is_readd = FirstHolder::operation == operator_type::READD;
-    
+
     // Safe access to Context::carried_type (defaults to CudaTuple<> if missing)
     template<typename C, typename = void>
     struct GetContextCarried { using type = CudaTuple<>; };
     template<typename C>
     struct GetContextCarried<C, std::void_t<typename C::carried_type>> { using type = typename C::carried_type; };
     using ctx_carried = typename GetContextCarried<std::remove_reference_t<Context>>::type;
-    
+
     // For CARRY: extract carried type (first element of nested result)
     template<typename H, typename = void>
     struct CarryExtract { using type = ctx_carried; };
-    
+
     template<typename H>
     struct CarryExtract<H, std::enable_if_t<H::operation == operator_type::CARRY>> {
         using nested = typename H::template result_type_with_args<std::remove_reference_t<Context>, Args...>;
         using type = std::decay_t<decltype(std::declval<nested>().template get<0>())>;
     };
-    
+
     using next_carried = std::conditional_t<is_carry, typename CarryExtract<FirstHolder>::type,
                          std::conditional_t<is_readd, CudaTuple<>, ctx_carried>>;
-    
+
     // Lightweight context wrapper that just carries the carried_type
     struct NextContext : DummyContext {
         using carried_type = next_carried;
     };
-    
+
     // For READD: concat current args with carried
     using NormalResult = typename ComputeIntermediateResult<std::remove_reference_t<Context>, FirstHolder, Args...>::type;
     using ReaddResult = typename ConcatTuples<CudaTuple<Args...>, ctx_carried>::type;
     using IntermediateResult = std::conditional_t<is_readd, ReaddResult, NormalResult>;
-    
+
     using NextArgsTuple = typename ExtractCudaTupleTypes<IntermediateResult>::tuple_type;
-public:
+
     using type = typename TraceFlowTypesHelper<NextContext, flow<ExecutorType, RestHolders...>, NextArgsTuple>::type;
 };
 

@@ -106,28 +106,127 @@ struct FirstOfPack {
     }
 };
 
+/// Aggregate field-count probe. Uses the classic `universal_init` SFINAE
+/// trick: a class with an implicit conversion to any type, used to brace-
+/// initialise the target. `T{any{}, any{}, ...}` is well-formed iff T can
+/// accept that many initialisers — which holds for aggregates with N or
+/// more declared fields (extras default-init when N is below the count).
+///
+/// Combined with the largest-first ladder below, this finds the EXACT
+/// field count for an aggregate (the maximum N for which N+1 initialisers
+/// no longer compiles).
+struct first_field_universal_init {
+    template<typename U> constexpr operator U() const noexcept;
+};
+
+template<typename T, size_t N, typename Indices = std::make_index_sequence<N>, typename = void>
+struct is_brace_constructible_n : std::false_type {};
+
+template<typename T, size_t N, size_t... Is>
+struct is_brace_constructible_n<T, N, std::index_sequence<Is...>,
+    std::void_t<decltype(T{((void)Is, first_field_universal_init{})...})>>
+    : std::true_type {};
+
+template<typename T, size_t N>
+inline constexpr bool is_brace_constructible_n_v = is_brace_constructible_n<T, N>::value;
+
+/// Exact aggregate field count in [1..8], else 0 (meaning "not in range,
+/// use slow path"). We search for the unique N where `T{N initialisers}`
+/// compiles AND `T{N+1 initialisers}` fails. That excludes both
+/// over-estimates (an N-field struct where extras default-init makes
+/// `T{N-K args}` compile for any K <= N) and out-of-range types: a
+/// 9-field aggregate has `T{8 args}` succeeding (9th default-init'd) so
+/// a naive max-search returns 8, but `auto [a,b,c,d,e,f,g,h] = v` would
+/// then fail because the structured binding requires EXACTLY 9 names
+/// for a 9-field aggregate. The N+1-fails clause catches that.
+template<typename T, size_t Probe>
+struct aggregate_field_count_at_or_below
+    : std::integral_constant<size_t,
+        (is_brace_constructible_n_v<T, Probe>
+         && !is_brace_constructible_n_v<T, Probe + 1>)
+            ? Probe
+            : aggregate_field_count_at_or_below<T, Probe - 1>::value> {};
+
+template<typename T>
+struct aggregate_field_count_at_or_below<T, 0> : std::integral_constant<size_t, 0> {};
+
+template<typename T>
+inline constexpr size_t aggregate_field_count_v =
+    aggregate_field_count_at_or_below<T, 8>::value;
+
 /// Extract the FIRST field of a value type for the reducer-first-writer
 /// check. The REDUCE handler compares `first_field_of(old_value)` to
 /// `first_field_of(default_value())` to decide whether the calling thread
 /// was the unique first writer of the accumulator. Using the whole value
 /// is unsafe for multi-field reducers because separate per-field atomics
-/// can race — see the comment at the call site (andes_fuzz bug #8).
+/// can race — see the comment at the call site (andes_fuzz bugs #8 + #11).
 ///
-/// Multi-field reducers must return a CudaTuple from `accumulate()` (the
-/// natural way to model "old value of each atomic write" anyway); the
-/// tuple gets unpacked via `.apply()` into the variadic `FirstOfPack`,
-/// which returns its first arg. Single-field reducers return a scalar
-/// directly — that scalar IS the single-element pack, so the variadic
-/// trivially returns it unchanged. Safe for built-in types and any
-/// user struct alike — no decomposition of opaque structs is attempted.
+/// Three viable code shapes covered by the fast path:
+///   - `CudaTuple<Ts...>`     — unpack via `.apply(FirstOfPack{})`
+///   - Built-in scalar         — value IS its own first field
+///   - Aggregate struct (1..8 fields) — structured-binding decomposition
+///     after probing the field count via `aggregate_field_count_v`. This
+///     lets opaque multi-field reducers (e.g. `Pair{int a, int b}` with
+///     legacy `accumulate(Pair*, Pair) -> Pair`) get the cheap value-
+///     compare gate the runtime relies on for unique-writer detection.
+///
+/// Anything else falls through to whole-value compare and the REDUCE
+/// handler takes the unconditional-`try_finalize()` slow path (correct
+/// but pays one atomicCAS per block-rank-0 thread). The
+/// `is_first_field_decomposable_v` predicate below tells the runtime
+/// when the fast path is safe.
+///
+/// Convention: when the user reducer's `accumulate()` performs multiple
+/// atomic ops, the FIRST atomic in source order must correspond to the
+/// FIRST field of the returned value (e.g. the first atomicAdd targets
+/// `acc->a` and the return is `{a, b}` not `{b, a}`). Reducers that
+/// violate this convention may fail unique-writer detection.
 template<typename T>
 __host__ __device__ constexpr auto first_field_of(const T& v) {
     if constexpr (is_cuda_tuple_v<T>) {
         return v.apply(FirstOfPack{});
+    } else if constexpr (std::is_arithmetic_v<T>) {
+        return v;
+    } else if constexpr (std::is_aggregate_v<T>) {
+        constexpr size_t N = aggregate_field_count_v<T>;
+        if constexpr      (N == 1) { auto& [a] = v; return a; }
+        else if constexpr (N == 2) { auto& [a, b] = v; return a; }
+        else if constexpr (N == 3) { auto& [a, b, c] = v; return a; }
+        else if constexpr (N == 4) { auto& [a, b, c, d] = v; return a; }
+        else if constexpr (N == 5) { auto& [a, b, c, d, e] = v; return a; }
+        else if constexpr (N == 6) { auto& [a, b, c, d, e, f] = v; return a; }
+        else if constexpr (N == 7) { auto& [a, b, c, d, e, f, g] = v; return a; }
+        else if constexpr (N == 8) { auto& [a, b, c, d, e, f, g, h] = v; return a; }
+        else                       { return v; }  // 0 fields or > 8 — slow path
     } else {
-        return FirstOfPack{}(v);
+        return v;
     }
 }
+
+/// True when `first_field_of(T)` returns a strict subobject (or the value
+/// itself, for scalars and CudaTuple). False for opaque types we can't
+/// decompose — the REDUCE handler then uses the unconditional
+/// `try_finalize()` slow path instead of relying on value-compare.
+///
+/// Dispatched via partial specialization rather than a single
+/// `inline constexpr bool ... = A || B || (C && D)` expression on purpose:
+/// the latter ODR-uses `aggregate_field_count_v<T>` for EVERY T it sees,
+/// which triggered eager template instantiation that conflicted with
+/// later-defined flow machinery in the same TU during testing. The
+/// specialization below only instantiates `aggregate_field_count_v<T>`
+/// when `is_aggregate_v<T>` is actually true.
+template<typename T, bool = std::is_aggregate_v<T>>
+struct is_first_field_decomposable
+    : std::bool_constant<is_cuda_tuple_v<T> || std::is_arithmetic_v<T>> {};
+
+template<typename T>
+struct is_first_field_decomposable<T, /*is_aggregate=*/true>
+    : std::bool_constant<(aggregate_field_count_v<T> >= 1)
+                       && (aggregate_field_count_v<T> <= 8)> {};
+
+template<typename T>
+inline constexpr bool is_first_field_decomposable_v =
+    is_first_field_decomposable<T>::value;
 
 /// Convenience alias for finding REDUCE operations
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
@@ -1761,15 +1860,21 @@ public:
                         should_finalize = ctx.is_first;
                     } else {
                         using old_t = std::decay_t<decltype(old_value)>;
-                        if constexpr (is_cuda_tuple_v<old_t> ||
-                                      std::is_arithmetic_v<old_t>) {
+                        if constexpr (is_first_field_decomposable_v<old_t>) {
+                            // Fast path: pick a single scalar discriminator
+                            // via first_field_of (CudaTuple get<0>, scalar
+                            // identity, or aggregate structured-binding).
+                            // Exactly one thread sees first_field == identity,
+                            // so try_finalize() is only paid once.
                             const auto old_first    = first_field_of(old_value);
                             const auto default_first = first_field_of(reducer_type::default_value());
                             should_finalize = (old_first == default_first) && reducer.try_finalize();
                         } else {
-                            // Opaque user struct (or anything else first_field_of
-                            // can't see through). Rely on the atomicCAS in
-                            // try_finalize() for the unique-writer guarantee.
+                            // Slow path: opaque non-aggregate (>8 fields, or
+                            // a non-aggregate class type). Rely on the
+                            // atomicCAS in try_finalize() for unique-writer
+                            // guarantee. Costs one atomicCAS per block-rank-0
+                            // thread per task.
                             should_finalize = reducer.try_finalize();
                         }
                     }

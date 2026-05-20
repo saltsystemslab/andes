@@ -685,6 +685,21 @@ struct Bug11Pair {
     }
 };
 
+// Compile-time sanity that the REDUCE first-writer fast path actually
+// activates for `Bug11Pair`. If this regresses (e.g. someone adds a
+// non-trivial ctor that breaks the aggregate property), the field-count
+// probe will return 0 and the runtime will silently fall back to the
+// per-thread-atomicCAS slow path. Failing here is the loud signal.
+static_assert(std::is_aggregate_v<Bug11Pair>,
+              "Bug11Pair must stay a plain aggregate so first_field_of "
+              "can decompose it via structured bindings");
+static_assert(andes::aggregate_field_count_v<Bug11Pair> == 2,
+              "aggregate_field_count_v<Bug11Pair> probe should find 2 fields");
+static_assert(andes::is_first_field_decomposable_v<Bug11Pair>,
+              "Bug11Pair must take the fast first-writer path "
+              "(otherwise the REDUCE handler pays a per-block atomicCAS)");
+
+
 struct Bug11FanOut {
     template<typename Ctx>
     __device__ DIMS<1> operator()(Ctx&, uint32_t /*seed*/, uint32_t count) const {
@@ -731,6 +746,63 @@ struct Bug11LegacyPairSumReducer {
 
 int test_bug11_legacy_reducer_stress() {
     ensure_reducer_allocator_initialized();
+
+    // Compile-time coverage of every first_field_of `if constexpr` arm.
+    // These live INSIDE the function on purpose: at namespace scope they
+    // trigger eager instantiation that conflicts with later-defined
+    // flow machinery in the same TU (Bug8's flow_template instantiates
+    // TraceFlowTypes, and an early reference to
+    // `is_first_field_decomposable_v<CudaTuple<...>>` pulls the trace
+    // chain's private NextContext into scope before the surrounding
+    // class is complete). Function-body scope evaluates them at
+    // instantiation time, after the file's templates are stable.
+    //
+    // The Bug11Pair predicate asserts at namespace scope (above) are
+    // safe — they instantiate the predicate on a type defined LATER in
+    // this TU than any in-flight TraceFlowTypes instantiation, so the
+    // dependency is one-directional.
+    {
+        // Scalar arithmetic path
+        static_assert(andes::is_first_field_decomposable_v<int>,
+                      "int must take the fast path");
+        static_assert(andes::is_first_field_decomposable_v<uint64_t>,
+                      "uint64_t must take the fast path");
+
+        // CudaTuple path: covered by Bug8FanOutTransformFilterReduce
+        // (cannot add a predicate static_assert here without triggering
+        // an NVCC instantiation-order issue with TraceFlowTypes — see
+        // commit notes for bug11)
+
+        // Aggregate paths with various field counts
+        struct OneFieldAgg   { int a; };
+        struct ThreeFieldAgg { int a; int b; int c; };
+        struct EightFieldAgg { int a, b, c, d, e, f, g, h; };
+        struct NineFieldAgg  { int a, b, c, d, e, f, g, h, i; };
+
+        static_assert(andes::aggregate_field_count_v<OneFieldAgg>   == 1);
+        static_assert(andes::aggregate_field_count_v<ThreeFieldAgg> == 3);
+        static_assert(andes::aggregate_field_count_v<EightFieldAgg> == 8);
+        static_assert(andes::is_first_field_decomposable_v<OneFieldAgg>);
+        static_assert(andes::is_first_field_decomposable_v<ThreeFieldAgg>);
+        static_assert(andes::is_first_field_decomposable_v<EightFieldAgg>);
+
+        // > 8 fields: probe's "N+1 must fail" clause must return 0 so
+        // the runtime takes the slow path. Over-estimating (returning 8
+        // when N=9) would cause `auto [a..h]=v` to fail at instantiation
+        // time on a 9-field struct.
+        static_assert(andes::aggregate_field_count_v<NineFieldAgg> == 0,
+                      "9-field aggregate must report 0 (over-cap)");
+        static_assert(!andes::is_first_field_decomposable_v<NineFieldAgg>);
+
+        // Non-aggregate class (user-declared ctor) must NOT be marked
+        // decomposable — slow path.
+        struct NotAggregate {
+            __host__ __device__ NotAggregate() : v(0) {}
+            int v;
+        };
+        static_assert(!std::is_aggregate_v<NotAggregate>);
+        static_assert(!andes::is_first_field_decomposable_v<NotAggregate>);
+    }
 
     TestExecutor* executor = TestExecutor::generate_on_device(
         /*n_queues*/ 32, /*tasks_per_queue*/ 4096,

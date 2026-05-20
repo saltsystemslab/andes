@@ -517,58 +517,65 @@ public:
                     using E_local = typename det_agg_element_of<det_agg_lambda_return_local>::type;
                     using SlotT_local = LeafContrib<E_local>;
 
-                    auto* parent_view = static_cast<DetAggregateView<SlotT_local>*>(
-                        current_task->det_aggregate_view);
-                    andes_assert(parent_view != nullptr,
-                                 "ctx.subtask: parent task has no det_aggregate_view — recurse body running outside a deterministic_aggregate flow?\n");
+                    // Phase 3 (stride-2) cascade now uses AggNode + AggChain
+                    // (see agg_phase3.cuh). The parent task carries an
+                    // AggNode* via det_aggregate_view; this ctx.subtask call
+                    // appends a slot to the body's AggChain and allocates a
+                    // sub-AggNode whose cascade lands in that chain slot.
+                    using ParentNodeT = AggNode<E_local>;
+                    using ChainT      = AggChain<E_local>;
+                    using SlotT       = AggSlot<E_local>;
 
-                    // Caller's body slot in parent_view; subtree slot is at body_slot + 1.
-                    uint64_t body_slot = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
-                    uint64_t subtree_slot = body_slot + 1u;
+                    auto* parent_node = static_cast<ParentNodeT*>(
+                        current_task->det_aggregate_view);
+                    andes_assert(parent_node != nullptr,
+                                 "ctx.subtask: parent task has no AggNode — recurse body running outside a deterministic_aggregate flow?\n");
+
+                    const uint64_t body_slot = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                    const uint32_t subtree_slot_idx = static_cast<uint32_t>(body_slot + 1u);
 
                     // Lazy chain allocation on first ctx.subtask in this body.
-                    auto* chain = static_cast<AggregateSubtreeChain<E_local>*>(det_subtask_chain);
+                    auto* chain = static_cast<ChainT*>(det_subtask_chain);
                     if (chain == nullptr) {
-                        void* cmem = andes::global_malloc(sizeof(AggregateSubtreeChain<E_local>));
+                        void* cmem = andes::global_malloc(sizeof(ChainT));
                         andes_assert(cmem != nullptr,
-                                     "ctx.subtask: failed to allocate AggregateSubtreeChain\n");
-                        chain = static_cast<AggregateSubtreeChain<E_local>*>(cmem);
-                        chain->parent_view      = parent_view;
-                        chain->subtree_slot_idx = subtree_slot;
-                        chain->count            = 0u;
-                        // Start at 1 — body's DETERMINISTIC_AGGREGATE op
-                        // releases this token after writing its body slot.
-                        chain->pending          = 1u;
-                        chain->head             = nullptr;
-                        chain->tail             = nullptr;
+                                     "ctx.subtask: AggChain alloc failed\n");
+                        chain = static_cast<ChainT*>(cmem);
+                        chain->parent_node     = parent_node;
+                        chain->parent_slot_idx = subtree_slot_idx;
+                        chain->count           = 0u;
+                        chain->pending         = 1u;  // body release token
+                        chain->_pad            = 0u;
+                        chain->total_elements  = 0;
+                        chain->head            = nullptr;
+                        chain->tail            = nullptr;
                         det_subtask_chain = static_cast<void*>(chain);
                     }
 
-                    // Reserve a chain slot for this call's sub-view cascade.
-                    LeafContrib<E_local>* slot_ptr =
-                        aggregate_subtree_chain_reserve_slot<E_local>(chain);
+                    SlotT* slot_ptr = agg_chain_reserve_slot<E_local>(chain);
                     andes_assert(slot_ptr != nullptr,
-                                 "ctx.subtask: failed to allocate AggregateSubtreeChunk\n");
+                                 "ctx.subtask: AggChunk reserve_slot failed\n");
 
-                    // Outstanding sub-view cascades += 1; decremented when
-                    // the sub-view's cascade lands its LeafContrib in slot_ptr.
+                    // Sub-view cascade owes one decrement on chain.pending
+                    // when it lands its tagged-CHILD slot.
                     atomicAdd(&chain->pending, 1u);
 
-                    // Allocate sub-DetAggregateView for the spawned subtask.
-                    // Always stride-2: a recurse body that calls ctx.subtask
-                    // can recurse further, so its sub-view needs body+subtree
-                    // slots too.
-                    auto* sub_view = DetAggregateView<SlotT_local>::allocate(
-                        /*fanout=*/spawn_count,
-                        /*parent=*/nullptr,             // cascade is into chain, not into a parent DAV
+                    // Allocate sub-AggNode for the spawned subtask. Stride-2.
+                    // Inherits op context from the parent.
+                    const uint32_t sub_fanout = static_cast<uint32_t>(spawn_count) * 2u;
+                    auto* sub_node = agg_node_alloc<E_local>(
+                        parent_node->op,
+                        /*parent=*/nullptr,        // cascade goes through chain
                         /*parent_slot=*/slot_ptr,
                         /*parent_pending=*/&chain->pending,
-                        /*slots_per_child=*/2u,
-                        /*parent_chain=*/static_cast<void*>(chain));
-                    andes_assert(sub_view != nullptr,
-                                 "ctx.subtask: failed to allocate sub-DetAggregateView (M=", spawn_count, ")\n");
+                        /*parent_chain=*/chain,
+                        /*fanout=*/sub_fanout,
+                        /*depth=*/parent_node->depth + 1u);
+                    andes_assert(sub_node != nullptr,
+                                 "ctx.subtask: AggNode alloc failed (M=", spawn_count, ")\n");
+                    agg_node_register<E_local>(parent_node->op, sub_node);
 
-                    new_task->det_aggregate_view = static_cast<void*>(sub_view);
+                    new_task->det_aggregate_view = static_cast<void*>(sub_node);
                     new_task->det_view_array    = nullptr;
                     new_task->det_view_slot_idx = 0;
                     new_task->det_subtask_count = 0;

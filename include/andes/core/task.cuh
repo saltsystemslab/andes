@@ -34,6 +34,8 @@
 #include <andes/core/det_reduce_join.cuh>
 #include <andes/core/det_aggregate_view.cuh>
 #include <andes/core/det_aggregate_join.cuh>
+#include <andes/core/agg_phase3.cuh>
+#include <andes/core/agg_phase3_join.cuh>
 #include <andes/core/wave.cuh>
 #include <andes/core/frontier.cuh>
 
@@ -1917,40 +1919,83 @@ public:
                             LeafContrib<det_agg_element_type>,
                             det_agg_element_type>;
 
-                        // Nested case: this FOR_EACH-spawning thread already
-                        // sits inside a parent DetAggregateView (allocated
-                        // by an enclosing FOR_EACH). Its sub-view cascades
-                        // into the calling task's subtree slot at
-                        //   parent_slot = &parent_view->slots[body_slot + 1]
-                        // The calling thread itself has no body to write,
-                        // so it pre-claims the (unused) body slot in the
-                        // parent (atomicSub by slots_per_child - 1 = 1).
-                        // For Phase 3c the parent is always stride-2 with
-                        // slot type LeafContrib<E>, matching det_agg_slot_type.
-                        auto* cur_view_agg = static_cast<DetAggregateView<det_agg_slot_type>*>(
-                            ctx.current_task->det_aggregate_view);
-                        det_agg_slot_type* agg_parent_slot   = nullptr;
-                        uint32_t*          agg_parent_pending = nullptr;
-                        if (cur_view_agg != nullptr) {
-                            uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                            agg_parent_slot    = &cur_view_agg->slots()[base + 1];
-                            agg_parent_pending = &cur_view_agg->pending;
-                            // Claim the unused body slot at `base`. The
-                            // subtree slot at base+1 is claimed when this
-                            // new sub-view's cascade lands its LeafContrib.
-                            atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
-                        }
+                        if constexpr (agg_needs_subtree) {
+                            // Phase 3 path — new AggNode/AggOp structures
+                            // (see agg_phase3.cuh).
+                            using NodeT = AggNode<det_agg_element_type>;
+                            using OpT   = AggOp<det_agg_element_type>;
+                            using SlotT = AggSlot<det_agg_element_type>;
 
-                        auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
-                            total_size,
-                            /*parent=*/cur_view_agg,
-                            /*parent_slot=*/agg_parent_slot,
-                            /*parent_pending=*/agg_parent_pending,
-                            /*slots_per_child=*/agg_slots_per_child);
-                        andes_assert(new_agg_view != nullptr,
-                                     "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
-                        spawned_agg_view_ptr = static_cast<void*>(new_agg_view);
-                        __threadfence();
+                            auto* parent_node = static_cast<NodeT*>(
+                                ctx.current_task->det_aggregate_view);
+                            SlotT*    agg_parent_slot   = nullptr;
+                            uint32_t* agg_parent_pending = nullptr;
+                            OpT*      op_ctx     = nullptr;
+                            uint32_t  new_depth  = 0u;
+
+                            if (parent_node != nullptr) {
+                                // Nested FOR_EACH spawn — sub-node cascades
+                                // into a stride-2 subtree slot in the parent.
+                                op_ctx    = parent_node->op;
+                                new_depth = parent_node->depth + 1u;
+                                uint64_t base = ctx.current_task->det_view_slot_idx
+                                              + ctx.get_task_id() * SLOTS_PER_CHILD;
+                                agg_parent_slot    = &parent_node->slots()[base + 1u];
+                                agg_parent_pending = &parent_node->pending;
+                                // Pre-claim the unused body slot (the spawn
+                                // site itself has no value to write).
+                                atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
+                            } else {
+                                // Root spawn — allocate the AggOp this whole
+                                // operation's cascade will share.
+                                using meta_t = DeterministicAggregateMetadata<det_agg_element_type>;
+                                auto* meta_at_spawn = reinterpret_cast<meta_t*>(
+                                    ctx.current_task->reducer_ptr);
+                                void* op_mem = andes::global_malloc(sizeof(OpT));
+                                andes_assert(op_mem != nullptr,
+                                             "FOR_EACH/det_agg: AggOp alloc failed\n");
+                                op_ctx = static_cast<OpT*>(op_mem);
+                                agg_op_init<det_agg_element_type>(
+                                    op_ctx, static_cast<void*>(meta_at_spawn));
+                            }
+
+                            // Stride-2 cascade: each child gets 2 slots
+                            // (body + subtree), so slot count = total*2.
+                            const uint32_t node_fanout =
+                                static_cast<uint32_t>(total_size) * 2u;
+                            auto* new_node = agg_node_alloc<det_agg_element_type>(
+                                op_ctx, parent_node, agg_parent_slot,
+                                agg_parent_pending, /*parent_chain=*/nullptr,
+                                node_fanout, new_depth);
+                            andes_assert(new_node != nullptr,
+                                         "FOR_EACH/det_agg: AggNode alloc failed (fanout=",
+                                         total_size, ")\n");
+                            agg_node_register<det_agg_element_type>(op_ctx, new_node);
+                            spawned_agg_view_ptr = static_cast<void*>(new_node);
+                            __threadfence();
+                        } else {
+                            // Phase 1/2 path — existing DetAggregateView code.
+                            auto* cur_view_agg = static_cast<DetAggregateView<det_agg_slot_type>*>(
+                                ctx.current_task->det_aggregate_view);
+                            det_agg_slot_type* agg_parent_slot   = nullptr;
+                            uint32_t*          agg_parent_pending = nullptr;
+                            if (cur_view_agg != nullptr) {
+                                uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                                agg_parent_slot    = &cur_view_agg->slots()[base + 1];
+                                agg_parent_pending = &cur_view_agg->pending;
+                                atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
+                            }
+                            auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
+                                total_size,
+                                /*parent=*/cur_view_agg,
+                                /*parent_slot=*/agg_parent_slot,
+                                /*parent_pending=*/agg_parent_pending,
+                                /*slots_per_child=*/agg_slots_per_child);
+                            andes_assert(new_agg_view != nullptr,
+                                         "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
+                            spawned_agg_view_ptr = static_cast<void*>(new_agg_view);
+                            __threadfence();
+                        }
                     }
 
                     // Create next task with the dims (N_DIMS deduced from dims)
@@ -2460,6 +2505,110 @@ public:
                     det_agg_element_type>;
                 using det_agg_meta_type = DeterministicAggregateMetadata<det_agg_element_type>;
                 auto* meta_for_return = static_cast<det_agg_meta_type*>(ctx.current_task->reducer_ptr);
+
+                if constexpr (agg_needs_subtree) {
+                    // ── Phase 3 path: new AggNode / AggOp / AggSlot. ──
+                    // The cascade is built via agg_cascade_up; Phase 2 and
+                    // Phase 3 finalisation happen via AggMaterializeLevelTask /
+                    // AggEpilogueTask (see agg_phase3_join.cuh).
+                    using EE   = det_agg_element_type;
+                    using NodeT = AggNode<EE>;
+                    using SlotT = AggSlot<EE>;
+                    using ChainT = AggChain<EE>;
+
+                    if (ctx.get_block_rank() == 0) {
+                        auto element = current_args.apply_with_context(holder.lambda, ctx);
+                        auto* node = static_cast<NodeT*>(ctx.current_task->det_aggregate_view);
+                        andes_assert(node != nullptr,
+                                     "DET_AGGREGATE Phase 3: AggNode is null\n");
+
+                        const uint32_t spc = 2u;  // Phase 3 is always stride-2
+                        const uint64_t body_slot =
+                            ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                        andes_assert(body_slot < node->fanout,
+                                     "DET_AGGREGATE Phase 3: body_slot ", body_slot,
+                                     " out of bounds (fanout=", node->fanout, ")\n");
+
+                        // Write leaf data into body_slot.
+                        if constexpr (det_agg_is_vec) {
+                            uint64_t count = (element != nullptr) ? element->size() : 0;
+                            EE* buf = nullptr;
+                            if (count > 0) {
+                                void* bm = andes::global_malloc(count * sizeof(EE));
+                                andes_assert(bm != nullptr,
+                                             "DET_AGGREGATE Phase 3 vec: buf alloc failed (count=",
+                                             count, ")\n");
+                                buf = static_cast<EE*>(bm);
+                                for (uint64_t j = 0; j < count; ++j) buf[j] = (*element)[j];
+                            }
+                            node->slots()[body_slot] = SlotT{
+                                count, agg_pack_leaf<EE>(buf)
+                            };
+                            if (element != nullptr) element->release();
+                        } else {
+                            // Scalar — try inline; fallback to leaf buf.
+                            if constexpr (agg_inline_fits<EE>::value) {
+                                node->slots()[body_slot] = SlotT{
+                                    1u,
+                                    agg_pack_inline_p3<EE>(static_cast<EE>(element))
+                                };
+                            } else {
+                                void* bm = andes::global_malloc(sizeof(EE));
+                                andes_assert(bm != nullptr,
+                                             "DET_AGGREGATE Phase 3 scalar: buf alloc failed\n");
+                                auto* buf = static_cast<EE*>(bm);
+                                buf[0] = static_cast<EE>(element);
+                                node->slots()[body_slot] = SlotT{
+                                    1u, agg_pack_leaf<EE>(buf)
+                                };
+                            }
+                        }
+                        __threadfence();
+
+                        // Decrement pending; handle chain release.
+                        bool node_done = false;
+                        auto* chain = static_cast<ChainT*>(ctx.det_subtask_chain);
+                        const uint32_t dec = (chain == nullptr) ? spc : 1u;
+                        uint32_t prev_node = atomicSub(&node->pending, dec);
+                        node_done = (prev_node == dec);
+
+                        if (chain != nullptr) {
+                            uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                            if (prev_chain == 1u) {
+                                __threadfence();
+                                uint64_t chain_total = agg_chain_total<EE>(chain);
+                                chain->total_elements = chain_total;
+                                node->slots()[body_slot + 1u] = SlotT{
+                                    chain_total, agg_pack_chain<EE>(chain)
+                                };
+                                __threadfence();
+                                uint32_t prev_sub = atomicSub(&node->pending, 1u);
+                                if (prev_sub == 1u) node_done = true;
+                            }
+                        }
+
+                        if (node_done) {
+                            ctx.current_task->det_aggregate_view = nullptr;
+                            agg_cascade_up<EE, TaskPathType, TaskIndex + 1,
+                                           InitialArgsTuple,
+                                           std::decay_t<decltype(current_args)>,
+                                           std::remove_reference_t<decltype(*ctx.executor)>>(
+                                node, task_path_ptr, ctx.executor, current_args,
+                                this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr,
+                                meta_for_return->guaranteed_first, ctx.round);
+                        }
+                    }
+
+                    ctx.filter_passed = false;
+                    ConcurrentVector<det_agg_element_type>* vec_for_return = nullptr;
+                    if (meta_for_return != nullptr) {
+                        vec_for_return = meta_for_return->vector;
+                    }
+                    return make_arg_pack(vec_for_return);
+                }
+
+                // ── Phase 1/2 path: existing DetAggregateView code below. ──
 
                 if (ctx.get_block_rank() == 0) {
                     auto element = current_args.apply_with_context(holder.lambda, ctx);

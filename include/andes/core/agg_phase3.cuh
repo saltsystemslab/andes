@@ -65,13 +65,9 @@ inline constexpr uint64_t AGG_KIND_CHILD  = 0x1ull;
 inline constexpr uint64_t AGG_KIND_CHAIN  = 0x2ull;
 inline constexpr uint64_t AGG_KIND_INLINE = 0x3ull;
 
-/// Whether sizeof(E) fits in the inline-encoded payload (62 high bits of
-/// `tagged`). Gated on sizeof(E) <= 4 so the bit-cast through uint32_t is
-/// unambiguous (covers int, float, uint32, smaller).
-template<typename E>
-struct agg_inline_fits {
-    static constexpr bool value = (sizeof(E) <= 4);
-};
+// `agg_inline_fits<E>` is also declared in det_aggregate_view.cuh (which
+// task.cuh still includes for Phase 1/2). Since both headers share the
+// same definition, we don't redeclare here.
 
 /// 16-byte slot. Per-leaf data lives in `tagged` (tagged pointer or
 /// inline value); `count` carries element count for that slot's subtree.
@@ -192,17 +188,19 @@ __device__ inline uint64_t agg_pack_leaf(E* buf) {
     return reinterpret_cast<uint64_t>(buf) | AGG_KIND_LEAF;
 }
 
-/// Pack a value < 4 bytes into the upper 62 bits of `tagged`.
+/// Pack a value < 4 bytes into the upper 62 bits of `tagged`. The
+/// (uint64_t) return type distinguishes this from the older homonym in
+/// det_aggregate_view.cuh which returns E*.
 template<typename E>
-__device__ inline uint64_t agg_pack_inline(E value) {
+__device__ inline uint64_t agg_pack_inline_p3(E value) {
     uint32_t bits = 0;
     __builtin_memcpy(&bits, &value, sizeof(E));
     return (static_cast<uint64_t>(bits) << 2) | AGG_KIND_INLINE;
 }
 
-/// Inverse of agg_pack_inline.
+/// Inverse of agg_pack_inline_p3.
 template<typename E>
-__device__ inline E agg_unpack_inline(uint64_t tagged) {
+__device__ inline E agg_unpack_inline_p3(uint64_t tagged) {
     uint32_t bits = static_cast<uint32_t>(tagged >> 2);
     E value;
     __builtin_memcpy(&value, &bits, sizeof(E));

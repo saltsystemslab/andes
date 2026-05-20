@@ -36,21 +36,21 @@ __global__ void k_test_slot_tagging(int* out) {
 
     // INLINE round-trips
     {
-        uint64_t t = agg_pack_inline<int>(42);
+        uint64_t t = agg_pack_inline_p3<int>(42);
         if ((t & AGG_KIND_MASK) != AGG_KIND_INLINE) score |= 1;
-        if (agg_unpack_inline<int>(t) != 42)        score |= 2;
+        if (agg_unpack_inline_p3<int>(t) != 42)        score |= 2;
     }
     {
-        uint64_t t = agg_pack_inline<int>(-7);
-        if (agg_unpack_inline<int>(t) != -7)        score |= 4;
+        uint64_t t = agg_pack_inline_p3<int>(-7);
+        if (agg_unpack_inline_p3<int>(t) != -7)        score |= 4;
     }
     {
-        uint64_t t = agg_pack_inline<int>(0);
-        if (agg_unpack_inline<int>(t) != 0)         score |= 8;
+        uint64_t t = agg_pack_inline_p3<int>(0);
+        if (agg_unpack_inline_p3<int>(t) != 0)         score |= 8;
     }
     {
-        uint64_t t = agg_pack_inline<int>(1000000000);
-        if (agg_unpack_inline<int>(t) != 1000000000) score |= 16;
+        uint64_t t = agg_pack_inline_p3<int>(1000000000);
+        if (agg_unpack_inline_p3<int>(t) != 1000000000) score |= 16;
     }
 
     // LEAF pack/unpack with a real aligned buffer.
@@ -97,7 +97,7 @@ __global__ void k_test_slot_tagging(int* out) {
         AggSlot<int> s_leaf   {1, agg_pack_leaf<int>(static_cast<int*>(a))};
         AggSlot<int> s_child  {5, agg_pack_child<int>(static_cast<AggNode<int>*>(b))};
         AggSlot<int> s_chain  {7, agg_pack_chain<int>(static_cast<AggChain<int>*>(c))};
-        AggSlot<int> s_inline {1, agg_pack_inline<int>(99)};
+        AggSlot<int> s_inline {1, agg_pack_inline_p3<int>(99)};
         if (agg_slot_kind<int>(s_leaf)   != AGG_KIND_LEAF  ) score |= 32768;
         if (agg_slot_kind<int>(s_child)  != AGG_KIND_CHILD ) score |= 65536;
         if (agg_slot_kind<int>(s_chain)  != AGG_KIND_CHAIN ) score |= 131072;

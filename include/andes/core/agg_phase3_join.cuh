@@ -256,7 +256,7 @@ struct AggMaterializeLevelTask : GpuTaskBase {
             const uint64_t slot_off = base + slot_offsets[i];
             const uint64_t kind = agg_slot_kind<E>(s);
             if (kind == AGG_KIND_INLINE) {
-                op->out_buf[slot_off] = agg_unpack_inline<E>(s.tagged);
+                op->out_buf[slot_off] = agg_unpack_inline_p3<E>(s.tagged);
             } else if (kind == AGG_KIND_LEAF) {
                 E* src = static_cast<E*>(agg_slot_untagged_ptr<E>(s));
                 for (uint64_t j = 0; j < c; ++j) op->out_buf[slot_off + j] = src[j];

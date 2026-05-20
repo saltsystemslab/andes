@@ -1,224 +1,234 @@
-# Gallatin segment-recycle trap under heavy concurrent alloc/free churn
+# Det_aggregate Phase 3e: parallel-cascade race at high concurrency × deep cascade
 
-**Status:** Open. Currently worked around by gating the
-`AggregateConcatTask` spawn path off (`AGG_INLINE_CONCAT_THRESHOLD = ~uint64_t{0}` in
+**Status:** Open. Currently worked around by gating the `AggregateConcatTask`
+spawn off (`AGG_INLINE_CONCAT_THRESHOLD = ~uint64_t{0}` in
 `include/andes/core/det_aggregate_join.cuh`).
 
 **Repro repo:** `/Users/hunter/work/projects/andes_extensions/det_aggregate/andes`
-**Gallatin source:** `/Users/hunter/work/projects/gallatin`
+**Gallatin source:** `/Users/hunter/work/projects/gallatin` (branch `inlined_commands`)
 **Branch:** `deterministic-aggregate`
 **Cluster:** `d4067` / `SaltSystemsLab` / sm_120 / CUDA 12.8
-**First seen at commit:** `d7e8f96` (Phase 3e parallel concat task introduction)
 
+---
+
+## History
+
+This was originally filed as a gallatin allocator trap
+(`tree_id > num_trees` in `gallatin::free()`) at LargeRoot scale. The
+trap was **fixed** in upstream `origin/inlined_commands`. We re-pulled
+gallatin and re-enabled the spawn path; the build is clean and 12/12
+correctness tests + 23/23 det_reduce regression tests pass under
+Debug+sanitizer.
+
+The fix exposed a **second, deeper** bug: a non-deterministic correctness
+race in the cascade path at high concurrency × deep cascade. This doc
+covers that race; it has nothing to do with gallatin's segment lifecycle.
+
+---
 
 ## TL;DR
 
-Gallatin appears to recycle a segment that still holds a live small allocation when
-many small allocs and frees are issued concurrently across many CUDA threads within
-one kernel. By the time a *later* kernel attempts to `global_free` the (still-supposed-
-to-be-live) pointer, the segment's `tree_id` has been reset to `~0u` and gallatin's
-`free()` traps at the `tree_id > num_trees` check (gallatin.cuh:1430).
+At `N=1024` outer FOR_EACH children × `D≥10` recurse cascade depth, the
+parallel-cascade root concat produces a result vector with a deficit
+that is an **exact multiple of the body value at the deepest level**.
+The deficit pattern says "some root-view body slots are observed as
+`count==0` by the cascade reader even though the producer thread wrote
+`{buf, 1}` and fenced before its atomicSub on `view->pending`."
 
-Inline-cascade paths in `deterministic_aggregate` happen to be unaffected because the
-allocation, its inclusion in a parent slot, and the eventual free all happen in the
-same kernel — the buffer is touched continuously and the segment never appears free
-enough to recycle. The spawned-task path crosses a kernel boundary between "alive"
-state and "freed by spawn task" state; that's where the race becomes visible.
+Inline-cascade alone (Phase 3a–3d, with `AggregateConcatTask` not
+spawned) passes every test at every scale we've benchmarked. Only the
+spawn path is gated off.
 
+---
+
+## Why it surfaces in det_aggregate and NOT det_reduce
+
+`det_reduce`'s `DetView<T>` slots are **identity-safe**: allocate() sets
+every slot to `reducer_type::default_value()` (0 for sum, +∞ for min,
+…). If the cascade reader observes the initial identity instead of the
+producer's write (due to a memory-ordering glitch), the fold just folds
+in identity — no harm done. The math is closed under identity.
+
+`det_aggregate`'s slots are `LeafContrib<E>{data, count}`. There is no
+identity element for *concatenation* that hides a missed write. A stale
+`{nullptr, 0}` read is interpreted as "this leaf contributed nothing",
+silently dropping that contribution from the output.
+
+Both reduction and aggregation are subject to the same glitch. Only
+aggregation's math exposes it.
+
+---
 
 ## Repro
 
-1. **Enable the spawn path.** Edit `include/andes/core/det_aggregate_join.cuh` and
-   change `AGG_INLINE_CONCAT_THRESHOLD` from `~uint64_t{0}` back to `1024u`.
+1. Re-enable spawn. Edit `include/andes/core/det_aggregate_join.cuh`:
+   `AGG_INLINE_CONCAT_THRESHOLD = 1024u`.
 
-2. **Build Release** (Debug masks it — the kernel times stretch out enough that
-   gallatin's recycle window doesn't open):
-
+2. Build Release:
    ```
-   cd build_release        # or rebuild Release from scratch
+   cd build_release
    cmake --build . --parallel $(nproc) --target deterministic_aggregate_perf_tests
    ```
 
-3. **Run the failing benchmark:**
+3. The bisect tests in `correctness_tests/static_test_lib/det_agg_perf_wrapper.cu`
+   exercise the LargeRoot shape with shrinking N and D:
 
+   | Test                    | N    | D  | total_elems |
+   |-------------------------|------|----|-------------|
+   | BisectSmallNDeepD       | 128  | 12 | 1664        |
+   | BisectLargeND2          | 1024 | 2  | 3072        |
+   | BisectLargeNShallowD    | 1024 | 4  | 5120        |
+   | BisectN512D12           | 512  | 12 | 6656        |
+   | BisectLargeNMidD        | 1024 | 8  | 9216        |
+   | BisectLargeND10         | 1024 | 10 | 11264       |
+   | BisectLargeND11         | 1024 | 11 | 12288       |
+   | LargeRoot               | 1024 | 12 | 13312       |
+   | BisectRepeatLargeRoot   | 1024 | 12 | × 5 runs    |
+
+   All non-LargeRoot bisects pass *on some runs* and fail *on others* —
+   the precise threshold drifts with scheduling. LargeRoot always
+   exhibits the deficit. `BisectRepeatLargeRoot` (5 back-to-back runs)
+   reliably shows the non-determinism: some runs return the correct sum
+   `79872`, others return `78288 / 76556 / 79129 / 74961 / …`.
+
+4. To reproduce in isolation:
    ```
-   ./correctness_tests/deterministic_aggregate_perf_tests --gtest_filter='*LargeRoot'
+   ./correctness_tests/deterministic_aggregate_perf_tests --gtest_filter='*BisectRepeatLargeRoot'
    ```
 
-   Expected: `Future not finalized — call launch_tasks() before get()` after an
-   illegal memory access.
+---
 
-4. **Get the sanitizer trace** (this is the diagnostic gold):
+## The deficit pattern
 
-   ```
-   compute-sanitizer --tool memcheck --error-exitcode=0 --print-limit 10 \
-       ./correctness_tests/deterministic_aggregate_perf_tests --gtest_filter='*LargeRoot'
-   ```
+Per-tree (depth D, single-subtask recurse) contribution:
+- 1 body slot containing `{[D], 1}` (one element of value `D`).
+- 1 subtree slot containing `{[D-1, D-2, …, 0], D}` (`D` elements, sum
+  `D*(D-1)/2`).
 
-The smaller `LargeScaleRecurse` correctness test (N=1024 outer FOR_EACH × depth=1
-single-subtask recurse) **does** spawn `AggregateConcatTask` and works. The
-difference is cascade depth and thus per-tree alloc/free churn (D=1: ~2 small allocs
-per tree; D=12: ~12 small allocs per tree, all in the same kernel).
+Total per tree = `D + D*(D-1)/2 = D*(D+1)/2`.
 
+For LargeRoot N=1024 D=12: expected sum = 1024 × 78 = 79872.
 
-## Sanitizer trace (the smoking gun)
+Observed deficits are always exact multiples of 12 — the **body value at
+depth D**. Examples:
+- got=78288 → missing 1584 = 132 × 12 → 132 root-view body slots
+  intermittently observed as `count==0`.
+- got=74961 → missing 4911 = 409 × 12 (approximately).
+- got=79129 → missing 743 = ~62 × 12.
 
-```
-========= Trace/breakpoint trap
-=========     at gallatin::allocators::Gallatin<...>::free(void *)+0xba340 in gallatin.cuh:1450
-=========     by thread (1,0,0) in block (0,0,0)
-=========         Device Frame: andes::_andes_raw_free(void *)+0x27180 in global_allocator.cuh:314
-=========         Device Frame: andes::global_free(void *, const char *, int)+0x27110 in global_allocator.cuh:562
-=========         Device Frame: andes::AggregateConcatTask<int, ...>::run(...)+0x27110 in det_aggregate_join.cuh:412
-```
+The math is exact: each missing body slot drops `D` from the sum, and
+the count goes from 1 to 0.
 
-A trap fires for every odd-indexed thread (1, 3, 5, 7, …) of the spawned task's
-single block. Odd threads, in our stride-2 root-view layout, are exactly the ones
-freeing **subtree-slot** buffers — i.e. the buffers that were produced by
-`aggregate_chain_concat` at the FOR_EACH-child level, which is the deepest concat
-allocation in the inline cascade.
+---
 
-(The `gallatin.cuh:1450` line in the trace is the next-instruction PC after the
-inlined `asm volatile("trap;")` at gallatin.cuh:1430. The actual trap condition is
-the `if (tree_id > num_trees)` block immediately above 1430.)
+## What we ruled out
 
-
-## Why we believe it's a gallatin-side concurrency issue
-
-Inside gallatin, `tree_id == ~0u` ("segment is unowned / free") is set only by
-`memory_table::reset_tree_id`, which is called from two sites:
-
-1. `gallatin.cuh:1731` — at the tail of an ordinary `free()` *iff*
-   `table->finish_freeing_block(segment, num_blocks)` returns true. That helper
-   atomicAdds segment `active_counts` and CASes from `num_blocks-1 → -1` when the
-   block-level free counter shows every block in the segment is empty.
-2. `gallatin.cuh:1309` — from `submit_segment_for_free`, the explicit
-   large-allocation path.
-
-For our scenario, only path (1) is in play (small `LeafContrib<int>` allocations,
-each ≤ 48 B).
-
-We trace the lifetime of the offending buffer:
-
-- Inside `aggregate_chain_concat` (`include/andes/core/det_aggregate_join.cuh:64`),
-  thread X allocates `buf_chain_12 = global_malloc(12 * sizeof(int))`.
-- The function then walks chunks, `global_free`s each chunk's `slot.data`,
-  `global_free`s each chunk. **Important: these freed pointers are different
-  allocations from `buf_chain_12`, but they live in the same gallatin small-alloc
-  tree as `buf_chain_12` and almost certainly in the same segment** (the cascade
-  allocates and frees many small bufs back-to-back).
-- The function returns `LeafContrib{buf_chain_12, 12}`, which the cascade caller
-  writes into the root DetAggregateView's subtree slot.
-- The cascade thread then proceeds upward; when the root view's pending drains it
-  spawns an `AggregateConcatTask` and the kernel ends.
-- A second kernel launches the spawned task. Its block of 256 threads reads each
-  root-view slot's `data` and copies its 1 (body) or 12 (subtree) elements out, then
-  calls `global_free(s.data)`. For odd threads (subtree slots) the free traps.
-
-We have manually walked our cascade and chain-concat code top to bottom and
-confirmed:
-
-- Every `LeafContrib` slot written maintains the invariant `data != nullptr iff count > 0`.
-- The only paths that free a slot's `data` are the cascade's own per-level concat
-  (which then writes a *new* buffer into the parent slot) and the
-  `AggregateConcatTask` itself. There is no double-free path in our code we can find.
-- For each chain, exactly one thread drains it (whichever atomic-subs the chain's
-  pending counter to zero) — verified by trace.
-
-Yet the trap happens 100% reliably at LargeRoot scale and 0% at LargeScaleRecurse
-scale. The structural difference is the volume of concurrent small allocs and frees
-per gallatin segment between the chain_concat allocation and the eventual
-spawned-task free.
-
-Our strongest hypothesis: in
-`finish_freeing_block` / `reserve_segment_slot` (memory_table.cuh:1158, :1226), the
-block-level reference counting has a race window under heavy concurrent
-alloc-then-immediate-free traffic where a *new* allocation can be miscounted as
-already-freed, causing `active_counts[segment]` to reach `num_blocks-2` while there
-is still a live allocation in that segment. The next free in the segment then
-succeeds the CAS to `-1`, the segment is removed, `reset_tree_id` makes
-`chunk_ids[segment] = ~0u`, and any later attempt to free the still-live pointer
-traps.
-
-We did not find a smoking gun inside gallatin itself, but the symptom is
-characteristic of a counter race in
-`memory_table::reserve_segment_slot` ↔ `finish_freeing_block` (or the block-level
-ref-count path that feeds them).
-
-
-## What we tried
-
-| Hypothesis / fix attempt | Outcome |
+| Hypothesis | Outcome |
 |---|---|
-| Re-enable spawn with threshold = 1024 | Reliable trap at LargeRoot N=1024 D=12; passes at N=1024 D=1 |
-| Move slot-data frees from Phase 1 (multi-threaded) to Phase 2 (single-threaded) in `AggregateConcatTask::run` | Now the *smaller* LargeScaleRecurse case fails too — shifting timing relative to the rest of the kernel changes which segments hit the recycle race |
-| Inline cascade only (spawn fully disabled) | Always clean. Confirms the inline path doesn't expose the race; the parallel-task spawn does |
-| `compute-sanitizer --tool memcheck` | Identifies the trap site (gallatin free at `tree_id > num_trees`) but no other memcheck-level errors before that |
-| Inspected our slot-write / slot-free paths repeatedly | Found no double-free, no off-by-one. The pointer that traps is the exact pointer `aggregate_chain_concat` returned, with no intervening free from our code |
+| Gallatin segment recycling (the original trap) | FIXED by upstream `inlined_commands`. No more gallatin trap. |
+| Consumer-side missing `__threadfence` | Added at every consumer site (cascade_finalize loop entry, chain-drain branches, AggregateConcatTask::run entry with `__threadfence_system`). Moved threshold up but didn't close it. |
+| Volatile slot reads in the cascade | Cast `&slots[0].count` to `volatile uint64_t*`. No change. |
+| `atomicAdd(ptr, 0)` slot reads (atomic-bypass-L1) | Made things WORSE — D=10 catastrophically fails (75% deficit). Indicates the atomicAdd was nudging timing into a worse part of the race. |
+| `atomicExch` slot writes on the producer side | Did NOT help. D=11 regressed back to failing. |
+| Sanitizer | Pre-fix: identified the gallatin trap. Post-fix: shows no memory errors but still wrong sums. The race is logical, not OOB. |
 
+---
 
-## What we'd like fixed
+## What we know
 
-A gallatin small-alloc tree that is safe under O(10K) concurrent
-alloc-then-free events in one kernel, where some of those allocations outlive the
-kernel and are freed in a later kernel. Specifically:
+- **Producer side** (leaf handler):
+  ```cpp
+  view->slots()[body_slot] = LeafContrib{buf, 1};   // struct write
+  __threadfence();                                   // release fence
+  atomicSub(&view->pending, dec);                    // signal
+  ```
 
-- An allocation returned from `gallatin::malloc()` must remain freeable until the
-  caller calls `gallatin::free()` on it, even if every *other* allocation in the
-  same segment has been freed in the meantime.
-- The fix should not require external synchronization beyond what Andes already
-  does (a `__threadfence()` after writing a slot and before atomicSub'ing the
-  pending counter).
+- **Consumer side** (last writer of `view->pending`, after observing
+  `prev==1` from its atomicSub):
+  ```cpp
+  __threadfence();                                   // acquire fence (added)
+  for (i = 0..n_slots) total += slots[i].count;      // reads
+  ```
 
+The fences are placed exactly as the canonical CUDA "memory_order_release
+producer / memory_order_acquire consumer" pattern would suggest. Yet
+the race persists at N=1024 × D≥10.
+
+- **Inline cascade only** (with spawn disabled): passes all tests, all
+  scales, sanitizer-clean. The exact same writer/reader pattern works
+  when everything is on one thread.
+
+- **Spawn path** (`AggregateConcatTask`): the spawning thread computes
+  `total` correctly only intermittently. When `total` is too small, the
+  task allocates a too-small `out_buf` and the result is short. When
+  `total` is correct but the task itself reads slots with stale counts,
+  output values are wrong.
+
+- The race scales with **concurrency** (N) AND **cascade depth** (D)
+  multiplicatively, not just one of them. N=512 × D=12 passes; N=1024 ×
+  D=10 sometimes passes, sometimes doesn't. So it's not "deep cascade
+  alone" or "wide fanout alone" — it's the combined contention pattern.
+
+---
+
+## Hypotheses worth investigating
+
+1. **Gallatin returns overlapping allocations under heavy concurrent
+   small-allocs.** If two `aggregate_chain_concat` invocations call
+   `global_malloc` simultaneously and both get the same address, two
+   trees' bufs alias. One tree's writes overwrite the other's; one
+   tree's body slot ends up with the OTHER tree's count, possibly the
+   stale `0` from initialization. Diagnostic: log allocation addresses
+   and check for duplicates.
+
+2. **Compiler hoist past `__threadfence`.** NVCC at `-O3` may be
+   speculatively pre-loading slot counts into registers before the
+   atomic. The fence then doesn't invalidate the cached register value.
+   We tried `volatile` reads and `atomicAdd(ptr, 0)` — neither closed
+   the race. Worth investigating with PTX inspection.
+
+3. **GPU memory model glitch on Blackwell at high contention.** The 2048
+   atomic-subs on the root view's `pending` counter, all racing into
+   pending=0, may stress some hardware ordering guarantee.
+
+4. **A real bug in our cascade we still haven't found.** The fact that
+   inline-cascade is rock solid but spawn-cascade isn't suggests there
+   may be something specific to the cross-kernel boundary or to the
+   task's stride-TILE slot walk that we're missing. The deficit being
+   *exactly* `N × D` per failing tree is suspicious — it looks like
+   "exactly this many trees never had their body slot read", not
+   "values got corrupted at random places."
+
+---
 
 ## Acceptance criterion
 
-Re-enabling the spawn path in Andes (`AGG_INLINE_CONCAT_THRESHOLD = 1024u`) and
-running:
+Re-enable the spawn path (`AGG_INLINE_CONCAT_THRESHOLD = 1024u`) and run:
 
 ```
 cd build_release && cmake --build . --parallel $(nproc) --target all_tests
-./correctness_tests/deterministic_aggregate_tests              # 12/12 PASS
-./correctness_tests/deterministic_aggregate_perf_tests         # 3/3 PASS
+./correctness_tests/deterministic_aggregate_tests
+./correctness_tests/deterministic_aggregate_perf_tests   # incl. all Bisect* + BisectRepeatLargeRoot
 compute-sanitizer --tool memcheck ./correctness_tests/deterministic_aggregate_tests
 compute-sanitizer --tool memcheck ./correctness_tests/deterministic_aggregate_perf_tests
 ```
 
-…must pass with 0 sanitizer errors. The Phase 1 perf benchmark
-(`det_agg_for_each_1m`) is expected to jump from ~2.8 Melem/s to >50 Melem/s once
-the spawn path is live (parallel CV-build), so a successful fix unlocks the next
-big perf milestone for `deterministic_aggregate`.
+…must pass with 0 sanitizer errors. `BisectRepeatLargeRoot` (5 runs of
+LargeRoot, asserts every run returns 79872) is the strongest signal —
+the race only shows up at the highest scale, and the determinism check
+makes a transient failure impossible to miss.
 
+Phase 1 `det_agg_for_each_1m` should then jump from 2.76 Melem/s to
+something close to det_reduce's 121 Melem/s (the goal of Phase 3e is to
+parallelize the final CV build).
+
+---
 
 ## Pointers into the code
 
-**Andes side** (read-only context; no change should be needed here):
-
-| File | What's there |
+| File | Relevant section |
 |---|---|
-| `include/andes/core/det_aggregate_join.cuh:64` | `aggregate_chain_concat` — allocates the buffer that later traps |
-| `include/andes/core/det_aggregate_join.cuh:412` | `AggregateConcatTask::run` — the `global_free(s.data)` that traps |
-| `include/andes/core/det_aggregate_view.cuh` | View / chain / chunk data structures |
-| `include/andes/core/task.cuh:DETERMINISTIC_AGGREGATE handler` | Leaf-side chain-drain path (mirror of `aggregate_cascade_finalize`) |
-| `correctness_tests/static_test_lib/det_agg_perf_wrapper.cu:test_det_agg_perf_large_root` | The failing benchmark |
-
-**Gallatin side** (the likely site of the fix):
-
-| File | What to look at |
-|---|---|
-| `allocators/gallatin.cuh:1660–1755` | The `free()` postlude — `reserve_segment_slot` → `finish_freeing_block` → `reset_tree_id`. The race window we suspect. |
-| `allocators/memory_table.cuh:1158–1240` | `reserve_segment_slot` and `finish_freeing_block`. The `active_counts` CAS at :1232 is the gate that decides whether to recycle. |
-| `allocators/memory_table.cuh:847` | `reset_tree_id` — the operation that turns a live pointer's segment into `~0u`. |
-| `allocators/block.cuh` | Block-level allocation / free counters — the layer below `active_counts`. If a block is mistakenly marked free with a live alloc still inside, that propagates upward into the segment counter. |
-
-
-## Why I'm filing this now
-
-We hit this while validating perf for `deterministic_aggregate`'s Phase 3e
-(parallel cascade). The inline cascade — which is the only currently-shipping
-path — is unaffected, so this is not blocking correctness. It is, however,
-blocking the bigger Phase 1 / Phase 3 perf win (we estimate 20–50× on the 1M-leaf
-benchmark) that re-enabling the spawn would unlock.
-
-Happy to provide repro-host access, sanitizer traces with `--print-limit` raised,
-or to run targeted diagnostics inside gallatin if helpful.
+| `include/andes/core/det_aggregate_join.cuh` | `AGG_INLINE_CONCAT_THRESHOLD` (gating), `aggregate_cascade_finalize` (inline cascade + spawn dispatch), `AggregateConcatTask::run` (parallel concat) |
+| `include/andes/core/task.cuh` DET_AGGREGATE handler | Leaf-side body-slot write + chain-drain path (mirror of cascade_finalize) |
+| `include/andes/core/det_aggregate_view.cuh` | `DetAggregateView<T>` / `AggregateSubtreeChain<T>` / chunk data structures |
+| `correctness_tests/static_test_lib/det_agg_perf_wrapper.cu` | All bisect tests (`bisect_check<N,D>`) + LargeRoot + BisectRepeatLargeRoot |

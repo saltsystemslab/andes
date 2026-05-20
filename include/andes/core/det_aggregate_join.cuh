@@ -163,19 +163,23 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
 /// AggregateConcatTask.
 ///
 /// CURRENT STATE: gated to ~UINT64_MAX (effectively disables spawn).
-/// AggregateConcatTask is correct for small cascades (LargeScaleRecurse
-/// N=1024, D=1 + sanitizer-clean) but exhibits a `Trace/breakpoint trap`
-/// inside gallatin::free() at LargeRoot's scale (N=1024, D=12). Sanitizer
-/// trace says tree_id > num_trees on the subtree-slot buffers when freed
-/// by the parallel task — the slot pointers look valid going INTO the
-/// task but appear to belong to a recycled gallatin segment by the time
-/// the task runs. Root cause likely an interaction between heavy
-/// alloc/free churn during the deep inline cascade and the spawned task
-/// reading those buffers after a kernel boundary. Needs deeper Gallatin
-/// inspection to root out.
+/// AggregateConcatTask + cascade dispatch is correct at modest scale (small
+/// N, shallow D) and sanitizer-clean, but exhibits a non-deterministic
+/// correctness race at high concurrency × deep cascade (e.g. N=1024 × D≥10
+/// — and even D=10 fails intermittently depending on GPU-side scheduling
+/// timing). The failure signature is always a deficit that's an exact
+/// multiple of the body value, i.e. some FOR_EACH-child body slots are
+/// observed as `count==0` by the cascade reader even though the producer
+/// thread wrote `{buf, 1}` and fenced before its atomicSub on view->pending.
+/// Consumer-side `__threadfence`, `__threadfence_system`, `volatile`
+/// loads, and `atomicAdd(ptr, 0)` reads all FAIL to close the race at
+/// the LargeRoot scale. The bug is documented in
+/// docs/issues/gallatin-segment-recycle-trap.md (now superseded by a
+/// follow-up: the original gallatin memory-trap is FIXED in
+/// origin/inlined_commands, but exposes this correctness race).
 ///
-/// All other Phase 1/2/3 paths use the inline cascade (now bulk_init'd
-/// at root); we lose the parallel concat speedup until the race lands.
+/// Inline cascade alone (Phase 3a–3d) passes every correctness test and
+/// perf bench; only the spawn-task root concat is gated.
 inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = ~uint64_t{0};
 
 // Forward declaration: defined below.
@@ -217,6 +221,17 @@ __device__ inline void aggregate_cascade_finalize(
     DetAggregateView<SlotT>* cur_view = view;
 
     while (true) {
+        // Consumer-side fence: cur_view's pending atomicSub just returned
+        // prev==1 above (in the caller, or from the previous loop iter
+        // below). CUDA atomics are RELAXED w.r.t. other memory accesses,
+        // so without this fence our subsequent slot reads can return
+        // stale cached values for writes the other producers committed
+        // before their own atomicSub. Mirrors the producer's
+        // __threadfence() pattern. Without this fence, LargeRoot-style
+        // workloads (N=1024 fanout × deep cascade) lose ~2-10% of slot
+        // contributions non-deterministically.
+        __threadfence();
+
         SlotT* slots = cur_view->slots();
         const uint64_t n_slots = cur_view->slot_count();
 
@@ -276,7 +291,10 @@ __device__ inline void aggregate_cascade_finalize(
             __threadfence();
             uint32_t prev = atomicSub(&parent_chain_v->pending, 1u);
             if (prev != 1u) return;  // someone else will drive cascade from here
-            // Chain drained — merge chunks into grandparent's subtree slot.
+            // Chain drained — fence so the chunk-slot writes from other
+            // ctx.subtask cascades (each fenced before their atomicSub
+            // above) are visible to our read in aggregate_chain_concat.
+            __threadfence();
             auto* gp_view = parent_chain_v->parent_view;
             uint64_t gp_subtree_idx = parent_chain_v->subtree_slot_idx;
             SlotT chain_contrib = aggregate_chain_concat<E>(parent_chain_v);
@@ -388,6 +406,16 @@ struct AggregateConcatTask : GpuTaskBase {
         // Single-block task: n_threads_in_task == TILE, block_size == TILE.
         // The within-block thread index is `block_id` (see map_to_block_id below).
         const uint32_t t = block_id;
+
+        // Consumer-side fence: the cascade thread that spawned us did
+        // atomicSub returning prev==1 on view->pending, so all producer-
+        // side writes to view->slots() were committed before that atomic.
+        // CUDA atomics are relaxed w.r.t. other memory accesses, and the
+        // CDP fire-and-forget launch crossing into this kernel can leave
+        // stale L1/L2 caches. __threadfence_system is the strictest scope
+        // (host+device); device-scope __threadfence was insufficient at
+        // N=1024 × deep cascade.
+        __threadfence_system();
 
         LeafContrib<E>* slots = view->slots();
         const uint64_t n_slots = view->slot_count();

@@ -2536,6 +2536,15 @@ public:
                             // drain the chain into the subtree slot now.
                             uint32_t prev_chain = atomicSub(&chain->pending, 1u);
                             if (prev_chain == 1u) {
+                                // Consumer-side fence: the other contributors
+                                // (sub-view cascades) all wrote their
+                                // LeafContrib into chunk slots then
+                                // __threadfence()'d before their atomicSub
+                                // on chain->pending. Fence here so our
+                                // read in aggregate_chain_concat picks up
+                                // those writes (CUDA atomics don't imply
+                                // ordering on other memory).
+                                __threadfence();
                                 LeafContrib<det_agg_element_type> chain_contrib =
                                     aggregate_chain_concat<det_agg_element_type>(chain);
                                 view->slots()[body_slot + 1u] = chain_contrib;

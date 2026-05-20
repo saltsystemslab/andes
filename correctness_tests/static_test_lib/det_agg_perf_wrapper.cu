@@ -287,3 +287,141 @@ int test_det_agg_perf_large_root() {
             det_ms, det_thpt);
     return TEST_SUCCESS;
 }
+
+// ─── Bisection: shrink N and D independently of LargeRoot to localize
+// the LargeRoot failure mode. Each variant uses the same chain as
+// perf_agg_root_run (for_each(N).transform(D).recurse(single).det_agg)
+// but with smaller N and/or smaller D, so we can tell whether the bug
+// is depth-driven (cascade depth → many chain mergers per tree) or
+// volume-driven (lots of concurrent chain mergers across trees).
+//
+// All variants exceed AGG_INLINE_CONCAT_THRESHOLD (1024 elements) so
+// the parallel AggregateConcatTask spawn fires for the root concat;
+// that's the codepath under investigation.
+namespace {
+template<int N, int D>
+struct PerfBisectInjectDepth {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& /*ctx*/, int /*x*/) const { return D; }
+};
+
+template<int N, int D>
+struct PerfBisectRecurseSingle {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& ctx, int depth) const {
+        if (depth > 0) {
+            ctx.subtask(PerfBisectRecurseSingle<N, D>{}, depth - 1);
+        }
+        return depth;
+    }
+};
+
+template<int N, int D>
+static uint64_t bisect_run() {
+    TestExecutor* executor = make_perf_tree_executor();
+    if (!executor) return 0;
+    uint64_t* d_sum;
+    cudaMallocManaged(&d_sum, sizeof(uint64_t));
+    *d_sum = 0;
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& /*ctx*/, int) { return DIMS<1>(N); })
+        .transform(PerfBisectInjectDepth<N, D>{})
+        .recurse(PerfBisectRecurseSingle<N, D>{})
+        .deterministic_aggregate([] __device__ (auto& /*ctx*/, int v) -> int { return v; })
+        .transform(PerfAggSumOut{d_sum});
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    uint64_t v = *d_sum;
+    cudaFree(d_sum);
+    TestExecutor::free_on_device(executor);
+    return v;
+}
+
+template<int N, int D>
+static int bisect_check(const char* label) {
+    constexpr uint64_t kPerTreeSum = static_cast<uint64_t>(D) * (D + 1) / 2;
+    constexpr uint64_t kExpected   = static_cast<uint64_t>(N) * kPerTreeSum;
+    constexpr uint64_t kTotal      = static_cast<uint64_t>(N) * (D + 1);
+    uint64_t got = bisect_run<N, D>();
+    if (got != kExpected) {
+        fprintf(stderr,
+                "[%s] correctness failed: got=%llu expected=%llu (N=%d, D=%d, total_elems=%llu)\n",
+                label,
+                static_cast<unsigned long long>(got),
+                static_cast<unsigned long long>(kExpected),
+                N, D,
+                static_cast<unsigned long long>(kTotal));
+        return TEST_FAILURE;
+    }
+    fprintf(stderr,
+            "PERF: %s  N=%d  D=%d  total_elems=%llu  OK\n",
+            label, N, D, static_cast<unsigned long long>(kTotal));
+    return TEST_SUCCESS;
+}
+}  // namespace
+
+// Same depth as LargeRoot (D=12), 1/8 of N (128). total_elems=1664, spawns.
+// If THIS fails, the bug is depth-dependent (deep cascade per tree).
+int test_det_agg_perf_bisect_smallN_deepD() {
+    ensure_allocator_initialized_perf();
+    return bisect_check<128, 12>("det_agg_bisect_smallN_deepD");
+}
+
+// LargeRoot's N (1024), 1/3 of D (4). total_elems=5120, spawns.
+// If THIS fails, the bug is volume/contention dependent (many trees
+// hitting the root view atomic at once).
+int test_det_agg_perf_bisect_largeN_shallowD() {
+    ensure_allocator_initialized_perf();
+    return bisect_check<1024, 4>("det_agg_bisect_largeN_shallowD");
+}
+
+// Intermediate: LargeRoot N with 2/3 of D. total_elems=9216, spawns.
+int test_det_agg_perf_bisect_largeN_midD() {
+    ensure_allocator_initialized_perf();
+    return bisect_check<1024, 8>("det_agg_bisect_largeN_midD");
+}
+
+// Same N as LargeRoot, D=2 — minimal depth that still spawns
+// (total_elems=3072). Compares against largeN_shallowD: same shape, less
+// depth still.
+int test_det_agg_perf_bisect_largeN_d2() {
+    ensure_allocator_initialized_perf();
+    return bisect_check<1024, 2>("det_agg_bisect_largeN_d2");
+}
+
+// Bridge between largeN_midD (D=8, passes) and LargeRoot (D=12, fails).
+int test_det_agg_perf_bisect_largeN_d10() {
+    ensure_allocator_initialized_perf();
+    return bisect_check<1024, 10>("det_agg_bisect_largeN_d10");
+}
+int test_det_agg_perf_bisect_largeN_d11() {
+    ensure_allocator_initialized_perf();
+    return bisect_check<1024, 11>("det_agg_bisect_largeN_d11");
+}
+
+// Half-N at the failing depth — does shrinking N alone fix it?
+int test_det_agg_perf_bisect_n512_d12() {
+    ensure_allocator_initialized_perf();
+    return bisect_check<512, 12>("det_agg_bisect_n512_d12");
+}
+
+// Determinism check: run LargeRoot's exact shape 5 times back-to-back and
+// report the sum each time. If results vary, it's a non-deterministic race.
+int test_det_agg_perf_bisect_repeat_largeroot() {
+    ensure_allocator_initialized_perf();
+    constexpr uint64_t kExpected = 1024ull * (12ull * 13ull / 2ull);  // 79872
+    bool any_fail = false;
+    for (int i = 0; i < 5; ++i) {
+        uint64_t got = bisect_run<1024, 12>();
+        fprintf(stderr,
+                "PERF: det_agg_bisect_repeat_largeroot  run=%d  got=%llu  expected=%llu  %s\n",
+                i,
+                static_cast<unsigned long long>(got),
+                static_cast<unsigned long long>(kExpected),
+                got == kExpected ? "OK" : "MISMATCH");
+        if (got != kExpected) any_fail = true;
+    }
+    return any_fail ? TEST_FAILURE : TEST_SUCCESS;
+}

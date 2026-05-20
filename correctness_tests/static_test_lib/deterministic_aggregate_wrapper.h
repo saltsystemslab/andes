@@ -77,4 +77,16 @@ int test_det_agg_perf_for_each_1m();   ///< 1M-element Phase 1 stride-1 fast pat
 int test_det_agg_perf_tree_d8();       ///< 8 × depth-8 binary recurse trees (Phase 3b cascade)
 int test_det_agg_perf_large_root();    ///< 13K-element root concat (Phase 3e parallel cascade)
 
+// Bisection variants of LargeRoot to localize where the Release-only
+// AggregateConcatTask failure starts. All exceed the spawn threshold so
+// the parallel cascade fires; only N and D vary.
+int test_det_agg_perf_bisect_smallN_deepD();      ///< N=128 D=12 total=1664
+int test_det_agg_perf_bisect_largeN_shallowD();   ///< N=1024 D=4 total=5120
+int test_det_agg_perf_bisect_largeN_midD();       ///< N=1024 D=8 total=9216
+int test_det_agg_perf_bisect_largeN_d2();         ///< N=1024 D=2 total=3072
+int test_det_agg_perf_bisect_largeN_d10();        ///< N=1024 D=10 total=11264
+int test_det_agg_perf_bisect_largeN_d11();        ///< N=1024 D=11 total=12288
+int test_det_agg_perf_bisect_n512_d12();          ///< N=512 D=12 total=6656
+int test_det_agg_perf_bisect_repeat_largeroot();  ///< LargeRoot × 5 runs (determinism check)
+
 #endif // DETERMINISTIC_AGGREGATE_WRAPPER_H

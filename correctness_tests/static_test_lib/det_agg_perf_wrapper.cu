@@ -255,6 +255,141 @@ static uint64_t perf_agg_for_each_24m_nondet_run() {
     return v;
 }
 
+// ─── Perf 1d: same N via NESTED for_each (the "billion" benchmark shape) ──
+// Mirrors `test_aggregate_billion`'s structure (nested for_each spawn)
+// at 24M instead of 1B. Compares against the flat for_each(24M) variant
+// above to measure whether Andes's per-parent batched spawn amortises
+// per-task overhead when leaves are reached via depth-3 nested for_each.
+namespace {
+constexpr uint64_t kPerfAggForEach24M_Outer  = 1024;
+constexpr uint64_t kPerfAggForEach24M_Middle = 1024;
+constexpr uint64_t kPerfAggForEach24M_Inner  = 24;
+// Total = 1024 * 1024 * 24 = 25,165,824 (same as flat 24M test).
+struct ForEachDimsOuter   { template<typename C> __device__ auto operator()(C&, int) const { return DIMS<1>(kPerfAggForEach24M_Outer);  } };
+struct ForEachDimsMiddle  { template<typename C, typename... A> __device__ auto operator()(C&, A...) const { return DIMS<1>(kPerfAggForEach24M_Middle); } };
+struct ForEachDimsInner   { template<typename C, typename... A> __device__ auto operator()(C&, A...) const { return DIMS<1>(kPerfAggForEach24M_Inner);  } };
+struct ReturnOneTuple {
+    template<typename C, typename... A>
+    __device__ CudaTuple<int> operator()(C&, A...) const { return wrap(1); }
+};
+// Cheap finalize: just record the vector size (mirrors the
+// `test_aggregate_billion` benchmark's PrintAndReturnSize behaviour).
+// No per-element iteration so we measure the pipeline, not the verifier.
+struct AggSizeOnlyCV {
+    uint64_t* out;
+    template<typename C, typename V>
+    __device__ CudaTuple<int> operator()(C&, V* vec) const {
+        *out = vec->size();
+        return wrap(0);
+    }
+};
+}  // namespace
+
+static uint64_t perf_agg_for_each_24m_nested_run() {
+    TestExecutor* executor = make_perf_for_each_24m_executor();
+    if (!executor) return 0;
+    uint64_t* d_sum;
+    cudaMallocManaged(&d_sum, sizeof(uint64_t));
+    *d_sum = 0;
+    auto pipeline = flow(executor)
+        .for_each(ForEachDimsOuter{})
+        .for_each(ForEachDimsMiddle{})
+        .for_each(ForEachDimsInner{})
+        .transform(ReturnOneTuple{})
+        .aggregate(PerfAggEmitTidTuple{})
+        .transform(AggSizeOnlyCV{d_sum});
+    auto finalized = pipeline.finalize();
+    finalized.submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t v = *d_sum;
+    cudaFree(d_sum);
+    TestExecutor::free_on_device(executor);
+    return v;
+}
+
+// Same nested shape, but routed through DETERMINISTIC_AGGREGATE instead of
+// the non-deterministic .aggregate(...). Apples-to-apples comparison so we
+// can isolate the deterministic-order overhead from the
+// flat-vs-nested spawn-shape overhead.
+namespace {
+struct DetAggEmitConstInt {
+    template<typename Ctx, typename... A>
+    __device__ int operator()(Ctx& /*ctx*/, A...) const { return 1; }
+};
+}  // namespace
+
+static uint64_t perf_det_agg_for_each_24m_nested_run() {
+    TestExecutor* executor = make_perf_for_each_24m_executor();
+    if (!executor) return 0;
+    uint64_t* d_sum;
+    cudaMallocManaged(&d_sum, sizeof(uint64_t));
+    *d_sum = 0;
+    auto pipeline = flow(executor)
+        .for_each(ForEachDimsOuter{})
+        .for_each(ForEachDimsMiddle{})
+        .for_each(ForEachDimsInner{})
+        .deterministic_aggregate(DetAggEmitConstInt{})
+        .transform(AggSizeOnlyCV{d_sum});
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    uint64_t v = *d_sum;
+    cudaFree(d_sum);
+    TestExecutor::free_on_device(executor);
+    return v;
+}
+
+int test_det_agg_perf_for_each_24m_det_nested() {
+    ensure_allocator_initialized_perf();
+
+    constexpr uint64_t kN = kPerfAggForEach24M_Outer * kPerfAggForEach24M_Middle * kPerfAggForEach24M_Inner;
+    uint64_t v = perf_det_agg_for_each_24m_nested_run();
+    if (v != kN) {
+        fprintf(stderr,
+                "[det_agg_perf_for_each_24m_det_nested] correctness failed: got=%llu expected=%llu\n",
+                static_cast<unsigned long long>(v),
+                static_cast<unsigned long long>(kN));
+        return TEST_FAILURE;
+    }
+
+    constexpr int kRuns = 3;
+    double ms = time_avg_ms(perf_det_agg_for_each_24m_nested_run, /*warmup*/ 1, kRuns);
+    double thpt = static_cast<double>(kN) / (ms * 1e3);
+
+    fprintf(stderr,
+            "PERF: det_agg_for_each_24m_nested  N=%llu  det=%.3f ms (%.2f Melem/s)\n",
+            static_cast<unsigned long long>(kN), ms, thpt);
+    return TEST_SUCCESS;
+}
+
+int test_det_agg_perf_for_each_24m_nested() {
+    ensure_allocator_initialized_perf();
+
+    constexpr uint64_t kN = kPerfAggForEach24M_Outer * kPerfAggForEach24M_Middle * kPerfAggForEach24M_Inner;
+    // Cheap verification: just check vec->size() == kN. No per-element scan
+    // (which would add a single-thread O(N) loop to the timing — mirrors
+    // `test_aggregate_billion`'s PrintAndReturnSize pattern).
+    uint64_t v = perf_agg_for_each_24m_nested_run();
+    if (v != kN) {
+        fprintf(stderr,
+                "[det_agg_perf_for_each_24m_nested] correctness failed: got=%llu expected=%llu\n",
+                static_cast<unsigned long long>(v),
+                static_cast<unsigned long long>(kN));
+        return TEST_FAILURE;
+    }
+
+    constexpr int kRuns = 3;
+    double ms = time_avg_ms(perf_agg_for_each_24m_nested_run, /*warmup*/ 1, kRuns);
+    double thpt = static_cast<double>(kN) / (ms * 1e3);
+
+    fprintf(stderr,
+            "PERF: nondet_agg_for_each_24m_nested  N=%llu  agg=%.3f ms (%.2f Melem/s)\n",
+            static_cast<unsigned long long>(kN), ms, thpt);
+    return TEST_SUCCESS;
+}
+
 int test_det_agg_perf_for_each_24m_nondet() {
     ensure_allocator_initialized_perf();
 

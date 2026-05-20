@@ -49,7 +49,7 @@ constexpr uint32_t numberOfBits(uint64_t x) {
  * uint64_t count = vec.size();
  * @endcode
  */
-template <typename T, uint64_t min_items = 64, uint64_t max_items = 1048576>
+template <typename T, uint64_t min_items = 64, uint64_t max_items = (1ull << 26)>
 struct ConcurrentVector {
     using my_type = ConcurrentVector<T, min_items, max_items>;
     

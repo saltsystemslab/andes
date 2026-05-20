@@ -73,6 +73,7 @@ int test_det_agg_large_scale_recurse();
 
 // ─── Performance benchmarks (separate TU). Print PERF: lines to stderr. ───
 int test_det_agg_perf_for_each_1m();   ///< 1M-element Phase 1 stride-1 fast path
+int test_det_agg_perf_for_each_24m();  ///< 24M-element Phase 1: raw Andes per-task throughput at scale
 int test_det_agg_perf_tree_d8();       ///< 8 × depth-8 binary recurse trees (Phase 3 cascade)
 int test_det_agg_perf_large_root();    ///< 13K-element root concat (Phase 3 parallel finalize)
 

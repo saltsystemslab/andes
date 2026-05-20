@@ -110,10 +110,26 @@ __device__ inline LeafContrib<E> aggregate_view_concat(
 /// Concatenate one AggregateSubtreeChain's chunk slots (each holding a
 /// LeafContrib<E> from a sub-view cascade) into a single fresh buffer.
 /// Chunks and their per-slot `data` buffers are freed as we go.
+///
+/// Spins past sentinel (~0u) values in chunk slot.count to handle the
+/// same memory-visibility race as `aggregate_view_concat` (Step 2 of the
+/// Phase 3e race diagnostic plan).
 template<typename E>
 __device__ inline LeafContrib<E> aggregate_chain_concat(
     AggregateSubtreeChain<E>* chain)
 {
+    constexpr uint64_t SENTINEL = ~uint64_t{0};
+    auto load_chunk_count = [](LeafContrib<E>& slot) -> uint64_t {
+        uint64_t c = slot.count;
+        int spins = 0;
+        while (c == SENTINEL && spins < 4096) {
+            __nanosleep(100);
+            __threadfence();
+            c = slot.count;
+            ++spins;
+        }
+        return (c == SENTINEL) ? 0 : c;
+    };
     // First pass: total count.
     uint64_t total = 0;
     {
@@ -126,7 +142,7 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
                 in_chunk = AggregateSubtreeChunk<E>::CAPACITY;
             }
             for (uint32_t k = 0; k < in_chunk; ++k) {
-                total += cur->slots[k].count;
+                total += load_chunk_count(cur->slots[k]);
             }
             i += in_chunk;
             cur = cur->next;
@@ -164,9 +180,10 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
                 in_chunk = AggregateSubtreeChunk<E>::CAPACITY;
             }
             for (uint32_t k = 0; k < in_chunk; ++k) {
-                const auto& s = cur->slots[k];
-                for (uint64_t j = 0; j < s.count; ++j) buf[off + j] = s.data[j];
-                off += s.count;
+                auto& s = cur->slots[k];
+                const uint64_t c = load_chunk_count(s);
+                for (uint64_t j = 0; j < c; ++j) buf[off + j] = s.data[j];
+                off += c;
                 if (s.data != nullptr) andes::global_free(s.data);
             }
             i += in_chunk;
@@ -180,9 +197,19 @@ __device__ inline LeafContrib<E> aggregate_chain_concat(
 
 /// Threshold (in elements) below which the cascade concat at one level runs
 /// inline in the last-writer thread, above which it spawns a parallel
-/// AggregateConcatTask. See docs/issues/phase3e-cascade-race-diagnosis-plan.md
-/// for the ongoing investigation.
-inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = 1024u;
+/// AggregateConcatTask.
+///
+/// Currently pinned to UINT64_MAX (spawn disabled). The spawned-task path
+/// has an unresolved Release-mode race at high scale (N≥1024 × D≥10): some
+/// FOR_EACH-child body slots are intermittently observed as count==0 by
+/// the cascade reader even though the producer wrote {buf,1} and fenced
+/// before its atomicSub on view->pending. Iterated diagnosis (consumer
+/// __threadfence, __threadfence_system, volatile reads, atomic reads,
+/// sentinel-init + spin) narrowed the failure threshold but did not close
+/// it. Until we redesign with Option D (single-block cooperative root
+/// concat, no kernel boundary) or one of the alternatives, force inline.
+/// See docs/issues/phase3e-cascade-race-diagnosis-plan.md.
+inline constexpr uint64_t AGG_INLINE_CONCAT_THRESHOLD = ~uint64_t{0};
 
 // Forward declaration: defined below.
 template<typename E, typename TaskPathType, size_t ContinuationIndex,
@@ -278,7 +305,23 @@ __device__ inline void aggregate_cascade_finalize(
             return;
         }
 
-        // Inline concat (small total).
+        // Inline concat (small total). Re-spin past sentinel in the copy
+        // loop too — body slots that were pre-claimed (atomicSub) but never
+        // written (e.g. an outer FOR_EACH whose spawning thread has no body
+        // value) keep count==SENTINEL after the count-pass spin times out
+        // and falls through to 0. Reading raw s.count here would loop
+        // ~18-quintillion times against a nullptr s.data.
+        auto slot_count = [&](uint64_t idx) -> uint64_t {
+            uint64_t c = slots[idx].count;
+            int spins = 0;
+            while (c == SENTINEL && spins < kMaxSpin) {
+                __nanosleep(100);
+                __threadfence();
+                c = slots[idx].count;
+                ++spins;
+            }
+            return (c == SENTINEL) ? 0 : c;
+        };
         SlotT contrib;
         if (total == 0) {
             for (uint64_t i = 0; i < n_slots; ++i) {
@@ -293,8 +336,9 @@ __device__ inline void aggregate_cascade_finalize(
             uint64_t off = 0;
             for (uint64_t i = 0; i < n_slots; ++i) {
                 const SlotT& s = slots[i];
-                for (uint64_t j = 0; j < s.count; ++j) buf[off + j] = s.data[j];
-                off += s.count;
+                const uint64_t c = slot_count(i);
+                for (uint64_t j = 0; j < c; ++j) buf[off + j] = s.data[j];
+                off += c;
                 if (s.data != nullptr) andes::global_free(s.data);
             }
             contrib = SlotT{buf, total};

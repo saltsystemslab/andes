@@ -222,7 +222,7 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         const uint32_t t = block_id;
         const uint32_t my_idx = static_cast<uint32_t>(logical_tid);
 
-        AggNode<E>* node = op->nodes[level][my_idx];
+        AggNode<E>* node = agg_node_at<E>(op, level, my_idx);
         AggSlot<E>* slots = node->slots();
         const uint64_t K = node->fanout;
         const uint64_t base = node->base_offset;
@@ -399,8 +399,14 @@ struct AggEpilogueTask : GpuTaskBase {
         __threadfence();
 
         if (out_buf != nullptr) andes::global_free(out_buf);
+        // Walk and free the chunked-list registry at each depth.
         for (uint32_t d = 0; d < AggOp<E>::MAX_DEPTH; ++d) {
-            if (op->nodes[d] != nullptr) andes::global_free(op->nodes[d]);
+            AggLevelChunk<E>* cur = op->chunk_head[d];
+            while (cur != nullptr) {
+                auto* next = cur->next;
+                andes::global_free(cur);
+                cur = next;
+            }
         }
         andes::global_free(op);
 

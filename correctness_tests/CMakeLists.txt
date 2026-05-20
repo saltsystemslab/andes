@@ -194,6 +194,15 @@ ConfigureTestExecutable(deterministic_aggregate_perf_tests
     ${WRAPPER_DIR}/det_agg_perf_wrapper.cu
     ${GALLATIN_SRC})
 
+# Standalone unit tests for the new Phase 3 data structures (AggOp,
+# AggNode, AggSlot, AggChain). Tests them in isolation without the full
+# deterministic_aggregate executor pipeline.
+ConfigureTestExecutable(agg_phase3_unit_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/agg_phase3_unit_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/agg_phase3_unit_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(close_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -328,6 +337,7 @@ gtest_discover_tests(deterministic_reduce_stability_tests)
 gtest_discover_tests(deterministic_reduce_perf_tests)
 gtest_discover_tests(deterministic_aggregate_tests)
 gtest_discover_tests(deterministic_aggregate_perf_tests)
+gtest_discover_tests(agg_phase3_unit_tests)
 gtest_discover_tests(close_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
@@ -363,6 +373,7 @@ add_dependencies(all_tests
     deterministic_reduce_perf_tests
     deterministic_aggregate_tests
     deterministic_aggregate_perf_tests
+    agg_phase3_unit_tests
     close_tests
     local_vector_tests
     recurse_tests

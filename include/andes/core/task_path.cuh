@@ -558,15 +558,29 @@ public:
                     // Always stride-2: a recurse body that calls ctx.subtask
                     // can recurse further, so its sub-view needs body+subtree
                     // slots too.
+                    //
+                    // Two-pass design: sub-view inherits op_ctx from parent and
+                    // takes depth = parent_view.depth + 1 (chain entries live
+                    // at the same depth as for_each-spawned siblings).
+                    const uint32_t sub_depth = parent_view->depth + 1u;
+                    void* sub_op_ctx = parent_view->op_ctx;
                     auto* sub_view = DetAggregateView<SlotT_local>::allocate(
                         /*fanout=*/spawn_count,
                         /*parent=*/nullptr,             // cascade is into chain, not into a parent DAV
                         /*parent_slot=*/slot_ptr,
                         /*parent_pending=*/&chain->pending,
                         /*slots_per_child=*/2u,
-                        /*parent_chain=*/static_cast<void*>(chain));
+                        /*parent_chain=*/static_cast<void*>(chain),
+                        /*depth=*/sub_depth,
+                        /*op_ctx=*/sub_op_ctx);
                     andes_assert(sub_view != nullptr,
                                  "ctx.subtask: failed to allocate sub-DetAggregateView (M=", spawn_count, ")\n");
+                    if (sub_op_ctx != nullptr) {
+                        agg_register_view<E_local>(
+                            static_cast<AggregateOpContext<E_local>*>(sub_op_ctx),
+                            sub_view,
+                            sub_depth);
+                    }
 
                     new_task->det_aggregate_view = static_cast<void*>(sub_view);
                     new_task->det_view_array    = nullptr;

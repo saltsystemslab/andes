@@ -216,11 +216,11 @@ int test_det_agg_perf_tree_d8() {
     return TEST_SUCCESS;
 }
 
-// ─── Perf 3: large root concat (parallel-cascade path) ────────────────────
+// ─── Perf 3: large root concat (parallel-finalize path) ──────────────────
 // for_each(N=1024).transform(D=12).recurse(single-subtask).det_aggregate.
 // Each tree contributes D+1=13 elements; root view holds N*13 = 13312
-// elements → well above AGG_INLINE_CONCAT_THRESHOLD (1024) → exercises
-// the parallel AggregateConcatTask path at the root.
+// elements. Exercises the deferred-flatten cascade + parallel
+// AggregateFinalizeTask (TILE=256 threads) at the root.
 namespace {
 constexpr uint64_t kPerfAggRootN = 1024;
 constexpr uint64_t kPerfAggRootD = 12;
@@ -295,9 +295,9 @@ int test_det_agg_perf_large_root() {
 // is depth-driven (cascade depth → many chain mergers per tree) or
 // volume-driven (lots of concurrent chain mergers across trees).
 //
-// All variants exceed AGG_INLINE_CONCAT_THRESHOLD (1024 elements) so
-// the parallel AggregateConcatTask spawn fires for the root concat;
-// that's the codepath under investigation.
+// Useful regression coverage for the deferred-flatten cascade; the same
+// (N, D) sweep that previously bisected the spawn-task race now tracks
+// cascade behaviour across cascade depth and width.
 namespace {
 template<int N, int D>
 struct PerfBisectInjectDepth {

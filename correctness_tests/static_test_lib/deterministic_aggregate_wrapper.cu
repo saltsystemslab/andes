@@ -779,9 +779,9 @@ int test_det_agg_while_loop() {
 //        deterministic_aggregate(F→int).
 //
 // Each tree at depth D=1 contributes [1, 0] (body + single subtask). N=1024
-// trees → 2048 total elements. The root cascade's total exceeds the
-// AGG_INLINE_CONCAT_THRESHOLD (1024), so the cascade spawns an
-// AggregateConcatTask that copies the slot array in parallel.
+// trees → 2048 total elements. Root cascade builds tagged sub-view pointers
+// and submits an AggregateFinalizeTask (TILE=256 threads) that walks the
+// tree in parallel and copies data into the result vector.
 //
 // Expected output: N copies of [1, 0] = [1,0, 1,0, ..., 1,0] (2048 ints).
 int test_det_agg_large_scale_recurse() {

@@ -65,21 +65,20 @@ int test_det_agg_subflow();
 // the aggregate gets N copies of 0.
 int test_det_agg_while_loop();
 
-// Phase 3e: large-scale recurse chain that crosses the inline-vs-spawn
-// concat threshold (AGG_INLINE_CONCAT_THRESHOLD = 1024 elements). Exercises
-// AggregateConcatTask's parallel block-cooperative concat path.
-// for_each(N=1024).transform(D=1).recurse(single-subtask).det_aggregate.
-// Per-tree concat: [1, 0]; root view holds 2048 elements → spawns.
+// Large-scale recurse chain — for_each(N=1024).transform(D=1).recurse
+// (single-subtask).det_aggregate. Per-tree concat: [1, 0]; root view holds
+// 2048 stride-2 slots. Exercises the parallel AggregateFinalizeTask path
+// at the root.
 int test_det_agg_large_scale_recurse();
 
 // ─── Performance benchmarks (separate TU). Print PERF: lines to stderr. ───
 int test_det_agg_perf_for_each_1m();   ///< 1M-element Phase 1 stride-1 fast path
-int test_det_agg_perf_tree_d8();       ///< 8 × depth-8 binary recurse trees (Phase 3b cascade)
-int test_det_agg_perf_large_root();    ///< 13K-element root concat (Phase 3e parallel cascade)
+int test_det_agg_perf_tree_d8();       ///< 8 × depth-8 binary recurse trees (Phase 3 cascade)
+int test_det_agg_perf_large_root();    ///< 13K-element root concat (Phase 3 parallel finalize)
 
-// Bisection variants of LargeRoot to localize where the Release-only
-// AggregateConcatTask failure starts. All exceed the spawn threshold so
-// the parallel cascade fires; only N and D vary.
+// Bisection variants of LargeRoot covering the (N, D) space that previously
+// stressed the cascade race. Now exercises the deferred-flatten finalize at
+// various scales; only N and D vary.
 int test_det_agg_perf_bisect_smallN_deepD();      ///< N=128 D=12 total=1664
 int test_det_agg_perf_bisect_largeN_shallowD();   ///< N=1024 D=4 total=5120
 int test_det_agg_perf_bisect_largeN_midD();       ///< N=1024 D=8 total=9216

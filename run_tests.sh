@@ -80,6 +80,7 @@ TEST_TARGETS=(
     "singleton_multi_tu_tests"
     "memory_safety_tests"
     "inline_optimization_tests"
+    "traceflow_access_tests"
 )
 
 # Build all test targets in parallel via umbrella target

@@ -241,6 +241,17 @@ ConfigureTestExecutable(inline_optimization_tests
     ${WRAPPER_DIR}/inline_optimization_wrapper.cu
     ${GALLATIN_SRC})
 
+# Compile-time regression for the TraceFlowTypes::NextContext private-
+# access bug (commit 0d79d21). The wrapper TU's namespace-scope
+# references to CudaTuple specialisations AFTER flow instantiations are
+# the actual test — if the access quirk recurs this stops compiling.
+# The runtime stub just lets it slot into the standard suite.
+ConfigureTestExecutable(traceflow_access_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/traceflow_access_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/traceflow_access_wrapper.cu
+    ${GALLATIN_SRC})
+
 # ── allTests (monolithic, links full static_test_lib) ────────────────
 # EXCLUDE_FROM_ALL: each per-suite wrapper TU defines its own test_* helpers
 # at file scope (some shared names like test_min_reducer_int are defined in
@@ -295,6 +306,7 @@ gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
 gtest_discover_tests(memory_safety_tests)
 gtest_discover_tests(inline_optimization_tests)
+gtest_discover_tests(traceflow_access_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -324,4 +336,5 @@ add_dependencies(all_tests
     singleton_multi_tu_tests
     memory_safety_tests
     inline_optimization_tests
+    traceflow_access_tests
 )

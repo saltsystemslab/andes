@@ -2503,15 +2503,33 @@ public:
                             element->release();
                         }
                     } else if constexpr (agg_needs_subtree) {
-                        // Phase 3 scalar: wrap the scalar in a 1-element
-                        // global buffer so all slots share one LeafContrib
-                        // shape (uniform with subtree slots).
-                        void* buf_mem = andes::global_malloc(sizeof(det_agg_element_type));
-                        andes_assert(buf_mem != nullptr,
-                                     "DETERMINISTIC_AGGREGATE: per-leaf scalar wrap alloc failed\n");
-                        auto* buf = static_cast<det_agg_element_type*>(buf_mem);
-                        buf[0] = static_cast<det_agg_element_type>(element);
-                        view->slots()[body_slot] = LeafContrib<det_agg_element_type>{buf, 1};
+                        // Phase 3 scalar: store the value in the LeafContrib
+                        // slot (uniform shape with subtree slots).
+                        //
+                        // Fast path — for E that fits in the inline-encoded
+                        // data field (sizeof(E) <= 4), pack the value
+                        // directly into slot.data with AGG_TAG_INLINE. No
+                        // per-leaf global_malloc, no per-leaf free at
+                        // finalize. Dominant perf win on stride-2 scalar
+                        // workloads (LargeRoot etc.).
+                        //
+                        // Fallback — for E that doesn't fit, wrap in a
+                        // 1-element global buffer (AGG_TAG_LEAF, freed by
+                        // the finalize walker).
+                        if constexpr (agg_inline_fits<det_agg_element_type>::value) {
+                            view->slots()[body_slot] = LeafContrib<det_agg_element_type>{
+                                agg_pack_inline<det_agg_element_type>(
+                                    static_cast<det_agg_element_type>(element)),
+                                1u
+                            };
+                        } else {
+                            void* buf_mem = andes::global_malloc(sizeof(det_agg_element_type));
+                            andes_assert(buf_mem != nullptr,
+                                         "DETERMINISTIC_AGGREGATE: per-leaf scalar wrap alloc failed\n");
+                            auto* buf = static_cast<det_agg_element_type*>(buf_mem);
+                            buf[0] = static_cast<det_agg_element_type>(element);
+                            view->slots()[body_slot] = LeafContrib<det_agg_element_type>{buf, 1u};
+                        }
                     } else {
                         // Phase 1 fast path: direct scalar store.
                         view->slots()[body_slot] = static_cast<det_agg_element_type>(element);

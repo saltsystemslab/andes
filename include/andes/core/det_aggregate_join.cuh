@@ -119,7 +119,8 @@ __device__ inline void agg_walk_chain(AggregateSubtreeChain<E>* chain, E* dst) {
 
 /// Dispatch on a slot's tag. Writes `slot.count` elements starting at
 /// `dst`. Frees the slot's backing allocation (leaf buffer, sub-view, or
-/// chain) as part of consuming it.
+/// chain) as part of consuming it. AGG_TAG_INLINE slots have no backing
+/// allocation; the value is unpacked directly from the slot.
 template<typename E>
 __device__ inline void agg_walk_and_copy(const LeafContrib<E>& slot, E* dst) {
     const uintptr_t tag = agg_slot_tag<E>(slot);
@@ -132,6 +133,9 @@ __device__ inline void agg_walk_and_copy(const LeafContrib<E>& slot, E* dst) {
         agg_walk_view<E>(agg_untag_view<E>(slot), dst);
     } else if (tag == AGG_TAG_CHAIN) {
         agg_walk_chain<E>(agg_untag_chain<E>(slot), dst);
+    } else if (tag == AGG_TAG_INLINE) {
+        // Single-value inline encoding (count is always 1 for INLINE).
+        dst[0] = agg_unpack_inline<E>(slot);
     } else {
         andes_assert(false, "agg_walk_and_copy: unknown slot tag\n");
     }

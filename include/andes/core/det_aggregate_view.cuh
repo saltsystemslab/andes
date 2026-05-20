@@ -167,11 +167,27 @@ __device__ inline LeafContrib<T>* aggregate_subtree_chain_reserve_slot(
 // LeafContrib<E>::data carries a 2-bit tag in its low bits indicating what
 // kind of payload the slot refers to. All allocations come from gallatin's
 // 16-byte-aligned pool, so the low 4 bits of any pointer are free.
+//
+// AGG_TAG_INLINE encodes a small scalar value directly in the upper 62 bits
+// of the `data` field — no per-leaf allocation, no per-leaf free at finalize.
+// Used by the Phase 3 scalar leaf path when `sizeof(E) <= 4` (int, float,
+// uint32, etc.). For E that doesn't fit, the leaf falls back to AGG_TAG_LEAF
+// with a 1-element global_malloc'd buffer.
 
-inline constexpr uintptr_t AGG_TAG_MASK  = 0x3ull;
-inline constexpr uintptr_t AGG_TAG_LEAF  = 0x0ull;
-inline constexpr uintptr_t AGG_TAG_VIEW  = 0x1ull;
-inline constexpr uintptr_t AGG_TAG_CHAIN = 0x2ull;
+inline constexpr uintptr_t AGG_TAG_MASK   = 0x3ull;
+inline constexpr uintptr_t AGG_TAG_LEAF   = 0x0ull;
+inline constexpr uintptr_t AGG_TAG_VIEW   = 0x1ull;
+inline constexpr uintptr_t AGG_TAG_CHAIN  = 0x2ull;
+inline constexpr uintptr_t AGG_TAG_INLINE = 0x3ull;
+
+/// Whether an element type fits in the inline-encoded data field. Reserves
+/// the low 2 bits for the tag; the remaining 62 bits hold the value. For
+/// safety we gate on `sizeof(E) <= 4` (so the cast through uint32_t is
+/// unambiguous), covering int / uint32 / float / smaller scalar types.
+template<typename E>
+struct agg_inline_fits {
+    static constexpr bool value = (sizeof(E) <= 4);
+};
 
 template<typename E>
 __device__ inline E* agg_tag_view(DetAggregateView<LeafContrib<E>>* v) {
@@ -206,6 +222,28 @@ template<typename E>
 __device__ inline AggregateSubtreeChain<E>* agg_untag_chain(const LeafContrib<E>& s) {
     return reinterpret_cast<AggregateSubtreeChain<E>*>(
         reinterpret_cast<uintptr_t>(s.data) & ~AGG_TAG_MASK);
+}
+
+/// Pack a small scalar into the LeafContrib::data field with AGG_TAG_INLINE
+/// in the low 2 bits. Caller must verify `agg_inline_fits<E>::value`.
+template<typename E>
+__device__ inline E* agg_pack_inline(E value) {
+    uint32_t bits = 0;
+    // Bit-cast the value into a uint32_t. memcpy is the standard idiom for
+    // type-punning without UB; the compiler folds it into a register move.
+    __builtin_memcpy(&bits, &value, sizeof(E));
+    uintptr_t encoded = (static_cast<uintptr_t>(bits) << 2) | AGG_TAG_INLINE;
+    return reinterpret_cast<E*>(encoded);
+}
+
+/// Inverse of agg_pack_inline. Reads the value out of the slot's data field.
+template<typename E>
+__device__ inline E agg_unpack_inline(const LeafContrib<E>& s) {
+    uintptr_t encoded = reinterpret_cast<uintptr_t>(s.data);
+    uint32_t bits = static_cast<uint32_t>(encoded >> 2);
+    E value;
+    __builtin_memcpy(&value, &bits, sizeof(E));
+    return value;
 }
 
 /// Sum the chunk-slot counts in `chain`. Called at chain drain time to

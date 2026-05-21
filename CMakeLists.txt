@@ -38,7 +38,7 @@ endif()
 
 #set(CUDA_TOOLKIT_ROOT_DIR /usr/local/cuda-12.1)
 
-find_package(CUDAToolkit 11.8 REQUIRED)
+find_package(CUDAToolkit 12.8 REQUIRED)
 set(CMAKE_CUDA_RUNTIME_LIBRARY SHARED)
 
 set(CPM_SOURCE_CACHE ${CMAKE_CURRENT_SOURCE_DIR}/cache)

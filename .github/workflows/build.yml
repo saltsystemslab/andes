@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda: ["12.4.1", "12.8.0"]
+        cuda: ["12.8.0"]
 
     steps:
       - uses: actions/checkout@v4

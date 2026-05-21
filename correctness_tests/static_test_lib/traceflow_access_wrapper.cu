@@ -177,6 +177,55 @@ public:
 static_assert(!std::is_aggregate_v<NotAggregate>);
 static_assert(!andes::is_first_field_decomposable_v<NotAggregate>);
 
+// ─── ctx.subtask() scoping ────────────────────────────────────────────
+// subtask() lives on RecurseContext, NOT on the bare TaskPathContext.
+// A user who writes `ctx.subtask(...)` inside a transform / filter / …
+// gets a compile-time "no member named 'subtask'" error.
+//
+// Trait-based check via void_t SFINAE. The instantiation uses an empty
+// flow and a stub FlowTask shape that satisfies the layout TaskPathContext
+// and RecurseContext require at the class-skeleton level.
+namespace subtask_membership {
+    // void_t probe: is `ctx.subtask(some-callable, int)` well-formed?
+    template<typename C, typename = void>
+    struct has_subtask : std::false_type {};
+
+    struct probe_fn {
+        __device__ void operator()(int) const {}
+    };
+
+    template<typename C>
+    struct has_subtask<C, std::void_t<
+        decltype(std::declval<C&>().subtask(
+            std::declval<probe_fn>(),
+            std::declval<int>()))
+    >> : std::true_type {};
+
+    // Stub FlowTask: provides the static members the context classes
+    // reach for in their skeletons. We never invoke subtask in this
+    // probe (only check well-formedness via decltype), so the bodies
+    // — which would deref nullptr through task_path_type etc. — never
+    // need to be instantiated.
+    struct StubFlowTask {
+        static constexpr uint32_t block_size = 1;
+        static constexpr size_t   task_index = 0;
+        using task_path_type     = void;
+        using initial_args_tuple = andes::CudaTuple<>;
+    };
+
+    using PathT = andes::TaskPath<andes::flow<TraceFlowAccessExec>, TraceFlowAccessExec>;
+    using TPCtx = typename PathT::template TaskPathContext<StubFlowTask>;
+    using RCtx  = typename PathT::template RecurseContext<StubFlowTask>;
+
+    static_assert(has_subtask<RCtx>::value,
+        "RecurseContext must expose subtask() — did the recurse-context "
+        "wrapping in task.cuh / recurse_task.cuh regress?");
+    static_assert(!has_subtask<TPCtx>::value,
+        "TaskPathContext must NOT expose subtask() — a user calling "
+        "ctx.subtask() from a non-recurse operator must get a "
+        "compile-time error, not silently pass through.");
+}
+
 } // namespace traceflow_access_check
 
 int test_traceflow_access_compiles() {

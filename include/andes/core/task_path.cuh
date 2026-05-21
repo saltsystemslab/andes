@@ -291,7 +291,6 @@ public:
         // patterns.
         bool was_skipped;
         bool is_first;       // True if this thread is the designated "first" (tid==0)
-        bool in_recurse;     // True when executing inside a recurse functor
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
 
@@ -339,62 +338,12 @@ public:
             filter_passed = false;
         }
 
-        // Spawn a recursive subtask with a lambda and args
-        // The subtask acts as the same chain position and enqueues the next group on completion
-        template<typename F, typename... SubArgs>
-        __device__ void subtask(F func, SubArgs... sub_args) {
-            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
-                andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
-
-                constexpr size_t continuation = FlowTaskType::task_index + 1;
-                using TP = typename FlowTaskType::task_path_type;
-                using IAT = typename FlowTaskType::initial_args_tuple;
-
-                auto arg_pack = make_arg_pack(sub_args...);
-                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, block_size, F, SubArgs...>;
-
-                void* mem = global_malloc(sizeof(TaskType));
-                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
-
-                auto* new_task = new (mem) TaskType(
-                    current_task->task_path_ptr, executor, func, arg_pack, DIMS<1>(1));
-                new_task->reducer_ptr = current_task->reducer_ptr;
-                new_task->parent_reducer_ptr = current_task->reducer_ptr;
-                new_task->future_ptr = current_task->future_ptr;
-                new_task->carry_ptr = current_task->carry_ptr;
-
-                __threadfence();
-                executor->submit(new_task, round);
-            }
-        }
-
-        // Spawn a multi-threaded recursive subtask with DIMS
-        template<uint32_t M, typename F, typename... SubArgs>
-        __device__ void subtask(DIMS<M> sub_dims, F func, SubArgs... sub_args) {
-            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
-                andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
-
-                constexpr size_t continuation = FlowTaskType::task_index + 1;
-                using TP = typename FlowTaskType::task_path_type;
-                using IAT = typename FlowTaskType::initial_args_tuple;
-
-                auto arg_pack = make_arg_pack(sub_args...);
-                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, block_size, F, SubArgs...>;
-
-                void* mem = global_malloc(sizeof(TaskType));
-                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
-
-                auto* new_task = new (mem) TaskType(
-                    current_task->task_path_ptr, executor, func, arg_pack, sub_dims);
-                new_task->reducer_ptr = current_task->reducer_ptr;
-                new_task->parent_reducer_ptr = current_task->reducer_ptr;
-                new_task->future_ptr = current_task->future_ptr;
-                new_task->carry_ptr = current_task->carry_ptr;
-
-                __threadfence();
-                executor->submit(new_task, round);
-            }
-        }
+        // NOTE: `subtask(...)` lives on `RecurseContext` (defined below)
+        // so calling it outside a `.recurse()` functor is a COMPILE-time
+        // error (the method simply isn't a member of TaskPathContext).
+        // The framework wraps `ctx` into a `RecurseContext` only when
+        // entering a RECURSE stage (task.cuh + recurse_task.cuh); every
+        // other operator's user functor gets the bare TaskPathContext.
 
         // Helper methods for for_each
         __host__ __device__ auto get_coords() const {
@@ -477,12 +426,94 @@ public:
     template<typename FlowTaskType>
     __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) {
         // Use the tid passed from executor (already gated and calculated correctly)
-        // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false, in_recurse=false
-        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false, false};
+        // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false
+        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false};
         ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
         return ctx;
     }
-    
+
+    // Recurse-flavored context. Identical layout to TaskPathContext
+    // (no new data members) — only difference is that RecurseContext
+    // exposes `subtask(...)` methods that spawn RecurseTask children.
+    //
+    // The dispatcher (task.cuh's RECURSE branch + recurse_task.cuh's
+    // RecurseTask::run) wraps a plain TaskPathContext into a
+    // RecurseContext exactly before invoking a user `.recurse()`
+    // functor; everywhere else operators see the bare TaskPathContext.
+    // That gives a COMPILE-TIME error on `ctx.subtask(...)` calls from
+    // any non-recurse operator (the method literally doesn't exist on
+    // TaskPathContext).
+    template<typename FlowTaskType>
+    struct RecurseContext : TaskPathContext<FlowTaskType> {
+        using base = TaskPathContext<FlowTaskType>;
+        using base::base;
+
+        // Slice-copy from a base TaskPathContext. Used by the framework
+        // to lift a regular ctx into a recurse-flavoured one for the
+        // duration of a recurse functor invocation.
+        __device__ explicit RecurseContext(const base& b) : base(b) {}
+
+        // Single-thread recursive subtask.
+        template<typename F, typename... SubArgs>
+        __device__ void subtask(F func, SubArgs... sub_args) {
+            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
+                constexpr size_t continuation = FlowTaskType::task_index + 1;
+                using TP = typename FlowTaskType::task_path_type;
+                using IAT = typename FlowTaskType::initial_args_tuple;
+
+                auto arg_pack = make_arg_pack(sub_args...);
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, base::block_size, F, SubArgs...>;
+
+                void* mem = global_malloc(sizeof(TaskType));
+                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
+
+                auto* new_task = new (mem) TaskType(
+                    this->current_task->task_path_ptr, this->executor, func, arg_pack, DIMS<1>(1));
+                new_task->reducer_ptr        = this->current_task->reducer_ptr;
+                new_task->parent_reducer_ptr = this->current_task->reducer_ptr;
+                new_task->future_ptr         = this->current_task->future_ptr;
+                new_task->carry_ptr          = this->current_task->carry_ptr;
+
+                __threadfence();
+                this->executor->submit(new_task, this->round);
+            }
+        }
+
+        // Multi-thread recursive subtask with explicit DIMS.
+        template<uint32_t M, typename F, typename... SubArgs>
+        __device__ void subtask(DIMS<M> sub_dims, F func, SubArgs... sub_args) {
+            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
+                constexpr size_t continuation = FlowTaskType::task_index + 1;
+                using TP = typename FlowTaskType::task_path_type;
+                using IAT = typename FlowTaskType::initial_args_tuple;
+
+                auto arg_pack = make_arg_pack(sub_args...);
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, base::block_size, F, SubArgs...>;
+
+                void* mem = global_malloc(sizeof(TaskType));
+                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
+
+                auto* new_task = new (mem) TaskType(
+                    this->current_task->task_path_ptr, this->executor, func, arg_pack, sub_dims);
+                new_task->reducer_ptr        = this->current_task->reducer_ptr;
+                new_task->parent_reducer_ptr = this->current_task->reducer_ptr;
+                new_task->future_ptr         = this->current_task->future_ptr;
+                new_task->carry_ptr          = this->current_task->carry_ptr;
+
+                __threadfence();
+                this->executor->submit(new_task, this->round);
+            }
+        }
+    };
+
+    // Build a RecurseContext directly (used by RecurseTask::run, which
+    // doesn't first build a TaskPathContext).
+    template<typename FlowTaskType>
+    __device__ auto make_recurse_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) {
+        auto base = make_context(task, allocator, round, tid, block_id);
+        return RecurseContext<FlowTaskType>{base};
+    }
+
 private:
     // Step 4: Type-level transformation for subflow holders
     template<typename Holder>

@@ -50,8 +50,11 @@ struct RecurseTask : GpuTaskBase {
     __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         if (tid >= dims.get_size()) return true;
 
-        auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id);
-        ctx.in_recurse = true;
+        // Build a recurse-flavoured context so the body of `func` can
+        // call `ctx.subtask(...)`. Outside recurse the bare
+        // TaskPathContext doesn't expose subtask, so user code that
+        // misplaces a subtask call fails to compile.
+        auto ctx = task_path_ptr->make_recurse_context(this, allocator, round, tid, block_id);
 
         auto result = args.apply_with_context(func, ctx);
 

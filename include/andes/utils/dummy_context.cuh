@@ -25,14 +25,17 @@ namespace andes {
 struct DummyContext {
     bool filter_passed = true;  ///< For standalone test mode
     bool is_first = true;       ///< For guaranteed_first optimization
-    bool in_recurse = false;    ///< For recurse guard on subtask()
     uint32_t round = 0;        ///< For device_subflow type deduction
     void* executor = nullptr;  ///< For device_subflow type deduction
 
     /// Kill task (no-op for type deduction)
     __device__ void kill_task() {}
 
-    /// Subtask spawning (no-op for type deduction)
+    /// Subtask spawning (no-op for type deduction). Type tracing walks
+    /// the body of `.recurse()` functors with DummyContext, so the
+    /// trace needs these methods callable even though the runtime
+    /// version lives on RecurseContext — keep them here so callers that
+    /// do `ctx.subtask(...)` inside a recurse type-check at trace time.
     template<typename F, typename... SubArgs>
     __device__ void subtask(F func, SubArgs... args) {}
 

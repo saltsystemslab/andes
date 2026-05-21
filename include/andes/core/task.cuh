@@ -1223,10 +1223,35 @@ public:
                 return execute_chain<Index + 1>(current_args, ctx);
             }
             else if constexpr (holder.operation == operator_type::RECURSE) {
-                ctx.in_recurse = true;
-                auto result = apply_holder(holder, current_args, ctx);
-                ctx.in_recurse = false;
-                // Only wrap in ArgPack if it's not already an ArgPack
+                // Lift ctx into the recurse-flavoured context type so the
+                // user's functor body sees `ctx.subtask(...)`. Operators
+                // OUTSIDE recurse (transform/filter/etc.) see the bare
+                // TaskPathContext which has no subtask method — a misplaced
+                // ctx.subtask call is therefore a compile-time error.
+                //
+                // For the standalone-test DummyContext path (no real
+                // TaskPath), just call apply_holder with the dummy ctx
+                // directly — DummyContext already exposes no-op subtask
+                // overloads for the trace.
+                using CtxT = std::decay_t<decltype(ctx)>;
+                auto invoke = [&]() {
+                    if constexpr (std::is_same_v<CtxT, DummyContext>) {
+                        return apply_holder(holder, current_args, ctx);
+                    } else {
+                        using TPCleanT = std::remove_reference_t<TaskPathType>;
+                        using FlowTaskCleanT = std::remove_reference_t<decltype(*this)>;
+                        typename TPCleanT::template RecurseContext<FlowTaskCleanT> rctx{ctx};
+                        auto r = apply_holder(holder, current_args, rctx);
+                        // Sync base-class state (filter_passed, was_skipped, …)
+                        // back onto ctx. RecurseContext adds no new data
+                        // members, so the slice-assign is a flat copy of all
+                        // TaskPathContext fields.
+                        static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(ctx) =
+                            static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(rctx);
+                        return r;
+                    }
+                };
+                auto result = invoke();
                 if constexpr (is_arg_pack_v<decltype(result)>) {
                     return execute_chain<Index + 1>(result, ctx);
                 } else {

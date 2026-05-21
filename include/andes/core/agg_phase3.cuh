@@ -132,22 +132,25 @@ template<typename E>
 struct AggLevelChunk {
     static constexpr uint32_t CAPACITY = 1024u;
     AggNode<E>* nodes[CAPACITY];
-    AggLevelChunk<E>* next;
+    // Note: no `next` pointer — the registry is now a 2-level array
+    // indexed directly by `idx / CAPACITY`, no linked-list walk.
 };
 
 /// Per-operation shared context. Lifetime: root AggNode allocation →
 /// AggEpilogueTask.
 template<typename E>
 struct AggOp {
-    static constexpr uint32_t MAX_DEPTH = 32u;
+    static constexpr uint32_t MAX_DEPTH    = 16u;    ///< max nesting depth supported
+    static constexpr uint32_t TOP_CAPACITY = 4096u;  ///< 4096 chunks × 1024 = 4M nodes max per depth
 
-    // Per-depth node registry implemented as a chunked linked list. Each
-    // AggNode is registered at allocation via atomic claim-slot. The
-    // head segment is lazily allocated on first registration at that
-    // depth, then chained on overflow (also under atomic guard).
-    uint32_t             node_count[MAX_DEPTH];   ///< atomic; total registered at depth
-    AggLevelChunk<E>*    chunk_head[MAX_DEPTH];   ///< first segment (nullptr until needed)
-    uint32_t             chunk_extend_lock[MAX_DEPTH];
+    // Per-depth node registry implemented as a 2-level array:
+    //   chunks_array[depth][i >> 10]->nodes[i & 1023]
+    // O(1) lookup; no linked-list walk. Top-level array (TOP_CAPACITY
+    // pointers per depth) lives inline in AggOp and is zero-initialised
+    // at agg_op_init. Each chunk is lazily allocated via speculative-
+    // allocate + atomicCAS publish on first registration into it.
+    uint32_t             node_count[MAX_DEPTH];                 ///< atomic; total registered at depth
+    AggLevelChunk<E>*    chunks_array[MAX_DEPTH][TOP_CAPACITY]; ///< 0..TOP_CAPACITY, lazy-published
 
     uint32_t     max_depth;
     uint32_t     _pad;
@@ -250,17 +253,8 @@ __device__ inline AggLevelChunk<E>* agg_level_chunk_alloc_fresh() {
     andes_assert(mem != nullptr, "agg_level_chunk_alloc_fresh: alloc failed\n");
     auto* chunk = static_cast<AggLevelChunk<E>*>(mem);
     for (uint32_t k = 0; k < AggLevelChunk<E>::CAPACITY; ++k) chunk->nodes[k] = nullptr;
-    chunk->next = nullptr;
-    __threadfence();   // publish nodes[]/next inits before this ptr becomes visible
+    __threadfence();   // publish nodes[] init before this ptr becomes visible
     return chunk;
-}
-
-/// Atomic load of a chunk pointer with acquire semantics. The matching
-/// release is the __threadfence() in agg_level_chunk_alloc_fresh().
-template<typename E>
-__device__ inline AggLevelChunk<E>* agg_atomic_load_chunk_ptr(AggLevelChunk<E>** addr) {
-    unsigned long long v = atomicAdd(reinterpret_cast<unsigned long long*>(addr), 0ULL);
-    return reinterpret_cast<AggLevelChunk<E>*>(v);
 }
 
 /// Atomic CAS publish of a chunk pointer (0 → candidate). Returns the
@@ -277,48 +271,26 @@ __device__ inline AggLevelChunk<E>* agg_atomic_cas_chunk_ptr(
     return reinterpret_cast<AggLevelChunk<E>*>(got);
 }
 
-/// Walk the chunked registry to find the segment containing slot `idx`.
-/// Lazily extends the list as needed using speculative-allocate + CAS-publish
-/// so concurrent writers never race on data migration.
+/// Get-or-create the chunk for slot `idx` at `depth`. O(1) — direct
+/// index into chunks_array, speculative-allocate + CAS on first miss.
 template<typename E>
 __device__ inline AggLevelChunk<E>* agg_level_chunk_for_idx(
     AggOp<E>* op, uint32_t depth, uint32_t idx)
 {
-    // Get-or-allocate the head chunk via CAS.
-    AggLevelChunk<E>* head = agg_atomic_load_chunk_ptr<E>(&op->chunk_head[depth]);
-    if (head == nullptr) {
-        AggLevelChunk<E>* candidate = agg_level_chunk_alloc_fresh<E>();
-        AggLevelChunk<E>* prev = agg_atomic_cas_chunk_ptr<E>(&op->chunk_head[depth], candidate);
-        if (prev == nullptr) {
-            head = candidate;
-        } else {
-            andes::global_free(candidate);
-            head = prev;
-        }
-    }
-
     const uint32_t chunk_idx = idx / AggLevelChunk<E>::CAPACITY;
-    AggLevelChunk<E>* cur = head;
-    for (uint32_t c = 0; c < chunk_idx; ++c) {
-        AggLevelChunk<E>* next = agg_atomic_load_chunk_ptr<E>(&cur->next);
-        if (next == nullptr) {
-            AggLevelChunk<E>* candidate = agg_level_chunk_alloc_fresh<E>();
-            AggLevelChunk<E>* prev = agg_atomic_cas_chunk_ptr<E>(&cur->next, candidate);
-            if (prev == nullptr) {
-                next = candidate;
-            } else {
-                andes::global_free(candidate);
-                next = prev;
-            }
-        }
-        cur = next;
-    }
-    return cur;
+    AggLevelChunk<E>* chunk = op->chunks_array[depth][chunk_idx];
+    if (chunk != nullptr) return chunk;
+    AggLevelChunk<E>* candidate = agg_level_chunk_alloc_fresh<E>();
+    AggLevelChunk<E>* prev = agg_atomic_cas_chunk_ptr<E>(
+        &op->chunks_array[depth][chunk_idx], candidate);
+    if (prev == nullptr) return candidate;
+    andes::global_free(candidate);
+    return prev;
 }
 
-/// Register a node in op->chunk_head[depth]. Chunked-list registry —
-/// concurrent writers never race on data migration (only on chunk
-/// extension, which is mutex-locked).
+/// Register a node in op->chunks_array[depth]. O(1) — atomicAdd reserves
+/// the index, then direct write into chunks_array[depth][idx/CAPACITY]->
+/// nodes[idx%CAPACITY].
 template<typename E>
 __device__ inline void agg_node_register(AggOp<E>* op, AggNode<E>* node) {
     if (op == nullptr) return;
@@ -333,26 +305,23 @@ __device__ inline void agg_node_register(AggOp<E>* op, AggNode<E>* node) {
     __threadfence();
 }
 
-/// Look up the i-th registered node at `depth`. O(i / CAPACITY) walk.
+/// Look up the i-th registered node at `depth`. O(1) — direct index
+/// into the 2-level array.
 template<typename E>
 __device__ inline AggNode<E>* agg_node_at(AggOp<E>* op, uint32_t depth, uint32_t i) {
-    AggLevelChunk<E>* cur = op->chunk_head[depth];
-    uint32_t chunk_idx = i / AggLevelChunk<E>::CAPACITY;
-    uint32_t in_chunk  = i % AggLevelChunk<E>::CAPACITY;
-    for (uint32_t c = 0; c < chunk_idx; ++c) {
-        if (cur == nullptr) return nullptr;
-        cur = cur->next;
-    }
-    return cur == nullptr ? nullptr : cur->nodes[in_chunk];
+    const uint32_t chunk_idx = i / AggLevelChunk<E>::CAPACITY;
+    AggLevelChunk<E>* chunk = op->chunks_array[depth][chunk_idx];
+    return chunk == nullptr ? nullptr : chunk->nodes[i % AggLevelChunk<E>::CAPACITY];
 }
 
 /// Initialise a freshly-allocated AggOp.
 template<typename E>
 __device__ inline void agg_op_init(AggOp<E>* op, void* meta) {
     for (uint32_t d = 0; d < AggOp<E>::MAX_DEPTH; ++d) {
-        op->node_count       [d] = 0u;
-        op->chunk_head       [d] = nullptr;
-        op->chunk_extend_lock[d] = 0u;
+        op->node_count[d] = 0u;
+        for (uint32_t c = 0; c < AggOp<E>::TOP_CAPACITY; ++c) {
+            op->chunks_array[d][c] = nullptr;
+        }
     }
     op->max_depth      = 0u;
     op->_pad           = 0u;

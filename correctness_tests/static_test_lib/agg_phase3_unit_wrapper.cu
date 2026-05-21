@@ -143,9 +143,10 @@ __global__ void k_test_op_init(int* out) {
     agg_op_init<int>(op, /*meta=*/nullptr);
 
     for (uint32_t d = 0; d < AggOp<int>::MAX_DEPTH; ++d) {
-        if (op->node_count[d]        != 0u)      score |= 1;
-        if (op->chunk_head[d]        != nullptr) score |= 2;
-        if (op->chunk_extend_lock[d] != 0u)      score |= 4;
+        if (op->node_count[d] != 0u) score |= 1;
+        for (uint32_t c = 0; c < AggOp<int>::TOP_CAPACITY; ++c) {
+            if (op->chunks_array[d][c] != nullptr) { score |= 2; break; }
+        }
     }
     if (op->max_depth      != 0u)      score |= 16;
     if (op->out_buf        != nullptr) score |= 32;
@@ -178,8 +179,8 @@ __global__ void k_test_register_basic(int* out) {
 
     andes::global_free(n0);
     andes::global_free(n1);
-    if (op->chunk_head[0] != nullptr) andes::global_free(op->chunk_head[0]);
-    if (op->chunk_head[1] != nullptr) andes::global_free(op->chunk_head[1]);
+    if (op->chunks_array[0][0] != nullptr) andes::global_free(op->chunks_array[0][0]);
+    if (op->chunks_array[1][0] != nullptr) andes::global_free(op->chunks_array[1][0]);
     andes::global_free(op);
     *out = score;
 }
@@ -204,12 +205,14 @@ __global__ void k_test_register_grow(int* out, int n_nodes) {
         AggNode<int>* n = agg_node_at<int>(op, 0, i);
         if (n != nullptr) andes::global_free(n);
     }
-    // Free chunk list.
-    AggLevelChunk<int>* cur = op->chunk_head[0];
-    while (cur != nullptr) {
-        auto* next = cur->next;
-        andes::global_free(cur);
-        cur = next;
+    // Free all published chunks at depth 0.
+    {
+        const uint32_t n_chunks =
+            (op->node_count[0] + AggLevelChunk<int>::CAPACITY - 1u) /
+            AggLevelChunk<int>::CAPACITY;
+        for (uint32_t c = 0; c < n_chunks; ++c) {
+            if (op->chunks_array[0][c] != nullptr) andes::global_free(op->chunks_array[0][c]);
+        }
     }
     andes::global_free(op);
     *out = score;
@@ -349,11 +352,11 @@ __global__ void k_cleanup_concurrent(AggOp<int>* op, int depth) {
         AggNode<int>* n = agg_node_at<int>(op, depth, i);
         if (n != nullptr) andes::global_free(n);
     }
-    AggLevelChunk<int>* cur = op->chunk_head[depth];
-    while (cur != nullptr) {
-        auto* next = cur->next;
-        andes::global_free(cur);
-        cur = next;
+    const uint32_t n_chunks =
+        (count + AggLevelChunk<int>::CAPACITY - 1u) /
+        AggLevelChunk<int>::CAPACITY;
+    for (uint32_t c = 0; c < n_chunks; ++c) {
+        if (op->chunks_array[depth][c] != nullptr) andes::global_free(op->chunks_array[depth][c]);
     }
     andes::global_free(op);
 }
@@ -616,11 +619,11 @@ __global__ void k_cleanup_multi_depth(AggOp<int>* op, int n_depths) {
             AggNode<int>* n = agg_node_at<int>(op, static_cast<uint32_t>(d), i);
             if (n != nullptr) andes::global_free(n);
         }
-        AggLevelChunk<int>* cur = op->chunk_head[d];
-        while (cur != nullptr) {
-            auto* next = cur->next;
-            andes::global_free(cur);
-            cur = next;
+        const uint32_t n_chunks =
+            (count + AggLevelChunk<int>::CAPACITY - 1u) /
+            AggLevelChunk<int>::CAPACITY;
+        for (uint32_t c = 0; c < n_chunks; ++c) {
+            if (op->chunks_array[d][c] != nullptr) andes::global_free(op->chunks_array[d][c]);
         }
     }
     andes::global_free(op);

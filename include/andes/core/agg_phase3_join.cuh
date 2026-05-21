@@ -222,10 +222,26 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         const uint32_t t = block_id;
         const uint32_t my_idx = static_cast<uint32_t>(logical_tid);
 
-        AggNode<E>* node = agg_node_at<E>(op, level, my_idx);
-        AggSlot<E>* slots = node->slots();
-        const uint64_t K = node->fanout;
-        const uint64_t base = node->base_offset;
+        // Hoist the node lookup + per-node header reads to thread 0
+        // and broadcast via __shared__. With the 2-level array,
+        // agg_node_at is O(1), but every thread of the block looking
+        // it up still costs 256 redundant loads — broadcasting is
+        // cheaper.
+        __shared__ AggNode<E>* node_s;
+        __shared__ AggSlot<E>* slots_s;
+        __shared__ uint64_t    K_s;
+        __shared__ uint64_t    base_s;
+        if (t == 0) {
+            node_s  = agg_node_at<E>(op, level, my_idx);
+            slots_s = node_s->slots();
+            K_s     = node_s->fanout;
+            base_s  = node_s->base_offset;
+        }
+        __syncthreads();
+        AggNode<E>* node      = node_s;
+        AggSlot<E>* slots     = slots_s;
+        const uint64_t K      = K_s;
+        const uint64_t base   = base_s;
 
         // Compute slot_offsets[K] in scratch memory by thread 0, then
         // broadcast the pointer via a single __shared__ slot (same
@@ -412,13 +428,17 @@ struct AggEpilogueTask : GpuTaskBase {
         __threadfence();
 
         if (out_buf != nullptr) andes::global_free(out_buf);
-        // Walk and free the chunked-list registry at each depth.
+        // Free every published chunk in the 2-level registry. Only
+        // chunks covering [0, ceil(node_count/CAPACITY)) need walking;
+        // the rest are guaranteed null.
         for (uint32_t d = 0; d < AggOp<E>::MAX_DEPTH; ++d) {
-            AggLevelChunk<E>* cur = op->chunk_head[d];
-            while (cur != nullptr) {
-                auto* next = cur->next;
-                andes::global_free(cur);
-                cur = next;
+            const uint32_t n = op->node_count[d];
+            if (n == 0u) continue;
+            const uint32_t n_chunks =
+                (n + AggLevelChunk<E>::CAPACITY - 1u) / AggLevelChunk<E>::CAPACITY;
+            for (uint32_t c = 0; c < n_chunks; ++c) {
+                AggLevelChunk<E>* chunk = op->chunks_array[d][c];
+                if (chunk != nullptr) andes::global_free(chunk);
             }
         }
         andes::global_free(op);

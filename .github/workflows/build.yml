@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda: ["12.4.1"]
+        cuda: ["12.4.1", "12.8.0"]
 
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +30,7 @@ jobs:
               cmake ninja-build python3 libssl-dev pkg-config
 
       - name: Install CUDA ${{ matrix.cuda }}
-        uses: Jimver/cuda-toolkit@v0.2.16
+        uses: Jimver/cuda-toolkit@v0.2.19
         with:
           cuda: ${{ matrix.cuda }}
           method: network

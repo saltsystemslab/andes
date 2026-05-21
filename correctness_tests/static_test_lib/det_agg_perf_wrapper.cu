@@ -24,7 +24,9 @@ using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 static void ensure_allocator_initialized_perf() {
     static bool initialized = false;
     if (!initialized) {
-        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        // 32 GB — the 24M-task tests + Phase 3 cascade allocate enough
+        // AggNodes/chunks that 8 GB is tight at peak.
+        andes_test_init_global_allocator(32ULL * 1024 * 1024 * 1024, 42);
         // Generous per-thread stack in both Debug and Release. nvlink
         // cannot bound the vtable call graph through process_tasks_kernel,
         // so the deep cascade walk + CDP launches need the larger limit
@@ -143,11 +145,14 @@ constexpr uint64_t kPerfAggForEach24M = 24ull * (1ull << 20);  // 25,165,824
 TestExecutor* make_perf_for_each_24m_executor() {
     // Pool capacity must exceed 24M (one slot per leaf task in flight).
     // blocks_in_pool × slots_per_block = 32768 × 1024 = ~33.5M slots.
-    // tasks_per_queue × n_queues = 2M × 28 = 56M total queue capacity
-    // (each queue holds roughly 24M/28 ≈ 860K tasks at peak).
+    // n_queues=32 → max queue holds 2^31 threads, fits Phase-3 materialize
+    // tasks at any level (n_nodes × block_size).
+    // smem 32 KB → enough room for AggMaterializeLevelTask's per-block
+    // slot_offsets[K] (K up to ~2048 → 16 KB) plus other smem allocations.
     return TestExecutor::generate_on_device(
-        /*n_queues*/ 28, /*tasks_per_queue*/ 1 << 21,
-        /*blocks_in_pool*/ 32768, /*slots_per_block*/ 1024);
+        /*n_queues*/ 32, /*tasks_per_queue*/ 1 << 21,
+        /*blocks_in_pool*/ 32768, /*slots_per_block*/ 1024,
+        /*smem_bytes*/ 32 * 1024);
 }
 struct PerfAggForEach24MDims {
     template<typename Ctx>

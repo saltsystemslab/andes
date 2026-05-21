@@ -217,7 +217,7 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         return static_cast<AggMaterializeLevelTask*>(base)->run(allocator, round, tid, block_id);
     }
 
-    __device__ bool run(smem_allocator /*alloc*/, uint32_t /*round*/,
+    __device__ bool run(smem_allocator alloc, uint32_t /*round*/,
                         uint64_t logical_tid, uint32_t block_id) override {
         const uint32_t t = block_id;
         const uint32_t my_idx = static_cast<uint32_t>(logical_tid);
@@ -227,26 +227,37 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         const uint64_t K = node->fanout;
         const uint64_t base = node->base_offset;
 
-        // Compute slot_offsets[K] in scratch global memory by thread 0.
-        // K is bounded (≤ fanout*2 for stride-2 layouts; typically ≤ 2048).
-        // Single-threaded scan is microseconds per node; can parallelise later.
-        uint64_t* slot_offsets = nullptr;
+        // Compute slot_offsets[K] in scratch memory by thread 0, then
+        // broadcast the pointer via a single __shared__ slot (same
+        // pattern as DeterministicJoinTask in det_reduce_join.cuh — a
+        // tiny static smem footprint of sizeof(void*) per template).
+        //
+        // We pick smem (via the executor's per-block allocator) when
+        // K*8 fits the executor's smem budget, otherwise fall back to
+        // gallatin. Falling back is necessary because smem_allocator::
+        // allocate() spins forever if asked for more bytes than the
+        // budget — and the budget can be as low as 8 KB on tests that
+        // don't override EXECUTOR_SMEM_SIZE_DEFAULT (K=2048 needs 16KB).
+        __shared__ uint64_t* slot_offsets_ptr;
+        __shared__ bool      slot_offsets_in_smem;
         if (t == 0) {
-            void* mem = andes::global_malloc(K * sizeof(uint64_t));
-            andes_assert(mem != nullptr,
-                         "AggMaterializeLevelTask: slot_offsets alloc failed (K=", K, ")\n");
-            slot_offsets = static_cast<uint64_t*>(mem);
+            const uint32_t need = static_cast<uint32_t>(K * sizeof(uint64_t));
+            const uint32_t smem_cap = alloc.memory[1] - alloc.memory[0];
+            if (need + 16u <= smem_cap) {
+                slot_offsets_ptr = static_cast<uint64_t*>(alloc.allocate(need));
+                slot_offsets_in_smem = true;
+            } else {
+                slot_offsets_ptr = static_cast<uint64_t*>(andes::global_malloc(need));
+                slot_offsets_in_smem = false;
+            }
             uint64_t off = 0;
             for (uint64_t i = 0; i < K; ++i) {
-                slot_offsets[i] = off;
+                slot_offsets_ptr[i] = off;
                 off += slots[i].count;
             }
         }
-        // Broadcast pointer to all threads.
-        __shared__ uint64_t* shared_offsets;
-        if (t == 0) shared_offsets = slot_offsets;
         __syncthreads();
-        slot_offsets = shared_offsets;
+        uint64_t* slot_offsets = slot_offsets_ptr;
 
         // Parallel per-slot dispatch.
         for (uint64_t i = t; i < K; i += TILE) {
@@ -296,9 +307,11 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         }
         __syncthreads();
 
-        // Thread 0: free node + slot_offsets, signal completion.
+        // Thread 0: free node + (if gallatin-allocated) slot_offsets,
+        // signal completion. smem-allocated slot_offsets auto-release
+        // when the kernel block exits.
         if (t == 0) {
-            if (slot_offsets != nullptr) andes::global_free(slot_offsets);
+            if (!slot_offsets_in_smem) andes::global_free(slot_offsets);
             andes::global_free(node);
             __threadfence();
             uint32_t prev = atomicSub(&pending_blocks, 1u);

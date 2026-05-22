@@ -246,6 +246,17 @@ struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize>, 
     using type = CudaTuple<Args...>;
 };
 
+// NOTE: the FOR_EACH/FILTER/RECURSE/WAVE/FRONTIER specializations above
+// intentionally do NOT include a deferred signature `static_assert` —
+// these specializations are instantiated by the type-tracing machinery
+// (DetermineOriginalArgumentsHelper) with raw, not-yet-unwrapped Args
+// (e.g. `DeviceFuture<int>*` when the lambda actually receives `int`),
+// so a signature probe here false-positives on legitimate code. The
+// primary `ComputeHolderOutput` template applies `SimpleUnwrapTuple`
+// before reaching `Holder::result_type_with_args`, so the friendly
+// `safe_invoke_result_t` diagnostic fires correctly for TRANSFORM /
+// AGGREGATE / CARRY / AGGREGATE_BY_KEY only.
+
 // Specialization for AGGREGATE: returns ConcurrentVector*
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {

@@ -81,6 +81,7 @@ TEST_TARGETS=(
     "memory_safety_tests"
     "inline_optimization_tests"
     "traceflow_access_tests"
+    "lambda_diagnostics_tests"
 )
 
 # Build all test targets in parallel via umbrella target

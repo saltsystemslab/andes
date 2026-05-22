@@ -440,6 +440,7 @@
 #include <andes/utils/dims.cuh>
 #include <andes/utils/autotune.cuh>
 #include <andes/utils/smem_allocator.cuh>
+#include <andes/utils/lambda_diagnostics.cuh>
 #include <andes/operations/reduce.cuh>
 #include <andes/core/holder_chain.cuh>
 
@@ -1174,43 +1175,16 @@ struct lambda_holder {
         using type = std::conditional_t<is_cuda_tuple_v<Raw>, Raw, CudaTuple<Raw>>;
     };
 
-    // Use decltype to deduce return type with better error message
+    // Deduce the return type with a friendly diagnostic on signature
+    // mismatch. `safe_invoke_result_t` fires a static_assert when the
+    // lambda is not callable as (Ctx&, Args...), then yields the actual
+    // decltype on success. `maybe_wrap_result` then promotes a bare
+    // scalar return into CudaTuple<T> for TRANSFORM ops.
     template<typename Ctx, typename... Args>
-    using result_type_with_args = typename std::conditional<
-        is_callable_with_context<Ctx, Args...>,
-        typename maybe_wrap_result<
-            decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<Args>()...)),
-            op == operator_type::TRANSFORM
-        >::type,
-        void  // Placeholder - will trigger static_assert below
+    using result_type_with_args = typename maybe_wrap_result<
+        ::andes::diagnostics::safe_invoke_result_t<LambdaType, Ctx, Args...>,
+        op == operator_type::TRANSFORM
     >::type;
-    
-    // Static assert with helpful error message
-    template<typename Ctx, typename... Args>
-    static constexpr void check_callable() {
-        static_assert(is_callable_with_context<Ctx, Args...>,
-            "\n\n"
-            "================================================================================\n"
-            "ERROR: Lambda/functor is not callable with the given signature.\n"
-            "--------------------------------------------------------------------------------\n"
-            "Your functor must accept a Context& as the FIRST parameter, followed by args.\n"
-            "\n"
-            "Example:\n"
-            "  struct MyFunctor {\n"
-            "    template<typename Context>\n"
-            "    __device__ ReturnType operator()(Context& ctx, ArgType1 arg1, ...) const {\n"
-            "      // your code here\n"
-            "    }\n"
-            "  };\n"
-            "\n"
-            "Common mistakes:\n"
-            "  - Missing Context& parameter as first argument\n"
-            "  - Wrong number or types of arguments\n"
-            "  - Missing __device__ qualifier\n"
-            "  - Missing const qualifier on operator()\n"
-            "================================================================================\n"
-        );
-    }
     
     __host__ __device__ lambda_holder(LambdaType lam) : lambda(lam) {}
     
@@ -1546,6 +1520,7 @@ public:
     // Transform with op_builder
     template<typename F, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock>
     __host__ __device__ auto transform(op_builder<F, BlockSize, MinBlock, MaxBlock> builder) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "transform");
         static_assert(BlockSize <= ExecutorType::ExecutorBlockSize,
             "block size exceeds ExecutorBlockSize — reduce the block size or increase the executor's block size");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
@@ -1600,6 +1575,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto transform(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "transform");
         auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, 1>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -1612,6 +1588,7 @@ public:
     // Filter with op_builder
     template<typename F, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock>
     __host__ __device__ auto filter(op_builder<F, BlockSize, MinBlock, MaxBlock> builder) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "filter");
         static_assert(BlockSize <= ExecutorType::ExecutorBlockSize,
             "block size exceeds ExecutorBlockSize");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
@@ -1665,6 +1642,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto filter(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "filter");
         auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, 1, 1>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -1772,6 +1750,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto for_each(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "for_each");
         auto holder = for_each_holder<F>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -1784,6 +1763,7 @@ public:
     // for_each with for_each_builder (supports .may_be_empty(), .may_smem_alloc())
     template<typename F, bool MayBeEmpty, bool MaySmemAlloc>
     __host__ __device__ auto for_each(for_each_builder<F, MayBeEmpty, MaySmemAlloc> builder) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "for_each");
         auto holder = for_each_holder<F, (size_t)-1, 1, MayBeEmpty, MaySmemAlloc>(builder.func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -1825,6 +1805,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto aggregate(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "aggregate");
         auto holder = lambda_holder<F, operator_type::AGGREGATE, false>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -1892,6 +1873,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto aggregate_by_key(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "aggregate_by_key");
         auto holder = aggregate_by_key_holder<F>{func};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -1907,6 +1889,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto carry(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "carry");
         auto holder = lambda_holder<F, operator_type::CARRY, false>{func};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -1998,6 +1981,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto device_subflow(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "device_subflow");
         auto holder = device_subflow_holder<F>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2045,6 +2029,7 @@ public:
      */
     template<typename ConditionFunctor, typename... SubHolders>
     __host__ __device__ auto while_loop(ConditionFunctor condition, flow<ExecutorType, SubHolders...> sub_flow) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(ConditionFunctor, "while_loop");
         auto condition_holder = while_condition_holder<ConditionFunctor>(condition);
         auto body_holder = while_body_holder<flow<ExecutorType, SubHolders...>>(sub_flow);
         
@@ -2250,6 +2235,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto recurse(F func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "recurse");
         auto holder = lambda_holder<F, operator_type::RECURSE, false>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2282,6 +2268,7 @@ public:
      */
     template<typename F, typename S>
     __host__ __device__ auto wave(F func, S selector) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "wave");
         auto holder = wave_holder<F, S>(func, selector);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2316,6 +2303,7 @@ public:
      */
     template<typename F, typename CF>
     __host__ __device__ auto frontier(F func, CF capacity_func) {
+        ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "frontier");
         auto holder = frontier_holder<F, CF>(func, capacity_func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);

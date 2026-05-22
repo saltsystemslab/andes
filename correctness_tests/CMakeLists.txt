@@ -252,6 +252,18 @@ ConfigureTestExecutable(traceflow_access_tests
     ${WRAPPER_DIR}/traceflow_access_wrapper.cu
     ${GALLATIN_SRC})
 
+# Compile-time + runtime coverage for the lambda-diagnostics traits
+# (lambda_diagnostics.cuh) that back the call-site host-lambda error
+# and the deferred signature error wired into each Flow op. The wrapper
+# fires file-scope static_asserts on the SFINAE / NVCC-builtin probes;
+# the runtime portion just executes a full lambda-driven flow to guard
+# against the diagnostics regressing the happy path.
+ConfigureTestExecutable(lambda_diagnostics_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/lambda_diagnostics_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/lambda_diagnostics_wrapper.cu
+    ${GALLATIN_SRC})
+
 # ── allTests (monolithic, links full static_test_lib) ────────────────
 # EXCLUDE_FROM_ALL: each per-suite wrapper TU defines its own test_* helpers
 # at file scope (some shared names like test_min_reducer_int are defined in
@@ -307,6 +319,7 @@ gtest_discover_tests(singleton_multi_tu_tests)
 gtest_discover_tests(memory_safety_tests)
 gtest_discover_tests(inline_optimization_tests)
 gtest_discover_tests(traceflow_access_tests)
+gtest_discover_tests(lambda_diagnostics_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -337,4 +350,5 @@ add_dependencies(all_tests
     memory_safety_tests
     inline_optimization_tests
     traceflow_access_tests
+    lambda_diagnostics_tests
 )

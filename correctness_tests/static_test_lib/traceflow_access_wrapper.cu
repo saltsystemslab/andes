@@ -178,15 +178,30 @@ static_assert(!std::is_aggregate_v<NotAggregate>);
 static_assert(!andes::is_first_field_decomposable_v<NotAggregate>);
 
 // ─── ctx.subtask() scoping ────────────────────────────────────────────
-// subtask() lives on RecurseContext, NOT on the bare TaskPathContext.
-// A user who writes `ctx.subtask(...)` inside a transform / filter / …
-// gets a compile-time "no member named 'subtask'" error.
+// subtask() is the only operation gated by context type. The real
+// implementations live on RecurseContext; TaskPathContext carries a
+// pair of stub overloads whose bodies static_assert with a helpful
+// message ("ctx.subtask(...) can only be called from inside a
+// .recurse() functor"). When a user calls ctx.subtask() outside
+// .recurse(), the function is odr-used, its body is instantiated, and
+// the assertion fires.
 //
-// Trait-based check via void_t SFINAE. The instantiation uses an empty
-// flow and a stub FlowTask shape that satisfies the layout TaskPathContext
-// and RecurseContext require at the class-skeleton level.
+// What we test here:
+//   - RecurseContext exposes subtask (positive guarantee). If the
+//     wrapping in task.cuh / recurse_task.cuh regresses, RecurseContext
+//     won't have its own subtask, the user's call would route to
+//     TaskPathContext's stub, and the assertion would fire — but only
+//     at runtime build-time. Asserting membership at the type level
+//     surfaces that failure here instead.
+//
+//   - We can't usefully assert "TaskPathContext does NOT have subtask"
+//     anymore because the static-assert stub gives the method a
+//     declared signature; the void_t probe (decltype, unevaluated)
+//     doesn't odr-use the body, so the trait would report it present.
+//     The negative regression is instead enforced by the user-facing
+//     assertion message at call sites — see TaskPathContext::subtask
+//     in task_path.cuh.
 namespace subtask_membership {
-    // void_t probe: is `ctx.subtask(some-callable, int)` well-formed?
     template<typename C, typename = void>
     struct has_subtask : std::false_type {};
 
@@ -201,11 +216,6 @@ namespace subtask_membership {
             std::declval<int>()))
     >> : std::true_type {};
 
-    // Stub FlowTask: provides the static members the context classes
-    // reach for in their skeletons. We never invoke subtask in this
-    // probe (only check well-formedness via decltype), so the bodies
-    // — which would deref nullptr through task_path_type etc. — never
-    // need to be instantiated.
     struct StubFlowTask {
         static constexpr uint32_t block_size = 1;
         static constexpr size_t   task_index = 0;
@@ -214,16 +224,11 @@ namespace subtask_membership {
     };
 
     using PathT = andes::TaskPath<andes::flow<TraceFlowAccessExec>, TraceFlowAccessExec>;
-    using TPCtx = typename PathT::template TaskPathContext<StubFlowTask>;
     using RCtx  = typename PathT::template RecurseContext<StubFlowTask>;
 
     static_assert(has_subtask<RCtx>::value,
         "RecurseContext must expose subtask() — did the recurse-context "
         "wrapping in task.cuh / recurse_task.cuh regress?");
-    static_assert(!has_subtask<TPCtx>::value,
-        "TaskPathContext must NOT expose subtask() — a user calling "
-        "ctx.subtask() from a non-recurse operator must get a "
-        "compile-time error, not silently pass through.");
 }
 
 } // namespace traceflow_access_check

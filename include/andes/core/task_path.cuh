@@ -338,12 +338,49 @@ public:
             filter_passed = false;
         }
 
-        // NOTE: `subtask(...)` lives on `RecurseContext` (defined below)
-        // so calling it outside a `.recurse()` functor is a COMPILE-time
-        // error (the method simply isn't a member of TaskPathContext).
-        // The framework wraps `ctx` into a `RecurseContext` only when
-        // entering a RECURSE stage (task.cuh + recurse_task.cuh); every
-        // other operator's user functor gets the bare TaskPathContext.
+        // ─── subtask() — locked to .recurse() ─────────────────────────
+        //
+        // The real `subtask(...)` implementations live on RecurseContext
+        // (defined below; inherits from this class). The framework only
+        // hands the user a RecurseContext when entering a `.recurse()`
+        // functor; every other operator's user functor sees the bare
+        // TaskPathContext.
+        //
+        // The pair of declarations below exist purely for diagnostics:
+        // they ensure that calling `ctx.subtask(...)` from a
+        // transform/filter/reduce/etc. body produces an explanatory
+        // compile-time error rather than the much terser
+        // "'subtask' is not a member of TaskPathContext<...>".
+        //
+        // Mechanism: the bodies static_assert on a value that depends on
+        // the call's template parameter, so the assertion fires only
+        // when the function is *odr-used* (actually called). SFINAE/
+        // decltype probes that don't evaluate the call (e.g. trait
+        // detection) instantiate only the signature, not the body, and
+        // therefore don't trigger the message — leaving the trait
+        // machinery free to detect membership without breaking the
+        // build.
+        template<typename T> static constexpr bool subtask_outside_recurse = false;
+
+        template<typename F, typename... SubArgs>
+        __device__ void subtask(F /*func*/, SubArgs... /*sub_args*/) {
+            static_assert(subtask_outside_recurse<F>,
+                "ctx.subtask(...) can only be called from inside a "
+                ".recurse() functor. Move the call into a "
+                ".recurse([] __device__ (auto& ctx, ...){ "
+                "ctx.subtask(...); }) stage, or — if you don't need "
+                "recursive task spawning — use .for_each() / .subflow() "
+                "instead.");
+        }
+
+        template<uint32_t M, typename F, typename... SubArgs>
+        __device__ void subtask(DIMS<M> /*sub_dims*/, F /*func*/, SubArgs... /*sub_args*/) {
+            static_assert(subtask_outside_recurse<F>,
+                "ctx.subtask(DIMS<>, ...) can only be called from "
+                "inside a .recurse() functor. Move the call into a "
+                ".recurse([] __device__ (auto& ctx, ...){ "
+                "ctx.subtask(DIMS<>{...}, ...); }) stage.");
+        }
 
         // Helper methods for for_each
         __host__ __device__ auto get_coords() const {

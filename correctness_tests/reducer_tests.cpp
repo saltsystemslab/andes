@@ -42,6 +42,13 @@ TEST(ReducerTest, Bug11LegacyReducerStress) {
     EXPECT_EQ(test_bug11_legacy_reducer_stress(), TEST_SUCCESS);
 }
 
+// Same flow shape as SimpleSumInt but built via `|` instead of method
+// chaining. Verifies andes::for_each / andes::transform / andes::reduce
+// + operator|(flow, builder) compose correctly.
+TEST(ReducerTest, PipeSyntaxSumReducer) {
+    EXPECT_EQ(test_pipe_syntax_sum_reducer(), TEST_SUCCESS);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

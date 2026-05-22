@@ -862,3 +862,36 @@ int test_bug11_legacy_reducer_stress() {
         ? TEST_SUCCESS
         : TEST_FAILURE;
 }
+
+// ─── Pipe-syntax sanity ────────────────────────────────────────────────
+// Same flow shape as test_simple_sum_reducer, but built via the `|`
+// operator instead of method chaining. Verifies that:
+//   - andes::for_each / andes::transform / andes::reduce free functions
+//     produce pipe-able builders.
+//   - operator|(flow, builder) composes them into the same flow type
+//     the method chain produces (identical sum result).
+// If the pipe machinery regresses, this is the regression signal.
+int test_pipe_syntax_sum_reducer() {
+    ensure_reducer_allocator_initialized();
+
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    // Pipe form. Note: `andes::` qualification is mandatory here because
+    // for_each/transform/reduce are member functions on the flow type as
+    // well — qualifying picks the free-function builder overloads.
+    auto piped = flow(executor)
+               | andes::for_each(GenerateRange{})
+               | andes::transform(GetTid{})
+               | andes::reduce(ReducerWrapper<SumReducerInt>{});
+
+    auto handle = piped.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int value = handle.get();
+    TestExecutor::free_on_device(executor);
+
+    // Sum of 1..10 — same expectation as the method-chained variant.
+    return (value == 55) ? TEST_SUCCESS : TEST_FAILURE;
+}

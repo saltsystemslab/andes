@@ -2624,4 +2624,9 @@ private:
 
 } // namespace andes
 
+// `|` pipelining over flow operators (andes::transform(...) | etc.).
+// Included from flow.cuh so users who get the flow class also get the
+// pipe overloads without an extra include.
+#include <andes/core/pipe.cuh>
+
 #endif // andes_FLOW_CUH

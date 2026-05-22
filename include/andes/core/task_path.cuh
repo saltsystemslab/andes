@@ -24,11 +24,17 @@
 #include <stdexcept>
 #include <string>
 
-/// Debug print macro
-#ifdef ANDES_DEBUG
+/// Trace-print macro. Opt-in even under ANDES_DEBUG (see flow.cuh's
+/// definition for rationale — these prints fire from hot paths and a
+/// 200 k-iter stress test produces millions of lines without the gate).
+/// Guarded against redefinition because both this header and flow.cuh
+/// must define it identically for any TU that includes both.
+#ifndef ANDES_DEBUG_PRINT
+#if defined(ANDES_DEBUG) && defined(ANDES_DEBUG_PRINT_FUSION)
 #define ANDES_DEBUG_PRINT(...) printf(__VA_ARGS__)
 #else
 #define ANDES_DEBUG_PRINT(...) ((void)0)
+#endif
 #endif
 
 namespace andes {

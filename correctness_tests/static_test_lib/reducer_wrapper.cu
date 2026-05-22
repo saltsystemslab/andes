@@ -4,7 +4,9 @@
 #include <andes/core/task_executor.cuh>
 #include "gallatin_allocator_inst.h"
 #include <andes/operations/reducer_wrapper.cuh>
+#include <gpu_error/progress_bar.cuh>
 #include <stdio.h>
+#include <cstdlib>
 #include <limits>
 #include <tuple>
 
@@ -804,7 +806,14 @@ int test_bug11_legacy_reducer_stress() {
     // 187k-exec budget that surfaced 9 SIGABRTs at ~0.005% rate, so if
     // the bug is reproducible in-tree with the same flow shape and
     // reducer API we should see at least a handful of failures here.
-    constexpr int kIters = 200000;
+    //
+    // Under compute-sanitizer per-iter cost balloons by ~30x, which
+    // pushes 200k past the SLURM 2-hour limit on the H200 sanitizer
+    // pass. run_tests.sh exports ANDES_SANITIZER=1 ahead of
+    // compute-sanitizer; honor it by dropping to 1k iters there.
+    // 1k under memcheck is still enough to catch a "1 in 200k"-class
+    // race on a reasonable cadence over repeated CI runs.
+    const int kIters = (std::getenv("ANDES_SANITIZER") != nullptr) ? 1000 : 200000;
 
     int expected_a = 0, expected_b = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -822,6 +831,12 @@ int test_bug11_legacy_reducer_stress() {
     int skipped_count    = 0;
     int wrong_sum_count  = 0;
     cudaError_t last_err = cudaSuccess;
+
+    // 200k-iter stress run is slow under Debug + sanitizer — emit a
+    // 1%-granularity progress bar so a stuck test is distinguishable
+    // from a running one. progress_bar's destructor adds the final
+    // newline so the next stderr line isn't clobbered.
+    gpu_error::progress_bar bar("bug11 stress", (uint64_t)kIters, 0.01);
 
     for (int iter = 0; iter < kIters; ++iter) {
         auto handle = pipeline_template.finalize_with_result().submit(seed, count);
@@ -841,6 +856,8 @@ int test_bug11_legacy_reducer_stress() {
 
         if (skipped) ++skipped_count;
         if (got.a != expected_a || got.b != expected_b) ++wrong_sum_count;
+
+        bar.increment();
     }
 
     fprintf(stderr,

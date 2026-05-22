@@ -49,5 +49,8 @@ int test_deferred_handle();
 int test_looped_handle();
 int test_defer_free();
 int test_defer_free_vector();
+int test_double_fanout_large_dispatch();
+int test_double_fanout_large_dispatch_devirt();
+int test_double_fanout_large_dispatch_fast_reduce();
 
 #endif

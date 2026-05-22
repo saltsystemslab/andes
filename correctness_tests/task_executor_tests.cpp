@@ -169,4 +169,16 @@ TEST_F(TaskExecutorTest, DeferredVectorFree) {
     EXPECT_EQ(test_defer_free_vector(), TEST_SUCCESS);
 }
 
+TEST_F(TaskExecutorTest, DoubleFanoutLargeDispatch) {
+    EXPECT_EQ(test_double_fanout_large_dispatch(), TEST_SUCCESS);
+}
+
+TEST_F(TaskExecutorTest, DoubleFanoutLargeDispatchDevirt) {
+    EXPECT_EQ(test_double_fanout_large_dispatch_devirt(), TEST_SUCCESS);
+}
+
+TEST_F(TaskExecutorTest, DoubleFanoutLargeDispatchFastReduce) {
+    EXPECT_EQ(test_double_fanout_large_dispatch_fast_reduce(), TEST_SUCCESS);
+}
+
 

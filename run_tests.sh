@@ -122,7 +122,11 @@ for test in "${TESTS[@]}"; do
             # Run with compute-sanitizer. Use PIPESTATUS[0] — evaluating the
             # `if` on the pipeline checks tee's exit (always 0), not the
             # test binary's exit.
-            compute-sanitizer --tool memcheck "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"
+            #
+            # ANDES_SANITIZER=1 lets long-running tests (e.g. Bug11
+            # legacy reducer stress) scale their iteration count down
+            # so the sanitizer pass doesn't run for hours.
+            ANDES_SANITIZER=1 compute-sanitizer --tool memcheck "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"
             BINARY_EXIT=${PIPESTATUS[0]}
 
             # Count sanitizer errors

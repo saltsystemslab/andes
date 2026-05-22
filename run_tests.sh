@@ -82,6 +82,7 @@ TEST_TARGETS=(
     "inline_optimization_tests"
     "traceflow_access_tests"
     "lambda_diagnostics_tests"
+    "lambda_coverage_tests"
 )
 
 # Build all test targets in parallel via umbrella target

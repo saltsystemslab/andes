@@ -39,6 +39,19 @@ struct MultiplyTwo {
 
 Functors must be **stateless** — no host-side captures. Use struct fields if you need parameters.
 
+You can also write each operation as a `__device__` lambda for less
+boilerplate:
+
+```cpp
+auto add_one      = [] __device__ (auto& ctx, int x) { return wrap(x + 1); };
+auto multiply_two = [] __device__ (auto& ctx, int x) { return wrap(x * 2); };
+```
+
+The lambda and struct forms compose freely — every operator accepts
+both. See [Writing Functors](../concepts/writing-functors.md) for the
+detailed comparison, capture rules, and the two spots where a struct is
+still required (`make_reducer` and `ctx.subtask`).
+
 ## Step 3: Boot the Runtime
 
 `AndesSystem` initializes Gallatin and creates the executor in one move. The destructor tears both down when the object leaves scope, so cleanup is always paired with construction:

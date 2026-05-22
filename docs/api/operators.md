@@ -2,6 +2,14 @@
 
 Complete reference for all flow operators in Andes.
 
+Operator functors can be either struct types or `[] __device__` lambdas
+— the examples below use structs for spelling out the full signature,
+but every operator accepts the lambda form too. See
+[Writing Functors](../concepts/writing-functors.md) for the lambda
+idiom, the auto-wrap rules, the compile-time diagnostic, and the two
+spots where a struct is still required (`make_reducer` and
+`ctx.subtask`).
+
 ## transform()
 
 Apply a function to transform each input value.

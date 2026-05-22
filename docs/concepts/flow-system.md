@@ -27,34 +27,49 @@ Operations are functors that process data. They must:
 
 - Accept a `Context&` as the first parameter
 - Be marked `__device__`
-- Be `const`
+- Be `const` (struct form only; lambdas don't need this)
 - Return either a bare value (single output) or `CudaTuple` via `wrap()` (multiple outputs)
 
-```cpp
-// Single return value — bare type is fine
-struct MyOperation {
-    template<typename Context>
-    __device__ int operator()(Context& ctx, int x) const {
-        return x * 2;
-    }
-};
+Both struct functors and `__device__` lambdas work. Pick whichever reads
+better — see the [Writing Functors](writing-functors.md) guide for the
+detailed comparison and the constraints that apply to each.
 
-// Multiple return values — use CudaTuple via wrap()
-struct MultiArgOperation {
-    template<typename Context>
-    __device__ CudaTuple<int,int> operator()(Context& ctx, int x, int y, int z) const {
-        return wrap(x, y+z);
-    }
-};
+=== "Struct"
 
-// Variadic arguments
-struct VariadicOperation {
-    template<typename Context, typename... Args>
-    __device__ CudaTuple<uint64_t, Args...> operator()(Context& ctx, Args... my_args) const {
-        return wrap((uint64_t)1, my_args...);
-    }
-};
-```
+    ```cpp
+    // Single return value — bare type is fine
+    struct MyOperation {
+        template<typename Context>
+        __device__ int operator()(Context& ctx, int x) const {
+            return x * 2;
+        }
+    };
+
+    // Multiple return values — use CudaTuple via wrap()
+    struct MultiArgOperation {
+        template<typename Context>
+        __device__ CudaTuple<int,int> operator()(Context& ctx, int x, int y, int z) const {
+            return wrap(x, y+z);
+        }
+    };
+    ```
+
+=== "Lambda"
+
+    ```cpp
+    // Single return value — auto-wraps to CudaTuple<int>
+    auto my_op = [] __device__ (auto& ctx, int x) { return x * 2; };
+
+    // Multiple return values — wrap() explicit
+    auto multi_arg_op = [] __device__ (auto& ctx, int x, int y, int z) {
+        return wrap(x, y + z);
+    };
+    ```
+
+If the call shape doesn't match what the operator expects, Andes emits a
+single human-readable error block instead of an opaque template
+traceback. Details and the implementation are documented in
+[Writing Functors → Compile-time diagnostics](writing-functors.md#compile-time-diagnostics).
 
 ### Task Fusion
 

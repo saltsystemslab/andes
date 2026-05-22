@@ -264,6 +264,15 @@ ConfigureTestExecutable(lambda_diagnostics_tests
     ${WRAPPER_DIR}/lambda_diagnostics_wrapper.cu
     ${GALLATIN_SRC})
 
+# Broad lambda-coverage suite — 33 tests mirroring per-operator cases
+# but driven by lambdas instead of struct functors. Catches regressions
+# in lambda capture / call paths and false-positive diagnostics.
+ConfigureTestExecutable(lambda_coverage_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/lambda_coverage_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/lambda_coverage_wrapper.cu
+    ${GALLATIN_SRC})
+
 # ── allTests (monolithic, links full static_test_lib) ────────────────
 # EXCLUDE_FROM_ALL: each per-suite wrapper TU defines its own test_* helpers
 # at file scope (some shared names like test_min_reducer_int are defined in
@@ -320,6 +329,7 @@ gtest_discover_tests(memory_safety_tests)
 gtest_discover_tests(inline_optimization_tests)
 gtest_discover_tests(traceflow_access_tests)
 gtest_discover_tests(lambda_diagnostics_tests)
+gtest_discover_tests(lambda_coverage_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -351,4 +361,5 @@ add_dependencies(all_tests
     inline_optimization_tests
     traceflow_access_tests
     lambda_diagnostics_tests
+    lambda_coverage_tests
 )

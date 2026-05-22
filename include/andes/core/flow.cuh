@@ -444,11 +444,21 @@
 #include <andes/operations/reduce.cuh>
 #include <andes/core/holder_chain.cuh>
 
-/// Debug print macro - enabled when ANDES_DEBUG is defined
-#ifdef ANDES_DEBUG
+/// Trace print for fusion-group construction. Opt-in even under
+/// ANDES_DEBUG, because build_fusion_groups / collect_fusable_impl run
+/// inside every flow construction — at 10+ prints per call, a
+/// 200 k-iter stress test (Bug11LegacyReducerStress) emits millions of
+/// lines and turns the gtest suite output into noise. Set
+/// -DANDES_DEBUG_PRINT_FUSION to bring it back when actually debugging
+/// fusion shape.
+/// Guarded against redefinition because task_path.cuh defines this
+/// macro identically — both headers can land in the same TU.
+#ifndef ANDES_DEBUG_PRINT
+#if defined(ANDES_DEBUG) && defined(ANDES_DEBUG_PRINT_FUSION)
 #define ANDES_DEBUG_PRINT(...) printf(__VA_ARGS__)
 #else
 #define ANDES_DEBUG_PRINT(...) ((void)0)
+#endif
 #endif
 
 // Forward declarations
@@ -2493,8 +2503,10 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
                 auto final_group = tuple_cat(new_group, make_tuple(next_holder));
                 return final_group;
             } else {
-                // Sizes don't match, stop here
-                printf("  -> Stopping fusion due to block/tile mismatch, returning group with %lu holders\n", new_group.size());
+                // Sizes don't match, stop here.
+                ANDES_DEBUG_PRINT(
+                    "  -> Stopping fusion due to block/tile mismatch, returning group with %lu holders\n",
+                    new_group.size());
                 return new_group;
             }
         } else {

@@ -26,6 +26,8 @@
 
 #include "traceflow_access_wrapper.h"
 
+#include <cuda_runtime.h>
+
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
@@ -237,5 +239,12 @@ int test_traceflow_access_compiles() {
     // Whole test is compile-time. If we reached this point the build
     // already validated the access pattern. The host-side body never
     // touches the device executor or anything else.
+    //
+    // One token CUDA call so compute-sanitizer doesn't exit non-zero
+    // with "Target application terminated before first instrumented API
+    // call" — that message makes run_tests.sh flag this binary as
+    // FAILED even though the gtest itself passes. cudaFree(nullptr) is
+    // the canonical no-op CUDA call (always returns cudaSuccess).
+    cudaFree(nullptr);
     return TEST_SUCCESS;
 }

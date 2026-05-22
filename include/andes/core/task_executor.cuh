@@ -604,7 +604,12 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
         if (deferred_frees != 0){
 
-            printf("Freeing %lu deferred allocations in round %u\n", deferred_frees, round);
+            // This used to printf "Freeing %lu deferred allocations in
+            // round %u". Removed — it fires once per round under Debug
+            // for every executor, which means hundreds of thousands of
+            // lines from stress tests like Bug11LegacyReducerStress
+            // and adds zero diagnostic value over the deferred-free
+            // counter itself.
 
             uint64_t n_deferred_blocks = (deferred_frees-1)/executor->slots_per_block()+1;
 
@@ -1088,8 +1093,11 @@ public:
     }
 
     __device__ bool verify_clean(){
-        printf("Debug assertions on, executor beginning cleanup check\n");
-
+        // Hook for future debug-mode cleanup invariants. Returns true
+        // unconditionally today; do NOT add a printf here — this fires
+        // from inside andes_assert at every controller-kernel cleanup
+        // round, which under Debug + a stress test (Bug11) means
+        // hundreds of thousands of lines of pure noise.
         return true;
     }
 

@@ -13,12 +13,17 @@
  *   - `safe_invoke_result_t<F, Ctx, Args...>` — fires when `F` is not
  *     callable as `(Ctx&, Args...)`. Drop-in replacement for the bare
  *     `decltype(...)` previously used in each holder's
- *     `result_type_with_args` alias.
+ *     `result_type_with_args` alias. Used by TRANSFORM / AGGREGATE /
+ *     CARRY / AGGREGATE_BY_KEY where the lambda's return type drives
+ *     downstream type deduction.
  *
  *   - `assert_callable<F, Ctx, Args...>::ok` — same check, but yields a
- *     `void` typedef instead of the return type. Use from holders whose
- *     ComputeHolderOutput specialization does not thread the lambda's
- *     return through (for_each / filter / recurse / wave / frontier).
+ *     `void` typedef instead of the return type. Used by FOR_EACH /
+ *     FILTER / RECURSE / WAVE / FRONTIER (their ComputeHolderOutput
+ *     specializations pass Args... through unchanged, so the return type
+ *     isn't threaded). The specializations apply `SimpleUnwrapTuple`
+ *     first so the probe sees the same Args the lambda receives at
+ *     runtime (e.g. `int`, not `DeviceFuture<int>*`).
  *
  * **What this does NOT catch:**
  *

@@ -79,6 +79,22 @@ struct DummyContext {
     __device__ auto get_tile_team() const {
         return cooperative_groups::this_thread();
     }
+
+    /// FrontierContext methods (no-ops for type deduction). The deferred
+    /// signature check in `ComputeHolderOutput<frontier_holder, ...>`
+    /// instantiates the frontier lambda's body against DummyContext while
+    /// tracing types, so the trace needs these methods callable even
+    /// though the runtime versions live on FrontierContext.
+    template<typename... NewArgs>
+    __device__ void spawn(NewArgs... new_args) {}
+
+    template<uint32_t M, typename... NewArgs>
+    __device__ void spawn(DIMS<M> dims, NewArgs... new_args) {}
+
+    __device__ uint32_t reserve(uint32_t n) { return 0; }
+
+    template<typename... NewArgs>
+    __device__ void write(uint32_t idx, NewArgs... new_args) {}
 };
 
 } // namespace andes

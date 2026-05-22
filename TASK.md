@@ -55,50 +55,58 @@ CUDA hardware launch queue bounded regardless of how many large tasks exist.
 
 ---
 
+## Done in follow-up pass on this branch
+
+### Verified on H200 (DoubleFanoutLargeDispatch + 37 other TaskExecutorTest cases pass)
+
+- `correctness_tests/task_executor_tests` builds and runs cleanly under a Debug
+  build configured with `-DGPU_ARCHS=90 -DGTEST_GPU_ARCHS=90`; the new test passes
+  with `result == expected == 34,359,738,368`.
+
+### Test coverage for the other two dispatcher paths
+
+- **`DoubleFanoutLargeDispatchDevirt`** (`run_direct != nullptr`, `fast_reduce == false`)
+  — adds `LargeChildTaskDevirt` which sets `run_direct` to a static trampoline,
+  routing the dispatcher through `process_single_task_kernel`.
+- **`DoubleFanoutLargeDispatchFastReduce`** (`run_direct != nullptr`,
+  `fast_reduce == true`) — adds `LargeChildTaskFastReduce` which overrides
+  `launch_custom_kernel` to CDP2-launch a work kernel directly, exercising the
+  `task->fast_reduce` branch.
+- The fan-out harness was refactored into a `FanOutTaskT<ChildT>` template so the
+  same shape exercises all three paths.
+
+### Semantic fix: block_size grouping in `process_tasks_kernel_single`
+
+- The kernel now mirrors `process_single_task_kernel`'s
+  `(tasks_per_block, local_task, block_rank)` decomposition. For `block_size > 1`
+  all `bs` threads of one logical task are co-located in a single CUDA block,
+  preserving `__syncthreads()` and shared-memory semantics. Was a pure grid-stride
+  layout that broke intra-task sync for `bs > 1`.
+
+### Pre-existing adjacent issue fixed
+
+- The `ANDES_ONE_TASK_KERNEL=1` + `n_tasks==1` + large queue + `run_direct==nullptr`
+  fallback in `executor_main_kernel` no longer launches uncapped
+  `process_tasks_kernel` (which would burn ~500K blocks on a 128M-thread task).
+  It now routes to `process_tasks_kernel_single` with the grid capped at
+  `max_blocks()`, matching the dispatcher's devirt fallback.
+
+---
+
 ## Remaining TODO
 
-### Testing gaps
+### Lower priority
 
-1. **Test has not been compiled or run.**  The test exercises the virtual-dispatch
-   (`run_direct == nullptr`) path through `dispatch_large_tasks_kernel` but the devirt
-   path (`run_direct != nullptr`) is untested.  Need a second test task that sets
-   `run_direct` and exercises `process_single_task_kernel` through the dispatcher.
-
-2. **`fast_reduce` path through `dispatch_large_tasks_kernel` is untested.**  The
-   `task->fast_reduce` branch calls `launch_custom_kernel`.  Add a test task that sets
-   `fast_reduce = true` and verify it completes correctly.
-
-3. **No test for `ANDES_ONE_TASK_KERNEL=0` compile path.**  With that define set to 0
+1. **No test for `ANDES_ONE_TASK_KERNEL=0` compile path.**  With that define set to 0
    the dispatcher always falls back to `process_tasks_kernel_single`.  A build-and-run
    with `ANDES_ONE_TASK_KERNEL=0` should be added to CI.
 
-### Semantic gap in virtual-dispatch fallback
-
-4. **`process_tasks_kernel_single` does not group threads by `block_size`.**  In the
-   devirt path (`process_single_task_kernel`), threads belonging to the same logical
-   "block" are co-located in the same CUDA thread block and can use `__syncthreads()`
-   and shared memory.  In `process_tasks_kernel_single` the grid-stride layout scatters
-   them across blocks, so intra-task synchronisation is broken for `block_size > 1`.
-   This matches the pre-existing behaviour of `process_tasks_kernel` (the non-large
-   virtual path), but it means large tasks that rely on `block_size > 1` semantics can
-   only safely use the devirt path.  This constraint should be documented on
-   `GpuTaskBase`, and/or `process_tasks_kernel_single` should be updated to mirror the
-   grouping logic of `process_single_task_kernel`.
-
-### Pre-existing adjacent issue (not introduced here, but exposed by the new code)
-
-5. **`ANDES_ONE_TASK_KERNEL=1` + `n_tasks==1` + large queue + `run_direct==nullptr`**
-   falls through the first branch into `process_tasks_kernel` with an uncapped, very
-   large grid (e.g., 512 K blocks for 128 M threads).  This pre-dates this feature but
-   sits directly adjacent to the new branch.  Consider routing this sub-case to
-   `process_tasks_kernel_single` as well.
-
 ### Performance / tuning
 
-6. **`ANDES_LARGE_TASK_DISPATCH_BATCH=16` has not been benchmarked.**  The value was
+2. **`ANDES_LARGE_TASK_DISPATCH_BATCH=16` has not been benchmarked.**  The value was
    chosen conservatively to keep the hardware launch queue well below its limit.  Profile
    the dispatcher overhead vs. concurrency tradeoff on the target GPU and tune if needed.
 
-7. **No performance regression test.**  The new branch adds a runtime comparison
+3. **No performance regression test.**  The new branch adds a runtime comparison
    (`>= ANDES_LARGE_TASK_THRESHOLD`) for every queue in every round.  Verify this is
    negligible relative to task execution time in workloads that never hit the threshold.

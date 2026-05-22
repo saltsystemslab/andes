@@ -329,9 +329,14 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 
 
 // Virtual-dispatch kernel for a single task at a specific task_id offset.
-// Grid-stride loop with smem reset mirrors process_single_task_kernel so the
-// caller can cap the grid at max_blocks() and still cover all logical threads.
-// Used by dispatch_large_tasks_kernel when run_direct is null.
+// Grid-stride kernel for the virtual-dispatch path through
+// dispatch_large_tasks_kernel. Mirrors process_single_task_kernel's
+// (tasks_per_block, local_task, block_rank) decomposition so that for
+// block_size > 1, all `bs` threads of one logical task are co-located
+// in a single CUDA block — preserving __syncthreads() / shared-memory
+// semantics that intra-task code relies on. The caller caps the grid
+// at max_blocks(); the outer grid-stride loop covers any logical-task
+// remainder.
 template <typename Executor>
 __global__ void process_tasks_kernel_single(Executor* executor, uint32_t round, uint32_t queue_id,
                                              uint32_t smem_bytes, uint64_t task_id) {
@@ -343,18 +348,20 @@ __global__ void process_tasks_kernel_single(Executor* executor, uint32_t round, 
     andes_assert(task != nullptr, "Bad task in large task single dispatch\n");
 
     uint32_t bs = task->block_size;
-    uint64_t total_threads_needed = (uint64_t)task->n_threads_in_task * bs;
+    uint64_t n_logical_tasks = (uint64_t)task->n_threads_in_task;
 
-    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
-    for (uint64_t base = (uint64_t)blockIdx.x * blockDim.x;
-         base < total_threads_needed;
-         base += stride) {
+    uint32_t tasks_per_block = blockDim.x / (bs > 0 ? bs : 1U);
+    if (tasks_per_block == 0) tasks_per_block = 1;
+    uint32_t local_task = threadIdx.x / (bs > 0 ? bs : 1U);
+    uint32_t block_rank = threadIdx.x % (bs > 0 ? bs : 1U);
 
-        uint64_t tid = base + threadIdx.x;
-        if (tid < total_threads_needed) {
-            uint64_t logical_tid = (bs == 1) ? tid : tid / bs;
-            uint64_t block_id    = (bs == 1) ? 0   : tid % bs;
-            task->run(allocator, round, logical_tid, (uint32_t)block_id);
+    for (uint64_t base = (uint64_t)blockIdx.x * tasks_per_block;
+         base < n_logical_tasks;
+         base += (uint64_t)gridDim.x * tasks_per_block) {
+
+        uint64_t lt = base + local_task;
+        if (lt < n_logical_tasks && threadIdx.x < tasks_per_block * bs) {
+            task->run(allocator, round, lt, block_rank);
         }
 
         __syncthreads();
@@ -532,10 +539,19 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                 }
 
             } else {
-                // Fallback: task doesn't support devirtualized dispatch
-                uint64_t n_threads = n_tasks_in_round * my_queue_threads_per_task;
-                uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
-                process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
+                // Fallback: task doesn't support devirtualized dispatch.
+                // Route through process_tasks_kernel_single with a grid
+                // capped at max_blocks() — otherwise a large queue (e.g.
+                // 128M threads_per_task) launches >500K blocks for one
+                // task, wasting hardware queue depth. The single-task
+                // grid-stride kernel covers all logical threads with
+                // any cap. (Was: uncapped process_tasks_kernel.)
+                uint32_t max_b = executor->max_blocks();
+                uint64_t n_blocks_needed = (my_queue_threads_per_task - 1ULL)
+                                           / Executor::ExecutorBlockSize + 1;
+                uint64_t n_blocks = n_blocks_needed < max_b ? n_blocks_needed : max_b;
+                process_tasks_kernel_single<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(
+                    executor, round, queue_id, executor->smem_bytes, 0);
                 ANDES_STATS_INC(stats_cdp_launches);
                 live_kernel_launches = 1;
             }

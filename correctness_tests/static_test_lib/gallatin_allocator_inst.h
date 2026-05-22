@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-void andes_test_init_global_allocator(uint64_t num_bytes, uint64_t seed, bool print_info = false, bool running_calloc = false);
+void andes_test_init_global_allocator(uint64_t num_bytes, uint64_t seed, bool print_info = false);
 void andes_test_free_global_allocator();
 
 #endif // ANDES_TEST_GALLATIN_ALLOCATOR_INST_H

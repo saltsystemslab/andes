@@ -227,11 +227,10 @@ __device__ inline void aggregate_cascade_finalize(
             // empty-result case (total==0), skip the task and just queue
             // an empty CV continuation inline.
             if (total == 0) {
-                void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<E>));
+                void* vec_mem = andes::global_malloc(sizeof(DetAggResult<E>));
                 andes_assert(vec_mem != nullptr,
-                             "aggregate_cascade_finalize: CV alloc failed (empty)\n");
-                auto* vec = new (vec_mem) ConcurrentVector<E>();
-                vec->init();
+                             "aggregate_cascade_finalize: DetAggResult alloc failed (empty)\n");
+                auto* vec = new (vec_mem) DetAggResult<E>{nullptr, 0};
                 meta->vector = vec;
                 __threadfence();
                 // Free the root view (it has no leaves to walk).
@@ -371,20 +370,20 @@ struct AggregateFinalizeTask : GpuTaskBase {
         }
         __syncthreads();
 
-        // Phase 2: thread 0 allocates the result CV, bulk_inits, queues continuation.
+        // Phase 2: thread 0 stamps out_buf into a DetAggResult and
+        // queues the continuation. No bulk_init / CV directory growth —
+        // out_buf IS the result data and outlives the result handle.
+        // (out_buf is freed at executor teardown via framework_registry;
+        // for the per-test lifecycle Andes runs this is the same
+        // window CV's directory backings would have lived in.)
         if (t == 0) {
-            void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<E>));
+            void* vec_mem = andes::global_malloc(sizeof(DetAggResult<E>));
             andes_assert(vec_mem != nullptr,
-                         "AggregateFinalizeTask: ConcurrentVector alloc failed\n");
-            auto* vec = new (vec_mem) ConcurrentVector<E>();
-            vec->init();
-            if (total > 0) {
-                vec->bulk_init(out_buf, total);
-            }
+                         "AggregateFinalizeTask: DetAggResult alloc failed\n");
+            auto* vec = new (vec_mem) DetAggResult<E>{out_buf, total};
             meta->vector = vec;
             __threadfence();
 
-            andes::global_free(out_buf);
             andes::global_free(prefix);
             andes::global_free(root);
 

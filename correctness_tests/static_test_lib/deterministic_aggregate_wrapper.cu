@@ -28,10 +28,10 @@ namespace {
 struct CopyVectorOut {
     int* dst;
     uint64_t* out_size;
-    template<typename Ctx, typename T>
-    __device__ CudaTuple<int> operator()(Ctx& ctx, ConcurrentVector<T>* vec) const {
-        // Single-thread: copy the device vector into the host-visible buffer.
-        // ConcurrentVector exposes size() and operator[] for random access.
+    template<typename Ctx, typename V>
+    __device__ CudaTuple<int> operator()(Ctx& ctx, V* vec) const {
+        // Single-thread: copy the result into the host-visible buffer.
+        // det_aggregate's result type exposes size() + operator[].
         uint64_t n = vec->size();
         *out_size = n;
         for (uint64_t i = 0; i < n; ++i) {
@@ -93,8 +93,8 @@ namespace {
 struct CopyFloatVectorOut {
     float* dst;
     uint64_t* out_size;
-    template<typename Ctx, typename T>
-    __device__ CudaTuple<int> operator()(Ctx& ctx, ConcurrentVector<T>* vec) const {
+    template<typename Ctx, typename V>
+    __device__ CudaTuple<int> operator()(Ctx& ctx, V* vec) const {
         uint64_t n = vec->size();
         *out_size = n;
         for (uint64_t i = 0; i < n; ++i) {

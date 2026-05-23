@@ -191,9 +191,14 @@ template<typename E,
 struct AggMaterializeLevelTask : GpuTaskBase {
     using CleanTaskPathType = std::remove_reference_t<TaskPathType>;
     static constexpr uint32_t TILE = 256;
+    // Pack multiple AggNodes into each CUDA block so we amortise the
+    // per-block Andes task-framework overhead. 1 M nodes / 8 nodes per
+    // block = 125 K blocks instead of 1 M.
+    static constexpr uint32_t NODES_PER_BLOCK = 8u;
 
     AggOp<E>*           op;
     uint32_t            level;
+    uint32_t            n_nodes_at_level;
     uint32_t            pending_blocks;
     CleanTaskPathType*  task_path_ptr;
     ExecutorType*       executor;
@@ -204,8 +209,9 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         AggOp<E>* o, uint32_t lvl, uint32_t n_nodes,
         CleanTaskPathType* tp, ExecutorType* exec,
         CurrentArgsPack args, bool gf)
-        : GpuTaskBase(n_nodes, TILE),
-          op(o), level(lvl), pending_blocks(n_nodes),
+        : GpuTaskBase((n_nodes + NODES_PER_BLOCK - 1u) / NODES_PER_BLOCK, TILE),
+          op(o), level(lvl), n_nodes_at_level(n_nodes),
+          pending_blocks((n_nodes + NODES_PER_BLOCK - 1u) / NODES_PER_BLOCK),
           task_path_ptr(tp), executor(exec),
           init_args(args), guaranteed_first(gf)
     {
@@ -217,10 +223,13 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         return static_cast<AggMaterializeLevelTask*>(base)->run(allocator, round, tid, block_id);
     }
 
-    __device__ bool run(smem_allocator alloc, uint32_t /*round*/,
-                        uint64_t logical_tid, uint32_t block_id) override {
-        const uint32_t t = block_id;
-        const uint32_t my_idx = static_cast<uint32_t>(logical_tid);
+    // Process ONE node, given its index. Caller is the whole block; all
+    // threads must enter together (my_idx is uniform across the block
+    // because all threads share the same logical_tid + node-in-block
+    // offset, so the in-range check below is control-flow-uniform and
+    // doesn't deadlock the __syncthreads barriers).
+    __device__ void process_node(smem_allocator& alloc, uint32_t my_idx, uint32_t t) {
+        if (my_idx >= n_nodes_at_level) return;
 
         // Hoist the node lookup + per-node header reads to thread 0
         // and broadcast via __shared__. With the 2-level array,
@@ -323,12 +332,31 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         }
         __syncthreads();
 
-        // Thread 0: free node + (if gallatin-allocated) slot_offsets,
-        // signal completion. smem-allocated slot_offsets auto-release
-        // when the kernel block exits.
+        // Free this node's transient memory.
         if (t == 0) {
             if (!slot_offsets_in_smem) andes::global_free(slot_offsets);
             andes::global_free(node);
+        }
+    }  // end process_node
+
+    __device__ bool run(smem_allocator alloc, uint32_t /*round*/,
+                        uint64_t logical_tid, uint32_t block_id) override {
+        const uint32_t t = block_id;
+        const uint32_t base_idx =
+            static_cast<uint32_t>(logical_tid) * NODES_PER_BLOCK;
+
+        // Each block walks its assigned slice of nodes serially. base_idx
+        // is uniform across the block (all 256 threads have the same
+        // logical_tid), so the in-range check inside process_node is
+        // control-flow-uniform and the __syncthreads barriers don't deadlock.
+        #pragma unroll 1
+        for (uint32_t n = 0; n < NODES_PER_BLOCK; ++n) {
+            process_node(alloc, base_idx + n, t);
+        }
+
+        // ONCE per block: decrement pending_blocks; the last block to
+        // finish dispatches the next level (or epilogue).
+        if (t == 0) {
             __threadfence();
             uint32_t prev = atomicSub(&pending_blocks, 1u);
             if (prev == 1u) {
@@ -339,7 +367,6 @@ struct AggMaterializeLevelTask : GpuTaskBase {
                     next_level <= o->max_depth &&
                     o->node_count[next_level] > 0u)
                 {
-                    // Next level task.
                     using NextT = AggMaterializeLevelTask<
                         E, TaskPathType, ContinuationIndex,
                         InitialArgsTuple, CurrentArgsPack, ExecutorType>;
@@ -356,7 +383,6 @@ struct AggMaterializeLevelTask : GpuTaskBase {
                     __threadfence();
                     executor->defer(nt);
                 } else {
-                    // Epilogue.
                     using EpiT = AggEpilogueTask<
                         E, TaskPathType, ContinuationIndex,
                         InitialArgsTuple, CurrentArgsPack, ExecutorType>;
@@ -419,15 +445,18 @@ struct AggEpilogueTask : GpuTaskBase {
         const uint64_t total = op->total_elements;
         auto* meta = reinterpret_cast<DeterministicAggregateMetadata<E>*>(op->meta);
 
-        void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<E>));
-        andes_assert(vec_mem != nullptr, "AggEpilogueTask: CV alloc failed\n");
-        auto* vec = new (vec_mem) ConcurrentVector<E>();
-        vec->init();
-        if (total > 0) vec->bulk_init(out_buf, total);
+        // out_buf already holds the entire result in absolute-index
+        // order — just wrap it in a DetAggResult and hand to the
+        // continuation. No bulk_init / CV directory growth (that was
+        // ~1 s on the 25 M nested path). out_buf is retained as the
+        // result data and reclaimed at executor teardown via the
+        // framework allocation registry.
+        void* vec_mem = andes::global_malloc(sizeof(DetAggResult<E>));
+        andes_assert(vec_mem != nullptr, "AggEpilogueTask: DetAggResult alloc failed\n");
+        auto* vec = new (vec_mem) DetAggResult<E>{out_buf, total};
         meta->vector = vec;
         __threadfence();
 
-        if (out_buf != nullptr) andes::global_free(out_buf);
         // Free every published chunk in the 2-level registry. Only
         // chunks covering [0, ceil(node_count/CAPACITY)) need walking;
         // the rest are guaranteed null.

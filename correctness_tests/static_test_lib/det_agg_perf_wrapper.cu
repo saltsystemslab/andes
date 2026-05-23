@@ -78,8 +78,8 @@ struct PerfAggEmitTid {
 // pipeline through EXTRACT_AGGREGATE_RESULT + a follow-on transform.
 struct PerfAggSumOut {
     uint64_t* out;
-    template<typename Ctx, typename T>
-    __device__ CudaTuple<int> operator()(Ctx& /*ctx*/, ConcurrentVector<T>* vec) const {
+    template<typename Ctx, typename V>
+    __device__ CudaTuple<int> operator()(Ctx& /*ctx*/, V* vec) const {
         uint64_t s = 0;
         const uint64_t n = vec->size();
         for (uint64_t i = 0; i < n; ++i) s += static_cast<uint64_t>((*vec)[i]);

@@ -2601,7 +2601,7 @@ public:
                     }
 
                     ctx.filter_passed = false;
-                    ConcurrentVector<det_agg_element_type>* vec_for_return = nullptr;
+                    DetAggResult<det_agg_element_type>* vec_for_return = nullptr;
                     if (meta_for_return != nullptr) {
                         vec_for_return = meta_for_return->vector;
                     }
@@ -2754,46 +2754,67 @@ public:
                                 this->parent_reducer_ptr, ctx.is_first,
                                 meta_for_return->guaranteed_first, ctx.round);
                         } else {
-                            // Phase 1/2 stride-1 finalise: assemble the result
-                            // ConcurrentVector. Phase 1 (scalar slots) fast-
-                            // paths through bulk_init since the slot array is
-                            // already a contiguous T*. Phase 2 (LeafContrib
-                            // slots) keeps the push_back loop for now — a
-                            // bulk-init variant introduced a regression in
-                            // VariableFloatBitwiseStable across 16-run state
-                            // (under investigation).
+                            // Phase 1/2 stride-1 finalise: build a flat
+                            // DetAggResult and hand its pointer to the
+                            // continuation. Same out_buf-then-DetAggResult
+                            // pattern as the Phase-3 epilogue: copy slots
+                            // into a contiguous buffer, then wrap (ptr,n)
+                            // for the continuation. No CV, no bulk_init
+                            // — bulk_init alone was ~1 s on the 25 M
+                            // nested path (~20 CV directory backings,
+                            // last few tens of MB through gallatin's
+                            // segment path).
+                            using E_local = det_agg_element_type;
                             auto* meta = meta_for_return;
-                            void* vec_mem = andes::global_malloc(
-                                sizeof(ConcurrentVector<det_agg_element_type>));
-                            andes_assert(vec_mem != nullptr,
-                                         "DETERMINISTIC_AGGREGATE: ConcurrentVector alloc failed\n");
-                            auto* vec = new (vec_mem) ConcurrentVector<det_agg_element_type>();
-                            vec->init();
+
+                            // Acquire fence: the OLD CV path did
+                            // atomicAdd-per-element on push_back which
+                            // implicitly synced sibling slot writes; the
+                            // new flat-buffer path reads slot.count
+                            // without atomics so we need an explicit
+                            // fence to see sibling writes.
+                            __threadfence();
 
                             const uint64_t n = view->slot_count();
                             det_agg_slot_type* slots = view->slots();
-
+                            uint64_t total = 0;
                             if constexpr (det_agg_is_vec) {
-                                // Phase 2: per-leaf push_back. To revisit
-                                // once the bulk_init regression is rooted out.
-                                for (uint64_t i = 0; i < n; ++i) {
-                                    const auto& contrib = slots[i];
-                                    for (uint64_t j = 0; j < contrib.count; ++j) {
-                                        vec->push_back(contrib.data[j]);
-                                    }
-                                    if (contrib.data != nullptr) {
-                                        andes::global_free(contrib.data);
-                                    }
-                                }
+                                for (uint64_t i = 0; i < n; ++i) total += slots[i].count;
                             } else {
-                                // Phase 1 scalar fast path: the slot array is
-                                // already a contiguous det_agg_element_type[n],
-                                // so bulk_init directly from it. Saves the
-                                // per-element atomicAdd on size_ + directory
-                                // navigation that push_back incurs.
-                                vec->bulk_init(reinterpret_cast<const det_agg_element_type*>(slots), n);
+                                total = n;
+                            }
+                            E_local* out_buf = nullptr;
+                            if (total > 0) {
+                                void* obm = andes::global_malloc(total * sizeof(E_local));
+                                andes_assert(obm != nullptr,
+                                             "DETERMINISTIC_AGGREGATE: out_buf alloc failed (total=", total, ")\n");
+                                out_buf = static_cast<E_local*>(obm);
+                                if constexpr (det_agg_is_vec) {
+                                    // Single pass — copy AND free each
+                                    // contrib's buffer in the same loop,
+                                    // matching the original ConcurrentVector
+                                    // path's structure (which worked).
+                                    uint64_t off = 0;
+                                    for (uint64_t i = 0; i < n; ++i) {
+                                        const auto& contrib = slots[i];
+                                        for (uint64_t j = 0; j < contrib.count; ++j) {
+                                            out_buf[off + j] = contrib.data[j];
+                                        }
+                                        off += contrib.count;
+                                        if (contrib.data != nullptr) {
+                                            andes::global_free(contrib.data);
+                                        }
+                                    }
+                                } else {
+                                    const auto* src = reinterpret_cast<const E_local*>(slots);
+                                    for (uint64_t i = 0; i < n; ++i) out_buf[i] = src[i];
+                                }
                             }
 
+                            void* rm = andes::global_malloc(sizeof(DetAggResult<E_local>));
+                            andes_assert(rm != nullptr,
+                                         "DETERMINISTIC_AGGREGATE: DetAggResult alloc failed\n");
+                            auto* vec = new (rm) DetAggResult<E_local>{out_buf, total};
                             meta->vector = vec;
                             __threadfence();
 
@@ -2819,7 +2840,7 @@ public:
                     }
                 }
                 ctx.filter_passed = false;
-                ConcurrentVector<det_agg_element_type>* vec_for_return = nullptr;
+                DetAggResult<det_agg_element_type>* vec_for_return = nullptr;
                 if (meta_for_return != nullptr) {
                     vec_for_return = meta_for_return->vector;
                 }

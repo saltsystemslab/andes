@@ -10,6 +10,7 @@
 #define ANDES_REDUCE_CUH
 
 #include <andes/utils/concurrent_vector.cuh>
+#include <andes/utils/det_agg_result.cuh>
 #include <andes/utils/aggregate_hash_table.cuh>
 #include <andes/utils/global_allocator.cuh>
 #include <gpu_error/loads.cuh>
@@ -149,7 +150,9 @@ struct AggregateMetadata : ReducerMetadataBase {
  */
 template<typename T>
 struct DeterministicAggregateMetadata : ReducerMetadataBase {
-    ConcurrentVector<T>* vector;  ///< Set by the cascade's terminal pass.
+    /// Flat result handed to the continuation lambda. Backed by the
+    /// epilogue's out_buf — no copy, no CV directory growth.
+    DetAggResult<T>* vector;
     bool guaranteed_first;        ///< Mirrors REDUCE metadata; threaded through createNextTask.
 
     __device__ DeterministicAggregateMetadata()

@@ -2767,14 +2767,6 @@ public:
                             using E_local = det_agg_element_type;
                             auto* meta = meta_for_return;
 
-                            // Acquire fence: the OLD CV path did
-                            // atomicAdd-per-element on push_back which
-                            // implicitly synced sibling slot writes; the
-                            // new flat-buffer path reads slot.count
-                            // without atomics so we need an explicit
-                            // fence to see sibling writes.
-                            __threadfence();
-
                             const uint64_t n = view->slot_count();
                             det_agg_slot_type* slots = view->slots();
                             uint64_t total = 0;
@@ -2790,10 +2782,6 @@ public:
                                              "DETERMINISTIC_AGGREGATE: out_buf alloc failed (total=", total, ")\n");
                                 out_buf = static_cast<E_local*>(obm);
                                 if constexpr (det_agg_is_vec) {
-                                    // Single pass — copy AND free each
-                                    // contrib's buffer in the same loop,
-                                    // matching the original ConcurrentVector
-                                    // path's structure (which worked).
                                     uint64_t off = 0;
                                     for (uint64_t i = 0; i < n; ++i) {
                                         const auto& contrib = slots[i];

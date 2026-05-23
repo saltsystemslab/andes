@@ -332,7 +332,16 @@ struct DetAggregateView {
         const uint64_t n_slots     = fanout * static_cast<uint64_t>(slots_per_child);
         const uint64_t slot_bytes  = n_slots * sizeof(T);
         const uint64_t total_bytes = sizeof(DetAggregateView<T>) + slot_bytes;
-        void* mem = andes::global_malloc(total_bytes);
+        // Round up to next power of 2 AND skip past gallatin's largest
+        // slice tree (4096 bytes). gallatin's slice allocator has been
+        // observed to return overlapping addresses for adjacent
+        // allocations near tree-size boundaries (e.g. 2104 bytes ends
+        // up sharing memory with a subsequent 768-byte alloc).
+        // Forcing the request through the big-block / segment path
+        // gives a separate, properly-sized region.
+        uint64_t alloc_bytes = 8192;
+        while (alloc_bytes < total_bytes) alloc_bytes <<= 1;
+        void* mem = andes::global_malloc(alloc_bytes);
         if (mem == nullptr) return nullptr;
         auto* v = static_cast<DetAggregateView<T>*>(mem);
         v->parent          = parent;

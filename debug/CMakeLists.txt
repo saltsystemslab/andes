@@ -10,6 +10,7 @@ ConfigureExecutableAndes(once_reducer_test once_reducer_test.cu "${CMAKE_CURRENT
 ConfigureExecutableAndes(minmax_reducer_test minmax_reducer_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(close_test close_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(local_vector_test local_vector_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(gallatin_2104_repro gallatin_2104_repro.cu "${CMAKE_CURRENT_BINARY_DIR}")
 # memory_safety_demo uses the ANDES_TRACK_ALLOCS take_snapshot / diff_against
 # API to bracket allocations. Those symbols only exist when that mode is on,
 # so only configure the target when -DANDES_TRACK_ALLOCS=ON is set. The demo

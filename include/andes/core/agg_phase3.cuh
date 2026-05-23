@@ -162,6 +162,13 @@ struct AggOp {
 
     // For the epilogue's continuation creation.
     void*        meta;        ///< type-erased DeterministicAggregateMetadata<E>*
+
+#ifdef ANDES_PHASE3_TIMING
+    // Profile probes: gated by ANDES_PHASE3_TIMING. Per-flow markers so
+    // we can resolve the write phase into setup / leaf / cascade.
+    unsigned long long first_leaf_ns;   // atomicMin'd by every leaf
+    unsigned long long last_leaf_ns;    // atomicMax'd by every leaf
+#endif
 };
 
 // ── Slot tagging helpers ─────────────────────────────────────────────────
@@ -328,6 +335,10 @@ __device__ inline void agg_op_init(AggOp<E>* op, void* meta) {
     op->out_buf        = nullptr;
     op->total_elements = 0;
     op->meta           = meta;
+#ifdef ANDES_PHASE3_TIMING
+    op->first_leaf_ns  = (unsigned long long)(-1);
+    op->last_leaf_ns   = 0u;
+#endif
 }
 
 /// Reserve the next slot in `chain` for an upcoming ctx.subtask sub-AggNode

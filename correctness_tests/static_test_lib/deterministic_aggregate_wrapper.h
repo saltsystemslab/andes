@@ -77,6 +77,7 @@ int test_det_agg_perf_for_each_24m();  ///< 24M-element Phase 1: raw Andes per-t
 int test_det_agg_perf_for_each_24m_nondet(); ///< 24M-element via non-det .aggregate(...): baseline comparison
 int test_det_agg_perf_for_each_24m_nested(); ///< Same 24M total via NESTED for_each (per-parent batched spawn) - non-det
 int test_det_agg_perf_for_each_24m_det_nested(); ///< Same 24M total NESTED but routed through deterministic_aggregate
+int test_det_agg_perf_for_each_24m_vec();        ///< 24M-element Phase 2 (LocalVector<int>* return), constant K per leaf
 int test_det_agg_perf_tree_d8();       ///< 8 × depth-8 binary recurse trees (Phase 3 cascade)
 int test_det_agg_perf_large_root();    ///< 13K-element root concat (Phase 3 parallel finalize)
 

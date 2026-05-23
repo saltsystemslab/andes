@@ -419,6 +419,80 @@ int test_det_agg_perf_for_each_24m_nondet() {
     return TEST_SUCCESS;
 }
 
+// ─── Perf 1e: 24M-element Phase 2 (LocalVector<int>* lambda return) ───────
+// Each leaf emits a LocalVector with K elements. Exercises the stride-1
+// gather-and-free finalize path (det_agg_is_vec == true) at scale. Total
+// output = N * K elements; total per-leaf allocator traffic = N global_malloc
+// at write + N global_free at finalize.
+namespace {
+constexpr uint32_t kPerfAggVecK = 4;
+struct PerfAggEmitVec {
+    template<typename Ctx, typename... A>
+    __device__ auto operator()(Ctx& ctx, A...) const {
+        auto* v = ctx.template get_shared_vector<int>(kPerfAggVecK);
+        const int tid = static_cast<int>(ctx.get_task_id());
+        for (uint32_t k = 0; k < kPerfAggVecK; ++k) {
+            v->push_back(tid * static_cast<int>(kPerfAggVecK) + static_cast<int>(k));
+        }
+        return v;
+    }
+};
+struct AggSizeOnlyDet {
+    uint64_t* out;
+    template<typename C, typename V>
+    __device__ CudaTuple<int> operator()(C&, V* vec) const {
+        *out = vec->size();
+        return wrap(0);
+    }
+};
+}  // namespace
+
+static uint64_t perf_det_agg_for_each_24m_vec_run() {
+    TestExecutor* executor = make_perf_for_each_24m_executor();
+    if (!executor) return 0;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    *d_size = 0;
+    auto pipeline = flow(executor)
+        .for_each(PerfAggForEach24MDims{})
+        .deterministic_aggregate(PerfAggEmitVec{})
+        .transform(AggSizeOnlyDet{d_size});
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    uint64_t v = *d_size;
+    cudaFree(d_size);
+    TestExecutor::free_on_device(executor);
+    return v;
+}
+
+int test_det_agg_perf_for_each_24m_vec() {
+    ensure_allocator_initialized_perf();
+
+    constexpr uint64_t kExpected = kPerfAggForEach24M * kPerfAggVecK;
+    uint64_t v = perf_det_agg_for_each_24m_vec_run();
+    if (v != kExpected) {
+        fprintf(stderr,
+                "[det_agg_perf_for_each_24m_vec] correctness failed: got=%llu expected=%llu\n",
+                static_cast<unsigned long long>(v),
+                static_cast<unsigned long long>(kExpected));
+        return TEST_FAILURE;
+    }
+
+    constexpr int kRuns = 3;
+    double ms = time_avg_ms(perf_det_agg_for_each_24m_vec_run, /*warmup*/ 1, kRuns);
+    double thpt = static_cast<double>(kExpected) / (ms * 1e3);
+
+    fprintf(stderr,
+            "PERF: det_agg_for_each_24m_vec  N=%llu  K=%u  total=%llu  det=%.3f ms (%.2f Melem/s)\n",
+            static_cast<unsigned long long>(kPerfAggForEach24M),
+            (unsigned)kPerfAggVecK,
+            static_cast<unsigned long long>(kExpected),
+            ms, thpt);
+    return TEST_SUCCESS;
+}
+
 // ─── Perf 2: D=8 binary recurse tree → deterministic_aggregate ────────────
 // Phase 3b path: each tree at depth D has 2^(D+1)-1 = 511 nodes contributing
 // 1 element each. With outer FOR_EACH spawning 8 trees, total = 8*511 =

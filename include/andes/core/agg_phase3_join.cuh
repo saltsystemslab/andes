@@ -49,6 +49,17 @@
 
 namespace andes {
 
+#ifdef ANDES_PHASE3_TIMING
+// Read the GPU-wide global timer (nanoseconds), consistent across all
+// SMs unlike `clock64()`. Used so phase markers printed from blocks on
+// different SMs are comparable.
+__device__ inline unsigned long long phase3_now_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+#endif
+
 // Forward declarations.
 template<typename E, typename TaskPathType, size_t ContinuationIndex,
          typename InitialArgsTuple, typename CurrentArgsPack, typename ExecutorType>
@@ -174,6 +185,18 @@ __device__ inline void agg_cascade_up(
             mt->carry_ptr          = carry_ptr;
             mt->parent_reducer_ptr = parent_reducer_ptr;
             __threadfence();
+#ifdef ANDES_PHASE3_TIMING
+            // End of cascade-up = end of the leaf-write+cascade phase.
+            // Printed by the single root-thread that gets here. Also
+            // emit first/last leaf timestamps so we can split the write
+            // phase into pre-leaf setup / leaf execution / cascade-up.
+            printf("PHASE3_TIMING WRITE_END clock=%llu max_depth=%u total=%llu first_leaf_ns=%llu last_leaf_ns=%llu\n",
+                   phase3_now_ns(),
+                   (unsigned)op->max_depth,
+                   (unsigned long long)total,
+                   op->first_leaf_ns,
+                   op->last_leaf_ns);
+#endif
             executor->submit(mt, round);
             return;
         }
@@ -190,16 +213,18 @@ template<typename E,
          typename ExecutorType>
 struct AggMaterializeLevelTask : GpuTaskBase {
     using CleanTaskPathType = std::remove_reference_t<TaskPathType>;
-    static constexpr uint32_t TILE = 256;
-    // Pack multiple AggNodes into each CUDA block so we amortise the
-    // per-block Andes task-framework overhead. 1 M nodes / 8 nodes per
-    // block = 125 K blocks instead of 1 M.
-    static constexpr uint32_t NODES_PER_BLOCK = 8u;
+    // Warp-sized task team: one warp materialises one AggNode. With 8
+    // warps per CUDA block (blockDim 256 / TILE 32), 8 nodes are processed
+    // in parallel per CUDA block — vs the previous serial-per-node loop,
+    // which left 232 of 256 threads idle whenever K (slots/node) was
+    // small (K=24 at the inner level dominated Mat L2 at ~60 ms).
+    static constexpr uint32_t TILE = 32u;
 
     AggOp<E>*           op;
     uint32_t            level;
     uint32_t            n_nodes_at_level;
-    uint32_t            pending_blocks;
+    uint32_t            pending_warps;
+    uint32_t            started_warps;   // first-to-start detector for MAT_START print
     CleanTaskPathType*  task_path_ptr;
     ExecutorType*       executor;
     CurrentArgsPack     init_args;
@@ -209,9 +234,10 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         AggOp<E>* o, uint32_t lvl, uint32_t n_nodes,
         CleanTaskPathType* tp, ExecutorType* exec,
         CurrentArgsPack args, bool gf)
-        : GpuTaskBase((n_nodes + NODES_PER_BLOCK - 1u) / NODES_PER_BLOCK, TILE),
+        : GpuTaskBase(n_nodes, TILE),
           op(o), level(lvl), n_nodes_at_level(n_nodes),
-          pending_blocks((n_nodes + NODES_PER_BLOCK - 1u) / NODES_PER_BLOCK),
+          pending_warps(n_nodes),
+          started_warps(0u),
           task_path_ptr(tp), executor(exec),
           init_args(args), guaranteed_first(gf)
     {
@@ -223,143 +249,161 @@ struct AggMaterializeLevelTask : GpuTaskBase {
         return static_cast<AggMaterializeLevelTask*>(base)->run(allocator, round, tid, block_id);
     }
 
-    // Process ONE node, given its index. Caller is the whole block; all
-    // threads must enter together (my_idx is uniform across the block
-    // because all threads share the same logical_tid + node-in-block
-    // offset, so the in-range check below is control-flow-uniform and
-    // doesn't deadlock the __syncthreads barriers).
-    __device__ void process_node(smem_allocator& alloc, uint32_t my_idx, uint32_t t) {
+    // Walk a single CHAIN slot (variable count), setting per-chunk-CHILD
+    // base offsets + freeing chunks. Single-lane work — only called from
+    // the active lane that owns the slot, so no warp cooperation needed.
+    __device__ static void process_chain_slot(
+        AggSlot<E> s, uint64_t slot_off)
+    {
+        AggChain<E>* chain = reinterpret_cast<AggChain<E>*>(agg_slot_untagged_ptr<E>(s));
+        AggChunk<E>* cur = chain->head;
+        uint32_t ci = 0;
+        const uint32_t cn = chain->count;
+        uint64_t cum = 0;
+        while (cur != nullptr && ci < cn) {
+            uint32_t in_chunk = cn - ci;
+            if (in_chunk > AggChunk<E>::CAPACITY) in_chunk = AggChunk<E>::CAPACITY;
+            for (uint32_t k = 0; k < in_chunk; ++k) {
+                const AggSlot<E>& cs = cur->slots[k];
+                if (cs.count == 0) continue;
+                if (agg_slot_kind<E>(cs) == AGG_KIND_CHILD) {
+                    AggNode<E>* csub = reinterpret_cast<AggNode<E>*>(
+                        agg_slot_untagged_ptr<E>(cs));
+                    csub->base_offset = slot_off + cum;
+                    __threadfence();
+                }
+                cum += cs.count;
+            }
+            ci += in_chunk;
+            auto* next = cur->next;
+            andes::global_free(cur);
+            cur = next;
+        }
+        andes::global_free(chain);
+    }
+
+    // Apply a single slot's materialisation work given its absolute
+    // output offset (= node.base_offset + slot_exclusive_prefix).
+    __device__ void process_slot(AggSlot<E> s, uint64_t slot_off) {
+        const uint64_t c = s.count;
+        if (c == 0) return;
+        const uint64_t kind = agg_slot_kind<E>(s);
+        if (kind == AGG_KIND_INLINE) {
+            op->out_buf[slot_off] = agg_unpack_inline_p3<E>(s.tagged);
+        } else if (kind == AGG_KIND_LEAF) {
+            E* src = static_cast<E*>(agg_slot_untagged_ptr<E>(s));
+            for (uint64_t j = 0; j < c; ++j) op->out_buf[slot_off + j] = src[j];
+            if (src != nullptr) andes::global_free(src);
+        } else if (kind == AGG_KIND_CHILD) {
+            AggNode<E>* sub = reinterpret_cast<AggNode<E>*>(agg_slot_untagged_ptr<E>(s));
+            sub->base_offset = slot_off;
+            __threadfence();
+        } else if (kind == AGG_KIND_CHAIN) {
+            process_chain_slot(s, slot_off);
+        }
+    }
+
+    // Warp-cooperative process_node. Each lane handles slot indices
+    // (lane, lane + 32, lane + 64, ...). For K ≤ 32 (the common case at
+    // the inner level), each lane owns at most one slot and the warp
+    // does a single exclusive scan in registers — no smem, no global
+    // scratch. For K > 32 we run multiple scan passes and carry a
+    // running base across passes.
+    //
+    // Templated on the tile type so cg::tiled_partition<32>(block)'s
+    // returned type (which carries the parent in its template parameter
+    // list) matches without a conversion.
+    template<typename Warp>
+    __device__ void process_node_warp(
+        uint32_t my_idx,
+        uint32_t lane,
+        Warp& warp)
+    {
         if (my_idx >= n_nodes_at_level) return;
 
-        // Hoist the node lookup + per-node header reads to thread 0
-        // and broadcast via __shared__. With the 2-level array,
-        // agg_node_at is O(1), but every thread of the block looking
-        // it up still costs 256 redundant loads — broadcasting is
-        // cheaper.
-        __shared__ AggNode<E>* node_s;
-        __shared__ AggSlot<E>* slots_s;
-        __shared__ uint64_t    K_s;
-        __shared__ uint64_t    base_s;
-        if (t == 0) {
-            node_s  = agg_node_at<E>(op, level, my_idx);
-            slots_s = node_s->slots();
-            K_s     = node_s->fanout;
-            base_s  = node_s->base_offset;
+        // Lane 0 reads the node header; broadcast to all 32 lanes via shfl.
+        AggNode<E>* node = nullptr;
+        if (lane == 0) {
+            node = agg_node_at<E>(op, level, my_idx);
         }
-        __syncthreads();
-        AggNode<E>* node      = node_s;
-        AggSlot<E>* slots     = slots_s;
-        const uint64_t K      = K_s;
-        const uint64_t base   = base_s;
+        unsigned long long node_addr =
+            warp.shfl(reinterpret_cast<unsigned long long>(node), 0);
+        node = reinterpret_cast<AggNode<E>*>(node_addr);
+        AggSlot<E>* slots = node->slots();
+        const uint64_t K    = node->fanout;
+        const uint64_t base = node->base_offset;
 
-        // Compute slot_offsets[K] in scratch memory by thread 0, then
-        // broadcast the pointer via a single __shared__ slot (same
-        // pattern as DeterministicJoinTask in det_reduce_join.cuh — a
-        // tiny static smem footprint of sizeof(void*) per template).
-        //
-        // We pick smem (via the executor's per-block allocator) when
-        // K*8 fits the executor's smem budget, otherwise fall back to
-        // gallatin. Falling back is necessary because smem_allocator::
-        // allocate() spins forever if asked for more bytes than the
-        // budget — and the budget can be as low as 8 KB on tests that
-        // don't override EXECUTOR_SMEM_SIZE_DEFAULT (K=2048 needs 16KB).
-        __shared__ uint64_t* slot_offsets_ptr;
-        __shared__ bool      slot_offsets_in_smem;
-        if (t == 0) {
-            const uint32_t need = static_cast<uint32_t>(K * sizeof(uint64_t));
-            const uint32_t smem_cap = alloc.memory[1] - alloc.memory[0];
-            if (need + 16u <= smem_cap) {
-                slot_offsets_ptr = static_cast<uint64_t*>(alloc.allocate(need));
-                slot_offsets_in_smem = true;
-            } else {
-                slot_offsets_ptr = static_cast<uint64_t*>(andes::global_malloc(need));
-                slot_offsets_in_smem = false;
+        // Per-pass exclusive scan across the warp. `running_base` is
+        // the cumulative slot-prefix from earlier passes; lane 0
+        // updates it after each pass.
+        uint64_t running_base = base;
+        for (uint64_t pass_start = 0; pass_start < K; pass_start += TILE) {
+            const uint64_t i = pass_start + lane;
+            const bool in_range = (i < K);
+
+            // Per-lane slot read.
+            AggSlot<E> s{0, 0};
+            if (in_range) s = slots[i];
+
+            // Warp exclusive scan over `count`.
+            const uint64_t my_cnt = s.count;
+            const uint64_t excl =
+                cooperative_groups::exclusive_scan(warp, my_cnt, cooperative_groups::plus<uint64_t>());
+            const uint64_t my_off = running_base + excl;
+
+            if (in_range) {
+                process_slot(s, my_off);
             }
-            uint64_t off = 0;
-            for (uint64_t i = 0; i < K; ++i) {
-                slot_offsets_ptr[i] = off;
-                off += slots[i].count;
-            }
+
+            // Advance running_base by this pass's inclusive total (last
+            // lane's excl + cnt). Broadcast via shfl(31).
+            const uint64_t inc_last_lane = excl + my_cnt;
+            const uint64_t pass_total = warp.shfl(inc_last_lane, 31);
+            running_base += pass_total;
         }
-        __syncthreads();
-        uint64_t* slot_offsets = slot_offsets_ptr;
 
-        // Parallel per-slot dispatch.
-        for (uint64_t i = t; i < K; i += TILE) {
-            const AggSlot<E>& s = slots[i];
-            const uint64_t c = s.count;
-            if (c == 0) continue;
-            const uint64_t slot_off = base + slot_offsets[i];
-            const uint64_t kind = agg_slot_kind<E>(s);
-            if (kind == AGG_KIND_INLINE) {
-                op->out_buf[slot_off] = agg_unpack_inline_p3<E>(s.tagged);
-            } else if (kind == AGG_KIND_LEAF) {
-                E* src = static_cast<E*>(agg_slot_untagged_ptr<E>(s));
-                for (uint64_t j = 0; j < c; ++j) op->out_buf[slot_off + j] = src[j];
-                if (src != nullptr) andes::global_free(src);
-            } else if (kind == AGG_KIND_CHILD) {
-                AggNode<E>* sub = reinterpret_cast<AggNode<E>*>(agg_slot_untagged_ptr<E>(s));
-                sub->base_offset = slot_off;
-                __threadfence();
-            } else if (kind == AGG_KIND_CHAIN) {
-                AggChain<E>* chain = reinterpret_cast<AggChain<E>*>(agg_slot_untagged_ptr<E>(s));
-                // Walk chunks, set each CHILD's base_offset, free chunks + chain.
-                AggChunk<E>* cur = chain->head;
-                uint32_t ci = 0;
-                const uint32_t cn = chain->count;
-                uint64_t cum = 0;
-                while (cur != nullptr && ci < cn) {
-                    uint32_t in_chunk = cn - ci;
-                    if (in_chunk > AggChunk<E>::CAPACITY) in_chunk = AggChunk<E>::CAPACITY;
-                    for (uint32_t k = 0; k < in_chunk; ++k) {
-                        const AggSlot<E>& cs = cur->slots[k];
-                        if (cs.count == 0) continue;
-                        if (agg_slot_kind<E>(cs) == AGG_KIND_CHILD) {
-                            AggNode<E>* csub = reinterpret_cast<AggNode<E>*>(
-                                agg_slot_untagged_ptr<E>(cs));
-                            csub->base_offset = slot_off + cum;
-                            __threadfence();
-                        }
-                        cum += cs.count;
-                    }
-                    ci += in_chunk;
-                    auto* next = cur->next;
-                    andes::global_free(cur);
-                    cur = next;
-                }
-                andes::global_free(chain);
-            }
-        }
-        __syncthreads();
+        warp.sync();
 
-        // Free this node's transient memory.
-        if (t == 0) {
-            if (!slot_offsets_in_smem) andes::global_free(slot_offsets);
+        if (lane == 0) {
+#ifndef ANDES_PHASE3_SKIP_NODE_FREE
             andes::global_free(node);
+#endif
         }
-    }  // end process_node
+    }
 
-    __device__ bool run(smem_allocator alloc, uint32_t /*round*/,
-                        uint64_t logical_tid, uint32_t block_id) override {
-        const uint32_t t = block_id;
-        const uint32_t base_idx =
-            static_cast<uint32_t>(logical_tid) * NODES_PER_BLOCK;
+    __device__ bool run(smem_allocator /*alloc*/, uint32_t /*round*/,
+                        uint64_t logical_tid, uint32_t lane) override {
+        namespace cg = cooperative_groups;
+        auto warp = cg::tiled_partition<32>(cg::this_thread_block());
 
-        // Each block walks its assigned slice of nodes serially. base_idx
-        // is uniform across the block (all 256 threads have the same
-        // logical_tid), so the in-range check inside process_node is
-        // control-flow-uniform and the __syncthreads barriers don't deadlock.
-        #pragma unroll 1
-        for (uint32_t n = 0; n < NODES_PER_BLOCK; ++n) {
-            process_node(alloc, base_idx + n, t);
+        const uint32_t my_idx = static_cast<uint32_t>(logical_tid);
+
+#ifdef ANDES_PHASE3_TIMING
+        if (lane == 0) {
+            uint32_t started_prev = atomicAdd(&started_warps, 1u);
+            if (started_prev == 0u) {
+                printf("PHASE3_TIMING MAT_START level=%u clock=%llu n_nodes=%u n_warps=%u\n",
+                       (unsigned)level,
+                       phase3_now_ns(),
+                       (unsigned)n_nodes_at_level,
+                       (unsigned)n_nodes_at_level);
+            }
         }
+#endif
 
-        // ONCE per block: decrement pending_blocks; the last block to
-        // finish dispatches the next level (or epilogue).
-        if (t == 0) {
+        process_node_warp(my_idx, lane, warp);
+
+        // ONCE per warp-task: decrement pending; last one dispatches
+        // the next level (or epilogue).
+        if (lane == 0) {
             __threadfence();
-            uint32_t prev = atomicSub(&pending_blocks, 1u);
+            uint32_t prev = atomicSub(&pending_warps, 1u);
             if (prev == 1u) {
+#ifdef ANDES_PHASE3_TIMING
+                printf("PHASE3_TIMING MAT_END level=%u clock=%llu\n",
+                       (unsigned)level,
+                       phase3_now_ns());
+#endif
                 __threadfence();
                 AggOp<E>* o = op;
                 const uint32_t next_level = level + 1u;
@@ -441,6 +485,10 @@ struct AggEpilogueTask : GpuTaskBase {
 
     __device__ bool run(smem_allocator /*alloc*/, uint32_t /*round*/,
                         uint64_t /*logical_tid*/, uint32_t /*block_id*/) override {
+#ifdef ANDES_PHASE3_TIMING
+        printf("PHASE3_TIMING EPI_START clock=%llu\n",
+               phase3_now_ns());
+#endif
         E* out_buf = op->out_buf;
         const uint64_t total = op->total_elements;
         auto* meta = reinterpret_cast<DeterministicAggregateMetadata<E>*>(op->meta);
@@ -487,6 +535,11 @@ struct AggEpilogueTask : GpuTaskBase {
         next_task->det_subtask_chain  = nullptr;
         next_task->det_aggregate_view = nullptr;
         executor->defer(next_task);
+#ifdef ANDES_PHASE3_TIMING
+        printf("PHASE3_TIMING EPI_END clock=%llu total=%llu\n",
+               phase3_now_ns(),
+               (unsigned long long)total);
+#endif
         return true;
     }
 

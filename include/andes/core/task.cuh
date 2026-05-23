@@ -26,6 +26,7 @@
 #include <andes/utils/dummy_context.cuh>
 #include <andes/utils/block_reduce.cuh>
 #include <andes/utils/block_scan.cuh>
+#include <andes/utils/warp_atomic.cuh>
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/local_vector.cuh>
 #include <andes/operations/for_each.cuh>
@@ -33,6 +34,7 @@
 #include <andes/core/det_reduce_view.cuh>
 #include <andes/core/det_reduce_join.cuh>
 #include <andes/core/det_aggregate_view.cuh>
+#include <andes/core/agg_phase2_join.cuh>
 #include <andes/core/det_aggregate_join.cuh>
 #include <andes/core/agg_phase3.cuh>
 #include <andes/core/agg_phase3_join.cuh>
@@ -1901,14 +1903,22 @@ public:
                         // uses LeafContrib<T> (Phase 2); stride-2 always
                         // uses LeafContrib<T> so subtree slots can hold
                         // concatenated sub-view contributions.
+                        //
+                        // det_agg_idx is the index in the INJECTED chain
+                        // (full_holder_chain) — so both the type-pair lookup
+                        // and the holder lookup must use the injected chain
+                        // too. Using flow_type_pairs / flow_chain_type here
+                        // (un-injected) would silently misalign indices when
+                        // metadata holders are inserted before the det_agg,
+                        // yielding a wrong lambda return type at the spawn
+                        // site while the finalize site (which uses runtime
+                        // decltype) still sees the right one.
+                        using injected_type_pairs =
+                            typename DetermineOriginalArguments<full_holder_chain, DummyContext, 0, InitialArgsTuple>::type;
                         using det_agg_input_args =
-                            typename GetInputTypesAt<flow_type_pairs, det_agg_idx>::type;
-                        using original_flow_tuple =
-                            typename std::remove_reference_t<TaskPathType>::flow_chain_type;
-                        using original_flow_type =
-                            typename ConvertTupleToHolderChain<original_flow_tuple>::type;
+                            typename GetInputTypesAt<injected_type_pairs, det_agg_idx>::type;
                         using det_agg_holder_type =
-                            typename original_flow_type::template holder_at<det_agg_idx>;
+                            typename full_holder_chain::template holder_at<det_agg_idx>;
                         using det_agg_lambda_return =
                             typename ApplyArgsToHolderWithContext<det_agg_holder_type, DummyContext, det_agg_input_args>::type;
                         using det_agg_element_type =
@@ -1957,6 +1967,13 @@ public:
                                 op_ctx = static_cast<OpT*>(op_mem);
                                 agg_op_init<det_agg_element_type>(
                                     op_ctx, static_cast<void*>(meta_at_spawn));
+#ifdef ANDES_PHASE3_TIMING
+                                {
+                                    unsigned long long _t;
+                                    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));
+                                    printf("PHASE3_TIMING WRITE_START clock=%llu\n", _t);
+                                }
+#endif
                             }
 
                             // Stride-2 cascade: each child gets 2 slots
@@ -2522,6 +2539,37 @@ public:
                         andes_assert(node != nullptr,
                                      "DET_AGGREGATE Phase 3: AggNode is null\n");
 
+#ifdef ANDES_PHASE3_TIMING
+                        // One-shot probes for first/last leaf observation,
+                        // gated by atomicCAS so contention is bounded: only
+                        // one leaf in the whole flow wins each cell. The
+                        // earlier atomicMin/Max-from-every-leaf version
+                        // added 25 ms of contention overhead by itself, so
+                        // it lied about the actual leaf duration. This
+                        // gates each cell to a single global atomic.
+                        {
+                            unsigned long long _t;
+                            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));
+                            // first_leaf_ns: stays at -1 until first claim.
+                            // Other leaves see != -1 and skip the CAS.
+                            if (node->op->first_leaf_ns == (unsigned long long)(-1)) {
+                                atomicCAS(&node->op->first_leaf_ns,
+                                          (unsigned long long)(-1), _t);
+                            }
+                            // last_leaf_ns: per-warp atomicMax (1 atomic per
+                            // 32 lanes via warp-level max), not per leaf.
+                            // Use the lane's _t directly — they'll all be
+                            // within tens of ns of each other anyway.
+                            namespace cg = cooperative_groups;
+                            auto warp = cg::tiled_partition<32>(cg::this_thread_block());
+                            unsigned long long warp_t =
+                                cg::reduce(warp, _t, cg::greater<unsigned long long>());
+                            if (warp.thread_rank() == 0) {
+                                atomicMax(&node->op->last_leaf_ns, warp_t);
+                            }
+                        }
+#endif
+
                         const uint32_t spc = 2u;  // Phase 3 is always stride-2
                         const uint64_t body_slot =
                             ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
@@ -2531,15 +2579,12 @@ public:
 
                         // Write leaf data into body_slot.
                         if constexpr (det_agg_is_vec) {
+                            // Steal LocalVector's global-memory backing buffer
+                            // directly (see Phase 2 path above for rationale).
                             uint64_t count = (element != nullptr) ? element->size() : 0;
                             EE* buf = nullptr;
-                            if (count > 0) {
-                                void* bm = andes::global_malloc(count * sizeof(EE));
-                                andes_assert(bm != nullptr,
-                                             "DET_AGGREGATE Phase 3 vec: buf alloc failed (count=",
-                                             count, ")\n");
-                                buf = static_cast<EE*>(bm);
-                                for (uint64_t j = 0; j < count; ++j) buf[j] = (*element)[j];
+                            if (element != nullptr && count > 0) {
+                                buf = element->detach();
                             }
                             node->slots()[body_slot] = SlotT{
                                 count, agg_pack_leaf<EE>(buf)
@@ -2633,21 +2678,23 @@ public:
 
                     // Write the leaf's contribution into body_slot.
                     if constexpr (det_agg_is_vec) {
-                        // Phase 2 / Phase 3 vector: copy LocalVector contents
-                        // into a per-leaf global buffer and stamp LeafContrib.
+                        // Phase 2 / Phase 3 vector: the lambda's LocalVector
+                        // already owns a global-memory buffer (populated by
+                        // push_back). Steal that buffer directly as the slot's
+                        // LeafContrib.data — saves one global_malloc + a per-
+                        // element copy + one global_free per leaf, halving the
+                        // gallatin traffic at scale (50 M ops → 25 M ops on
+                        // the 24 M-leaf vec test).
                         uint64_t count = (element != nullptr) ? element->size() : 0;
                         det_agg_element_type* buf = nullptr;
-                        if (count > 0) {
-                            void* buf_mem = andes::global_malloc(
-                                count * sizeof(det_agg_element_type));
-                            andes_assert(buf_mem != nullptr,
-                                         "DETERMINISTIC_AGGREGATE: per-leaf buffer alloc failed (count=", count, ")\n");
-                            buf = static_cast<det_agg_element_type*>(buf_mem);
-                            for (uint64_t j = 0; j < count; ++j) {
-                                buf[j] = (*element)[j];
-                            }
+                        if (element != nullptr && count > 0) {
+                            buf = element->detach();
                         }
                         view->slots()[body_slot] = LeafContrib<det_agg_element_type>{buf, count};
+                        // detach() left LocalVector empty, so release() is a
+                        // no-op for stolen buffers. We still call it to free
+                        // the underlying data_ in degenerate cases (e.g. the
+                        // LocalVector grew past size_ and we didn't take it).
                         if (element != nullptr) {
                             element->release();
                         }
@@ -2728,8 +2775,14 @@ public:
                             }
                         }
                     } else {
-                        // Stride-1: simple atomicSub by 1, no chain involved.
-                        uint32_t prev = atomicSub(&view->pending, 1u);
+                        // Stride-1: each leaf claims one slot. Coalesce the
+                        // atomicSub across the warp — every active lane here
+                        // has block_rank == 0 and targets the same view, so
+                        // the warp leader does one atomicSub(popc(mask)) and
+                        // every lane reconstructs its would-be `prev`. Cuts
+                        // contention on view->pending's cacheline by up to
+                        // 32x at scale (dominant cost in ForEach24M flat).
+                        uint32_t prev = warp_coalesced_atomic_sub_u32(&view->pending, 1u);
                         view_done = (prev == 1u);
                     }
 
@@ -2754,76 +2807,70 @@ public:
                                 this->parent_reducer_ptr, ctx.is_first,
                                 meta_for_return->guaranteed_first, ctx.round);
                         } else {
-                            // Phase 1/2 stride-1 finalise: build a flat
-                            // DetAggResult and hand its pointer to the
-                            // continuation. Same out_buf-then-DetAggResult
-                            // pattern as the Phase-3 epilogue: copy slots
-                            // into a contiguous buffer, then wrap (ptr,n)
-                            // for the continuation. No CV, no bulk_init
-                            // — bulk_init alone was ~1 s on the 25 M
-                            // nested path (~20 CV directory backings,
-                            // last few tens of MB through gallatin's
-                            // segment path).
                             using E_local = det_agg_element_type;
                             auto* meta = meta_for_return;
-
                             const uint64_t n = view->slot_count();
-                            det_agg_slot_type* slots = view->slots();
-                            uint64_t total = 0;
+
                             if constexpr (det_agg_is_vec) {
-                                for (uint64_t i = 0; i < n; ++i) total += slots[i].count;
+                                // Phase 2: slots hold LeafContrib<E>{ptr,count}
+                                // and total output length is the sum of counts.
+                                // Dispatch the parallel scan+tile pipeline in
+                                // agg_phase2_join.cuh — single-block prefix
+                                // scan over counts, then multi-block gather +
+                                // per-leaf free. Replaces a single-thread loop
+                                // that took ~59 s for 100 M elements at the
+                                // baseline.
+                                ctx.current_task->det_aggregate_view = nullptr;
+                                aggregate_phase2_finalize<E_local, TaskPathType, TaskIndex + 1,
+                                                          InitialArgsTuple,
+                                                          std::decay_t<decltype(current_args)>,
+                                                          std::remove_reference_t<decltype(*ctx.executor)>>(
+                                    view, meta, task_path_ptr, ctx.executor, current_args,
+                                    this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr,
+                                    meta->guaranteed_first, ctx.round);
                             } else {
-                                total = n;
+                                // Phase 1 scalar: slots ARE the contiguous
+                                // E_local[]. Zero-copy — hand view->slots()
+                                // directly as the result buffer and let the
+                                // view back the allocation. Skips a 25 M-iter
+                                // single-threaded memcpy that was the actual
+                                // bottleneck on ForEach24M (slot type ==
+                                // element type, so reinterpret is sound).
+                                det_agg_slot_type* slots = view->slots();
+                                E_local* result_buf = (n > 0)
+                                    ? reinterpret_cast<E_local*>(slots)
+                                    : nullptr;
+                                const uint64_t total = n;
+                                // Don't free view: it's now the storage
+                                // backing result_buf. Reclaimed at executor
+                                // teardown via the framework allocation
+                                // registry, same as Phase 3's out_buf.
+                                ctx.current_task->det_aggregate_view = nullptr;
+
+                                void* rm = andes::global_malloc(sizeof(DetAggResult<E_local>));
+                                andes_assert(rm != nullptr,
+                                             "DETERMINISTIC_AGGREGATE: DetAggResult alloc failed\n");
+                                auto* vec = new (rm) DetAggResult<E_local>{result_buf, total};
+                                meta->vector = vec;
+                                __threadfence();
+
+                                auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                    make_arg_pack(vec),
+                                    this->reducer_ptr,
+                                    this->future_ptr,
+                                    this->carry_ptr,
+                                    this->parent_reducer_ptr,
+                                    meta->guaranteed_first);
+                                andes_assert(next_task != nullptr,
+                                             "DETERMINISTIC_AGGREGATE: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
+                                next_task->det_view_array    = nullptr;
+                                next_task->det_view_slot_idx = 0;
+                                next_task->det_subtask_count = 0;
+                                next_task->det_subtask_chain = nullptr;
+                                next_task->det_aggregate_view = nullptr;
+                                ctx.executor->defer(next_task);
                             }
-                            E_local* out_buf = nullptr;
-                            if (total > 0) {
-                                void* obm = andes::global_malloc(total * sizeof(E_local));
-                                andes_assert(obm != nullptr,
-                                             "DETERMINISTIC_AGGREGATE: out_buf alloc failed (total=", total, ")\n");
-                                out_buf = static_cast<E_local*>(obm);
-                                if constexpr (det_agg_is_vec) {
-                                    uint64_t off = 0;
-                                    for (uint64_t i = 0; i < n; ++i) {
-                                        const auto& contrib = slots[i];
-                                        for (uint64_t j = 0; j < contrib.count; ++j) {
-                                            out_buf[off + j] = contrib.data[j];
-                                        }
-                                        off += contrib.count;
-                                        if (contrib.data != nullptr) {
-                                            andes::global_free(contrib.data);
-                                        }
-                                    }
-                                } else {
-                                    const auto* src = reinterpret_cast<const E_local*>(slots);
-                                    for (uint64_t i = 0; i < n; ++i) out_buf[i] = src[i];
-                                }
-                            }
-
-                            void* rm = andes::global_malloc(sizeof(DetAggResult<E_local>));
-                            andes_assert(rm != nullptr,
-                                         "DETERMINISTIC_AGGREGATE: DetAggResult alloc failed\n");
-                            auto* vec = new (rm) DetAggResult<E_local>{out_buf, total};
-                            meta->vector = vec;
-                            __threadfence();
-
-                            andes::global_free(view);
-                            ctx.current_task->det_aggregate_view = nullptr;
-
-                            auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                                make_arg_pack(vec),
-                                this->reducer_ptr,
-                                this->future_ptr,
-                                this->carry_ptr,
-                                this->parent_reducer_ptr,
-                                meta->guaranteed_first);
-                            andes_assert(next_task != nullptr,
-                                         "DETERMINISTIC_AGGREGATE: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
-                            next_task->det_view_array    = nullptr;
-                            next_task->det_view_slot_idx = 0;
-                            next_task->det_subtask_count = 0;
-                            next_task->det_subtask_chain = nullptr;
-                            next_task->det_aggregate_view = nullptr;
-                            ctx.executor->defer(next_task);
                         }
                     }
                 }

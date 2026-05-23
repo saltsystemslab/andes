@@ -501,17 +501,20 @@ public:
                     // (matches the parent's slot type by construction — only
                     // recurse-bearing chains spawn here, and AggregateNeeds-
                     // SubtreeSlots forces LeafContrib<E> for those).
+                    //
+                    // det_agg_idx_local is the index in the INJECTED chain
+                    // (full_chain_local). The matching type-pairs and holder
+                    // lookups must use that same chain — using the un-injected
+                    // flow_chain_type silently misaligns indices when metadata
+                    // holders are inserted before the det_aggregate (which is
+                    // the common case once BUILD_METADATA is in the segment).
                     using IAT_local = typename FlowTaskType::initial_args_tuple;
-                    using flow_type_pairs_local =
-                        typename GetFlowTypePairs<TP_local, IAT_local>::type;
+                    using injected_type_pairs_local =
+                        typename DetermineOriginalArguments<full_chain_local, DummyContext, 0, IAT_local>::type;
                     using det_agg_input_args_local =
-                        typename GetInputTypesAt<flow_type_pairs_local, det_agg_idx_local>::type;
-                    using original_flow_tuple_local =
-                        typename std::remove_reference_t<TP_local>::flow_chain_type;
-                    using original_flow_type_local =
-                        typename ConvertTupleToHolderChain<original_flow_tuple_local>::type;
+                        typename GetInputTypesAt<injected_type_pairs_local, det_agg_idx_local>::type;
                     using det_agg_holder_local =
-                        typename original_flow_type_local::template holder_at<det_agg_idx_local>;
+                        typename full_chain_local::template holder_at<det_agg_idx_local>;
                     using det_agg_lambda_return_local =
                         typename ApplyArgsToHolderWithContext<det_agg_holder_local, DummyContext, det_agg_input_args_local>::type;
                     using E_local = typename det_agg_element_of<det_agg_lambda_return_local>::type;
@@ -712,12 +715,17 @@ public:
             if (block_id == 0){
 
                 void* mem = shared_allocator.allocate(sizeof(LocalVector<T>));
-                vector = new(mem) LocalVector<T>();
+                // Pre-allocate the backing buffer at the requested capacity.
+                // Previously the constructor argument was dropped (vector got
+                // capacity=0), forcing grow() to fire on the first push_back.
+                // Honouring the hint removes that branch from the hot path
+                // and gives gallatin a uniform size up front.
+                vector = new(mem) LocalVector<T>(default_capacity);
 
             }
 
             vector = block_team.shfl(vector, 0);
-            
+
             return vector;
 
         }

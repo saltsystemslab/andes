@@ -34,6 +34,7 @@
 #include <andes/core/det_reduce_view.cuh>
 #include <andes/core/det_reduce_join.cuh>
 #include <andes/core/det_aggregate_view.cuh>
+#include <andes/core/agg_phase1_join.cuh>
 #include <andes/core/agg_phase2_join.cuh>
 #include <andes/core/det_aggregate_join.cuh>
 #include <andes/core/agg_phase3.cuh>
@@ -2012,6 +2013,18 @@ public:
                                          "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
                             spawned_agg_view_ptr = static_cast<void*>(new_agg_view);
                             __threadfence();
+
+                            // The Phase 1 lock-free finalize is triggered from
+                            // inside the leaf handler (by logical_tid 0), not
+                            // here at spawn time. submit(task, round) is only
+                            // safe for round ∈ {ctx.round, ctx.round + 1} —
+                            // beyond that the framework's cleanup pass
+                            // (queues[(round + 1) % 3].reset_queue) wipes the
+                            // queue before it can be read. The leaf task
+                            // runs one round after this FOR_EACH, so its
+                            // logical_tid-0 thread is the right place to
+                            // submit the finalize for one-round-later.
+                            // (See agg_phase1_join.cuh + det_agg leaf handler.)
                         }
                     }
 
@@ -2729,6 +2742,47 @@ public:
                     } else {
                         // Phase 1 fast path: direct scalar store.
                         view->slots()[body_slot] = static_cast<det_agg_element_type>(element);
+
+                        // ── Lock-free finalize: logical_tid 0 submits the
+                        // finalize task for the next round (X = ctx.round + 1).
+                        // Round transitions (cudaStreamTailLaunch) are the
+                        // natural barrier — by the time the finalize runs, the
+                        // whole leaf kernel has completed and all 1 B slot
+                        // writes are visible. No atomicSub on view->pending
+                        // anywhere; this is the degenerate single-node case
+                        // of the planned parallel-tree aggregate model
+                        // (see agg_phase1_join.cuh).
+                        if constexpr (!agg_needs_subtree) {
+                            if (ctx.get_task_id() == 0) {
+                                using E_local = det_agg_element_type;
+                                using FinT = Phase1FlatFinalizeTask<
+                                    E_local, TaskPathType,
+                                    /*ContinuationIndex=*/TaskIndex + 1,
+                                    InitialArgsTuple,
+                                    std::decay_t<decltype(current_args)>,
+                                    std::remove_reference_t<decltype(*ctx.executor)>>;
+                                void* fm = andes::global_malloc(sizeof(FinT));
+                                andes_assert(fm != nullptr,
+                                             "DET_AGGREGATE: Phase1 finalize task alloc failed\n");
+                                auto* ft = new (fm) FinT(
+                                    view, meta_for_return, view->slot_count(),
+                                    task_path_ptr, ctx.executor, current_args,
+                                    meta_for_return->guaranteed_first);
+                                ft->reducer_ptr        = this->reducer_ptr;
+                                ft->future_ptr         = this->future_ptr;
+                                ft->carry_ptr          = this->carry_ptr;
+                                ft->parent_reducer_ptr = this->parent_reducer_ptr;
+                                __threadfence();
+                                // defer() (not submit) → holder_queue, which
+                                // the executor checks every round and keeps
+                                // alive until drained. submit(ft, round+1)
+                                // lands in a specific future-round queue
+                                // that the executor's "no work, terminate"
+                                // check doesn't see, so it can shut down
+                                // before reading our finalize.
+                                ctx.executor->defer(ft);
+                            }
+                        }
                     }
                     __threadfence();
 
@@ -2774,16 +2828,23 @@ public:
                                 if (prev_subtree == 1u) view_done = true;
                             }
                         }
-                    } else {
-                        // Stride-1: each leaf claims one slot. Coalesce the
-                        // atomicSub across the warp — every active lane here
-                        // has block_rank == 0 and targets the same view, so
-                        // the warp leader does one atomicSub(popc(mask)) and
-                        // every lane reconstructs its would-be `prev`. Cuts
-                        // contention on view->pending's cacheline by up to
-                        // 32x at scale (dominant cost in ForEach24M flat).
+                    } else if constexpr (det_agg_is_vec) {
+                        // Phase 2 stride-1 vec: still uses the warp-coalesced
+                        // atomicSub to detect drain → triggers the Phase 2
+                        // scan+gather pipeline. (Could be moved to the same
+                        // round-based pre-queued scheme as Phase 1 below
+                        // once the scan task can be parameterised at spawn
+                        // time — see agg_phase1_join.cuh for the rationale.)
                         uint32_t prev = warp_coalesced_atomic_sub_u32(&view->pending, 1u);
                         view_done = (prev == 1u);
+                    } else {
+                        // Phase 1 stride-1 scalar flat: NO atomic. The
+                        // finalize task was pre-queued at the FOR_EACH
+                        // spawn site for round + 2; round transitions are
+                        // the natural barrier. Leaves just write their slot
+                        // and exit. `view_done` stays false here so the
+                        // `if (view_done)` branch below is not taken.
+                        // (See agg_phase1_join.cuh.)
                     }
 
                     if (view_done) {

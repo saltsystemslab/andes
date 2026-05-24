@@ -2711,43 +2711,6 @@ public:
                         if (element != nullptr) {
                             element->release();
                         }
-
-                        // ── Lock-free Phase 2 vec finalize trigger ──────────
-                        // Same pattern as Phase 1 flat (see else-branch below):
-                        // logical_tid 0 of this leaf round directly dispatches
-                        // the Phase 2 scan+gather pipeline. No per-leaf
-                        // atomicSub on view->pending — the round-transition
-                        // barrier between this kernel and the prefix task's
-                        // kernel is what guarantees "all leaves done". Only
-                        // gated by !agg_needs_subtree so Phase 3 (nested
-                        // for_each / recurse) still uses the existing cascade.
-                        if constexpr (!agg_needs_subtree) {
-                            if (ctx.get_task_id() == 0) {
-                                // Important: do NOT clear
-                                // ctx.current_task->det_aggregate_view here —
-                                // that pointer is shared across all the
-                                // leaves of this task, and leaf 0 may run
-                                // before its siblings. Nullifying it would
-                                // segfault every other leaf's slot write.
-                                // (The old atomic path could safely clear it
-                                // because the last-detected leaf knew the
-                                // others were done. Lock-free has no such
-                                // ordering — leaves are unordered, and the
-                                // round-transition barrier is what we rely
-                                // on.) Phase2PrefixTask takes `view` as a
-                                // ctor argument, so it doesn't need the ctx
-                                // pointer anyway.
-                                using E_local = det_agg_element_type;
-                                aggregate_phase2_finalize<E_local, TaskPathType, TaskIndex + 1,
-                                                          InitialArgsTuple,
-                                                          std::decay_t<decltype(current_args)>,
-                                                          std::remove_reference_t<decltype(*ctx.executor)>>(
-                                    view, meta_for_return, task_path_ptr, ctx.executor, current_args,
-                                    this->reducer_ptr, this->future_ptr, this->carry_ptr,
-                                    this->parent_reducer_ptr,
-                                    meta_for_return->guaranteed_first, ctx.round);
-                            }
-                        }
                     } else if constexpr (agg_needs_subtree) {
                         // Phase 3 scalar: store the value in the LeafContrib
                         // slot (uniform shape with subtree slots).
@@ -2865,15 +2828,21 @@ public:
                                 if (prev_subtree == 1u) view_done = true;
                             }
                         }
+                    } else if constexpr (det_agg_is_vec) {
+                        // Phase 2 stride-1 vec: still uses the warp-coalesced
+                        // atomicSub to detect drain → triggers the Phase 2
+                        // scan+gather pipeline. (Could be moved to the same
+                        // round-based pre-queued scheme as Phase 1 below
+                        // once the scan task can be parameterised at spawn
+                        // time — see agg_phase1_join.cuh for the rationale.)
+                        uint32_t prev = warp_coalesced_atomic_sub_u32(&view->pending, 1u);
+                        view_done = (prev == 1u);
                     } else {
-                        // Phase 1 stride-1 scalar flat AND Phase 2 stride-1
-                        // vec: NO atomic. Each leaf's finalize trigger was
-                        // dispatched by logical_tid 0 at slot-write time
-                        // above (Phase 1 → Phase1FlatFinalizeTask deferred,
-                        // Phase 2 → aggregate_phase2_finalize submitted).
-                        // The round-transition barrier guarantees the
-                        // finalize runs only after every leaf has written
-                        // its slot. `view_done` stays false so the
+                        // Phase 1 stride-1 scalar flat: NO atomic. The
+                        // finalize task was pre-queued at the FOR_EACH
+                        // spawn site for round + 2; round transitions are
+                        // the natural barrier. Leaves just write their slot
+                        // and exit. `view_done` stays false here so the
                         // `if (view_done)` branch below is not taken.
                         // (See agg_phase1_join.cuh.)
                     }

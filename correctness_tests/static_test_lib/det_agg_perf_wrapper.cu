@@ -577,6 +577,66 @@ int test_det_agg_perf_billion() {
     return TEST_SUCCESS;
 }
 
+// ─── Perf 1g: BILLION-scale FLAT for_each → deterministic_aggregate ──────
+// Phase 1 stride-1 path at 1 B leaves: ONE FOR_EACH emits 1024^3 = 1.07 B
+// child tasks, each writes one int to its slot, atomic-subs on a single
+// view->pending counter (warp-coalesced — see warp_atomic.cuh). Different
+// from the nested billion test above: that one was Phase 3 (cascade up a
+// 3-level tree); this one is Phase 1 (flat single-view fan-in). Stresses
+// view->pending contention + the single 4 GB result-buffer allocation +
+// the zero-copy finalize path.
+namespace {
+constexpr uint64_t kPerfAggFlatBillion = 1024ULL * 1024ULL * 1024ULL;  // 1 073 741 824
+struct ForEachDimsFlatBillion {
+    template<typename C>
+    __device__ auto operator()(C&, int) const { return DIMS<1>(kPerfAggFlatBillion); }
+};
+// Cheap consumer: just record vec->size() so timing is the framework only.
+}  // namespace
+
+static uint64_t perf_det_agg_flat_billion_run() {
+    TestExecutor* executor = make_perf_billion_executor();
+    if (!executor) return 0;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    *d_size = 0;
+    auto pipeline = flow(executor)
+        .for_each(ForEachDimsFlatBillion{})
+        .deterministic_aggregate(DetAggEmitConstInt{})
+        .transform(AggSizeOnlyDet{d_size});
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    uint64_t v = *d_size;
+    cudaFree(d_size);
+    TestExecutor::free_on_device(executor);
+    return v;
+}
+
+int test_det_agg_perf_flat_billion() {
+    ensure_allocator_initialized_perf();
+
+    uint64_t v = perf_det_agg_flat_billion_run();
+    if (v != kPerfAggFlatBillion) {
+        fprintf(stderr,
+                "[det_agg_perf_flat_billion] correctness failed: got=%llu expected=%llu\n",
+                static_cast<unsigned long long>(v),
+                static_cast<unsigned long long>(kPerfAggFlatBillion));
+        return TEST_FAILURE;
+    }
+
+    constexpr int kRuns = 1;
+    double ms = time_avg_ms(perf_det_agg_flat_billion_run, /*warmup*/ 0, kRuns);
+    double thpt = static_cast<double>(kPerfAggFlatBillion) / (ms * 1e3);
+
+    fprintf(stderr,
+            "PERF: det_agg_flat_billion  N=%llu  det=%.3f ms (%.2f Melem/s)\n",
+            static_cast<unsigned long long>(kPerfAggFlatBillion),
+            ms, thpt);
+    return TEST_SUCCESS;
+}
+
 // ─── Perf 2: D=8 binary recurse tree → deterministic_aggregate ────────────
 // Phase 3b path: each tree at depth D has 2^(D+1)-1 = 511 nodes contributing
 // 1 element each. With outer FOR_EACH spawning 8 trees, total = 8*511 =

@@ -11,6 +11,7 @@ TEST(DeterministicAggregatePerfTest, ForEach24MNonDet)      { EXPECT_EQ(test_det
 TEST(DeterministicAggregatePerfTest, ForEach24MNested)      { EXPECT_EQ(test_det_agg_perf_for_each_24m_nested(), TEST_SUCCESS); }
 TEST(DeterministicAggregatePerfTest, ForEach24MDetNested)   { EXPECT_EQ(test_det_agg_perf_for_each_24m_det_nested(), TEST_SUCCESS); }
 TEST(DeterministicAggregatePerfTest, ForEach24MVec)         { EXPECT_EQ(test_det_agg_perf_for_each_24m_vec(),       TEST_SUCCESS); }
+TEST(DeterministicAggregatePerfTest, Billion)               { EXPECT_EQ(test_det_agg_perf_billion(),                TEST_SUCCESS); }
 TEST(DeterministicAggregatePerfTest, TreeD8)                { EXPECT_EQ(test_det_agg_perf_tree_d8(),      TEST_SUCCESS); }
 TEST(DeterministicAggregatePerfTest, LargeRoot)             { EXPECT_EQ(test_det_agg_perf_large_root(),   TEST_SUCCESS); }
 TEST(DeterministicAggregatePerfTest, BisectSmallNDeepD)     { EXPECT_EQ(test_det_agg_perf_bisect_smallN_deepD(),    TEST_SUCCESS); }

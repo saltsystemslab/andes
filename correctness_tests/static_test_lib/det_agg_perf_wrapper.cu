@@ -24,9 +24,12 @@ using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 static void ensure_allocator_initialized_perf() {
     static bool initialized = false;
     if (!initialized) {
-        // 32 GB — the 24M-task tests + Phase 3 cascade allocate enough
-        // AggNodes/chunks that 8 GB is tight at peak.
-        andes_test_init_global_allocator(32ULL * 1024 * 1024 * 1024, 42);
+        // 80 GB. Empirically: 64 GB (4096 segments) is fine but a true
+        // 1024^3 billion run runs out of room (32 GB inner AggNodes +
+        // queues/pool + 4 GB out_buf). 96 GB (6144 segments) breaks
+        // gallatin in some way that makes even small TaskPath allocs
+        // fail. 80 GB (5120 segments) is the middle ground we're trying.
+        andes_test_init_global_allocator(80ULL * 1024 * 1024 * 1024, 42);
         // Generous per-thread stack in both Debug and Release. nvlink
         // cannot bound the vtable call graph through process_tasks_kernel,
         // so the deep cascade walk + CDP launches need the larger limit
@@ -489,6 +492,87 @@ int test_det_agg_perf_for_each_24m_vec() {
             static_cast<unsigned long long>(kPerfAggForEach24M),
             (unsigned)kPerfAggVecK,
             static_cast<unsigned long long>(kExpected),
+            ms, thpt);
+    return TEST_SUCCESS;
+}
+
+// ─── Perf 1f: BILLION-scale Phase 3 (1024 × 1024 × 1024) ──────────────────
+// Routed through deterministic_aggregate to validate the warp-per-node
+// materialize + cascade at scale. Mirrors the shape of
+// test_aggregate_billion (1000^3) but uses 1024^3 = 1,073,741,824 so the
+// inner fanout matches the K boundary the materialize task is already
+// tuned for. Inner-level storage:
+//   1024 × 1024 = 1 M AggNodes × (64 B header + 1024 × 2 spc × 16 B slot)
+//   ≈ 32 GB, plus a 4 GB out_buf of int. Hence the 96 GB pool above.
+namespace {
+// Climbing up to a billion in stages so we can spot the failure mode
+// rather than just bisecting illegal-memory-access errors.
+constexpr uint64_t kPerfAggBillionOuter  = 1024;
+constexpr uint64_t kPerfAggBillionMiddle = 1024;
+constexpr uint64_t kPerfAggBillionInner  = 1024;
+constexpr uint64_t kPerfAggBillionTotal  =
+    kPerfAggBillionOuter * kPerfAggBillionMiddle * kPerfAggBillionInner;
+struct ForEachDimsBillionOuter   { template<typename C> __device__ auto operator()(C&, int) const { return DIMS<1>(kPerfAggBillionOuter);  } };
+struct ForEachDimsBillionMiddle  { template<typename C, typename... A> __device__ auto operator()(C&, A...) const { return DIMS<1>(kPerfAggBillionMiddle); } };
+struct ForEachDimsBillionInner   { template<typename C, typename... A> __device__ auto operator()(C&, A...) const { return DIMS<1>(kPerfAggBillionInner);  } };
+
+TestExecutor* make_perf_billion_executor() {
+    // For nested for_each, max queue depth per round is the per-level
+    // expansion count (one task record per parent, each with N_DIMS = child
+    // fanout). For 1024×1024×1024 that's 1 M tasks at the inner round —
+    // 1 M / 32 queues = 32 K per queue. We slot 2 M per queue (8× headroom)
+    // and use a leaner block pool than the previous billion attempt so
+    // gallatin keeps room for the 32 GB of inner-level AggNodes.
+    return TestExecutor::generate_on_device(
+        /*n_queues*/ 32, /*tasks_per_queue*/ 1 << 21,
+        /*blocks_in_pool*/ 8192, /*slots_per_block*/ 512,
+        /*smem_bytes*/ 32 * 1024);
+}
+}  // namespace
+
+static uint64_t perf_det_agg_billion_run() {
+    TestExecutor* executor = make_perf_billion_executor();
+    if (!executor) return 0;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    *d_size = 0;
+    auto pipeline = flow(executor)
+        .for_each(ForEachDimsBillionOuter{})
+        .for_each(ForEachDimsBillionMiddle{})
+        .for_each(ForEachDimsBillionInner{})
+        .deterministic_aggregate(DetAggEmitConstInt{})
+        .transform(AggSizeOnlyDet{d_size});
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    uint64_t v = *d_size;
+    cudaFree(d_size);
+    TestExecutor::free_on_device(executor);
+    return v;
+}
+
+int test_det_agg_perf_billion() {
+    ensure_allocator_initialized_perf();
+
+    uint64_t v = perf_det_agg_billion_run();
+    if (v != kPerfAggBillionTotal) {
+        fprintf(stderr,
+                "[det_agg_perf_billion] correctness failed: got=%llu expected=%llu\n",
+                static_cast<unsigned long long>(v),
+                static_cast<unsigned long long>(kPerfAggBillionTotal));
+        return TEST_FAILURE;
+    }
+
+    // Just 1 timed run — 1 B leaves is expensive and the perf signal is
+    // about feasibility, not statistical confidence.
+    constexpr int kRuns = 1;
+    double ms = time_avg_ms(perf_det_agg_billion_run, /*warmup*/ 0, kRuns);
+    double thpt = static_cast<double>(kPerfAggBillionTotal) / (ms * 1e3);
+
+    fprintf(stderr,
+            "PERF: det_agg_billion  N=%llu  det=%.3f ms (%.2f Melem/s)\n",
+            static_cast<unsigned long long>(kPerfAggBillionTotal),
             ms, thpt);
     return TEST_SUCCESS;
 }

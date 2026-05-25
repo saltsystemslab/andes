@@ -17,6 +17,11 @@ jobs:
   check-new-commit:
     name: Has main moved?
     runs-on: ubuntu-22.04
+    permissions:
+      # `gh run list` hits /repos/.../actions, which needs explicit
+      # actions:read — the default GITHUB_TOKEN scope is metadata-only.
+      actions: read
+      contents: read
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
     steps:

@@ -211,6 +211,15 @@ ConfigureTestExecutable(agg_phase3_unit_tests
     ${WRAPPER_DIR}/agg_phase3_unit_wrapper.cu
     ${GALLATIN_SRC})
 
+# Standalone unit tests for AggTreeNode<E, D> — the depth-D lock-free tree
+# primitive for deterministic_aggregate (static-fanout, no recurse). Each
+# test exercises offset math / allocation / concurrent writes in isolation.
+ConfigureTestExecutable(agg_tree_node_unit_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/agg_tree_node_unit_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/agg_tree_node_unit_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(close_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -346,6 +355,7 @@ gtest_discover_tests(deterministic_reduce_perf_tests)
 gtest_discover_tests(deterministic_aggregate_tests)
 gtest_discover_tests(deterministic_aggregate_perf_tests)
 gtest_discover_tests(agg_phase3_unit_tests)
+gtest_discover_tests(agg_tree_node_unit_tests)
 gtest_discover_tests(close_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
@@ -382,6 +392,7 @@ add_dependencies(all_tests
     deterministic_aggregate_tests
     deterministic_aggregate_perf_tests
     agg_phase3_unit_tests
+    agg_tree_node_unit_tests
     close_tests
     local_vector_tests
     recurse_tests

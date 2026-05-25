@@ -63,8 +63,8 @@ struct DummyContext {
     /// Block rank access
     __device__ uint32_t get_block_rank() const { return 0; }
 
-    //memory defer
-    __device__ void defer_free(void * allocation){ return; }
+    //memory defer (rounds_remaining ignored for type-deduction shim)
+    __device__ void defer_free(void * allocation, uint32_t rounds_remaining = 0){ return; }
 
     /// Task-scoped global scratch (no-op for type deduction).
     template<typename T>

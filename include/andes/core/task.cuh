@@ -461,9 +461,11 @@ struct LightCtx {
     }
     __device__ void kill_task() { filter_passed = false; }
 
+    // rounds_remaining: 0 (default) = free at end of current round;
+    // 1 = end of next round; ... up to 15. See Executor::defer_free.
     template<typename T>
-    __device__ void defer_free(T* allocation) {
-        executor->defer_free((void*)allocation);
+    __device__ void defer_free(T* allocation, uint32_t rounds_remaining = 0) {
+        executor->defer_free((void*)allocation, rounds_remaining);
     }
 
     // Task-scoped global-memory scratch — see TaskPathContext::allocate_scratch

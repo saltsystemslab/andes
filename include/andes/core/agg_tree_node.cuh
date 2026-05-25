@@ -83,6 +83,40 @@
 namespace andes {
 
 /**
+ * @brief Tagged-pointer helpers so the existing `det_aggregate_view`
+ *        field can carry either kind of aggregate root without growing
+ *        the task struct.
+ *
+ * Gallatin's 16-byte alignment guarantees the low 4 bits of any
+ * heap pointer are zero, leaving room for kind tags.
+ *
+ *   AGG_TAG_NODE (0) — Phase 1/2/3 AggNode<E>* (existing).
+ *   AGG_TAG_TREE (1) — Fused-dispatch AggTreeNode<E, D>*.
+ *
+ * Tag 0 is the default so an unmodified spawn site that writes a raw
+ * AggNode pointer continues to be interpreted correctly by the leaf
+ * handler (untagged == AggNode).
+ */
+constexpr uint64_t AGG_VIEW_TAG_MASK = 0xFULL;
+constexpr uint64_t AGG_VIEW_TAG_NODE = 0ULL;  // existing AggNode<E>*
+constexpr uint64_t AGG_VIEW_TAG_TREE = 1ULL;  // new AggTreeNode<E, D>*
+
+__host__ __device__ inline void* agg_view_tag_tree(void* p) {
+    return reinterpret_cast<void*>(
+        reinterpret_cast<uint64_t>(p) | AGG_VIEW_TAG_TREE);
+}
+
+__host__ __device__ inline bool agg_view_is_tree(void* tagged) {
+    return (reinterpret_cast<uint64_t>(tagged) & AGG_VIEW_TAG_MASK)
+           == AGG_VIEW_TAG_TREE;
+}
+
+__host__ __device__ inline void* agg_view_untag(void* tagged) {
+    return reinterpret_cast<void*>(
+        reinterpret_cast<uint64_t>(tagged) & ~AGG_VIEW_TAG_MASK);
+}
+
+/**
  * @tparam E  Element type emitted by each leaf.
  * @tparam D  Tree depth (number of nested FOR_EACH levels). D >= 1.
  *

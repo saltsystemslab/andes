@@ -11,6 +11,7 @@ TEST(AggTreeNodeUnitTest, Depth2)           { EXPECT_EQ(test_agg_tree_node_depth
 TEST(AggTreeNodeUnitTest, Depth3)           { EXPECT_EQ(test_agg_tree_node_depth3(),            TEST_TREE_SUCCESS); }
 TEST(AggTreeNodeUnitTest, ZeroInit)         { EXPECT_EQ(test_agg_tree_node_zero_init(),         TEST_TREE_SUCCESS); }
 TEST(AggTreeNodeUnitTest, ConcurrentWrites) { EXPECT_EQ(test_agg_tree_node_concurrent_writes(), TEST_TREE_SUCCESS); }
+TEST(AggTreeNodeUnitTest, TaggedPointer)    { EXPECT_EQ(test_agg_view_tagged_pointer(),         TEST_TREE_SUCCESS); }
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

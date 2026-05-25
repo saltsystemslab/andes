@@ -191,6 +191,37 @@ __global__ void k_concurrent_free(ConcurrentNode* node) {
     andes::global_free(node);
 }
 
+// ── Tagged-pointer round-trip ───────────────────────────────────────
+
+__global__ void k_tagged_pointer(int* out) {
+    int score = 0;
+
+    // Allocate a real gallatin pointer (guaranteed 16-byte aligned).
+    void* raw = andes::global_malloc(64);
+    if (raw == nullptr) { *out = 1; return; }
+
+    // Untagged: AGG_VIEW_TAG_NODE (= 0). Treated as AggNode.
+    if (andes::agg_view_is_tree(raw)) score |= 1;
+    if (andes::agg_view_untag(raw) != raw) score |= 2;
+
+    // Tag it as a tree.
+    void* tagged = andes::agg_view_tag_tree(raw);
+    if (!andes::agg_view_is_tree(tagged)) score |= 4;
+    if (andes::agg_view_untag(tagged) != raw) score |= 8;
+    if (tagged == raw) score |= 16;  // tag must change the bits
+
+    // Re-tagging is idempotent — same tag, same result.
+    void* tagged_again = andes::agg_view_tag_tree(tagged);
+    if (tagged_again != tagged) score |= 32;
+
+    // Untagged kind is recoverable.
+    if ((reinterpret_cast<uint64_t>(tagged) & andes::AGG_VIEW_TAG_MASK)
+        != andes::AGG_VIEW_TAG_TREE) score |= 64;
+
+    andes::global_free(raw);
+    *out = score;
+}
+
 }  // namespace agg_tree_node_ut
 
 // ── Host wrappers ───────────────────────────────────────────────────
@@ -304,6 +335,22 @@ int test_agg_tree_node_concurrent_writes() {
 
     if (score != 0) {
         fprintf(stderr, "[agg_tree_node_concurrent_writes] failure bitmap=0x%x\n", score);
+        return TEST_TREE_FAILURE;
+    }
+    return TEST_TREE_SUCCESS;
+}
+
+int test_agg_view_tagged_pointer() {
+    agg_tree_node_ut::ensure_allocator();
+    int* d_out;
+    cudaMallocManaged(&d_out, sizeof(int));
+    *d_out = 0;
+    agg_tree_node_ut::k_tagged_pointer<<<1, 1>>>(d_out);
+    cudaDeviceSynchronize();
+    const int score = *d_out;
+    cudaFree(d_out);
+    if (score != 0) {
+        fprintf(stderr, "[agg_view_tagged_pointer] failure bitmap=0x%x\n", score);
         return TEST_TREE_FAILURE;
     }
     return TEST_TREE_SUCCESS;

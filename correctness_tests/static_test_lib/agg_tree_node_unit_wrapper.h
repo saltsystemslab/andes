@@ -32,3 +32,7 @@ int test_agg_tree_node_zero_init();
 // linear pattern bit-for-bit. Runs a depth-2 case with a few hundred
 // leaves and verifies the full output array.
 int test_agg_tree_node_concurrent_writes();
+
+// Tagged-pointer round-trip: tag/untag preserves the original gallatin
+// pointer; is_tree distinguishes tagged vs untagged.
+int test_agg_view_tagged_pointer();

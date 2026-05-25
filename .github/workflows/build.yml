@@ -45,7 +45,15 @@ jobs:
 
       - name: Run on cluster (${{ matrix.mode }})
         run: |
-          ssh -o IdentitiesOnly=yes \
+          # -vvv prints full key-exchange + auth-method negotiation.
+          # PreferredAuthentications=publickey + BatchMode=yes prevent ssh
+          # from falling through to password retries (which obscure the real
+          # failure with two generic "Permission denied, please try again."
+          # lines) so the actual server response to our pubkey is visible.
+          ssh -vvv \
+              -o IdentitiesOnly=yes \
+              -o BatchMode=yes \
+              -o PreferredAuthentications=publickey \
               -o ConnectTimeout=30 \
               mccoy.hu@login.explorer.northeastern.edu \
               "mode=${{ matrix.mode }} ref=${{ github.sha }}"

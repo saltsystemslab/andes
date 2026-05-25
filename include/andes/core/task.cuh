@@ -244,6 +244,17 @@ struct AggregateChainStaticDepth {
         AggregateChainFusable<HC, DetAggIdx>::value ? DetAggIdx : 0u;
 };
 
+/// Per-level static fanout: the prod-of-counts of the STATIC_DIMS<...>
+/// returned by the FOR_EACH at holder index `Idx`. Caller must have
+/// already verified that the holder at Idx is a FOR_EACH with an opted-in
+/// static_dims_type (i.e. AggregateChainFusable<HC, ...>::value).
+template<typename HC, size_t Idx>
+struct ForEachStaticFanout {
+    using H = typename HC::template holder_at<Idx>;
+    using lambda_t = std::decay_t<decltype(H::lambda)>;
+    static constexpr uint64_t value = functor_static_total<lambda_t>::value;
+};
+
 /// Compile-time product of per-level STATIC_DIMS totals across a
 /// fusable chain. Equals N (total leaf count) for the fused dispatch's
 /// `AggTreeNode<E, D>` allocation. 0 sentinel when not fusable.

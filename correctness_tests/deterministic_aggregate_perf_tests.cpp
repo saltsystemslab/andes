@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "static_test_lib/deterministic_aggregate_wrapper.h"
+#include "leak_guard.h"
 
 // Performance benchmarks for deterministic_aggregate. Standalone gtest
 // binary — see deterministic_reduce_perf_tests.cpp for the multi-TU
@@ -26,5 +27,6 @@ TEST(DeterministicAggregatePerfTest, BisectRepeatLargeRoot) { EXPECT_EQ(test_det
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
+    andes::install_leak_guard_listener();
     return RUN_ALL_TESTS();
 }

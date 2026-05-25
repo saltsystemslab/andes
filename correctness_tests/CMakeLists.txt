@@ -170,7 +170,12 @@ ConfigureTestExecutable(deterministic_aggregate_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_aggregate_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/deterministic_aggregate_wrapper.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard.cu
     ${GALLATIN_SRC})
+# Host-side (gtest listener) half of the leak guard. Lives on the exe, not
+# the _culib, so it picks up gtest include paths via gtest_main's INTERFACE.
+target_sources(deterministic_aggregate_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard_host.cpp)
 
 # Stability + perf live in their own binaries because Andes typed kernels
 # resolve via per-TU anonymous-namespace symbols; linking multiple test TUs
@@ -192,7 +197,10 @@ ConfigureTestExecutable(deterministic_aggregate_perf_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_aggregate_perf_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/det_agg_perf_wrapper.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard.cu
     ${GALLATIN_SRC})
+target_sources(deterministic_aggregate_perf_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard_host.cpp)
 
 # Standalone unit tests for the new Phase 3 data structures (AggOp,
 # AggNode, AggSlot, AggChain). Tests them in isolation without the full

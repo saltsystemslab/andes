@@ -1,34 +1,68 @@
 name: Build
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  schedule:
+    # 07:00 UTC = 03:00 EDT / 02:00 EST — runs nightly. Skipped if main's HEAD
+    # is the same SHA as the last successful run (see check-new-commit job).
+    - cron: '0 7 * * *'
   workflow_dispatch:
 
-# A PR doesn't need its previous in-flight build to finish.
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: build-${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
+  # Gate: nightly schedule only fires if main has moved since the last
+  # successful run. workflow_dispatch always runs (manual override).
+  check-new-commit:
+    name: Has main moved?
+    runs-on: ubuntu-22.04
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - name: Compare current main against last successful run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "::notice::Manual trigger — running unconditionally."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CURRENT_SHA="${{ github.sha }}"
+          LAST_SHA=$(gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow=Build \
+              --branch=main \
+              --status=success \
+              --limit=1 \
+              --json headSha \
+              --jq '.[0].headSha // empty')
+          echo "Current main SHA: $CURRENT_SHA"
+          echo "Last successful run SHA: ${LAST_SHA:-(none)}"
+          if [[ -n "$LAST_SHA" && "$LAST_SHA" == "$CURRENT_SHA" ]]; then
+            echo "::notice::main unchanged since last successful run; skipping cluster dispatch."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   # Fire-and-forget dispatcher: ssh to the SaltSystemsLab/d4067 RTX 6000 Pro
   # node and trigger run_andes_ci.sh, which submits the sbatch job and
   # returns immediately. The sbatch job itself POSTs the final pass/fail
   # state back to GitHub as a commit status (contexts: cluster/compile,
-  # cluster/tests, cluster/sanitizer) — those are the real CI signal and
-  # what branch-protection rules should require, not this workflow's check.
-  # Total runner lifetime per dispatch ≈ 10–20 seconds; GH Actions minutes
-  # consumed per push are negligible.
+  # cluster/tests, cluster/sanitizer) and updates the README gist badges.
+  #
+  # Three modes are dispatched in parallel from GH side (cheap), then
+  # serialized cluster-side via #SBATCH --dependency=singleton on a shared
+  # job-name, so only one GPU job runs at a time.
   gpu-cluster:
     name: Dispatch cluster (${{ matrix.mode }})
+    needs: check-new-commit
+    if: needs.check-new-commit.outputs.should_run == 'true'
     runs-on: ubuntu-22.04
-    # Skip fork PRs — they cannot access secrets.CLUSTER_CI_SSH_KEY anyway,
-    # and we don't want an untrusted PR's workflow file reaching the cluster.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 350
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:

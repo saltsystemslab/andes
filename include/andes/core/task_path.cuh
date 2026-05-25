@@ -909,14 +909,51 @@ private:
     struct GetInjectedStartIndex {
         template<size_t Idx, size_t HolderIdx, typename = void>
         struct Impl { static constexpr size_t value = HolderIdx; };
-        
+
         template<size_t Idx, size_t HolderIdx>
         struct Impl<Idx, HolderIdx, std::enable_if_t<(Idx < GroupIdx)>> {
             using group = std::decay_t<decltype(std::declval<fused_groups_type>().template get<Idx>())>;
             static constexpr size_t value = Impl<Idx + 1, HolderIdx + group::size()>::value;
         };
-        
+
         static constexpr size_t value = Impl<0, 0>::value;
+    };
+
+    // Inverse of GetInjectedStartIndex: given a holder index in the
+    // injected chain, find the fused group that contains it.
+    //
+    // Used by the static-fanout fused-dispatch path (task #83): the
+    // outermost FOR_EACH spawn site computes the group containing
+    // DETERMINISTIC_AGGREGATE and uses it as the createNextTask jump
+    // target, bypassing every intermediate FOR_EACH spawn.
+    //
+    // Walks groups linearly: group K covers holder range
+    //   [GetInjectedStartIndex<K>::value, GetInjectedStartIndex<K+1>::value)
+    // Returns the first K where HolderIdx falls in that range. If
+    // HolderIdx exceeds every group's range, returns
+    // fused_groups_type::size() (out-of-bounds sentinel — caller should
+    // detect and treat as "no such group").
+    template<size_t HolderIdx>
+    struct GetGroupContainingHolder {
+        template<size_t GroupIdx, typename = void>
+        struct Impl {
+            static constexpr size_t group_start =
+                GetInjectedStartIndex<GroupIdx>::value;
+            static constexpr size_t group_end =
+                GetInjectedStartIndex<GroupIdx + 1>::value;
+            static constexpr size_t value =
+                (HolderIdx >= group_start && HolderIdx < group_end)
+                    ? GroupIdx
+                    : Impl<GroupIdx + 1>::value;
+        };
+
+        // Sentinel: hit end-of-groups without finding HolderIdx.
+        template<typename Dummy>
+        struct Impl<fused_groups_type::size(), Dummy> {
+            static constexpr size_t value = fused_groups_type::size();
+        };
+
+        static constexpr size_t value = Impl<0>::value;
     };
 
 public:

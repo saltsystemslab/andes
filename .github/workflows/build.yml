@@ -21,6 +21,11 @@ jobs:
   gpu-cluster:
     name: Cluster (${{ matrix.mode }})
     runs-on: ubuntu-22.04
+    # Skip fork PRs — they cannot access secrets.CLUSTER_CI_SSH_KEY anyway,
+    # and we don't want an untrusted PR's workflow file reaching the cluster.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 1440
     strategy:
       fail-fast: false

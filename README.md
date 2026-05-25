@@ -1,6 +1,8 @@
 # Andes
 
 [![Build](https://github.com/SaltSystemsLab/andes/actions/workflows/build.yml/badge.svg)](https://github.com/SaltSystemsLab/andes/actions/workflows/build.yml)
+[![Tests](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-tests.json)](https://github.com/SaltSystemsLab/andes/commits/main)
+[![Sanitizer](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-sanitizer.json)](https://github.com/SaltSystemsLab/andes/commits/main)
 
 ![Andes Logo](logo.jpg)
 

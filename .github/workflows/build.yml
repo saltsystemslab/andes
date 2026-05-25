@@ -48,25 +48,22 @@ jobs:
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           fi
 
-  # Fire-and-forget dispatcher: ssh to the SaltSystemsLab/d4067 RTX 6000 Pro
-  # node and trigger run_andes_ci.sh, which submits the sbatch job and
-  # returns immediately. The sbatch job itself POSTs the final pass/fail
-  # state back to GitHub as a commit status (contexts: cluster/compile,
-  # cluster/tests, cluster/sanitizer) and updates the README gist badges.
+  # Fire-and-forget dispatcher: a single SSH call to the SaltSystemsLab/d4067
+  # RTX 6000 Pro node triggers run_andes_ci.sh with mode=all, which submits
+  # ONE sbatch job that runs compile, tests, and sanitizer sequentially
+  # inside one SLURM allocation. That sbatch job POSTs per-mode commit
+  # statuses (cluster/compile, cluster/tests, cluster/sanitizer) and updates
+  # per-mode README gist badges as each phase completes.
   #
-  # Three modes are dispatched in parallel from GH side (cheap), then
-  # serialized cluster-side via #SBATCH --dependency=singleton on a shared
-  # job-name, so only one GPU job runs at a time.
+  # Why one sbatch instead of three: no matrix coordination, no checkout
+  # race, one entry in the cluster queue, and consistent allocation across
+  # the three phases.
   gpu-cluster:
-    name: Dispatch cluster (${{ matrix.mode }})
+    name: Dispatch cluster CI
     needs: check-new-commit
     if: needs.check-new-commit.outputs.should_run == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [compile, tests, sanitizer]
     steps:
       - name: Load CI SSH key
         uses: webfactory/ssh-agent@v0.9.0
@@ -78,7 +75,7 @@ jobs:
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           ssh-keyscan -H login.explorer.northeastern.edu >> ~/.ssh/known_hosts 2>/dev/null
 
-      - name: Run on cluster (${{ matrix.mode }})
+      - name: Dispatch cluster CI (all modes)
         run: |
           # NOTE: do NOT set IdentitiesOnly=yes here — it makes ssh ignore
           # the agent and only try ~/.ssh/id_* files (which don't exist on
@@ -90,4 +87,4 @@ jobs:
               -o PreferredAuthentications=publickey \
               -o ConnectTimeout=30 \
               mccoy.hu@login.explorer.northeastern.edu \
-              "mode=${{ matrix.mode }} ref=${{ github.sha }}"
+              "mode=all ref=${{ github.sha }}"

@@ -12,24 +12,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # All CI runs on the SaltSystemsLab/d4067 RTX 6000 Pro node via SSH.
-  # The hosted runner only acts as an SSH client — no compile work happens
-  # there, so GitHub Actions minutes are negligible. The forced-command
-  # authorized_keys entry restricts the CI key to invoking only
-  # /projects/SaltSystemsLab/hunter/ci/run_andes_ci.sh, which is the trust
-  # anchor (lives outside the repo, PRs can't modify it).
+  # Fire-and-forget dispatcher: ssh to the SaltSystemsLab/d4067 RTX 6000 Pro
+  # node and trigger run_andes_ci.sh, which submits the sbatch job and
+  # returns immediately. The sbatch job itself POSTs the final pass/fail
+  # state back to GitHub as a commit status (contexts: cluster/compile,
+  # cluster/tests, cluster/sanitizer) — those are the real CI signal and
+  # what branch-protection rules should require, not this workflow's check.
+  # Total runner lifetime per dispatch ≈ 10–20 seconds; GH Actions minutes
+  # consumed per push are negligible.
   gpu-cluster:
-    name: Cluster (${{ matrix.mode }})
+    name: Dispatch cluster (${{ matrix.mode }})
     runs-on: ubuntu-22.04
     # Skip fork PRs — they cannot access secrets.CLUSTER_CI_SSH_KEY anyway,
     # and we don't want an untrusted PR's workflow file reaching the cluster.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 1440
+    timeout-minutes: 5
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         mode: [compile, tests, sanitizer]
     steps:

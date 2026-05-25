@@ -397,6 +397,18 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     round_start_clock = clock64();
 #endif
 
+#ifdef ANDES_PHASE3_TIMING
+    // Log one timestamp per round, from thread 0 of the controller. Lets
+    // us reconstruct per-round wall time from the PHASE3_TIMING output:
+    // the round between two consecutive ROUND_BOUNDARY lines spans
+    // exactly the elapsed device time between them.
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        unsigned long long _t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));
+        printf("PHASE3_TIMING ROUND_BOUNDARY round=%u clock=%llu\n", round, _t);
+    }
+#endif
+
     __syncthreads();
 
     //read n_tasks in next round

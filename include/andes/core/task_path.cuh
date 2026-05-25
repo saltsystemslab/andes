@@ -430,6 +430,15 @@ public:
         // Call `.thread_rank()` on the returned tile to get the rank-within-tile.
         template<uint32_t N>
         __device__ auto get_tile_team() const {
+            static_assert(N > 0 && (N & (N - 1)) == 0,
+                "\n\n"
+                "================================================================================\n"
+                "ERROR: get_tile_team<N>() requires N to be a power of 2.\n"
+                "--------------------------------------------------------------------------------\n"
+                "CUDA cooperative_groups::tiled_partition<N> only accepts powers of two:\n"
+                "  1, 2, 4, 8, 16, 32.\n"
+                "Also: N must be a divisor of the active block_size set via .block<N>().\n"
+                "================================================================================\n");
             if constexpr (std::is_void_v<FlowTaskType>) {
                 return cooperative_groups::this_thread();
             } else {

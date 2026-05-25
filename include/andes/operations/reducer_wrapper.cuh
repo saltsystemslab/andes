@@ -46,6 +46,33 @@ struct has_commit<T, std::enable_if_t<has_identity<T>::value,
 template<typename T>
 static constexpr bool reducer_has_fast_path_v = has_identity<T>::value && has_combine<T>::value && has_commit<T>::value;
 
+// Reducer detection for the .reduce() call-site diagnostic. The framework's
+// actual hard requirement (see flow_types.cuh ComputeFlowResult for REDUCE)
+// is that the reducer has a `get_result()` instance method — the fast-path
+// statics (identity/combine/commit) and the legacy statics (accumulate/
+// get_default) are optimization hints, not validity gates. Atomic-per-thread
+// reducer structs with `operator()(ctx, value)` + `get_result()` are valid
+// even without any of those statics.
+template<typename T, typename = void>
+struct reducer_has_get_result : std::false_type {};
+template<typename T>
+struct reducer_has_get_result<T, std::void_t<decltype(std::declval<T>().get_result())>> : std::true_type {};
+
+// Forward-declare so the catch-all trait below can recognise the wrapper.
+template<typename UserReducer> struct ReducerWrapper;
+
+template<typename> struct is_reducer_wrapper : std::false_type {};
+template<typename R> struct is_reducer_wrapper<ReducerWrapper<R>> : std::true_type {};
+
+/// A type is considered a valid Andes reducer if it has `get_result()` —
+/// that's what the executor actually calls to extract the reduction's value.
+/// ReducerWrapper<R> is also explicitly accepted (it dispatches internally
+/// to R, which may have any of the supported shapes).
+template<typename T>
+static constexpr bool is_andes_reducer_v =
+    reducer_has_get_result<std::remove_cv_t<std::remove_reference_t<T>>>::value ||
+    is_reducer_wrapper<std::remove_cv_t<std::remove_reference_t<T>>>::value;
+
 
 template<typename UserReducer>
 struct ReducerWrapper {

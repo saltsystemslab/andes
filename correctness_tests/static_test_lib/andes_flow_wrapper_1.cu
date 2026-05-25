@@ -11,6 +11,13 @@
 
 using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
+// Sentinel reducer for fusion-grouping tests below: the fusion algorithm
+// only cares that a step is "REDUCE", never invokes its methods. Satisfies
+// the .reduce() shape diagnostic (`is_andes_reducer_v` requires get_result).
+struct FusionTestReducerStub {
+    __device__ int get_result() const { return 0; }
+};
+
 static bool flow_allocator_initialized = false;
 
 void init_flow_allocator() {
@@ -205,7 +212,8 @@ int test_fusion_true_and_false() {
     auto f2 = [] __host__ __device__ (int x) { return x + 1; };
     auto f3 = [] __host__ __device__ (int x) { return x - 1; };
     
-    auto chain = flow<void>{nullptr}.transform(f1).transform(f2).reduce(f3).to_chain();
+    (void)f3;
+    auto chain = flow<void>{nullptr}.transform(f1).transform(f2).reduce(FusionTestReducerStub{}).to_chain();
     auto fused = fusion(chain);
     
     // Debug: print actual results
@@ -228,7 +236,8 @@ int test_fusion_all_false() {
     auto f2 = [] __host__ __device__ (int x) { return x + 1; };
     auto f3 = [] __host__ __device__ (int x) { return x - 1; };
     
-    auto chain = flow<void>{nullptr}.reduce(f1).reduce(f2).reduce(f3).to_chain();
+    (void)f1; (void)f2; (void)f3;
+    auto chain = flow<void>{nullptr}.reduce(FusionTestReducerStub{}).reduce(FusionTestReducerStub{}).reduce(FusionTestReducerStub{}).to_chain();
     const auto fused = fusion(chain);
     
     // Should have 3 groups
@@ -255,7 +264,8 @@ int test_fusion_break_in_middle() {
     auto f4 = [] __host__ __device__ (int x) { return x * 3; };
     auto f5 = [] __host__ __device__ (int x) { return x + 2; };
     
-    auto chain = flow<void>{nullptr}.transform(f1).transform(f2).reduce(f3).transform(f4).transform(f5).to_chain();
+    (void)f3;
+    auto chain = flow<void>{nullptr}.transform(f1).transform(f2).reduce(FusionTestReducerStub{}).transform(f4).transform(f5).to_chain();
     auto fused = fusion(chain);
     
     // Should have 2 groups
@@ -283,7 +293,8 @@ int test_fusion_variety() {
     auto f5 = [] __host__ __device__ (int x) { return x + 2; };
     auto f6 = [] __host__ __device__ (int x) { return x - 2; };
     
-    auto chain = flow<void>{nullptr}.transform(f1).reduce(f2).transform(f3).transform(f4).reduce(f5).transform(f6).to_chain();
+    (void)f2; (void)f5;
+    auto chain = flow<void>{nullptr}.transform(f1).reduce(FusionTestReducerStub{}).transform(f3).transform(f4).reduce(FusionTestReducerStub{}).transform(f6).to_chain();
     auto fused = fusion(chain);
     
     // Should have 4 groups
@@ -326,7 +337,8 @@ int test_fusion_single_true() {
 int test_fusion_single_false() {
     // Pattern: [R] -> Expected: 1 group of size 1
     auto f1 = [] __host__ __device__ (int x) { return x * 2; };
-    auto chain = flow<void>{nullptr}.reduce(f1).to_chain();
+    (void)f1;
+    auto chain = flow<void>{nullptr}.reduce(FusionTestReducerStub{}).to_chain();
     auto fused = fusion(chain);
     
     size_t actual_groups = fused.size();
@@ -341,7 +353,8 @@ int test_fusion_starts_with_false() {
     auto f2 = [] __host__ __device__ (int x) { return x + 1; };
     auto f3 = [] __host__ __device__ (int x) { return x - 1; };
     
-    auto chain = flow<void>{nullptr}.reduce(f1).transform(f2).transform(f3).to_chain();
+    (void)f1;
+    auto chain = flow<void>{nullptr}.reduce(FusionTestReducerStub{}).transform(f2).transform(f3).to_chain();
     auto fused = fusion(chain);
     
     size_t actual_groups = fused.size();
@@ -358,7 +371,8 @@ int test_fusion_alternating() {
     auto f3 = [] __host__ __device__ (int x) { return x - 1; };
     auto f4 = [] __host__ __device__ (int x) { return x * 3; };
     
-    auto chain = flow<void>{nullptr}.transform(f1).reduce(f2).transform(f3).reduce(f4).to_chain();
+    (void)f2; (void)f4;
+    auto chain = flow<void>{nullptr}.transform(f1).reduce(FusionTestReducerStub{}).transform(f3).reduce(FusionTestReducerStub{}).to_chain();
     auto fused = fusion(chain);
     
     size_t actual_groups = fused.size();

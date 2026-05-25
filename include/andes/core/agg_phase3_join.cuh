@@ -496,9 +496,10 @@ struct AggEpilogueTask : GpuTaskBase {
         // out_buf already holds the entire result in absolute-index
         // order — just wrap it in a DetAggResult and hand to the
         // continuation. No bulk_init / CV directory growth (that was
-        // ~1 s on the 25 M nested path). out_buf is retained as the
-        // result data and reclaimed at executor teardown via the
-        // framework allocation registry.
+        // ~1 s on the 25 M nested path). Both out_buf and the DetAggResult
+        // are released via defer_free(counter=1) at the bottom of this
+        // task: that lets the continuation transform read them in round
+        // R+1 and the drain reclaim them at end of R+1.
         void* vec_mem = andes::global_malloc(sizeof(DetAggResult<E>));
         andes_assert(vec_mem != nullptr, "AggEpilogueTask: DetAggResult alloc failed\n");
         auto* vec = new (vec_mem) DetAggResult<E>{out_buf, total};
@@ -535,6 +536,12 @@ struct AggEpilogueTask : GpuTaskBase {
         next_task->det_subtask_chain  = nullptr;
         next_task->det_aggregate_view = nullptr;
         executor->defer(next_task);
+
+        // Same lifetime story as Phase 1 / Phase 2: vec backs the
+        // continuation's read of the result in R+1; out_buf holds the
+        // actual data. Counter=1 releases them at end of R+1.
+        if (out_buf != nullptr) executor->defer_free(static_cast<void*>(out_buf), 1u);
+        executor->defer_free(static_cast<void*>(vec), 1u);
 #ifdef ANDES_PHASE3_TIMING
         printf("PHASE3_TIMING EPI_END clock=%llu total=%llu\n",
                phase3_now_ns(),

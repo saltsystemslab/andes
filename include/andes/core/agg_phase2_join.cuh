@@ -395,6 +395,14 @@ struct Phase2GatherTask : GpuTaskBase {
                 next_task->det_subtask_chain  = nullptr;
                 next_task->det_aggregate_view = nullptr;
                 executor->defer(next_task);
+
+                // We ran in round R. next_task (the user's continuation)
+                // runs in R+1 and reads vec->data (= out_buf) and vec->size.
+                // Both are safe to release at end of R+1; defer_free with
+                // counter=1 (drain decrements to 0 in R, swaps active, drains
+                // and frees at end of R+1). Mirrors Phase 1's lifetime.
+                if (out_buf != nullptr) executor->defer_free(static_cast<void*>(out_buf), 1u);
+                executor->defer_free(static_cast<void*>(vec), 1u);
             }
         }
         return true;

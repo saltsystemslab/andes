@@ -105,10 +105,10 @@ struct Phase1FlatFinalizeTask : GpuTaskBase {
     __device__ bool run(smem_allocator /*alloc*/, uint32_t /*round*/,
                         uint64_t /*logical_tid*/, uint32_t /*block_id*/) override {
         // Zero-copy result: view->slots() is already a contiguous E[N].
-        // The view stays alive as backing storage; it'll be reclaimed at
-        // executor teardown via the framework registry — same lifetime
-        // story Phase 3's out_buf and Phase 1's in-leaf finalize already
-        // use.
+        // The view stays alive as backing storage for one more round so
+        // the user's continuation transform (which runs in round R+1)
+        // can read it. The defer_free below schedules the reclaim for
+        // end of R+1.
         E* result_buf = (n > 0) ? reinterpret_cast<E*>(view->slots()) : nullptr;
 
         void* rm = andes::global_malloc(sizeof(DetAggResult<E>));
@@ -133,6 +133,15 @@ struct Phase1FlatFinalizeTask : GpuTaskBase {
         next_task->det_subtask_chain  = nullptr;
         next_task->det_aggregate_view = nullptr;
         executor->defer(next_task);
+
+        // We ran in round R. next_task (the user's continuation) runs in
+        // R+1 and reads vec->data (= view->slots()). Both `view` and
+        // `vec` are safe to release at end of R+1: the continuation has
+        // returned, no other downstream op references them. Counter=1
+        // → drain in round R puts them in passive with counter=0; round
+        // R+1 swaps them into active; end of R+1 drains and frees.
+        if (view != nullptr) executor->defer_free(static_cast<void*>(view), 1u);
+        executor->defer_free(static_cast<void*>(vec), 1u);
         return true;
     }
 

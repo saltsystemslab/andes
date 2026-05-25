@@ -39,6 +39,7 @@
 #include <andes/core/det_aggregate_join.cuh>
 #include <andes/core/agg_phase3.cuh>
 #include <andes/core/agg_phase3_join.cuh>
+#include <andes/core/agg_tree_node.cuh>
 #include <andes/core/wave.cuh>
 #include <andes/core/frontier.cuh>
 
@@ -2016,7 +2017,44 @@ public:
                             LeafContrib<det_agg_element_type>,
                             det_agg_element_type>;
 
-                        if constexpr (agg_needs_subtree) {
+                        // Fused-dispatch detection (task #83). When every
+                        // FOR_EACH in the chain has opted into STATIC_DIMS,
+                        // we can allocate one AggTreeNode<E, D> at the
+                        // outermost spawn site and skip the per-level
+                        // AggNode/View tree entirely. Phase A wires only
+                        // depth-1 (matches the existing Phase 1 path's
+                        // perf characteristics; validates integration
+                        // before tackling depth-D group-skipping).
+                        constexpr bool is_fused_chain =
+                            AggregateChainFusable<full_holder_chain, det_agg_idx>::value;
+                        constexpr size_t fused_depth =
+                            AggregateChainStaticDepth<full_holder_chain, det_agg_idx>::value;
+                        constexpr bool use_fused_path =
+                            is_fused_chain && (fused_depth == 1u) && !det_agg_is_vec;
+
+                        if constexpr (use_fused_path) {
+                            // Depth-1 fused: AggTreeNode<E, 1> = a flat
+                            // E[N] buffer + a small header. Equivalent to
+                            // Phase 1's DetAggregateView<E> zero-copy
+                            // pattern, but routed through the
+                            // AggTreeNode primitive so the depth-D
+                            // extension (task #83 Phase B) drops into
+                            // the same code path.
+                            using TreeT = andes::AggTreeNode<det_agg_element_type, 1u>;
+                            const uint64_t fused_fanouts[1] = {
+                                static_cast<uint64_t>(total_size)};
+                            auto* tree = TreeT::allocate(fused_fanouts);
+                            andes_assert(tree != nullptr,
+                                         "FOR_EACH/det_agg fused: AggTreeNode<E,1> alloc failed (fanout=",
+                                         total_size, ")\n");
+                            // Tag the pointer so the DET_AGGREGATE leaf
+                            // handler can route to the fused write path
+                            // (tree->data[tid]) instead of the existing
+                            // AggNode / DetAggregateView paths.
+                            spawned_agg_view_ptr =
+                                andes::agg_view_tag_tree(static_cast<void*>(tree));
+                            __threadfence();
+                        } else if constexpr (agg_needs_subtree) {
                             // Phase 3 path — new AggNode/AggOp structures
                             // (see agg_phase3.cuh).
                             using NodeT = AggNode<det_agg_element_type>;

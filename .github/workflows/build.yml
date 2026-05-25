@@ -28,7 +28,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 5
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:

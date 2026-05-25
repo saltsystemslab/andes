@@ -36,6 +36,21 @@ elseif(NOT DEFINED GPU_ARCHS OR GPU_ARCHS STREQUAL "")
   evaluate_gpu_archs(GPU_ARCHS)
 endif()
 
+# Autodetect can return empty when nvcc fails to compile the probe (e.g. login
+# node with no CUDA driver, missing toolkit, broken cudart). Fail loudly with a
+# pointer at the explicit override instead of silently producing a binary that
+# targets no architecture.
+if("${GPU_ARCHS}" STREQUAL "")
+  message(FATAL_ERROR
+    "GPU_ARCHS is empty after autodetect. The probe in cmake/EvalGpuArchs.cmake "
+    "likely failed to compile or run (no CUDA driver, missing toolkit, etc.). "
+    "Pass -DGPU_ARCHS=<sm> explicitly — e.g. -DGPU_ARCHS=90 for H100/H200, "
+    "80 for A100, 70 for V100. See ${PROJECT_BINARY_DIR}/eval_gpu_archs.stderr.log "
+    "for the probe's stderr.")
+endif()
+
+message(STATUS "Building for CUDA architectures: ${GPU_ARCHS}")
+
 #set(CUDA_TOOLKIT_ROOT_DIR /usr/local/cuda-12.1)
 
 find_package(CUDAToolkit 12.8 REQUIRED)

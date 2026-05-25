@@ -15,7 +15,7 @@
 #include <stdio.h>
 
 using namespace andes;
-using Exec = Executor<GpuTaskBase*>;
+using Exec = Executor<>;
 
 int main() {
     andes::scoped_runtime rt(8ULL << 30);   // RAII: frees on scope exit
@@ -45,6 +45,5 @@ int main() {
     // = 4 * (1^2 + 2^2 + ... + 50^2) = 4 * 50*51*101/6 = 171700
     printf("Sum of even squares in 1..100 = %d (expected 171700)\n", sum);
 
-    Exec::free_on_device(exec);
     return (sum == 171700) ? 0 : 1;
 }

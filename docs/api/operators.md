@@ -257,6 +257,95 @@ auto flow1 = flow(executor)
 
 ---
 
+## aggregate_by_key()
+
+Collect values into a device-side hash table keyed by the first tuple element. Pair it with `set_table_size()` upstream to size the table.
+
+**Signature:**
+```cpp
+template<typename SizeFunc, uint32_t BlockSize = 1>
+auto set_table_size(SizeFunc size_func)
+
+template<typename Func>
+auto aggregate_by_key(Func func)
+```
+
+**Fusable:** No
+
+**Example:**
+```cpp
+auto flow1 = flow(executor)
+    .for_each(GenerateKVs{})
+    .set_table_size([]__device__(auto& ctx, int n) { return n * 2; })  // capacity hint
+    .aggregate_by_key([]__device__(auto& ctx, int k, int v) {
+        return wrap(k, v);   // (key, value)
+    })
+    .transform(ReadTable{}); // receives the hash table pointer
+```
+
+The size functor runs once at flow-start; its return value sizes the hash table. The aggregator returns `wrap(key, value)` per element; duplicate keys merge per the functor's semantics.
+
+---
+
+## close()
+
+Barrier: waits for every task at this point in the flow to finish, then forwards one thread's args to the next stage. Useful when a downstream operation depends on a side effect that every previous task must have completed (e.g., shared-data mutation followed by a once-only finalization step).
+
+**Signature:**
+```cpp
+template<uint32_t BlockSize = 1>
+auto close()
+```
+
+**Fusable:** No
+
+**Example:**
+```cpp
+auto flow1 = flow(executor)
+    .for_each([]__device__(auto& ctx, int n) { return DIMS<1>(n); })
+    .transform([]__device__(auto& ctx, int id) {
+        update_shared_data(id);
+        return wrap(id);
+    })
+    .close()  // all updates land before the next stage runs
+    .transform([]__device__(auto& ctx, int id) {
+        finalize_shared_data();  // runs once
+        return wrap(id);
+    });
+```
+
+---
+
+## carry() / readd()
+
+Pair: `carry()` saves a slice of the current tuple into a side channel; `readd()` later retrieves it and appends it to the live args. Use when you need a value to skip past a sequence of stages without polluting every intermediate signature.
+
+**Signatures:**
+```cpp
+template<typename Func>
+auto carry(Func func)            // F returns wrap(carried_tuple, passthrough_tuple)
+
+template<uint32_t BlockSize = 1>
+auto readd()                      // appends the carried tuple to the current args
+```
+
+**Fusable:** No
+
+**Example:**
+```cpp
+auto flow1 = flow(executor)
+    .carry([]__device__(auto& ctx, int id, float aux) {
+        return wrap(wrap(aux),   // carried: float aux
+                    wrap(id));   // passthrough: int id
+    })
+    .transform(WorkOnId{})        // sees only `int id`
+    .filter(StillInterested{})    // sees only `int id`
+    .readd()                      // (id) → (id, aux)
+    .transform(CombineWithAux{}); // sees (int id, float aux)
+```
+
+---
+
 ## subflow()
 
 Execute another flow asynchronously as a nested operation.

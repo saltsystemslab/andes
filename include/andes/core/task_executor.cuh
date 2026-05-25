@@ -16,6 +16,7 @@
 #include <andes/utils/andes_stats.cuh>
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
+#include <andes/utils/scoped_runtime.cuh>
 #include <andes/core/holder_queue.cuh>
 
 
@@ -693,7 +694,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
  *  - one queue accumulates new tasks
  *  - one queue releases tasks.
  */
-template <typename Task, uint32_t executorBlockSize=256>
+template <typename Task = GpuTaskBase*, uint32_t executorBlockSize=256>
 class Executor {
 public:
 
@@ -853,8 +854,10 @@ public:
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
 
         host_version->free_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
-        
-        return gpu_error::move_to_device(host_version);
+
+        auto* device_version = gpu_error::move_to_device(host_version);
+        scoped_runtime::register_executor(device_version);
+        return device_version;
 
     }
 

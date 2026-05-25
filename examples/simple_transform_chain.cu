@@ -5,7 +5,7 @@
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
+using TestExecutor = andes::Executor<>;
 
 struct AddOne {
     template<typename Context>
@@ -39,10 +39,8 @@ int main() {
     executor->launch_tasks();
     
     int result = handle.get();
-    
+
     printf("Result: %d (expected 86)\n", result);
-    
-    TestExecutor::free_on_device(executor);
-    
+
     return (result == 86) ? 0 : 1;
 }

@@ -40,6 +40,7 @@
 #include <andes/core/agg_phase3.cuh>
 #include <andes/core/agg_phase3_join.cuh>
 #include <andes/core/agg_tree_node.cuh>
+#include <andes/core/agg_tree_finalize.cuh>
 #include <andes/core/wave.cuh>
 #include <andes/core/frontier.cuh>
 
@@ -246,35 +247,53 @@ struct AggregateChainStaticDepth {
 };
 
 /// Per-level static fanout: the prod-of-counts of the STATIC_DIMS<...>
-/// returned by the FOR_EACH at holder index `Idx`. Caller must have
-/// already verified that the holder at Idx is a FOR_EACH with an opted-in
-/// static_dims_type (i.e. AggregateChainFusable<HC, ...>::value).
+/// returned by the FOR_EACH at holder index `Idx`. Sentinel 0 for any
+/// holder that isn't FOR_EACH (which doesn't have a `lambda` field).
+///
+/// Gated via `if constexpr` so the lambda-deduction never fires for
+/// non-FOR_EACH holders — a naive `decltype(H::lambda)` would
+/// substitution-fail and break the build for every chain that includes
+/// a metadata holder (BUILD_METADATA etc.).
 template<typename HC, size_t Idx>
 struct ForEachStaticFanout {
-    using H = typename HC::template holder_at<Idx>;
-    using lambda_t = std::decay_t<decltype(H::lambda)>;
-    static constexpr uint64_t value = functor_static_total<lambda_t>::value;
+    static constexpr uint64_t compute() {
+        using H = typename HC::template holder_at<Idx>;
+        if constexpr (H::operation == operator_type::FOR_EACH) {
+            using lambda_t = std::decay_t<decltype(H::lambda)>;
+            return functor_static_total<lambda_t>::value;
+        } else {
+            return 0ULL;
+        }
+    }
+    static constexpr uint64_t value = compute();
 };
 
 /// Compile-time product of per-level STATIC_DIMS totals across a
 /// fusable chain. Equals N (total leaf count) for the fused dispatch's
 /// `AggTreeNode<E, D>` allocation. 0 sentinel when not fusable.
-template<typename HC, size_t DetAggIdx>
+///
+/// Specialised on AggregateChainFusable so the product walk (which
+/// touches every holder's `lambda` field) is only instantiated for
+/// chains that have already passed the fusability check. Non-fusable
+/// chains return 0 without touching any holder internals.
+template<typename HC, size_t DetAggIdx,
+         bool Fusable = AggregateChainFusable<HC, DetAggIdx>::value>
 struct AggregateChainStaticTotal {
     template<size_t I>
     static constexpr uint64_t level_total() {
-        using H = typename HC::template holder_at<I>;
-        using lambda_t = std::decay_t<decltype(H::lambda)>;
-        return functor_static_total<lambda_t>::value;
+        return ForEachStaticFanout<HC, I>::value;
     }
     template<size_t... Is>
     static constexpr uint64_t product(std::index_sequence<Is...>) {
         return (1ULL * ... * level_total<Is>());
     }
     static constexpr uint64_t value =
-        AggregateChainFusable<HC, DetAggIdx>::value
-            ? product(std::make_index_sequence<DetAggIdx>{})
-            : 0ULL;
+        product(std::make_index_sequence<DetAggIdx>{});
+};
+
+template<typename HC, size_t DetAggIdx>
+struct AggregateChainStaticTotal<HC, DetAggIdx, false> {
+    static constexpr uint64_t value = 0ULL;
 };
 
 /// Whether a deterministic_aggregate chain rooted before DetAggIdx needs the
@@ -2791,9 +2810,71 @@ public:
                 }
 
                 // ── Phase 1/2 path: existing DetAggregateView code below. ──
+                //
+                // Fused-dispatch path (task #83) also lands here at
+                // depth=1: the spawn site allocated AggTreeNode<E, 1>
+                // instead of DetAggregateView<E> and tagged the
+                // det_aggregate_view pointer. Detect the tag BEFORE
+                // dereferencing as a DetAggregateView (the structs have
+                // different layouts).
 
                 if (ctx.get_block_rank() == 0) {
                     auto element = current_args.apply_with_context(holder.lambda, ctx);
+
+                    // Fused depth-1 leaf path only applies to scalar
+                    // lambdas (no LocalVector) AND chains without
+                    // subtree slots (agg_needs_subtree=false). Gate via
+                    // `if constexpr` so the body isn't compiled for vec
+                    // / Phase 3 instantiations where the static_cast to
+                    // det_agg_element_type would be invalid.
+                    if constexpr (!agg_needs_subtree && !det_agg_is_vec) {
+                        void* raw_view_ptr_pre = ctx.current_task->det_aggregate_view;
+                        if (andes::agg_view_is_tree(raw_view_ptr_pre)) {
+                            // Fused depth-1 leaf: write to tree->data[tid].
+                            using TreeT_pre = andes::AggTreeNode<det_agg_element_type, 1u>;
+                            auto* tree_pre = static_cast<TreeT_pre*>(
+                                andes::agg_view_untag(raw_view_ptr_pre));
+                            const uint64_t leaf_tid_pre = ctx.get_task_id();
+                            andes_assert(leaf_tid_pre < tree_pre->total_size,
+                                         "DET_AGGREGATE fused: leaf_tid out of range\n");
+                            tree_pre->data[leaf_tid_pre] =
+                                static_cast<det_agg_element_type>(element);
+
+                            if (leaf_tid_pre == 0) {
+                                using E_local = det_agg_element_type;
+                                using FinT_pre = andes::AggTreeFinalizeTask<
+                                    E_local, /*D=*/1u, TaskPathType,
+                                    /*ContinuationIndex=*/TaskIndex + 1,
+                                    InitialArgsTuple,
+                                    std::decay_t<decltype(current_args)>,
+                                    std::remove_reference_t<decltype(*ctx.executor)>>;
+                                void* fm_pre = andes::global_malloc(sizeof(FinT_pre));
+                                andes_assert(fm_pre != nullptr,
+                                             "DET_AGGREGATE fused: AggTreeFinalizeTask alloc failed\n");
+                                auto* ft_pre = new (fm_pre) FinT_pre(
+                                    tree_pre, meta_for_return, tree_pre->total_size,
+                                    task_path_ptr, ctx.executor, current_args,
+                                    meta_for_return->guaranteed_first);
+                                ft_pre->reducer_ptr        = this->reducer_ptr;
+                                ft_pre->future_ptr         = this->future_ptr;
+                                ft_pre->carry_ptr          = this->carry_ptr;
+                                ft_pre->parent_reducer_ptr = this->parent_reducer_ptr;
+                                __threadfence();
+                                ctx.executor->defer(ft_pre);
+                            }
+
+                            // Skip the rest of the Phase 1/2 leaf logic
+                            // (no atomicSub on view->pending, no inline /
+                            // LeafContrib paths). The fused path is its
+                            // own complete write+finalize.
+                            ctx.filter_passed = false;
+                            DetAggResult<det_agg_element_type>* vec_for_return_pre = nullptr;
+                            if (meta_for_return != nullptr) {
+                                vec_for_return_pre = meta_for_return->vector;
+                            }
+                            return make_arg_pack(vec_for_return_pre);
+                        }
+                    }
 
                     auto* view = static_cast<DetAggregateView<det_agg_slot_type>*>(
                         ctx.current_task->det_aggregate_view);
@@ -2865,6 +2946,9 @@ public:
                         }
                     } else {
                         // Phase 1 fast path: direct scalar store.
+                        // (The fused-dispatch case was already handled
+                        // by the early-detect block at the top of the
+                        // Phase 1/2 leaf handler.)
                         view->slots()[body_slot] = static_cast<det_agg_element_type>(element);
 
                         // ── Lock-free finalize: logical_tid 0 submits the

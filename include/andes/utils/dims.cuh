@@ -110,6 +110,63 @@ template<uint32_t N, uint64_t... Cs>
 struct static_dims_total<STATIC_DIMS<N, Cs...>>
     : std::integral_constant<uint64_t, (1ULL * ... * Cs)> {};
 
+/**
+ * @brief Opt-in marker for FOR_EACH dims functors that have a
+ *        compile-time-constant fanout.
+ *
+ * Functors that declare a `static_dims_type` typedef pointing at a
+ * `STATIC_DIMS<...>` instance are eligible for the fused-dispatch path:
+ * when every FOR_EACH in a `deterministic_aggregate` chain carries this
+ * typedef and no other ops appear in between, the framework can fuse
+ * all D for_each levels into one `prod(fanouts)`-thread dispatch through
+ * `AggTreeNode<E, D>`, eliminating the per-level AggNode tree.
+ *
+ * Existing FOR_EACH functors stay on the standard per-level-spawn path
+ * with zero changes; the opt-in is purely additive.
+ *
+ * @code
+ *   struct MyDims {
+ *       // Opt in to fused dispatch — must match what operator() returns.
+ *       using static_dims_type = STATIC_DIMS<1, 1024>;
+ *
+ *       template<typename C, typename... A>
+ *       __device__ auto operator()(C&, A...) const {
+ *           return STATIC_DIMS<1, 1024>{};
+ *       }
+ *   };
+ * @endcode
+ */
+template<typename T, typename = void>
+struct extract_static_dims { using type = void; };
+
+template<typename T>
+struct extract_static_dims<T, std::void_t<typename T::static_dims_type>> {
+    using type = typename T::static_dims_type;
+};
+
+/**
+ * @brief True iff T (a FOR_EACH dims functor type) carries a
+ *        `static_dims_type` typedef pointing at a STATIC_DIMS<...>.
+ */
+template<typename T>
+struct has_static_dims_marker
+    : std::bool_constant<
+          !std::is_same_v<typename extract_static_dims<T>::type, void>> {};
+
+template<typename T>
+inline constexpr bool has_static_dims_marker_v = has_static_dims_marker<T>::value;
+
+/**
+ * @brief Compile-time total leaf count for a functor that opted into
+ *        the fused-dispatch path. Sentinel 0 when the functor is not
+ *        marked.
+ */
+template<typename T>
+struct functor_static_total
+    : std::integral_constant<
+          uint64_t,
+          static_dims_total<typename extract_static_dims<T>::type>::value> {};
+
 // ── Compile-time self-tests for STATIC_DIMS + traits ───────────────
 namespace detail {
     // Depth-1 / depth-2 / depth-3 instantiations.
@@ -135,6 +192,26 @@ namespace detail {
                   "static_dims_total<DIMS<1>> sentinel = 0");
     static_assert(static_dims_total<int>::value == 0ULL,
                   "static_dims_total<int> sentinel = 0");
+
+    // Opt-in marker via static_dims_type typedef.
+    struct OptedInFunctor {
+        using static_dims_type = STATIC_DIMS<2, 8, 16>;
+    };
+    struct UnmarkedFunctor {
+        int dummy;
+    };
+
+    static_assert(has_static_dims_marker_v<OptedInFunctor>,
+                  "OptedInFunctor declares static_dims_type — must be detected");
+    static_assert(!has_static_dims_marker_v<UnmarkedFunctor>,
+                  "UnmarkedFunctor has no opt-in marker");
+    static_assert(!has_static_dims_marker_v<int>,
+                  "int has no opt-in marker");
+
+    static_assert(functor_static_total<OptedInFunctor>::value == 128ULL,
+                  "OptedInFunctor total = 8*16");
+    static_assert(functor_static_total<UnmarkedFunctor>::value == 0ULL,
+                  "UnmarkedFunctor sentinel = 0");
 }  // namespace detail
 
 /**

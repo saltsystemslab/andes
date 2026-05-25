@@ -192,6 +192,79 @@ struct AggregateSegmentAllowed {
         && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
 };
 
+/// Whether a deterministic_aggregate chain matches the fused-dispatch
+/// pattern: every holder in [0, DetAggIdx) is FOR_EACH (no intermediate
+/// transforms), every FOR_EACH lambda opts in via `static_dims_type`,
+/// and there's no recurse/while/subflow anywhere in the segment.
+///
+/// When this trait is true, the framework allocates one
+/// `AggTreeNode<E, D>` (where D = number of FOR_EACHes between root and
+/// DET_AGGREGATE) and dispatches a SINGLE task with
+/// `n_threads_in_task = prod(static fanouts)`. No per-level AggNode
+/// tree, no atomic cascade — leaves compute their absolute output
+/// offset from their tid via the precomputed strides in AggTreeNode and
+/// write directly into the flat data buffer.
+///
+/// Restrictive on purpose for the v1: no TRANSFORM / FILTER / CARRY /
+/// READD between for_eaches. Most real chains will need those eventually;
+/// the v1 scope is the Billion test (pure nested FOR_EACH followed by
+/// DET_AGGREGATE).
+template<typename HC, size_t DetAggIdx>
+struct AggregateChainFusable {
+    template<size_t I>
+    static constexpr bool holder_is_static_for_each() {
+        using H = typename HC::template holder_at<I>;
+        if constexpr (H::operation != operator_type::FOR_EACH) {
+            return false;
+        } else {
+            // BUILD_METADATA / INIT_AGGREGATE_TABLE etc. are not FOR_EACH;
+            // they'd fail the above and disqualify the chain in v1.
+            using lambda_t = std::decay_t<decltype(H::lambda)>;
+            return has_static_dims_marker_v<lambda_t>;
+        }
+    }
+
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_is_static_for_each<Is>() && ...);
+    }
+
+    // DetAggIdx is the index of DETERMINISTIC_AGGREGATE itself; we
+    // require holders [0, DetAggIdx) to all be static FOR_EACHes.
+    static constexpr bool value =
+        (DetAggIdx > 0) && check(std::make_index_sequence<DetAggIdx>{});
+};
+
+/// Compile-time count of FOR_EACH levels between root and DET_AGGREGATE
+/// on a fusable chain. Equal to DetAggIdx when the chain is fusable
+/// (every holder is FOR_EACH); 0 sentinel when not fusable.
+template<typename HC, size_t DetAggIdx>
+struct AggregateChainStaticDepth {
+    static constexpr size_t value =
+        AggregateChainFusable<HC, DetAggIdx>::value ? DetAggIdx : 0u;
+};
+
+/// Compile-time product of per-level STATIC_DIMS totals across a
+/// fusable chain. Equals N (total leaf count) for the fused dispatch's
+/// `AggTreeNode<E, D>` allocation. 0 sentinel when not fusable.
+template<typename HC, size_t DetAggIdx>
+struct AggregateChainStaticTotal {
+    template<size_t I>
+    static constexpr uint64_t level_total() {
+        using H = typename HC::template holder_at<I>;
+        using lambda_t = std::decay_t<decltype(H::lambda)>;
+        return functor_static_total<lambda_t>::value;
+    }
+    template<size_t... Is>
+    static constexpr uint64_t product(std::index_sequence<Is...>) {
+        return (1ULL * ... * level_total<Is>());
+    }
+    static constexpr uint64_t value =
+        AggregateChainFusable<HC, DetAggIdx>::value
+            ? product(std::make_index_sequence<DetAggIdx>{})
+            : 0ULL;
+};
+
 /// Whether a deterministic_aggregate chain rooted before DetAggIdx needs the
 /// stride-2 (body + subtree) slot layout. Returns true if any holder in
 /// [0, DetAggIdx) is an op that can cascade a sub-DetAggregateView

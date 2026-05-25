@@ -535,6 +535,14 @@ __host__ inline void free_global_allocator(){
 // but namespace-respecting and free of preprocessor collisions.
 // =========================================================================
 
+#ifdef ANDES_PHASE3_TIMING
+// Global counter of every successful global_malloc call. Read from the
+// executor's per-round timing markers so we can attribute allocations to
+// rounds. Initialized to 0 at allocator boot (see init_global_allocator).
+__device__ inline unsigned long long andes_global_malloc_count = 0ULL;
+__device__ inline unsigned long long andes_global_malloc_bytes = 0ULL;
+#endif
+
 __device__ inline void* global_malloc(uint64_t num_bytes,
                                        const char* file = __builtin_FILE(),
                                        int line         = __builtin_LINE()) {
@@ -547,6 +555,12 @@ __device__ inline void* global_malloc(uint64_t num_bytes,
   track_alloc(p, num_bytes, file, line);
 #else
   (void)file; (void)line;
+#endif
+#ifdef ANDES_PHASE3_TIMING
+  if (p != nullptr) {
+    atomicAdd(&andes_global_malloc_count, 1ULL);
+    atomicAdd(&andes_global_malloc_bytes, (unsigned long long)num_bytes);
+  }
 #endif
   return p;
 }

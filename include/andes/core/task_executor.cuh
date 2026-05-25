@@ -398,14 +398,18 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 #endif
 
 #ifdef ANDES_PHASE3_TIMING
-    // Log one timestamp per round, from thread 0 of the controller. Lets
-    // us reconstruct per-round wall time from the PHASE3_TIMING output:
-    // the round between two consecutive ROUND_BOUNDARY lines spans
-    // exactly the elapsed device time between them.
+    // Log one timestamp + cumulative alloc count per round, from thread 0
+    // of the controller. Lets us reconstruct per-round wall time AND per-
+    // round allocation volume from the PHASE3_TIMING output:
+    //   wall time round R  = ROUND_BOUNDARY[R+1].clock - ROUND_BOUNDARY[R].clock
+    //   allocs  in round R = ROUND_BOUNDARY[R+1].alloc_count - ROUND_BOUNDARY[R].alloc_count
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         unsigned long long _t;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));
-        printf("PHASE3_TIMING ROUND_BOUNDARY round=%u clock=%llu\n", round, _t);
+        unsigned long long _ac = atomicAdd(&andes_global_malloc_count, 0ULL);
+        unsigned long long _ab = atomicAdd(&andes_global_malloc_bytes, 0ULL);
+        printf("PHASE3_TIMING ROUND_BOUNDARY round=%u clock=%llu alloc_count=%llu alloc_bytes=%llu\n",
+               round, _t, _ac, _ab);
     }
 #endif
 

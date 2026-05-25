@@ -45,14 +45,13 @@ jobs:
 
       - name: Run on cluster (${{ matrix.mode }})
         run: |
-          # -vvv prints full key-exchange + auth-method negotiation.
-          # PreferredAuthentications=publickey + BatchMode=yes prevent ssh
-          # from falling through to password retries (which obscure the real
-          # failure with two generic "Permission denied, please try again."
-          # lines) so the actual server response to our pubkey is visible.
-          ssh -vvv \
-              -o IdentitiesOnly=yes \
-              -o BatchMode=yes \
+          # NOTE: do NOT set IdentitiesOnly=yes here — it makes ssh ignore
+          # the agent and only try ~/.ssh/id_* files (which don't exist on
+          # the hosted runner), so the agent-loaded CI key is never offered.
+          # BatchMode=yes + PreferredAuthentications=publickey refuse any
+          # interactive prompt so the job fails fast instead of looping on
+          # password retries that obscure the real cause.
+          ssh -o BatchMode=yes \
               -o PreferredAuthentications=publickey \
               -o ConnectTimeout=30 \
               mccoy.hu@login.explorer.northeastern.edu \

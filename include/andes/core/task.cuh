@@ -1912,6 +1912,12 @@ public:
 
                 if (total_size != 0){
                     void* spawned_view_ptr = nullptr;
+                    // Phase 3 stride-2 spawn coalesces the AggNode + the
+                    // child FlowTask into one global_malloc. When that
+                    // happens, this is the address inside the AggNode block
+                    // where the FlowTask is placement-new'd (else nullptr,
+                    // meaning createNextTask should allocate fresh).
+                    void* embedded_next_task_mem = nullptr;
                     if constexpr (has_downstream_det_reduce) {
                         using det_reduce_holder_type = typename full_holder_chain::template holder_at<det_reduce_idx>;
                         using det_reducer_type = std::decay_t<decltype(det_reduce_holder_type::lambda)>;
@@ -2067,15 +2073,27 @@ public:
                             // (body + subtree), so slot count = total*2.
                             const uint32_t node_fanout =
                                 static_cast<uint32_t>(total_size) * 2u;
+                            // Coalesce the child FlowTask into the AggNode
+                            // allocation. Round 2 of a 3-level Phase 3
+                            // dispatch (e.g. Billion) otherwise fires 2M+
+                            // gallatin allocs back-to-back; combining the
+                            // AggNode and its corresponding FlowTask halves
+                            // that. The task lives in the tail of the
+                            // AggNode block and is reclaimed when the
+                            // AggNode is freed at cascade-up.
+                            constexpr size_t embedded_task_sz =
+                                std::remove_reference_t<TaskPathType>::template next_task_size_for<TaskIndex + 1, InitialArgsTuple>(current_args, dims);
                             auto* new_node = agg_node_alloc<det_agg_element_type>(
                                 op_ctx, parent_node, agg_parent_slot,
                                 agg_parent_pending, /*parent_chain=*/nullptr,
-                                node_fanout, new_depth);
+                                node_fanout, new_depth,
+                                /*extra_bytes=*/embedded_task_sz);
                             andes_assert(new_node != nullptr,
                                          "FOR_EACH/det_agg: AggNode alloc failed (fanout=",
                                          total_size, ")\n");
                             agg_node_register<det_agg_element_type>(op_ctx, new_node);
                             spawned_agg_view_ptr = static_cast<void*>(new_node);
+                            embedded_next_task_mem = agg_node_extra_region<det_agg_element_type>(new_node);
                             __threadfence();
                         } else {
                             // Phase 1/2 path — existing DetAggregateView code.
@@ -2137,9 +2155,23 @@ public:
                         }
                     }
 
-                    // Create next task with the dims (N_DIMS deduced from dims)
-                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
+                    // Create next task with the dims (N_DIMS deduced from dims).
+                    // If embedded_next_task_mem != nullptr, the Phase 3 spawn
+                    // above carved its task out of the AggNode block — use
+                    // placement-new there instead of allocating a separate
+                    // FlowTask. is_embedded=true tells clean_tasks_kernel to
+                    // skip the per-task global_free.
+                    GpuTaskBase* next_task = (embedded_next_task_mem != nullptr)
+                        ? task_path_ptr->template createNextTaskInPlace<TaskIndex + 1, InitialArgsTuple>(
+                              embedded_next_task_mem, current_args, dims,
+                              ctx.current_task->reducer_ptr, ctx.current_task->future_ptr,
+                              ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr,
+                              ctx.is_first)
+                        : task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                              current_args, dims,
+                              ctx.current_task->reducer_ptr, ctx.current_task->future_ptr,
+                              ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr,
+                              ctx.is_first);
                     next_task->n_threads_in_task = total_size;
 
                     if constexpr (has_downstream_det_reduce) {

@@ -967,19 +967,62 @@ public:
     
 public:
     
+    // Compile-time size of the FlowTask that createNextTask would allocate.
+    // Phase 3 FOR_EACH spawn uses this to pre-reserve space in a combined
+    // AggNode + FlowTask block; passing the args / dims values (rather than
+    // their types) lets template-argument deduction handle OutputArgs... and
+    // N_DIMS without the caller spelling them out.
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
+    __host__ __device__ static constexpr size_t next_task_size_for(const ArgPack<OutputArgs...>&, const DIMS<N_DIMS>&) {
+        static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
+        using FG = std::decay_t<decltype(std::declval<fused_groups_type>().template get<Index>())>;
+        using HC = decltype(HolderChain(std::declval<FG>()));
+        constexpr uint32_t BlockSize = std::decay_t<decltype(std::declval<HC>().holders.template get<0>())>::block_size;
+        using task_type = FlowTask<TaskPath, Index, HC, N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
+        return sizeof(task_type);
+    }
+
+    // In-place variant: placement-new the next FlowTask into caller-provided
+    // memory. Caller is responsible for reserving at least
+    // `next_task_size<Index, InitialArgsTuple, OutputArgs..., N_DIMS>()`
+    // bytes. The task is constructed with `is_embedded=true` so the executor's
+    // per-task `global_free` path skips it.
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
+    __device__ GpuTaskBase* createNextTaskInPlace(void* mem, ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
+        static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
+
+        auto current_fused_group = fused_groups.template get<Index>();
+        auto holder_chain = HolderChain(current_fused_group);
+
+        constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
+
+        using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
+
+        auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
+        task->reducer_ptr = reducer;
+        task->future_ptr = future;
+        task->carry_ptr = carry;
+        task->parent_reducer_ptr = parent_reducer;
+        task->is_first = is_first;
+        task->is_embedded = true;
+
+        if (args_out) *args_out = &task->args;
+        return task;
+    }
+
     // Generic: create task with N_DIMS dimensions (N_DIMS deduced from dims argument)
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
     __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
-        
+
         auto current_fused_group = fused_groups.template get<Index>();
         auto holder_chain = HolderChain(current_fused_group);
-        
+
         // Extract block_size from first holder
         constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
 
         using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
-        
+
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 
         void* mem = andes::global_malloc(sizeof(task_type));
@@ -996,16 +1039,16 @@ public:
             ", holder_chain_offset=", (uintptr_t)&task->holder_chain - (uintptr_t)task,
             ", args_offset=", (uintptr_t)&task->args - (uintptr_t)task,
             ", tp_offset=", (uintptr_t)&task->task_path_ptr - (uintptr_t)task, "\n");
-        
+
         // Pass reducer, future, carry, and parent_reducer to child task
         task->reducer_ptr = reducer;
         task->future_ptr = future;
         task->carry_ptr = carry;
         task->parent_reducer_ptr = parent_reducer;
         task->is_first = is_first;
-        
+
         if (args_out) *args_out = &task->args;
-        
+
         return task;
     }
 

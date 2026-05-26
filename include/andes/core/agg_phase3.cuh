@@ -219,8 +219,22 @@ __device__ inline E agg_unpack_inline_p3(uint64_t tagged) {
 
 // ── Allocation + registration ────────────────────────────────────────────
 
+/// Region inside an AggNode block after the slot array. Used by the FOR_EACH
+/// spawn site to carve a FlowTask out of the same allocation that the node
+/// itself was allocated from — saves one `global_malloc` per per-level node.
+template<typename E>
+__device__ inline void* agg_node_extra_region(AggNode<E>* node) {
+    return reinterpret_cast<char*>(node) + sizeof(AggNode<E>)
+         + static_cast<uint64_t>(node->fanout) * sizeof(AggSlot<E>);
+}
+
 /// Allocate a fresh AggNode with `fanout` slots. Slots are zero-initialised
 /// (count=0, tagged=0 → empty). Returns nullptr on alloc failure.
+///
+/// `extra_bytes` (default 0): if > 0, the allocation is enlarged by that
+/// many bytes past the slot array. Caller can access the extra region via
+/// `agg_node_extra_region(node)`. Used to coalesce the per-node FlowTask
+/// alloc into the same block at the Phase 3 FOR_EACH spawn site.
 template<typename E>
 __device__ inline AggNode<E>* agg_node_alloc(
     AggOp<E>*    op,
@@ -229,9 +243,12 @@ __device__ inline AggNode<E>* agg_node_alloc(
     uint32_t*    parent_pending,
     AggChain<E>* parent_chain,
     uint32_t     fanout,
-    uint32_t     depth)
+    uint32_t     depth,
+    uint64_t     extra_bytes = 0)
 {
-    const uint64_t bytes = sizeof(AggNode<E>) + static_cast<uint64_t>(fanout) * sizeof(AggSlot<E>);
+    const uint64_t bytes = sizeof(AggNode<E>)
+                         + static_cast<uint64_t>(fanout) * sizeof(AggSlot<E>)
+                         + extra_bytes;
     void* mem = andes::global_malloc(bytes);
     if (mem == nullptr) return nullptr;
     auto* node = static_cast<AggNode<E>*>(mem);

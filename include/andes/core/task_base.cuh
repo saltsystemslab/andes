@@ -38,6 +38,12 @@ struct GpuTaskBase {
   void* carry_ptr;             ///< Pointer to carried data (separate from reducer)
   bool is_first;               ///< True if the spawning thread was the designated "first"
   bool fast_reduce = false;    ///< True if this task supports fast-path reduce kernel
+  /// True when this FlowTask was placement-new'd into a larger combined
+  /// allocation (currently: embedded in an AggNode block at the Phase 3
+  /// FOR_EACH spawn site). The framework's per-task `global_free(task)` is
+  /// a no-op for embedded tasks; the host AggNode's free path reclaims the
+  /// whole block.
+  bool is_embedded = false;
 
   /// Hyperreducer view this task writes its body value into. Type-erased
   /// (DetView<T>*) so non-templated GpuTaskBase can carry it. nullptr when

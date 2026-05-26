@@ -128,7 +128,10 @@ __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t
                          ", queue_id=", queue_id, ", task_id=", task_id,
                          "/", n_tasks, "); queue likely corrupted\n");
 
-            andes::global_free(task);
+            // Embedded tasks live inside a larger combined allocation (e.g.
+            // Phase 3 AggNode block); the AggNode's free path reclaims the
+            // whole block, so don't free the task pointer here.
+            if (!task->is_embedded) andes::global_free(task);
 
         }
 
@@ -164,7 +167,7 @@ __global__ void close_holder_queue(Executor* executor, uint64_t n_tasks, uint64_
 
     auto task = executor->holder_queue.read_active_task_by_task_id(tid);
     task->cancel_chain();
-    andes::global_free(task);
+    if (!task->is_embedded) andes::global_free(task);
 
     if (tid == 0){
         uint32_t active = executor->holder_queue.get_active_queue();
@@ -240,7 +243,7 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
         // through this task's chain rather than running it.
         if (task->any_input_skipped()){
             task->cancel_chain();
-            andes::global_free(task);
+            if (!task->is_embedded) andes::global_free(task);
         } else {
             executor->submit(task, round);
         }

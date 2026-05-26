@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "recurse_wrapper.h"
 #include <andes/andes.cuh>
 #include "gallatin_allocator_inst.h"
@@ -7,9 +14,10 @@ using namespace andes;
 
 using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
-static bool recurse_allocator_initialized = false;
 
-void ensure_recurse_allocator() {
+inline void ensure_recurse_allocator() {
+    static bool recurse_allocator_initialized = false;
+
     if (!recurse_allocator_initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         #ifndef NDEBUG

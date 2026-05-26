@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "metadata_builder_wrapper.h"
 #include <andes/core/flow.cuh>
 #include <andes/core/metadata_segments.cuh>
@@ -8,11 +15,11 @@
 using namespace andes;
 
 // Silly kernel to ensure CUDA runtime is initialized
-__global__ void silly_kernel(int* result) {
+static __global__ void silly_kernel(int* result) {
     *result = 42;
 }
 
-void ensure_cuda_initialized() {
+inline void ensure_cuda_initialized() {
     static bool initialized = false;
     if (!initialized) {
         int* d_result;

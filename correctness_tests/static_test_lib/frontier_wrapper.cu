@@ -1,3 +1,13 @@
+// ANDES_SPLIT_OK — see scripts/make_wrapper_split_safe.py.
+// Manual conversion notes:
+//   * helper __global__ kernels marked `static` for internal linkage
+//   * ensure_frontier_allocator() made `inline` with a function-local static
+//   * shared device counters use `inline __device__` (C++17 inline variables)
+//     so every per-test TU sees the same storage — required because the
+//     `cudaMemcpyFromSymbol` call in read_counter()/read_max_round() needs
+//     the symbol registered with the runtime, and `static __device__`
+//     prevents that registration across TUs.
+
 #include "frontier_wrapper.h"
 #include <andes/andes.cuh>
 #include "gallatin_allocator_inst.h"
@@ -6,15 +16,14 @@
 using namespace andes;
 using TestExecutor = Executor<GpuTaskBase*, 256>;
 
-static bool frontier_allocator_initialized = false;
-
-void ensure_frontier_allocator() {
-    if (!frontier_allocator_initialized) {
+inline void ensure_frontier_allocator() {
+    static bool initialized = false;
+    if (!initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         #ifndef NDEBUG
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
         #endif
-        frontier_allocator_initialized = true;
+        initialized = true;
     }
 }
 
@@ -25,10 +34,10 @@ static TestExecutor* make_executor() {
 // ============================================================================
 // Shared device state for tests that need it
 // ============================================================================
-__device__ uint64_t d_counter;
-__device__ uint32_t d_max_round;
+inline __device__ uint64_t d_counter = 0;
+inline __device__ uint32_t d_max_round = 0;
 
-__global__ void reset_counters() {
+static __global__ void reset_counters() {
     d_counter = 0;
     d_max_round = 0;
 }

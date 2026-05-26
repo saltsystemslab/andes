@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "block_tile_wrapper.h"
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
@@ -10,9 +17,10 @@ using namespace andes;
 
 using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
-static bool block_tile_allocator_initialized = false;
 
-void ensure_block_tile_allocator() {
+inline void ensure_block_tile_allocator() {
+    static bool block_tile_allocator_initialized = false;
+
     if (!block_tile_allocator_initialized) {
         printf("Block/Tile: Initializing GPU log and allocator...\n");
         // Removed - using andes_assert now

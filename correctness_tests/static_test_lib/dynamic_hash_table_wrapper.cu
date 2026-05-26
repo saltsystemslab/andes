@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "dynamic_hash_table_wrapper.h"
 #include "gallatin_allocator_inst.h"
 
@@ -18,14 +25,20 @@ using TestExecutor = Executor<GpuTaskBase*>;
 
 // ─── Global allocator ────────────────────────────────────────────────────────
 
-static bool dht_allocator_initialized = false;
-static void ensure_dht_allocator() {
-    if (!dht_allocator_initialized) {
+// Shared init guard, accessed by both ensure_/reset_ via an inline accessor
+// so the static lives in exactly one place across per-test TUs.
+inline bool& dht_allocator_initialized_ref() {
+    static bool x = false;
+    return x;
+}
+
+inline void ensure_dht_allocator() {
+    if (!dht_allocator_initialized_ref()) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         #ifndef NDEBUG
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
         #endif
-        dht_allocator_initialized = true;
+        dht_allocator_initialized_ref() = true;
     }
 }
 
@@ -33,20 +46,20 @@ static void ensure_dht_allocator() {
 // calls are no-ops — gallatin's init/free is not safely reentrant across the
 // same process, so the caller (benchmark binary) must size the pool for the
 // largest workload it intends to run.
-static void reset_dht_allocator(uint64_t pool_bytes) {
-    if (dht_allocator_initialized) return;
+inline void reset_dht_allocator(uint64_t pool_bytes) {
+    if (dht_allocator_initialized_ref()) return;
     andes_test_init_global_allocator(pool_bytes, 42);
-    dht_allocator_initialized = true;
+    dht_allocator_initialized_ref() = true;
 }
 
 // ─── Device helper: allocate / release the hash table ────────────────────────
 
-__global__ void dht_create_kernel(DHT** out, uint64_t initial_cap, uint64_t seed) {
+static __global__ void dht_create_kernel(DHT** out, uint64_t initial_cap, uint64_t seed) {
     if (threadIdx.x == 0 && blockIdx.x == 0)
         *out = DHT::create(initial_cap, seed);
 }
 
-__global__ void dht_release_kernel(DHT* ht) {
+static __global__ void dht_release_kernel(DHT* ht) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         ht->release();
         andes::global_free(ht);

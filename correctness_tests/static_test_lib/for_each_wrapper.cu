@@ -1,3 +1,30 @@
+// ANDES_SPLIT_OK — this source is reviewed safe to compile multiple times.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * allocator init is `inline` with function-local static
+//   * no file-scope non-static definitions that would ODR-collide
+// The marker is what ConfigureTestExecutable scans for to decide whether to
+// route this source through split_compile_wrapper.
+//
+// This wrapper is split per-test at build time — see
+// cmake/SplitCompileWrapper.cmake. Each `int test_*()` declared in
+// for_each_wrapper.h becomes its own translation unit (compiled with
+// `-DBUILD_<name>`), so per-flow nvcc work parallelizes under -jN
+// instead of accumulating into one TU. The script that does the wrapping
+// is scripts/wrap_test_sections.py — it auto-detects the section names
+// from the header. Developers add new tests by declaring them in the
+// header and defining them here; no other build wiring needed.
+//
+// For multi-TU safety:
+//   - ensure_foreach_allocator() is `inline` with a function-local static,
+//     so every TU sees the same init guard (C++17 inline-static semantics)
+//     and the allocator is initialized exactly once per process.
+//   - Helper __global__ kernels are marked `static` for internal linkage,
+//     so each TU gets its own copy and unused copies are DCE'd by cicc.
+//     We avoid `namespace { ... }` here because nvcc's stub generator
+//     trips over multiple unnamed namespaces in the same TU (one in
+//     `andes::` from global_allocator.cuh is already pulled in via
+//     `using namespace andes;`).
+
 #include "for_each_wrapper.h"
 #include <andes/utils/dims.cuh>
 #include <andes/operations/for_each.cuh>
@@ -9,15 +36,14 @@
 
 using namespace andes;
 
-static bool allocator_initialized = false;
-
-void ensure_foreach_allocator() {
-    if (!allocator_initialized) {
+inline void ensure_foreach_allocator() {
+    static bool initialized = false;
+    if (!initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         #ifndef NDEBUG
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
         #endif
-        allocator_initialized = true;
+        initialized = true;
     }
 }
 
@@ -28,9 +54,9 @@ int test_dims_get_size_2x2() {
     return (size == 4) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
-__global__ void test_dims_from_tid_kernel(uint64_t* results, uint64_t n) {
+static __global__ void test_dims_from_tid_kernel(uint64_t* results, uint64_t n) {
     DIMS<2> dims(2, 2);
-    
+
     for (uint64_t i = 0; i < n; i++) {
         auto coords = dims.get_dims_from_tid(i);
         results[i * 2 + 0] = coords[0];
@@ -70,9 +96,9 @@ int test_dims_get_size_3x4x5() {
     return (size == 60) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
-__global__ void test_dims_from_tid_3d_kernel(uint64_t* results, uint64_t n) {
+static __global__ void test_dims_from_tid_3d_kernel(uint64_t* results, uint64_t n) {
     DIMS<3> dims(3, 4, 5);
-    
+
     for (uint64_t i = 0; i < n; i++) {
         auto coords = dims.get_dims_from_tid(i);
         results[i * 3 + 0] = coords[0];
@@ -123,12 +149,12 @@ int test_foreach_metadata_creation() {
     return TEST_SUCCESS;
 }
 
-__global__ void test_metadata_get_coords_kernel(uint64_t* results) {
+static __global__ void test_metadata_get_coords_kernel(uint64_t* results) {
     DIMS<2> dims(3, 4);
-    
+
     for (uint64_t tid = 0; tid < 12; tid++) {
         auto coords = dims.get_dims_from_tid(tid);
-        
+
         results[tid * 2 + 0] = coords[0];
         results[tid * 2 + 1] = coords[1];
     }

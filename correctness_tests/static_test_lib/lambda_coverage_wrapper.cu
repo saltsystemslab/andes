@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 // Lambda-based correctness coverage across the Flow operator surface.
 //
 // Every test in this file uses lambdas where the corresponding test in the
@@ -34,7 +41,7 @@ using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 namespace {
 
-void ensure_lc_allocator() {
+inline void ensure_lc_allocator() {
     static bool initialized = false;
     if (!initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);

@@ -58,6 +58,8 @@ set_target_properties(static_test_lib PROPERTIES
 enable_testing()
 
 include(../cmake/ConfigureTestExecutable.cmake)
+# SplitCompileWrapper is included transitively by ConfigureTestExecutable —
+# auto-splitting is driven by the `// ANDES_SPLIT_OK` marker in each .cu.
 
 # ── Per-test executables ─────────────────────────────────────────────
 # Each test gets only the .cu wrappers it needs + gallatin where required.

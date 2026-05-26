@@ -327,7 +327,8 @@ struct DetAggregateView {
         T*                   parent_slot     = nullptr,
         uint32_t*            parent_pending  = nullptr,
         uint32_t             slots_per_child = 1u,
-        void*                parent_chain    = nullptr)
+        void*                parent_chain    = nullptr,
+        bool                 skip_zero_init  = false)
     {
         const uint64_t n_slots     = fanout * static_cast<uint64_t>(slots_per_child);
         const uint64_t slot_bytes  = n_slots * sizeof(T);
@@ -349,8 +350,16 @@ struct DetAggregateView {
         // as "skip this slot" — covering both genuinely empty leaves and
         // pre-claimed body slots (e.g. an outer FOR_EACH whose spawning
         // thread has no body value).
-        char* raw = reinterpret_cast<char*>(v) + sizeof(DetAggregateView<T>);
-        for (uint64_t i = 0; i < slot_bytes; ++i) raw[i] = 0;
+        //
+        // skip_zero_init: opt-out for callers that guarantee every slot
+        // will be written by a leaf (Phase 1 scalar with all-leaves-write
+        // semantics). Eliminates the single-threaded N-byte zero-init
+        // loop that dominates FlatBillion's runtime (4 GB / 1 GPU thread
+        // ≈ 15 s of pure serial memset).
+        if (!skip_zero_init) {
+            char* raw = reinterpret_cast<char*>(v) + sizeof(DetAggregateView<T>);
+            for (uint64_t i = 0; i < slot_bytes; ++i) raw[i] = 0;
+        }
         return v;
     }
 };

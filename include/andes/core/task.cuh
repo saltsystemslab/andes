@@ -2089,12 +2089,35 @@ public:
                                 agg_parent_pending = &cur_view_agg->pending;
                                 atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
                             }
+                            // Phase 1 scalar (slot type == element_type) with
+                            // slots_per_child==1 has the property that every
+                            // slot is written by exactly one leaf — no leaf
+                            // skips its slot, no subtree write lands there.
+                            // The view's slot region therefore doesn't need
+                            // to be pre-zeroed; we save a single-threaded
+                            // N-byte memset that dominates the for_each
+                            // spawn site at large fanouts (FlatBillion's 4 GB
+                            // → ~15 s of serial zero-init on one GPU thread).
+                            //
+                            // Phase 2 (vec slot type) still needs zero-init:
+                            // leaves that produce empty LocalVectors leave
+                            // count=0 in their slot, but the data pointer
+                            // must read as nullptr — and "I wrote count=0
+                            // and *also* set data=nullptr" + "I never wrote
+                            // this slot" are indistinguishable at the walker.
+                            // Same for stride-2 cases where the subtree slot
+                            // is conditionally written.
+                            constexpr bool slots_all_written =
+                                std::is_same_v<det_agg_slot_type, det_agg_element_type>
+                                && (agg_slots_per_child == 1u);
                             auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
                                 total_size,
                                 /*parent=*/cur_view_agg,
                                 /*parent_slot=*/agg_parent_slot,
                                 /*parent_pending=*/agg_parent_pending,
-                                /*slots_per_child=*/agg_slots_per_child);
+                                /*slots_per_child=*/agg_slots_per_child,
+                                /*parent_chain=*/nullptr,
+                                /*skip_zero_init=*/slots_all_written);
                             andes_assert(new_agg_view != nullptr,
                                          "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
                             spawned_agg_view_ptr = static_cast<void*>(new_agg_view);

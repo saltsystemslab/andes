@@ -2768,7 +2768,27 @@ public:
                         bool node_done = false;
                         auto* chain = static_cast<ChainT*>(ctx.det_subtask_chain);
                         const uint32_t dec = (chain == nullptr) ? spc : 1u;
-                        uint32_t prev_node = atomicSub(&node->pending, dec);
+                        // Phase 3 leaf-write coalesce: at Billion scale 1B
+                        // leaves do this atomicSub on `node->pending` with
+                        // 1024 contenders per node. When a warp's lanes all
+                        // target the same node and have the same `dec`,
+                        // coalesce into one atomicSub per warp; otherwise
+                        // fall back to per-lane (chain mixes break the
+                        // uniformity precondition). __match_all_sync
+                        // returns the same predicate for every participating
+                        // lane, so the if-branch is uniform within the warp.
+                        const uint32_t lane_mask = __activemask();
+                        int chain_pred;
+                        const uint32_t same_node = __match_all_sync(lane_mask, reinterpret_cast<uintptr_t>(node), &chain_pred);
+                        const uint32_t any_chain_mask = __ballot_sync(lane_mask, chain != nullptr);
+                        const bool warp_can_coalesce =
+                            (same_node == lane_mask) && (any_chain_mask == 0u);
+                        uint32_t prev_node;
+                        if (warp_can_coalesce) {
+                            prev_node = warp_coalesced_atomic_sub_u32(&node->pending, dec);
+                        } else {
+                            prev_node = atomicSub(&node->pending, dec);
+                        }
                         node_done = (prev_node == dec);
 
                         if (chain != nullptr) {

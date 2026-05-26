@@ -47,6 +47,7 @@
 
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_assert.cuh>
+#include <andes/utils/warp_atomic.cuh>
 #include <cstdint>
 #include <type_traits>
 

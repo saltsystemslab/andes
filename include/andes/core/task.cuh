@@ -2089,27 +2089,27 @@ public:
                                 agg_parent_pending = &cur_view_agg->pending;
                                 atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
                             }
-                            // Phase 1 scalar (slot type == element_type) with
-                            // slots_per_child==1 has the property that every
-                            // slot is written by exactly one leaf — no leaf
-                            // skips its slot, no subtree write lands there.
-                            // The view's slot region therefore doesn't need
-                            // to be pre-zeroed; we save a single-threaded
-                            // N-byte memset that dominates the for_each
-                            // spawn site at large fanouts (FlatBillion's 4 GB
-                            // → ~15 s of serial zero-init on one GPU thread).
+                            // slots_per_child==1 means there's no subtree
+                            // slot to leave zero. In that case every leaf
+                            // writes its own body slot — Phase 1 scalar
+                            // writes the value directly, Phase 2 vec writes
+                            // LeafContrib{detach_or_nullptr, count} (empty
+                            // vec → {nullptr, 0}, but the slot is still
+                            // explicitly assigned). No slot is left to read
+                            // from un-init'd memory.
                             //
-                            // Phase 2 (vec slot type) still needs zero-init:
-                            // leaves that produce empty LocalVectors leave
-                            // count=0 in their slot, but the data pointer
-                            // must read as nullptr — and "I wrote count=0
-                            // and *also* set data=nullptr" + "I never wrote
-                            // this slot" are indistinguishable at the walker.
-                            // Same for stride-2 cases where the subtree slot
-                            // is conditionally written.
+                            // Skipping the pre-zero loop removes the single-
+                            // threaded N-byte memset that dominates the
+                            // FOR_EACH spawn site at large fanouts —
+                            // FlatBillion's 4 GB view was ~15 s of serial
+                            // memset on the lone root-task thread.
+                            //
+                            // Phase 3 stride-2 still needs zero-init: the
+                            // subtree slot adjacent to each body slot is
+                            // only written when a cascade lands there, so
+                            // empty children must read as count=0.
                             constexpr bool slots_all_written =
-                                std::is_same_v<det_agg_slot_type, det_agg_element_type>
-                                && (agg_slots_per_child == 1u);
+                                (agg_slots_per_child == 1u);
                             auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
                                 total_size,
                                 /*parent=*/cur_view_agg,

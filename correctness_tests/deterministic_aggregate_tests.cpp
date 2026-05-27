@@ -17,6 +17,7 @@ TEST(DeterministicAggregateTest, LargeScaleRecurse)           { EXPECT_EQ(test_d
 TEST(DeterministicAggregateTest, FilterPhase1)                { EXPECT_EQ(test_det_agg_filter_phase1(),                  TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, FilterPhase2Vec)             { EXPECT_EQ(test_det_agg_filter_phase2_vec(),              TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, RecurseFilterNested)         { EXPECT_EQ(test_det_agg_recurse_filter_nested(),          TEST_SUCCESS); }
+TEST(DeterministicAggregateTest, TwoFiltersAroundRecurse)     { EXPECT_EQ(test_det_agg_two_filters_around_recurse(),     TEST_SUCCESS); }
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

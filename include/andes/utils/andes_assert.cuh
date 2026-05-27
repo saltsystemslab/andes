@@ -180,4 +180,13 @@ __device__ inline void print_andes_assertion(bool assertion, Args... all_args) {
 #define andes_assert(BOOL_FLAG, ...) ((void)0)
 #endif
 
+// Always-on hard trap for alloc null checks and other critical invariants
+// where silently dereferencing a stale pointer would be a worse failure
+// mode than just halting the kernel. Use sparingly — this prints + traps
+// even in Release.
+#define andes_hard_assert(BOOL_FLAG, ...) \
+    andes::print_andes_assertion(BOOL_FLAG, "\033[1;31mHard assert failed in file ", \
+                                 __FILE__, " at line ", __LINE__, ": ", \
+                                 __VA_ARGS__, "\033[0m")
+
 #endif // ANDES_ASSERT_CUH

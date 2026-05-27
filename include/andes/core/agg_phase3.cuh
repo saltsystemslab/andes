@@ -275,7 +275,7 @@ __device__ inline AggNode<E>* agg_node_alloc(
 template<typename E>
 __device__ inline AggLevelChunk<E>* agg_level_chunk_alloc_fresh() {
     void* mem = andes::global_malloc(sizeof(AggLevelChunk<E>));
-    andes_assert(mem != nullptr, "agg_level_chunk_alloc_fresh: alloc failed\n");
+    andes_hard_assert(mem != nullptr, "agg_level_chunk_alloc_fresh: alloc failed\n");
     auto* chunk = static_cast<AggLevelChunk<E>*>(mem);
     for (uint32_t k = 0; k < AggLevelChunk<E>::CAPACITY; ++k) chunk->nodes[k] = nullptr;
     __threadfence();   // publish nodes[] init before this ptr becomes visible

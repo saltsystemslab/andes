@@ -139,7 +139,7 @@ __device__ inline void agg_cascade_up(
         } else {
             // ROOT — set up Phase 2 dispatch.
             AggOp<E>* op = cur->op;
-            andes_assert(op != nullptr, "agg_cascade_up: root node has null op\n");
+            andes_hard_assert(op != nullptr, "agg_cascade_up: root node has null op\n");
             op->total_elements = total;
             cur->base_offset = 0;
 
@@ -150,7 +150,7 @@ __device__ inline void agg_cascade_up(
                     E, TaskPathType, ContinuationIndex,
                     InitialArgsTuple, CurrentArgsPack, ExecutorType>;
                 void* mem = andes::global_malloc(sizeof(EpiT));
-                andes_assert(mem != nullptr,
+                andes_hard_assert(mem != nullptr,
                              "agg_cascade_up: epilogue alloc failed (empty)\n");
                 auto* ep = new (mem) EpiT(op, task_path_ptr, executor,
                                           init_args, guaranteed_first);
@@ -166,7 +166,7 @@ __device__ inline void agg_cascade_up(
 
             // Allocate output buffer.
             void* obm = andes::global_malloc(total * sizeof(E));
-            andes_assert(obm != nullptr,
+            andes_hard_assert(obm != nullptr,
                          "agg_cascade_up: out_buf alloc failed (total=", total, ")\n");
             op->out_buf = static_cast<E*>(obm);
 
@@ -175,7 +175,7 @@ __device__ inline void agg_cascade_up(
                 E, TaskPathType, ContinuationIndex,
                 InitialArgsTuple, CurrentArgsPack, ExecutorType>;
             void* mem = andes::global_malloc(sizeof(MatT));
-            andes_assert(mem != nullptr,
+            andes_hard_assert(mem != nullptr,
                          "agg_cascade_up: materialize task alloc failed\n");
             auto* mt = new (mem) MatT(op, /*level=*/0u, op->node_count[0],
                                       task_path_ptr, executor,
@@ -415,7 +415,7 @@ struct AggMaterializeLevelTask : GpuTaskBase {
                         E, TaskPathType, ContinuationIndex,
                         InitialArgsTuple, CurrentArgsPack, ExecutorType>;
                     void* mem = andes::global_malloc(sizeof(NextT));
-                    andes_assert(mem != nullptr,
+                    andes_hard_assert(mem != nullptr,
                                  "AggMaterializeLevelTask: next-level alloc failed\n");
                     auto* nt = new (mem) NextT(
                         o, next_level, o->node_count[next_level],
@@ -431,7 +431,7 @@ struct AggMaterializeLevelTask : GpuTaskBase {
                         E, TaskPathType, ContinuationIndex,
                         InitialArgsTuple, CurrentArgsPack, ExecutorType>;
                     void* mem = andes::global_malloc(sizeof(EpiT));
-                    andes_assert(mem != nullptr,
+                    andes_hard_assert(mem != nullptr,
                                  "AggMaterializeLevelTask: epilogue alloc failed\n");
                     auto* ep = new (mem) EpiT(
                         o, task_path_ptr, executor, init_args, guaranteed_first);
@@ -501,7 +501,7 @@ struct AggEpilogueTask : GpuTaskBase {
         // task: that lets the continuation transform read them in round
         // R+1 and the drain reclaim them at end of R+1.
         void* vec_mem = andes::global_malloc(sizeof(DetAggResult<E>));
-        andes_assert(vec_mem != nullptr, "AggEpilogueTask: DetAggResult alloc failed\n");
+        andes_hard_assert(vec_mem != nullptr, "AggEpilogueTask: DetAggResult alloc failed\n");
         auto* vec = new (vec_mem) DetAggResult<E>{out_buf, total};
         meta->vector = vec;
         __threadfence();
@@ -528,7 +528,7 @@ struct AggEpilogueTask : GpuTaskBase {
             this->carry_ptr,
             this->parent_reducer_ptr,
             guaranteed_first);
-        andes_assert(next_task != nullptr,
+        andes_hard_assert(next_task != nullptr,
                      "AggEpilogueTask: continuation alloc failed\n");
         next_task->det_view_array     = nullptr;
         next_task->det_view_slot_idx  = 0;

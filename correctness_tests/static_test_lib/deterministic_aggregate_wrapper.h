@@ -105,6 +105,18 @@ int test_det_agg_filter_phase2_vec();
 // surviving children = N * M/2; each contributes D+1 elements.
 int test_det_agg_recurse_filter_nested();
 
+// Two-filter Phase 3 stress: filters on BOTH sides of recurse.
+// Chain: for_each(N).filter1(tid even).recurse(passthrough)
+//         .filter2(v >= 3).deterministic_aggregate(emit v).
+// - filter1 sits in a different fused group than det_agg (recurse breaks
+//   the group), exercising the cross-group cleanup path.
+// - filter2 sits in the SAME fused group as det_agg, exercising the
+//   same-group cleanup path.
+// - Both cleanups must fire correctly for the cascade to drain. Catches
+//   any ordering or accounting bug where one filter's cleanup interferes
+//   with the other's pending decrement.
+int test_det_agg_two_filters_around_recurse();
+
 // ─── Performance benchmarks (separate TU). Print PERF: lines to stderr. ───
 int test_det_agg_perf_for_each_1m();   ///< 1M-element Phase 1 stride-1 fast path
 int test_det_agg_perf_for_each_24m();  ///< 24M-element Phase 1: raw Andes per-task throughput at scale

@@ -1041,3 +1041,81 @@ int test_det_agg_recurse_filter_nested() {
     cudaFree(d_size);
     return ret;
 }
+
+// Two filters around recurse: for_each(N).filter1.recurse(pass).filter2.det_agg.
+// Filter positions exercise BOTH cleanup paths in one test:
+//   - filter1 (before recurse) → cross-group cleanup
+//   - filter2 (after recurse, same group as det_agg) → same-group cleanup
+//
+// For N=8:
+//   filter1 keeps even tids: 0, 2, 4, 6 survive (4 leaves enter recurse).
+//   recurse is passthrough (returns its arg unchanged).
+//   filter2 keeps values >= 3: from {0,2,4,6} only 4 and 6 survive.
+//   det_agg emits each surviving int.
+// Expected output: vec = [4, 6], size = 2.
+namespace {
+struct PassthroughIntRecurse {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& /*ctx*/, int v) const { return v; }
+};
+}  // namespace
+
+int test_det_agg_two_filters_around_recurse() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(16, 4096, 256, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 8;
+    constexpr int EXPECTED = 2;
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, N * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < N; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .transform([] __device__ (auto& ctx, int) -> CudaTuple<int> {
+            return wrap(static_cast<int>(ctx.get_task_id()));
+        })
+        .filter([] __device__ (auto& ctx, int v) {
+            // filter1: keep even values (before recurse, cross-group with det_agg)
+            return (v & 1) == 0;
+        })
+        .recurse(PassthroughIntRecurse{})
+        .filter([] __device__ (auto& ctx, int v) {
+            // filter2: keep v >= 3 (after recurse, same group as det_agg)
+            return v >= 3;
+        })
+        .deterministic_aggregate([] __device__ (auto& ctx, int v) -> int {
+            return v;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(EXPECTED)) {
+        fprintf(stderr, "[det_agg_two_filters_around_recurse] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), EXPECTED);
+        ret = TEST_FAILURE;
+    } else {
+        const int want[EXPECTED] = {4, 6};
+        for (int i = 0; i < EXPECTED; ++i) {
+            if (d_buf[i] != want[i]) {
+                fprintf(stderr, "[det_agg_two_filters_around_recurse] vec[%d]=%d, expected %d\n",
+                        i, d_buf[i], want[i]);
+                ret = TEST_FAILURE;
+                break;
+            }
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}

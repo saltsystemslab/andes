@@ -29,6 +29,13 @@ static void ensure_allocator_initialized_perf() {
         // queues/pool + 4 GB out_buf). 96 GB (6144 segments) breaks
         // gallatin in some way that makes even small TaskPath allocs
         // fail. 80 GB (5120 segments) is the middle ground we're trying.
+        // NB (2026-05-27): at 50 GB → 0/10 Billion runs survive; at
+        // 80 GB → ~50% survive after a correctness preamble. The
+        // failure mode is gallatin returning nullptr from agg_node_alloc
+        // and downstream code silently dereferencing it (andes_assert is
+        // a no-op in Release). The hard nullptr-trap added in
+        // agg_phase3.cuh / task.cuh now surfaces this as a clear panic
+        // instead of an illegal-memory-access crash.
         andes_test_init_global_allocator(80ULL * 1024 * 1024 * 1024, 42);
         // Generous per-thread stack in both Debug and Release. nvlink
         // cannot bound the vtable call graph through process_tasks_kernel,

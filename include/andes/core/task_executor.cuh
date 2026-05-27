@@ -586,14 +586,27 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         executor->stats_round_clock[slot] = (unsigned long long)(clock64() - round_start_clock);
         atomicAdd(&executor->stats_total_tasks, round_task_count);
         
-        // Count gallatin segments in use
+        // Count gallatin segments in use, broken out by tree_id so we can
+        // see fragmentation across the segregated buckets (the Billion
+        // perf flake was traced to tree-0 32 KB-class exhaustion despite
+        // the global pool having headroom — see TwoFiltersAroundRecurse /
+        // andes_hard_assert commit 274c6d4).
         auto* alloc = andes::global_gallatin_singleton::instance();
         if (alloc != nullptr) {
             uint64_t n_segs = alloc->table->num_segments;
             uint64_t active = 0;
+            for (int t = 0; t < Executor::STATS_MAX_TREES; ++t) {
+                executor->stats_round_segs_per_tree[slot][t] = 0;
+            }
             for (uint64_t s = 0; s < n_segs; s++) {
                 if (alloc->table->active_counts[s] != -1) {
                     active++;
+                    // read_tree_id returns ~0u (uint16_t) for un-assigned
+                    // segments and a 0..num_trees-1 value otherwise.
+                    uint16_t tid_seg = alloc->table->read_tree_id(s);
+                    if (tid_seg < Executor::STATS_MAX_TREES) {
+                        executor->stats_round_segs_per_tree[slot][tid_seg]++;
+                    }
                 }
             }
             executor->stats_round_alloc_segments[slot] = active;
@@ -696,6 +709,13 @@ public:
     unsigned long long stats_round_clock[ANDES_STATS_MAX_ROUNDS];
     unsigned long long stats_round_alloc_segments[ANDES_STATS_MAX_ROUNDS];  // gallatin segments in use
     unsigned long long stats_round_deferred_frees[ANDES_STATS_MAX_ROUNDS];  // entries processed by drain_free_queue per round
+    // Per-round gallatin segment count broken out by tree_id. Tracks the
+    // segregated-fit allocator's bucket distribution to diagnose fragmentation:
+    // a tree saturating its allocated segments while other trees stay idle
+    // indicates pool-class imbalance even when total bytes look fine. Gallatin
+    // default config has 9 trees (sizes 16-4096 B); cap at 16 for safety.
+    static constexpr int STATS_MAX_TREES = 16;
+    unsigned long long stats_round_segs_per_tree[ANDES_STATS_MAX_ROUNDS][STATS_MAX_TREES];
 #endif
 
     __device__ uint32_t max_blocks() const { return num_sms * 32; }
@@ -841,6 +861,7 @@ public:
         memset(host_version->stats_round_clock, 0, sizeof(host_version->stats_round_clock));
         memset(host_version->stats_round_alloc_segments, 0, sizeof(host_version->stats_round_alloc_segments));
         memset(host_version->stats_round_deferred_frees, 0, sizeof(host_version->stats_round_deferred_frees));
+        memset(host_version->stats_round_segs_per_tree, 0, sizeof(host_version->stats_round_segs_per_tree));
 #endif
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
@@ -906,6 +927,24 @@ public:
                        i, h.stats_round_tasks[i], h.stats_round_clock[i],
                        h.stats_round_alloc_segments[i], h.stats_round_deferred_frees[i]);
             }
+
+            // Per-tree segment breakdown (only print trees that ever held a
+            // non-zero count, to keep output compact). Trees with no segments
+            // assigned are skipped — common in flows that only stress a few
+            // size classes.
+            printf("\n  Per-round gallatin segments by tree_id:\n");
+            for (int t = 0; t < my_type::STATS_MAX_TREES; ++t) {
+                unsigned long long any = 0;
+                for (uint32_t i = 0; i < n_rounds; ++i) {
+                    any |= h.stats_round_segs_per_tree[i][t];
+                }
+                if (any == 0) continue;
+                printf("    tree[%2d]: ", t);
+                for (uint32_t i = 0; i < n_rounds; ++i) {
+                    printf("%6llu ", h.stats_round_segs_per_tree[i][t]);
+                }
+                printf("\n");
+            }
         }
         
         printf("===================\n");
@@ -950,6 +989,7 @@ public:
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_clock), 0, sizeof(((my_type*)0)->stats_round_clock));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_alloc_segments), 0, sizeof(((my_type*)0)->stats_round_alloc_segments));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_deferred_frees), 0, sizeof(((my_type*)0)->stats_round_deferred_frees));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_round_segs_per_tree), 0, sizeof(((my_type*)0)->stats_round_segs_per_tree));
     }
 #endif
 

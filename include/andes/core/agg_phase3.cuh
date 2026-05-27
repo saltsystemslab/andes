@@ -250,7 +250,25 @@ __device__ inline AggNode<E>* agg_node_alloc(
     const uint64_t bytes = sizeof(AggNode<E>)
                          + static_cast<uint64_t>(fanout) * sizeof(AggSlot<E>)
                          + extra_bytes;
-    void* mem = andes::global_malloc(bytes);
+    // Retry under contention: gallatin's block_malloc returns nullptr
+    // after 500 failed attempts on the same tree's free list. Phase 3's
+    // inner-level (e.g. Billion's 1M middle-parents spawning AggNodes
+    // simultaneously) hammers tree[0] hard enough that some allocations
+    // legitimately exhaust those 500 retries even though plenty of
+    // segments remain unallocated. Retry a few times with __nanosleep
+    // backoff so we don't fall over on transient contention spikes.
+    // (Observed empirically 2026-05-27: agg_node_alloc null trap fired
+    // at depth=2 fanout=2048; ANDES_STATS tree segment trace showed
+    // tree[0] saturating without exhausting the 80 GB pool.)
+    void* mem = nullptr;
+    for (int retry = 0; retry < 8; ++retry) {
+        mem = andes::global_malloc(bytes);
+        if (mem != nullptr) break;
+        // Exponential backoff: 1us, 2us, 4us, ..., 128us. Total budget
+        // ~250 us worst case, which is small relative to a Phase 3
+        // round (Billion's round 2 takes ~30 ms in ANDES_STATS traces).
+        __nanosleep(1000u << retry);
+    }
     if (mem == nullptr) return nullptr;
     auto* node = static_cast<AggNode<E>*>(mem);
     node->op             = op;

@@ -840,3 +840,204 @@ int test_det_agg_large_scale_recurse() {
     cudaFree(d_size);
     return ret;
 }
+
+// ───────────────────────────────────────────────────────────────────────────
+//  Filter + det_aggregate regression tests.
+//
+//  These exercise the FILTER-inside-the-segment path that no existing
+//  det_aggregate test covers. Important for the Phase 1/2 zero-init-skip
+//  commits (e96ef24, 9571505): when a leaf is filtered out it never writes
+//  its slot, so the slot must still read as the "empty" sentinel. With the
+//  optimization, that means the spawn-site MUST keep zero-initing when the
+//  segment contains any FILTER. The tests below assert correctness under
+//  filter; with the original (unconditional zero-skip) commits they would
+//  flag any garbage that leaks through.
+// ───────────────────────────────────────────────────────────────────────────
+
+// Phase 1 (stride-1 scalar): for_each(N).filter(tid&1==0).det_agg(tid).
+// Filter keeps even tids only. Phase 1's output is `view->slots()[k]` for
+// k ∈ [0, N) — exactly N elements. Surviving leaves (even k) write
+// `slots[k] = k`. Dropped leaves (odd k) leave slots[k] untouched, so the
+// pre-zero in DetAggregateView::allocate must produce slot=0 for those
+// positions. Expected output: [0, 0, 2, 0, 4, 0, 6, 0, ...].
+int test_det_agg_filter_phase1() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 1000, 100, 64);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 32;
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, N * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < N; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .filter([] __device__ (auto& ctx, int) {
+            return (ctx.get_task_id() & 1ull) == 0ull;
+        })
+        .deterministic_aggregate([] __device__ (auto& ctx, int) -> int {
+            return static_cast<int>(ctx.get_task_id());
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(N)) {
+        fprintf(stderr, "[det_agg_filter_phase1] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), N);
+        ret = TEST_FAILURE;
+    } else {
+        for (int i = 0; i < N; ++i) {
+            const int want = (i & 1) ? 0 : i;
+            if (d_buf[i] != want) {
+                fprintf(stderr, "[det_agg_filter_phase1] vec[%d]=%d, expected %d (filtered=%s)\n",
+                        i, d_buf[i], want, (i & 1) ? "true" : "false");
+                ret = TEST_FAILURE;
+                break;
+            }
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}
+
+// Phase 2 (stride-1 vec): for_each(N).filter(tid&1==0).det_agg(LocalVec[k]).
+// Filter keeps even tids; surviving leaves emit a single-element vector.
+// Tests the FILTER cleanup path that atomicSubs view->pending for filtered
+// leaves and dispatches aggregate_phase2_finalize when the count hits 0.
+int test_det_agg_filter_phase2_vec() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(10, 1000, 100, 64);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 32;
+    constexpr int EXPECTED = N / 2;
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, N * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < N; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .filter([] __device__ (auto& ctx, int) {
+            return (ctx.get_task_id() & 1ull) == 0ull;
+        })
+        .deterministic_aggregate([] __device__ (auto& ctx, int) {
+            auto* v = ctx.template get_shared_vector<int>(1);
+            v->push_back(static_cast<int>(ctx.get_task_id()));
+            return v;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(EXPECTED)) {
+        fprintf(stderr, "[det_agg_filter_phase2_vec] size=%llu, expected %d\n",
+                static_cast<unsigned long long>(*d_size), EXPECTED);
+        ret = TEST_FAILURE;
+    } else {
+        for (int i = 0; i < EXPECTED; ++i) {
+            const int want = 2 * i;
+            if (d_buf[i] != want) {
+                fprintf(stderr, "[det_agg_filter_phase2_vec] vec[%d]=%d, expected %d\n",
+                        i, d_buf[i], want);
+                ret = TEST_FAILURE;
+                break;
+            }
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}
+
+// Combined Phase 3 stress: nested for_each + filter + recurse + det_agg.
+// Chain: for_each(N).for_each(M).filter(IsEven{}).transform(InjectDepth{D})
+//         .recurse(...).deterministic_aggregate(F).
+//
+// Exercises the GENERIC filter-cleanup path: filter is in a different
+// fused group than det_aggregate (recurse breaks the group), so the
+// cleanup walks the injected chain forward from the filter's position
+// using `current_args` as the seed (GetInjectedStartIndex +
+// DetermineOriginalArguments). Surviving inner_tid even values run
+// the recurse depth chain. Per survivor: [D, D-1, ..., 0]. Total
+// surviving = N * M / 2.
+int test_det_agg_recurse_filter_nested() {
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(16, 4096, 256, 256);
+    if (!executor) return TEST_FAILURE;
+
+    constexpr int N = 4;
+    constexpr int M = 4;
+    constexpr int D = 2;
+    constexpr int per_tree = D + 1;
+    constexpr int surviving = (N * M) / 2;
+    constexpr int TOTAL = surviving * per_tree;
+
+    int* d_buf;
+    uint64_t* d_size;
+    cudaMallocManaged(&d_buf, TOTAL * sizeof(int));
+    cudaMallocManaged(&d_size, sizeof(uint64_t));
+    for (int i = 0; i < TOTAL; ++i) d_buf[i] = -1;
+    *d_size = 0;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(M); })
+        .filter([] __device__ (auto& ctx, int) {
+            // Keep even inner tids (M=4 → 2 survivors per outer).
+            return (ctx.get_task_id() & 1ull) == 0ull;
+        })
+        .transform(InjectDepth{D})
+        .recurse(DepthSingleSubtask{})
+        .deterministic_aggregate([] __device__ (auto& ctx, int depth) -> int {
+            return depth;
+        })
+        .transform(CopyVectorOut{d_buf, d_size});
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    (void)handle.get();
+    TestExecutor::free_on_device(executor);
+
+    int ret = TEST_SUCCESS;
+    if (*d_size != static_cast<uint64_t>(TOTAL)) {
+        fprintf(stderr, "[det_agg_recurse_filter_nested] size=%llu, expected %d (N=%d M=%d D=%d)\n",
+                static_cast<unsigned long long>(*d_size), TOTAL, N, M, D);
+        ret = TEST_FAILURE;
+    } else {
+        for (int s = 0; s < surviving && ret == TEST_SUCCESS; ++s) {
+            for (int k = 0; k <= D; ++k) {
+                const int idx = s * per_tree + k;
+                const int want = D - k;
+                if (d_buf[idx] != want) {
+                    fprintf(stderr,
+                            "[det_agg_recurse_filter_nested] vec[%d]=%d, expected %d (survivor=%d, pos=%d)\n",
+                            idx, d_buf[idx], want, s, k);
+                    ret = TEST_FAILURE;
+                    break;
+                }
+            }
+        }
+    }
+    cudaFree(d_buf);
+    cudaFree(d_size);
+    return ret;
+}

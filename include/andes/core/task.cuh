@@ -158,6 +158,26 @@ struct SegmentIsSubtreeFree {
         && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
 };
 
+/// True iff any holder in [StartIdx, EndIdx] is a FILTER. Used by the
+/// FOR_EACH spawn site (det_aggregate path) to decide whether the
+/// "every-slot-written" zero-init-skip optimization is safe — when filter
+/// can reject a leaf, that leaf's slot is never written and the view's
+/// pre-zeroed sentinel (count=0 / default-value) is load-bearing.
+template<typename HolderChain, size_t StartIdx, size_t EndIdx>
+struct SegmentHasFilter {
+    template<size_t I>
+    static constexpr bool holder_is_filter() {
+        return HolderChain::template holder_at<I>::operation == operator_type::FILTER;
+    }
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_is_filter<StartIdx + Is>() || ...);
+    }
+    static constexpr bool value =
+        (StartIdx <= EndIdx)
+        && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
+};
+
 /// Permits simple ops, RECURSE, nested FOR_EACH, SUBFLOW / DEVICE_SUBFLOW,
 /// and WHILE_LOOP between FOR_EACH and DETERMINISTIC_AGGREGATE. Used by
 /// the Phase 3 gate; effectively any holder besides AGGREGATE / WAVE /
@@ -1453,6 +1473,151 @@ public:
                         }
                     }
 
+                    // Cleanup mirror for downstream DETERMINISTIC_AGGREGATE.
+                    // Generic: works for ANY chain shape where DET_AGGREGATE
+                    // appears downstream of this FILTER, including chains
+                    // with TRANSFORM / RECURSE / SUBFLOW / WHILE_LOOP /
+                    // nested FOR_EACH between filter and det_agg.
+                    //
+                    // The trick: walk the injected chain forward from
+                    // THIS filter's position with the live `current_args`
+                    // type as the starting state. That gives us each
+                    // downstream holder's input arg types — including the
+                    // det_agg lambda's input args — which is what we need
+                    // to deduce its return type. This succeeds where the
+                    // spawn-site-style "walk from index 0 with the group's
+                    // InitialArgsTuple" approach fails (group-local args
+                    // aren't the right starting state for index 0 of the
+                    // full chain).
+                    //
+                    // Phase 1 scalar still doesn't need any pending-counter
+                    // work: its lock-free finalize is pre-queued at the
+                    // FOR_EACH spawn (round R+2) and reads all N slots
+                    // blindly. The SegmentHasFilter gate at the spawn
+                    // site re-enables the slot pre-zero so filtered
+                    // positions read as the default value.
+                    if (ctx.get_block_rank() == 0) {
+                        using injected_filter_chain = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                        using full_filter_chain = typename ConvertTupleToHolderChain<injected_filter_chain>::type;
+                        constexpr size_t agg_idx_filter =
+                            FindDeterministicAggregateIndex<full_filter_chain, 0, full_filter_chain::num_holders>::value;
+                        if constexpr (agg_idx_filter < full_filter_chain::num_holders) {
+                            // Locate this filter's position in the injected
+                            // chain. GetInjectedStartIndex<TaskIndex> gives
+                            // the offset of this group's first holder; add
+                            // the in-group Index to get the absolute index.
+                            constexpr size_t filter_idx_injected =
+                                std::remove_reference_t<TaskPathType>::template GetInjectedStartIndex<TaskIndex>::value
+                                + Index;
+                            // Convert ArgPack<...> → CudaTuple<...> for
+                            // the chain-walk seed (DetermineOriginalArguments
+                            // operates on CudaTuple types).
+                            using filter_current_args_tuple =
+                                typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                            using pairs_from_filter =
+                                typename DetermineOriginalArguments<full_filter_chain, DummyContext,
+                                                                    filter_idx_injected,
+                                                                    filter_current_args_tuple>::type;
+                            // Pairs are indexed from 0 starting at
+                            // filter_idx_injected. Det_agg's pair is at
+                            // offset (agg_idx_filter - filter_idx_injected).
+                            constexpr size_t agg_pair_offset =
+                                agg_idx_filter - filter_idx_injected;
+                            using agg_input_args =
+                                typename GetInputTypesAt<pairs_from_filter, agg_pair_offset>::type;
+                            using agg_holder =
+                                typename full_filter_chain::template holder_at<agg_idx_filter>;
+                            using agg_lambda_return =
+                                typename ApplyArgsToHolderWithContext<agg_holder, DummyContext, agg_input_args>::type;
+                            using agg_element_filter =
+                                typename det_agg_element_of<agg_lambda_return>::type;
+                            constexpr bool agg_is_vec_filter =
+                                is_local_vector_ptr<agg_lambda_return>::value;
+                            constexpr bool agg_needs_subtree_filter =
+                                AggregateNeedsSubtreeSlots<full_filter_chain, agg_idx_filter>::value;
+
+                            // The cascade epilogue creates a continuation
+                            // FlowTask at ContinuationIndex+1. For the leaf-
+                            // write site (where TaskIndex == det_agg's group)
+                            // that's just TaskIndex+1. From the filter handler
+                            // (which may be in an earlier group), we have to
+                            // resolve det_agg's actual group via
+                            // GetGroupContainingHolder<det_agg_idx>::value;
+                            // ContinuationIndex = that + 1.
+                            constexpr size_t det_agg_group_filter =
+                                std::remove_reference_t<TaskPathType>::template GetGroupContainingHolder<agg_idx_filter>::value;
+                            constexpr size_t continuation_idx_filter = det_agg_group_filter + 1;
+
+                            if constexpr (agg_needs_subtree_filter) {
+                                // ── Phase 3 stride-2 cleanup ──
+                                using EE = agg_element_filter;
+                                auto* node = static_cast<AggNode<EE>*>(ctx.current_task->det_aggregate_view);
+                                auto* chain = static_cast<AggChain<EE>*>(ctx.det_subtask_chain);
+                                if (node != nullptr) {
+                                    const uint32_t spc = 2u;
+                                    const uint32_t dec = (chain == nullptr) ? spc : 1u;
+                                    bool node_done = false;
+                                    uint32_t prev_node = atomicSub(&node->pending, dec);
+                                    node_done = (prev_node == dec);
+
+                                    if (chain != nullptr) {
+                                        uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                                        if (prev_chain == 1u) {
+                                            __threadfence();
+                                            uint64_t body_slot =
+                                                ctx.current_task->det_view_slot_idx
+                                                + ctx.get_task_id() * spc;
+                                            uint64_t chain_total = agg_chain_total<EE>(chain);
+                                            chain->total_elements = chain_total;
+                                            node->slots()[body_slot + 1u] = AggSlot<EE>{
+                                                chain_total, agg_pack_chain<EE>(chain)
+                                            };
+                                            __threadfence();
+                                            uint32_t prev_sub = atomicSub(&node->pending, 1u);
+                                            if (prev_sub == 1u) node_done = true;
+                                        }
+                                    }
+
+                                    if (node_done) {
+                                        ctx.current_task->det_aggregate_view = nullptr;
+                                        agg_cascade_up<EE, TaskPathType, continuation_idx_filter,
+                                                       InitialArgsTuple,
+                                                       std::decay_t<decltype(current_args)>,
+                                                       std::remove_reference_t<decltype(*ctx.executor)>>(
+                                            node, task_path_ptr, ctx.executor, current_args,
+                                            this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                            this->parent_reducer_ptr,
+                                            ctx.is_first, ctx.round);
+                                    }
+                                }
+                            } else if constexpr (agg_is_vec_filter) {
+                                // ── Phase 2 vec cleanup ──
+                                using EE = agg_element_filter;
+                                using SlotT = LeafContrib<EE>;
+                                auto* view = static_cast<DetAggregateView<SlotT>*>(
+                                    ctx.current_task->det_aggregate_view);
+                                if (view != nullptr) {
+                                    uint32_t prev = warp_coalesced_atomic_sub_u32(&view->pending, 1u);
+                                    if (prev == 1u) {
+                                        using meta_t = DeterministicAggregateMetadata<EE>;
+                                        auto* meta = static_cast<meta_t*>(ctx.current_task->reducer_ptr);
+                                        ctx.current_task->det_aggregate_view = nullptr;
+                                        aggregate_phase2_finalize<EE, TaskPathType, continuation_idx_filter,
+                                                                  InitialArgsTuple,
+                                                                  std::decay_t<decltype(current_args)>,
+                                                                  std::remove_reference_t<decltype(*ctx.executor)>>(
+                                            view, meta,
+                                            task_path_ptr, ctx.executor, current_args,
+                                            this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                            this->parent_reducer_ptr, meta->guaranteed_first,
+                                            ctx.round);
+                                    }
+                                }
+                            }
+                            // Phase 1 scalar: nothing to do (see comment above).
+                        }
+                    }
+
                     using success_type = decltype(execute_chain<Index + 1>(current_args, ctx));
                     return success_type{};
                 }
@@ -1989,6 +2154,7 @@ public:
                             AggregateNeedsSubtreeSlots<full_holder_chain, det_agg_idx>::value;
                         constexpr uint32_t agg_slots_per_child = agg_needs_subtree ? 2u : 1u;
 
+
                         // Deduce the lambda's raw return type and project to
                         // (element type T, slot storage type). Stride-1 with
                         // scalar lambda return keeps slot type == T (Phase 1
@@ -2126,8 +2292,19 @@ public:
                             // subtree slot adjacent to each body slot is
                             // only written when a cascade lands there, so
                             // empty children must read as count=0.
+                            //
+                            // FILTER in the segment also re-enables zero-
+                            // init: filter-rejected leaves never reach the
+                            // det_aggregate leaf write, so their slot stays
+                            // unwritten. Phase 1's lock-free finalize blindly
+                            // copies all N slots; Phase 2's materialize reads
+                            // every LeafContrib's count. Both depend on the
+                            // unwritten slot reading as the default/empty
+                            // sentinel — which only the pre-zero guarantees.
+                            constexpr bool segment_has_filter =
+                                SegmentHasFilter<full_holder_chain, Index + 1, det_agg_idx>::value;
                             constexpr bool slots_all_written =
-                                (agg_slots_per_child == 1u);
+                                (agg_slots_per_child == 1u) && !segment_has_filter;
                             auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
                                 total_size,
                                 /*parent=*/cur_view_agg,

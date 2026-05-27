@@ -898,13 +898,16 @@ private:
     __device__ static DIMS<N_DIMS> make_default_dims() {
         return make_default_dims_impl<N_DIMS>(std::make_index_sequence<N_DIMS>{});
     }
-    
+
     template<uint32_t N_DIMS, size_t... Is>
     __device__ static DIMS<N_DIMS> make_default_dims_impl(std::index_sequence<Is...>) {
         return DIMS<N_DIMS>(((void)Is, 1)...);  // Each dimension = 1, (void)Is suppresses warning
     }
-    
-    // Map fused group index to starting holder index in injected chain
+
+public:
+    // Map fused group index to starting holder index in injected chain.
+    // Public so handlers in task.cuh (e.g. FILTER cleanup) can locate the
+    // current holder's position in the full injected chain.
     template<size_t GroupIdx>
     struct GetInjectedStartIndex {
         template<size_t Idx, size_t HolderIdx, typename = void>

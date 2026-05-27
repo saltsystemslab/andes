@@ -14,6 +14,9 @@ TEST(DeterministicAggregateTest, NestedForEach)               { EXPECT_EQ(test_d
 TEST(DeterministicAggregateTest, Subflow)                     { EXPECT_EQ(test_det_agg_subflow(),                        TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, WhileLoop)                   { EXPECT_EQ(test_det_agg_while_loop(),                     TEST_SUCCESS); }
 TEST(DeterministicAggregateTest, LargeScaleRecurse)           { EXPECT_EQ(test_det_agg_large_scale_recurse(),            TEST_SUCCESS); }
+TEST(DeterministicAggregateTest, FilterPhase1)                { EXPECT_EQ(test_det_agg_filter_phase1(),                  TEST_SUCCESS); }
+TEST(DeterministicAggregateTest, FilterPhase2Vec)             { EXPECT_EQ(test_det_agg_filter_phase2_vec(),              TEST_SUCCESS); }
+TEST(DeterministicAggregateTest, RecurseFilterNested)         { EXPECT_EQ(test_det_agg_recurse_filter_nested(),          TEST_SUCCESS); }
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

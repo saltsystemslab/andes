@@ -71,6 +71,40 @@ int test_det_agg_while_loop();
 // at the root.
 int test_det_agg_large_scale_recurse();
 
+// for_each(N).filter(even).deterministic_aggregate(scalar tid).
+// Phase 1 stride-1, slots_per_child=1. Filter drops odd-tid leaves, so
+// their slots are never written by the aggregate handler. Output vector
+// length is still N (one slot per logical_tid). The zero-init-skip
+// optimization (e96ef24) is gated by SegmentHasFilter so the spawn site
+// keeps zero-initing the view when filter is in the segment; without
+// that gate, filtered slots would read as random allocator-residue bytes
+// instead of the conventional zero "no contribution" sentinel.
+// Regression guard for the SegmentHasFilter / Phase 1 safety gate.
+int test_det_agg_filter_phase1();
+
+// for_each(N).filter(even).deterministic_aggregate(LocalVec emit).
+// Phase 2 vec. Filter drops odd-tid leaves; surviving leaves emit a
+// single-element LocalVector containing their tid. Without the FILTER
+// cleanup in task.cuh:~1373, filtered leaves never decrement
+// view->pending and the materialize never fires (size=0 hang). With
+// the cleanup, view->pending drains correctly and Phase 2's gather
+// produces [0, 2, 4, ..., N-2] of length N/2.
+int test_det_agg_filter_phase2_vec();
+
+// Combined Phase 3 stress: nested for_each + filter + recurse + det_agg.
+// Chain: for_each(N).for_each(M).filter(IsEven{}).transform(InjectDepth{D})
+//         .recurse(...).deterministic_aggregate(F).
+// - Nested for_each pushes into Phase 3 stride-2 cascade.
+// - Filter sits in a fused group SEPARATED from det_aggregate by
+//   transform + recurse, exercising the generic chain-walk filter
+//   cleanup (DetermineOriginalArguments seeded at the filter's actual
+//   position with current_args, GetInjectedStartIndex to locate that
+//   position in the injected chain).
+// - Recurse contributes per-body subtask values into stride-2 subtree slots.
+// Output: per surviving inner_tid (even), [D, D-1, ..., 0]. Total
+// surviving children = N * M/2; each contributes D+1 elements.
+int test_det_agg_recurse_filter_nested();
+
 // ─── Performance benchmarks (separate TU). Print PERF: lines to stderr. ───
 int test_det_agg_perf_for_each_1m();   ///< 1M-element Phase 1 stride-1 fast path
 int test_det_agg_perf_for_each_24m();  ///< 24M-element Phase 1: raw Andes per-task throughput at scale

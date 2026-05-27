@@ -114,6 +114,15 @@ int test_det_reduce_recurse_many_subtask_calls();
 // path.
 int test_det_reduce_filter_after_recurse_with_subtasks();
 
+// Cross-group filter regression: for_each.transform.filter.recurse.det_reduce.
+// Filter sits in a DIFFERENT fused group than det_reduce — recurse breaks
+// the group, so filter ends up in the group right after the for_each, and
+// det_reduce ends up in a later group. The FILTER cleanup must dispatch
+// JoinTask with ContinuationIndex = det_reduce's group + 1, NOT
+// TaskIndex + 1 (which would be the recurse group). Catches the
+// cross-group analogue of the bug fixed in det_aggregate.
+int test_det_reduce_filter_before_recurse_cross_group();
+
 // Inner det_reduce inside a subflow + outer det_reduce. Stacks two
 // independent deterministic_reduce operations; verifies metadata isolation.
 int test_det_reduce_nested_det_reduce_in_subflow();

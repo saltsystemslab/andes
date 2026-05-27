@@ -1451,13 +1451,27 @@ public:
                             if (view != nullptr && view_done) {
                                 // We brought view->pending to 0 — fire the inline-fold-
                                 // or-JoinTask cascade on this view, same as the main
-                                // DETERMINISTIC_REDUCE handler. TaskIndex+1 = next *group*,
-                                // which is the EXTRACT_REDUCER_RESULT group (since filter
-                                // is fused into the same group as DET_REDUCE).
+                                // DETERMINISTIC_REDUCE handler. The cascade epilogue
+                                // creates a continuation FlowTask at ContinuationIndex
+                                // (the EXTRACT_REDUCER_RESULT group). When filter and
+                                // det_reduce sit in the SAME fused group, TaskIndex+1
+                                // points at that continuation. When filter sits in an
+                                // EARLIER group (e.g. for_each.filter.recurse.det_reduce
+                                // or for_each.filter.for_each.det_reduce), TaskIndex+1
+                                // is the group right after the filter, not the group
+                                // after det_reduce — using it would spawn the JoinTask's
+                                // continuation at the wrong FlowTask group with an
+                                // incompatible InitialArgsTuple. Resolve det_reduce's
+                                // actual group via GetGroupContainingHolder so the
+                                // ContinuationIndex is correct for both layouts.
+                                constexpr size_t det_reduce_group_filter =
+                                    std::remove_reference_t<TaskPathType>::template GetGroupContainingHolder<det_idx_ft>::value;
+                                constexpr size_t det_reduce_continuation_idx =
+                                    det_reduce_group_filter + 1;
                                 using JoinTask = DeterministicJoinTask<
                                     det_reducer_ft,
                                     std::remove_reference_t<TaskPathType>,
-                                    TaskIndex + 1,
+                                    det_reduce_continuation_idx,
                                     InitialArgsTuple,
                                     std::decay_t<decltype(current_args)>,
                                     std::remove_reference_t<decltype(*ctx.executor)>>;

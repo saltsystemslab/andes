@@ -23,6 +23,7 @@ TEST(DeterministicReduceTest, SubflowValueProducer)    { EXPECT_EQ(test_det_redu
 TEST(DeterministicReduceTest, WhileLoopMiddle)         { EXPECT_EQ(test_det_reduce_while_loop_middle(),            TEST_SUCCESS); }
 TEST(DeterministicReduceTest, RecurseManySubtaskCalls)         { EXPECT_EQ(test_det_reduce_recurse_many_subtask_calls(),           TEST_SUCCESS); }
 TEST(DeterministicReduceTest, FilterAfterRecurseWithSubtasks)  { EXPECT_EQ(test_det_reduce_filter_after_recurse_with_subtasks(),   TEST_SUCCESS); }
+TEST(DeterministicReduceTest, FilterBeforeRecurseCrossGroup)   { EXPECT_EQ(test_det_reduce_filter_before_recurse_cross_group(),    TEST_SUCCESS); }
 TEST(DeterministicReduceTest, NestedDetReduceInSubflow)        { EXPECT_EQ(test_det_reduce_nested_det_reduce_in_subflow(),         TEST_SUCCESS); }
 
 int main(int argc, char** argv) {

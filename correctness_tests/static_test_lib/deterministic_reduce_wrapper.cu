@@ -1111,3 +1111,68 @@ int test_det_reduce_nested_det_reduce_in_subflow() {
 // process_tasks_kernel is instantiated in an anonymous namespace per TU and
 // shared memory is budgeted per kernel; adding more pipelines here pushes
 // the kernel over nvlink's 48 KiB static-shared limit.
+
+// ─── Test 24: cross-group filter regression (det_reduce) ──────────────────
+// Chain: for_each.transform.filter.recurse.det_reduce.
+// The recurse holder is non-simple and breaks the fused group, so the
+// FILTER lands in an earlier group than DETERMINISTIC_REDUCE:
+//   group 0: for_each
+//   group 1: transform, filter        ← FILTER here
+//   group 2: recurse
+//   group 3: det_reduce              ← DET_REDUCE here
+//   group 4: extract_reducer_result  ← the JoinTask continuation
+//
+// The pre-fix code passed `TaskIndex+1` (= 2 = the recurse group) as
+// ContinuationIndex to JoinTask, which spawned the EXTRACT continuation
+// FlowTask at the wrong group with an incompatible InitialArgsTuple. With
+// the fix, ContinuationIndex = GetGroupContainingHolder<det_reduce_idx>::value
+// + 1 = 4 = the extract group.
+//
+// Test details: for_each(N=8) emits tids 0..7. transform converts to int.
+// Filter keeps evens (0,2,4,6). Passthrough recurse returns its input.
+// Sum = 0 + 2 + 4 + 6 = 12.
+namespace {
+struct PassthroughRecurse {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& /*ctx*/, int v) const { return v; }
+};
+}  // namespace
+
+int test_det_reduce_filter_before_recurse_cross_group() {
+    ensure_allocator_initialized();
+    constexpr int N = 8;
+    TestExecutor* executor = TestExecutor::generate_on_device(
+        /*n_queues*/ 16, /*tasks_per_queue*/ 1024,
+        /*blocks_in_pool*/ 256, /*slots_per_block*/ 64);
+    if (!executor) return TEST_FAILURE;
+
+    auto pipeline = flow(executor)
+        .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .transform([] __device__ (auto& ctx, int) -> CudaTuple<int> {
+            return wrap(static_cast<int>(ctx.get_task_id()));
+        })
+        .filter([] __device__ (auto& ctx, int v) { return (v & 1) == 0; })  // keep evens
+        .recurse(PassthroughRecurse{})
+        .deterministic_reduce(sum_reducer<int>());
+
+    auto handle = pipeline.finalize_with_result().submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    int value = 0;
+    if (handle.is_ready()) value = handle.get();
+    else if (handle.was_skipped()) value = 0;
+    else {
+        TestExecutor::free_on_device(executor);
+        fprintf(stderr, "[det_reduce_filter_before_recurse_cross_group] future not finalized\n");
+        return TEST_FAILURE;
+    }
+    TestExecutor::free_on_device(executor);
+
+    constexpr int expected = 0 + 2 + 4 + 6;  // = 12
+    if (value != expected) {
+        fprintf(stderr, "[det_reduce_filter_before_recurse_cross_group] got %d, expected %d\n",
+                value, expected);
+        return TEST_FAILURE;
+    }
+    return TEST_SUCCESS;
+}

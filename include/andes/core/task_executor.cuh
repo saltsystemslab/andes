@@ -720,8 +720,8 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         // Count gallatin segments in use, broken out by tree_id so we can
         // see fragmentation across the segregated buckets (the Billion
         // perf flake was traced to tree-0 32 KB-class exhaustion despite
-        // the global pool having headroom — see TwoFiltersAroundRecurse /
-        // andes_hard_assert commit 274c6d4).
+        // the global pool having headroom — fixed by the stride-1 Phase 3
+        // change in e1d6257, which halved per-AggNode slot memory).
         auto* alloc = andes::global_gallatin_singleton::instance();
         if (alloc != nullptr) {
             uint64_t n_segs = alloc->table->num_segments;

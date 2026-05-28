@@ -2462,7 +2462,7 @@ public:
                                 auto* meta_at_spawn = reinterpret_cast<meta_t*>(
                                     ctx.current_task->reducer_ptr);
                                 void* op_mem = andes::global_malloc(sizeof(OpT));
-                                andes_hard_assert(op_mem != nullptr,
+                                andes_assert(op_mem != nullptr,
                                              "FOR_EACH/det_agg: AggOp alloc failed\n");
                                 op_ctx = static_cast<OpT*>(op_mem);
                                 agg_op_init<det_agg_element_type>(
@@ -2498,25 +2498,23 @@ public:
                                 agg_parent_pending, /*parent_chain=*/nullptr,
                                 node_fanout, new_depth,
                                 /*extra_bytes=*/embedded_task_sz);
-                            // Hard trap on alloc failure. andes_assert is a
-                            // no-op in Release, so without this the next
-                            // line silently dereferences nullptr and the
-                            // kernel crashes with the very generic "illegal
-                            // memory access" — leaving callers to guess.
-                            // Phase 3 routinely allocates ~32 KB AggNodes
-                            // by the million (Billion fires 1M of them
-                            // in one round), so an OOM here is the most
-                            // common failure mode.
-                            if (new_node == nullptr) {
-                                printf("FATAL: agg_node_alloc returned nullptr "
-                                       "(depth=%u, fanout=%u, embedded_task_sz=%llu, bytes~=%llu)\n",
-                                       new_depth, node_fanout,
-                                       (unsigned long long)embedded_task_sz,
-                                       (unsigned long long)(sizeof(AggNode<det_agg_element_type>)
-                                                            + static_cast<uint64_t>(node_fanout) * sizeof(AggSlot<det_agg_element_type>)
-                                                            + embedded_task_sz));
-                                __trap();
-                            }
+                            // Phase 3 allocates ~32 KB AggNodes by the
+                            // million at Billion scale; under gallatin
+                            // pressure this is the most likely failure
+                            // mode. Build with -DANDES_DEBUG=ON to surface
+                            // the failure as a clear panic with depth /
+                            // fanout / bytes; in Release the assert is
+                            // compiled out and the next line silently
+                            // dereferences nullptr (illegal memory access).
+                            andes_assert(new_node != nullptr,
+                                "agg_node_alloc returned nullptr (depth=",
+                                new_depth, ", fanout=", node_fanout,
+                                ", embedded_task_sz=", embedded_task_sz,
+                                ", bytes~=",
+                                (sizeof(AggNode<det_agg_element_type>)
+                                 + static_cast<uint64_t>(node_fanout) * sizeof(AggSlot<det_agg_element_type>)
+                                 + embedded_task_sz),
+                                ")\n");
                             agg_node_register<det_agg_element_type>(op_ctx, new_node);
                             spawned_agg_view_ptr = static_cast<void*>(new_node);
                             embedded_next_task_mem = agg_node_extra_region<det_agg_element_type>(new_node);

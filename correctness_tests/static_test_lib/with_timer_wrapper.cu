@@ -6,17 +6,16 @@
 using namespace andes;
 using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
-// Tuned for these smoke tests — the test workloads are tiny so a 512 MB pool
-// plus a small queue is plenty. Pulled out so both test functions stay
-// boilerplate-free.
-static AndesParams make_test_params() {
-    AndesParams p;
-    p.gallatin_bytes   = 512ULL * 1024 * 1024;
-    p.n_queues         = 1;
-    p.tasks_per_queue  = 1000;
-    p.blocks_in_pool   = 1024;
-    p.slots_per_block  = 64;
-    return p;
+// Migrated from the previous AndesSystem<TestExecutor>{...} RAII wrapper
+// to the post-merge convention: the `gallatin_allocator_inst.cu` helper
+// guards Gallatin init across TUs, and each test owns its TestExecutor
+// explicitly. Matches every other test wrapper in this directory.
+static void ensure_allocator_initialized() {
+    static bool initialized = false;
+    if (!initialized) {
+        andes_test_init_global_allocator(512ULL * 1024 * 1024, 42);
+        initialized = true;
+    }
 }
 
 // Returns a raw int — Andes auto-wraps single-value transform results, so the
@@ -35,21 +34,23 @@ struct SumReducerInt {
 };
 
 // Smoke test: a flow with .with_timer() runs to completion and reports a
-// positive elapsed time via handle.timer_ms(). Also demonstrates AndesSystem
-// — RAII boot of allocator + executor; the destructor handles teardown.
+// positive elapsed time via handle.timer_ms().
 int test_with_timer_basic() {
-    AndesSystem<TestExecutor> sys{make_test_params()};
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(1, 1000, 1024, 64);
+    if (!executor) return TEST_FAILURE;
 
-    auto pipeline = flow(sys.executor)
+    auto pipeline = flow(executor)
         .transform(DoubleIt{})
         .reduce(SumReducerInt{});
 
     auto handle = pipeline.finalize_with_result().with_timer().submit(5);
-    sys.executor->launch_tasks();
+    executor->launch_tasks();
     cudaDeviceSynchronize();
 
     int result = handle.get();
     float ms = handle.timer_ms();
+    TestExecutor::free_on_device(executor);
 
     // 5 * 2 = 10; one input element so reduce sums to 10.
     if (result != 10) return TEST_FAILURE;
@@ -61,18 +62,21 @@ int test_with_timer_basic() {
 // Named timer prints to stdout. We don't capture stdout here — just verify
 // that passing a name still produces a valid timing and correct result.
 int test_with_timer_named_prints() {
-    AndesSystem<TestExecutor> sys{make_test_params()};
+    ensure_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(1, 1000, 1024, 64);
+    if (!executor) return TEST_FAILURE;
 
-    auto pipeline = flow(sys.executor)
+    auto pipeline = flow(executor)
         .transform(DoubleIt{})
         .reduce(SumReducerInt{});
 
     auto handle = pipeline.finalize_with_result().with_timer("with_timer_named").submit(7);
-    sys.executor->launch_tasks();
+    executor->launch_tasks();
     cudaDeviceSynchronize();
 
     int result = handle.get();
     float ms = handle.timer_ms();
+    TestExecutor::free_on_device(executor);
 
     if (result != 14) return TEST_FAILURE;
     if (!(ms > 0.0f)) return TEST_FAILURE;

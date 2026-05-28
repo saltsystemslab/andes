@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- CUDA Toolkit 11.8 or later
+- CUDA Toolkit 12.8 or later
 - CMake 3.18 or later
 - C++20 compatible host compiler (Andes uses C++20 features)
 - NVIDIA GPU with compute capability 7.0+ (Volta or newer)

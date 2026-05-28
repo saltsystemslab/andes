@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "concurrent_vector_wrapper.h"
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/andes_assert.cuh>
@@ -9,9 +16,10 @@
 
 using namespace andes;
 
-static bool cv_allocator_initialized = false;
 
-void ensure_cv_allocator() {
+inline void ensure_cv_allocator() {
+    static bool cv_allocator_initialized = false;
+
     if (!cv_allocator_initialized) {
         printf("ConcurrentVector: Initializing allocator...\n");
         andes_test_init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
@@ -26,14 +34,14 @@ void ensure_cv_allocator() {
 }
 
 template<typename VecType>
-__global__ void init_vector_kernel(VecType* vec) {
+static __global__ void init_vector_kernel(VecType* vec) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         vec->init();
     }
 }
 
 template<typename VecType>
-__global__ void single_thread_insert_kernel(VecType* vec, int* results, int n) {
+static __global__ void single_thread_insert_kernel(VecType* vec, int* results, int n) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         for (int i = 0; i < n; i++) {
             uint64_t idx = vec->push_back(i * 10);
@@ -43,7 +51,7 @@ __global__ void single_thread_insert_kernel(VecType* vec, int* results, int n) {
 }
 
 template<typename VecType>
-__global__ void multi_thread_insert_kernel(VecType* vec, int n_per_thread) {
+static __global__ void multi_thread_insert_kernel(VecType* vec, int n_per_thread) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     
     for (int i = 0; i < n_per_thread; i++) {
@@ -57,7 +65,7 @@ __global__ void multi_thread_insert_kernel(VecType* vec, int n_per_thread) {
 }
 
 template<typename VecType>
-__global__ void read_vector_kernel(VecType* vec, int* output, int n) {
+static __global__ void read_vector_kernel(VecType* vec, int* output, int n) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < n) {
         output[tid] = (*vec)[tid];
@@ -147,7 +155,7 @@ int test_concurrent_vector_multi_thread() {
 }
 
 template<typename VecType>
-__global__ void verify_all_items_kernel(VecType* vec, uint64_t* bitarray, uint64_t* duplicate_count, int n) {
+static __global__ void verify_all_items_kernel(VecType* vec, uint64_t* bitarray, uint64_t* duplicate_count, int n) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < n) {
         int value = (*vec)[tid];

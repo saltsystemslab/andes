@@ -26,14 +26,17 @@ namespace andes {
 struct DummyContext {
     bool filter_passed = true;  ///< For standalone test mode
     bool is_first = true;       ///< For guaranteed_first optimization
-    bool in_recurse = false;    ///< For recurse guard on subtask()
     uint32_t round = 0;        ///< For device_subflow type deduction
     void* executor = nullptr;  ///< For device_subflow type deduction
 
     /// Kill task (no-op for type deduction)
     __device__ void kill_task() {}
 
-    /// Subtask spawning (no-op for type deduction)
+    /// Subtask spawning (no-op for type deduction). Type tracing walks
+    /// the body of `.recurse()` functors with DummyContext, so the
+    /// trace needs these methods callable even though the runtime
+    /// version lives on RecurseContext — keep them here so callers that
+    /// do `ctx.subtask(...)` inside a recurse type-check at trace time.
     template<typename F, typename... SubArgs>
     __device__ void subtask(F func, SubArgs... args) {}
 
@@ -90,6 +93,22 @@ struct DummyContext {
     __device__ auto get_tile_team() const {
         return cooperative_groups::this_thread();
     }
+
+    /// FrontierContext methods (no-ops for type deduction). The deferred
+    /// signature check in `ComputeHolderOutput<frontier_holder, ...>`
+    /// instantiates the frontier lambda's body against DummyContext while
+    /// tracing types, so the trace needs these methods callable even
+    /// though the runtime versions live on FrontierContext.
+    template<typename... NewArgs>
+    __device__ void spawn(NewArgs... new_args) {}
+
+    template<uint32_t M, typename... NewArgs>
+    __device__ void spawn(DIMS<M> dims, NewArgs... new_args) {}
+
+    __device__ uint32_t reserve(uint32_t n) { return 0; }
+
+    template<typename... NewArgs>
+    __device__ void write(uint32_t idx, NewArgs... new_args) {}
 };
 
 } // namespace andes

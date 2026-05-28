@@ -1,7 +1,6 @@
 #pragma once
 
 // Core Andes Framework
-#include <andes/core/andes_system.cuh>
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
@@ -10,6 +9,7 @@
 #include <andes/core/task_path.cuh>
 
 // Utilities
+#include <andes/utils/scoped_runtime.cuh>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/andes_assert.cuh>

@@ -4,25 +4,27 @@ Understanding how Andes executes flows on the GPU.
 
 ## Executor
 
-The executor manages task queues and launches GPU kernels. The simplest way to stand one up is `AndesSystem`, which RAII-wraps the executor and the Gallatin allocator together:
+The executor manages task queues and launches GPU kernels. The simplest way to stand one up is `scoped_runtime` paired with `Executor::builder()`:
 
 ```cpp
-using TestExecutor = Executor<GpuTaskBase*>;
+using TestExecutor = Executor<>;                 // defaults to GpuTaskBase*
 
-AndesSystem<TestExecutor> sys;          // boots with sensible H200-class defaults
-TestExecutor* executor = sys.executor;
+andes::scoped_runtime rt(8ULL << 30);            // 8 GB Gallatin pool
+TestExecutor* executor = TestExecutor::builder().build();
+// rt frees the executor and the pool on scope exit.
 ```
 
-Need custom sizing? Pass an `AndesParams`:
+Override sizing through the builder when you need custom queue or pool dimensions:
 
 ```cpp
-AndesParams params;
-params.n_queues        = 3;
-params.tasks_per_queue = 100;
-params.blocks_in_pool  = 10;
-params.slots_per_block = 64;
-AndesSystem<TestExecutor> sys{params};
+TestExecutor* executor = TestExecutor::builder()
+    .max_threads_per_task(128)
+    .tasks_per_queue(100)
+    .pool_capacity(640)
+    .build();
 ```
+
+Build as many executors as you want inside one `scoped_runtime`; the scope frees them in reverse-construction order before tearing down the Gallatin pool.
 
 ### Task Submission
 
@@ -74,7 +76,7 @@ auto flow1 = flow(executor)
 
 ### Global Allocator
 
-Andes uses Gallatin for device-side allocation. `AndesSystem` boots it for you; the default pool is 8 GB. Override via `AndesParams::gallatin_bytes` if your workload needs more (or less).
+Andes uses Gallatin for device-side allocation. `scoped_runtime(pool_bytes)` boots it for you; pass a larger or smaller value if your workload needs different sizing.
 
 ### Automatic Cleanup
 

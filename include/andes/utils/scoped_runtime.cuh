@@ -1,22 +1,22 @@
 /**
  * @file scoped_runtime.cuh
- * @brief RAII guard for the Andes global allocator.
- *
- * Replaces the manual init/free pattern:
- *
- *   andes::init_global_allocator(8ULL << 30, 42);
- *   // ... work ...
- *   andes::free_global_allocator();
- *
- * with a scoped guard that can't be forgotten:
+ * @brief RAII guard for the Andes runtime — Gallatin allocator + executors.
  *
  *   andes::scoped_runtime rt(8ULL << 30);
+ *   auto* exec = andes::Executor<>::builder().build();   // auto-registered
  *   // ... work ...
- *   // destructor frees the allocator
+ *   // destructor frees executors in reverse order, then the Gallatin pool
+ *
+ * Replaces the previous AndesSystem wrapper. Any executor built inside the
+ * scope via Executor::builder().build() or Executor::generate_on_device(...)
+ * is automatically registered and freed when the scope exits. Build as many
+ * executors as you like; teardown order is LIFO.
+ *
+ * Outside an active scope, `register_executor` is a no-op and the caller
+ * keeps the manual `Executor::free_on_device(...)` responsibility.
  *
  * One scoped_runtime per process. The class is non-copyable and non-movable;
- * two instances would conflict over the global Gallatin singleton. Executor
- * lifetime is still managed by the caller (Executor::free_on_device).
+ * two instances would conflict over the global Gallatin singleton.
  */
 
 #ifndef ANDES_SCOPED_RUNTIME_CUH
@@ -24,6 +24,7 @@
 
 #include <andes/utils/global_allocator.cuh>
 #include <cstdint>
+#include <vector>
 
 namespace andes {
 
@@ -40,12 +41,17 @@ public:
                                      uint64_t seed = 42,
                                      bool print_info = false) {
         init_global_allocator(pool_bytes, seed, print_info);
+        active_ = this;
     }
 
-    /// Free the global allocator. Mirrors the existing free_global_allocator()
-    /// behavior (drains framework registry, reports leaks if ANDES_TRACK_ALLOCS,
-    /// clears the singleton). Safe at program exit.
+    /// Free all registered executors in reverse order, then the Gallatin pool.
     __host__ ~scoped_runtime() {
+        while (!executors_.empty()) {
+            auto& reg = executors_.back();
+            reg.free_fn(reg.exec_ptr);
+            executors_.pop_back();
+        }
+        if (active_ == this) active_ = nullptr;
         free_global_allocator();
     }
 
@@ -54,6 +60,28 @@ public:
     scoped_runtime& operator=(const scoped_runtime&) = delete;
     scoped_runtime(scoped_runtime&&)                 = delete;
     scoped_runtime& operator=(scoped_runtime&&)      = delete;
+
+    /// Internal hook: register an executor for automatic cleanup. Called from
+    /// Executor::generate_on_device when a scoped_runtime is active. No-op if
+    /// no scope is active (caller frees manually).
+    template <typename E>
+    static void register_executor(E* exec) {
+        if (active_ != nullptr && exec != nullptr) {
+            active_->executors_.push_back({
+                static_cast<void*>(exec),
+                +[](void* p) { E::free_on_device(static_cast<E*>(p)); }
+            });
+        }
+    }
+
+private:
+    struct registration {
+        void* exec_ptr;
+        void (*free_fn)(void*);
+    };
+    std::vector<registration> executors_;
+
+    static inline scoped_runtime* active_ = nullptr;
 };
 
 } // namespace andes

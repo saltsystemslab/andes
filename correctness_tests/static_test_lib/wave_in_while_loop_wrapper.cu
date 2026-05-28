@@ -172,6 +172,45 @@ int test_wave_multiple_relaunches_body() {
     return (h_result == 3) ? 1 : 0;
 }
 
+// Static-wrapped wave: exercises the wave_static_kernel template
+// instantiation chain and its recursive self-launch at wave.cuh:293.
+// Without this test, the explicit-template-args bug at the self-launch
+// site (bug #9) compiles cleanly because no flow elsewhere in the suite
+// hits the static path.
+int test_static_selector_wave_body() {
+    ensure_allocator_wave_in_while_loop();
+
+    TestExecutor* executor = make_executor();
+    if (executor == nullptr) return 0;
+
+    int* d_result;
+    cudaMalloc(&d_result, sizeof(int));
+    cudaMemset(d_result, -1, sizeof(int));
+
+    auto body = flow(executor)
+        .transform(Bump{})
+        .wave(WaveNoop{}, wave_static(SelTerminate{}));
+
+    auto main_flow = flow(executor)
+        .while_loop(LessThanLimit{3}, body)
+        .transform(StoreInt{d_result});
+
+    auto finalized = main_flow.finalize();
+    finalized.submit(0);
+
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int h_result;
+    cudaMemcpy(&h_result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
+
+    cudaFree(d_result);
+    TestExecutor::free_on_device(executor);
+
+    printf("static_selector_wave_body: expected 3, got %d\n", h_result);
+    return (h_result == 3) ? 1 : 0;
+}
+
 int test_light_selector_wave_body() {
     ensure_allocator_wave_in_while_loop();
 

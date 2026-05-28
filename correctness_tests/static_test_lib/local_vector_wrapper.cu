@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "local_vector_wrapper.h"
 #include <andes/andes.cuh>
 #include "gallatin_allocator_inst.h"
@@ -78,8 +85,9 @@ struct GetTid {
 };
 
 // Helper to ensure allocator is initialized
-static bool allocator_initialized = false;
-__host__ void ensure_allocator_local_vector() {
+inline __host__ void ensure_allocator_local_vector() {
+    static bool allocator_initialized = false;
+
     if (!allocator_initialized) {
         andes_test_init_global_allocator(8ULL*1024*1024*1024, 42);
         #ifndef NDEBUG

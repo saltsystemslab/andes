@@ -13,6 +13,7 @@ If you're new here, start with the [Quick Start](getting-started/quickstart.md) 
     - [Quick Start](getting-started/quickstart.md) — your first flow, step by step
 - **Core Concepts**
     - [Flow System](concepts/flow-system.md) — operations, fusion, data flow, context
+    - [Writing Functors](concepts/writing-functors.md) — lambda vs struct, auto-wrap, the compile-time diagnostic
     - [Architecture](concepts/architecture.md) — executor rounds, queues, CDP2 tail-launches
     - [Task Execution](concepts/task-execution.md) — block sizes, tiles, performance knobs
     - [Futures](concepts/futures.md) — asynchronous result coordination

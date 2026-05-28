@@ -70,23 +70,24 @@ At compile time, Andes fuses adjacent `transform` / `filter` operations into a s
 
 ### Memory Pool
 
-The executor pre-allocates a pool of task blocks (`andesMemPool`). Tasks are allocated from this pool on-device without host involvement. The pool is configured at boot through `AndesParams`:
+The executor pre-allocates a pool of task blocks (`andesMemPool`). Tasks are allocated from this pool on-device without host involvement. The pool is configured at boot through the executor's fluent builder:
 
 ```cpp
-AndesParams params;
-params.n_queues        = 11;      // sub-queues per MultiQueue (covers up to 2^10 threads/task)
-params.tasks_per_queue = 100;     // capacity per sub-queue
-params.blocks_in_pool  = 10;      // memory pool blocks
-params.slots_per_block = 64;      // task slots per block
+andes::scoped_runtime rt(8ULL << 30);       // 8 GB Gallatin pool
 
-AndesSystem<MyExecutor> sys{params};
+auto* executor = MyExecutor::builder()
+    .max_threads_per_task(1024)    // tops out the MultiQueue size (covers up to 2^10 threads/task)
+    .tasks_per_queue(100)          // capacity per sub-queue
+    .pool_capacity(640)            // total task slots across the memory pool
+    .slots_per_block(64)           // task slots per pool block
+    .build();
 ```
 
 See [Quick Start](../getting-started/quickstart.md) for the full boot pattern.
 
 ### Gallatin Allocator
 
-For dynamic allocations (futures, aggregation vectors, device-constructed flows), Andes uses the [Gallatin](https://github.com/saltsystemslab/gallatin) GPU memory allocator. Gallatin provides fast, lock-free allocation on the device. `AndesSystem` sizes the pool through `AndesParams::gallatin_bytes` (default 8 GB).
+For dynamic allocations (futures, aggregation vectors, device-constructed flows), Andes uses the [Gallatin](https://github.com/saltsystemslab/gallatin) GPU memory allocator. Gallatin provides fast, lock-free allocation on the device. `scoped_runtime(pool_bytes)` sizes the pool — pass `8ULL << 30` for the typical 8 GB default, or larger for memory-heavy workloads.
 
 ## CDP2 Tail-Launch
 

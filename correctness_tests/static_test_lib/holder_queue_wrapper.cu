@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "holder_queue_wrapper.h"
 #include <andes/core/holder_queue.cuh>
 #include <andes/utils/mem_pool.cuh>
@@ -12,21 +19,21 @@ struct SimpleTask {
     __host__ __device__ SimpleTask(int i = 0) : id(i) {}
 };
 
-__global__ void enqueue_active_kernel(HolderQueue<SimpleTask>* queue, int n_tasks) {
+static __global__ void enqueue_active_kernel(HolderQueue<SimpleTask>* queue, int n_tasks) {
     int tid = threadIdx.x;
     if (tid < n_tasks) {
         queue->enqueue_to_active_queue(SimpleTask(tid));
     }
 }
 
-__global__ void enqueue_passive_kernel(HolderQueue<SimpleTask>* queue, int n_tasks) {
+static __global__ void enqueue_passive_kernel(HolderQueue<SimpleTask>* queue, int n_tasks) {
     int tid = threadIdx.x;
     if (tid < n_tasks) {
         queue->enqueue_to_passive_queue(SimpleTask(tid));
     }
 }
 
-__global__ void verify_active_tasks_kernel(HolderQueue<SimpleTask>* queue, int* results, int n_tasks) {
+static __global__ void verify_active_tasks_kernel(HolderQueue<SimpleTask>* queue, int* results, int n_tasks) {
     int tid = threadIdx.x;
     if (tid < n_tasks) {
         SimpleTask task = queue->read_active_task_by_task_id(tid);
@@ -34,26 +41,26 @@ __global__ void verify_active_tasks_kernel(HolderQueue<SimpleTask>* queue, int* 
     }
 }
 
-__global__ void switch_queue_kernel(HolderQueue<SimpleTask>* queue) {
+static __global__ void switch_queue_kernel(HolderQueue<SimpleTask>* queue) {
     if (threadIdx.x == 0) {
         queue->switch_active_queue();
     }
 }
 
-__global__ void reset_queue_kernel(HolderQueue<SimpleTask>* queue, uint32_t queue_id) {
+static __global__ void reset_queue_kernel(HolderQueue<SimpleTask>* queue, uint32_t queue_id) {
     if (threadIdx.x == 0) {
         queue->reset_queue(queue_id);
     }
 }
 
-__global__ void get_n_tasks_kernel(HolderQueue<SimpleTask>* queue, uint64_t* active_count, uint64_t* passive_count) {
+static __global__ void get_n_tasks_kernel(HolderQueue<SimpleTask>* queue, uint64_t* active_count, uint64_t* passive_count) {
     if (threadIdx.x == 0) {
         *active_count = queue->get_active_n_tasks();
         *passive_count = queue->get_passive_n_tasks();
     }
 }
 
-void ensure_gallatin_allocator() {
+inline void ensure_gallatin_allocator() {
     static bool initialized = false;
     if (!initialized) {
         andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42); // 8GB

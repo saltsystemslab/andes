@@ -51,10 +51,17 @@ struct RecurseTask : GpuTaskBase {
     __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
         if (tid >= dims.get_size()) return true;
 
-        auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id);
-        ctx.in_recurse = true;
-        ctx.det_subtask_count = 0;  // reset per-body (per-tid); ctx.subtask increments
-        ctx.det_subtask_chain = nullptr;  // chain is lazily allocated by first ctx.subtask
+        // Build a recurse-flavoured context so the body of `func` can
+        // call `ctx.subtask(...)`. Outside recurse the bare
+        // TaskPathContext doesn't expose subtask, so user code that
+        // misplaces a subtask call fails to compile.
+        auto ctx = task_path_ptr->make_recurse_context(this, allocator, round, tid, block_id);
+        // Recurse bodies start with fresh subtask state: per-tid count is 0;
+        // chain is lazily allocated by the first ctx.subtask call. The
+        // det_subtask_count/chain values copied by make_context (from the
+        // parent task) describe the PARENT's chain, not this body's.
+        ctx.det_subtask_count = 0;
+        ctx.det_subtask_chain = nullptr;
 
         auto result = args.apply_with_context(func, ctx);
 

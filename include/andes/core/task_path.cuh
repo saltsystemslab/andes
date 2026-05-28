@@ -21,12 +21,20 @@
 #include <andes/utils/dims.cuh>
 #include <cooperative_groups.h>
 #include <andes/utils/dims.cuh>
+#include <stdexcept>
+#include <string>
 
-/// Debug print macro
-#ifdef ANDES_DEBUG
+/// Trace-print macro. Opt-in even under ANDES_DEBUG (see flow.cuh's
+/// definition for rationale — these prints fire from hot paths and a
+/// 200 k-iter stress test produces millions of lines without the gate).
+/// Guarded against redefinition because both this header and flow.cuh
+/// must define it identically for any TU that includes both.
+#ifndef ANDES_DEBUG_PRINT
+#if defined(ANDES_DEBUG) && defined(ANDES_DEBUG_PRINT_FUSION)
 #define ANDES_DEBUG_PRINT(...) printf(__VA_ARGS__)
 #else
 #define ANDES_DEBUG_PRINT(...) ((void)0)
+#endif
 #endif
 
 namespace andes {
@@ -626,7 +634,6 @@ public:
             }
         }
 
-        // Spawn a multi-threaded recursive subtask with DIMS
         template<uint32_t M, typename F, typename... SubArgs>
         __device__ void subtask(DIMS<M> sub_dims, F func, SubArgs... sub_args) {
             if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
@@ -699,6 +706,15 @@ public:
         // Call `.thread_rank()` on the returned tile to get the rank-within-tile.
         template<uint32_t N>
         __device__ auto get_tile_team() const {
+            static_assert(N > 0 && (N & (N - 1)) == 0,
+                "\n\n"
+                "================================================================================\n"
+                "ERROR: get_tile_team<N>() requires N to be a power of 2.\n"
+                "--------------------------------------------------------------------------------\n"
+                "CUDA cooperative_groups::tiled_partition<N> only accepts powers of two:\n"
+                "  1, 2, 4, 8, 16, 32.\n"
+                "Also: N must be a divisor of the active block_size set via .block<N>().\n"
+                "================================================================================\n");
             if constexpr (std::is_void_v<FlowTaskType>) {
                 return cooperative_groups::this_thread();
             } else {
@@ -743,8 +759,8 @@ public:
     template<typename FlowTaskType>
     __device__ auto make_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) {
         // Use the tid passed from executor (already gated and calculated correctly)
-        // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false, in_recurse=false
-        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false, false};
+        // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false
+        auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false};
         ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
         // Carry the task-level det_subtask_count into ctx so the per-tid path
         // in DETERMINISTIC_REDUCE op sees it. RecurseTask propagates the count
@@ -755,7 +771,49 @@ public:
         ctx.det_subtask_chain = task->det_subtask_chain;
         return ctx;
     }
-    
+
+    // Recurse-flavored context. Identical layout to TaskPathContext
+    // (no new data members) — only difference is that RecurseContext
+    // exposes `subtask(...)` methods that spawn RecurseTask children.
+    //
+    // The dispatcher (task.cuh's RECURSE branch + recurse_task.cuh's
+    // RecurseTask::run) wraps a plain TaskPathContext into a
+    // RecurseContext exactly before invoking a user `.recurse()`
+    // functor; everywhere else operators see the bare TaskPathContext.
+    // That gives a COMPILE-TIME error on `ctx.subtask(...)` calls from
+    // any non-recurse operator (the method literally doesn't exist on
+    // TaskPathContext).
+    template<typename FlowTaskType>
+    struct RecurseContext : TaskPathContext<FlowTaskType> {
+        using base = TaskPathContext<FlowTaskType>;
+        using base::base;
+
+        // Slice-copy from a base TaskPathContext. Used by the framework
+        // to lift a regular ctx into a recurse-flavoured one for the
+        // duration of a recurse functor invocation. We flip in_recurse=true
+        // so the base class's subtask() (which carries the
+        // hyperreducer/det_aggregate setup helpers) doesn't trip its
+        // andes_assert(in_recurse) guard.
+        __device__ explicit RecurseContext(const base& b) : base(b) { this->in_recurse = true; }
+
+        // No override of subtask() — we deliberately inherit
+        // TaskPathContext::subtask(...) and subtask(DIMS<M>, ...) so the
+        // det_view_setup_for_subtask / det_aggregate_view_setup_for_subtask
+        // helpers run for recurse-with-deterministic_reduce and
+        // recurse-with-deterministic_aggregate chains. The type-level
+        // discrimination "subtask only legal inside recurse" is still
+        // provided by the runtime in_recurse check (set to true here, set
+        // to false on bare TaskPathContext).
+    };
+
+    // Build a RecurseContext directly (used by RecurseTask::run, which
+    // doesn't first build a TaskPathContext).
+    template<typename FlowTaskType>
+    __device__ auto make_recurse_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) {
+        auto base = make_context(task, allocator, round, tid, block_id);
+        return RecurseContext<FlowTaskType>{base};
+    }
+
 private:
     // Step 4: Type-level transformation for subflow holders
     template<typename Holder>
@@ -835,21 +893,46 @@ public:
 
         assert(d_out_ptr != nullptr);
 
-        // Allocate and construct in a single kernel using global allocator
+        // Allocate and construct in a single kernel using global allocator.
+        // We deliberately surface both kinds of failure as exceptions instead
+        // of returning nullptr: any later kernel launch (submit_with_future_kernel,
+        // …) takes `this` by pointer and dereferences it unconditionally, so a
+        // silent null here gets masked downstream by a cudaErrorIllegalAddress
+        // on `task_path->set_executor(...)` — hiding the real cause.
+        //   1. Kernel launch / sync error: e.g. cudaErrorSymbolNotFound when
+        //      the global allocator's boot kernel symbol can't be resolved
+        //      (broken Gallatin patch, anon-namespace TU mismatch under
+        //      -rdc=true + -O>0). Anything that makes the synchronize return
+        //      non-success.
+        //   2. global_malloc returning null inside the kernel: the allocator
+        //      either ran out of headroom or wasn't initialised. The kernel
+        //      writes nullptr to out_ptr in that case.
         allocate_and_construct_taskpath_kernel<TaskPath, injected_chain_type><<<1, 1>>>(d_out_ptr, injected);
-        cudaDeviceSynchronize();
-        
-        // Copy the result back to host
+        cudaError_t setup_err = cudaDeviceSynchronize();
+
         TaskPath* d_task_path = nullptr;
         cudaMemcpy(&d_task_path, d_out_ptr, sizeof(TaskPath*), cudaMemcpyDeviceToHost);
-        
-        // Free the temporary pointer storage
         cudaFree(d_out_ptr);
-        
-        if (d_task_path == nullptr) {
-            printf("ERROR: Failed to allocate TaskPath on device\n");
+
+        if (setup_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("TaskPath setup kernel failed: ") +
+                cudaGetErrorString(setup_err) +
+                ". Check that init_global_allocator() succeeded — if its boot "
+                "kernel returned cudaErrorSymbolNotFound, the allocator was "
+                "not fully initialised (a common cause is an anonymous-"
+                "namespace mismatch in the allocator header under -rdc=true "
+                "+ -O>0).");
         }
-        
+        if (d_task_path == nullptr) {
+            throw std::runtime_error(
+                "TaskPath allocation returned nullptr from "
+                "allocate_and_construct_taskpath_kernel: global_malloc() "
+                "failed on device. Ensure init_global_allocator() ran "
+                "before submitting a flow, and that the allocator has "
+                "enough headroom for the TaskPath instance.");
+        }
+
         return d_task_path;
     }
     

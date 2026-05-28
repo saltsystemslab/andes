@@ -19,3 +19,7 @@ TEST_F(WaveInWhileLoopTest, WaveMultipleRelaunchesBody) {
 TEST_F(WaveInWhileLoopTest, LightSelectorWaveBody) {
     EXPECT_EQ(test_light_selector_wave_body(), 1);
 }
+
+TEST_F(WaveInWhileLoopTest, StaticSelectorWaveBody) {
+    EXPECT_EQ(test_static_selector_wave_body(), 1);
+}

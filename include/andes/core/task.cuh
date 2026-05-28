@@ -103,6 +103,142 @@ struct FindOperationIndex {
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindAggregateIndex = FindOperationIndex<operator_type::AGGREGATE, HolderChain, StartIdx, NumHolders>;
 
+/// Variadic core: returns the first arg from any parameter pack of size
+/// >= 1. CudaTuple uses `.apply()` to spread its elements into this
+/// functor; non-tuple values call it directly with a single arg (so the
+/// pack-of-one trivially returns the value itself). Wrapped in a struct
+/// rather than a lambda because nvcc disallows generic extended
+/// __host__ __device__ lambdas — and the struct keeps the parameter
+/// pack scaling to tuples of any arity.
+struct FirstOfPack {
+    template<typename First, typename... Rest>
+    __host__ __device__ constexpr auto operator()(First first, Rest...) const {
+        return first;
+    }
+};
+
+/// Aggregate field-count probe. Uses the classic `universal_init` SFINAE
+/// trick: a class with an implicit conversion to any type, used to brace-
+/// initialise the target. `T{any{}, any{}, ...}` is well-formed iff T can
+/// accept that many initialisers — which holds for aggregates with N or
+/// more declared fields (extras default-init when N is below the count).
+///
+/// Combined with the largest-first ladder below, this finds the EXACT
+/// field count for an aggregate (the maximum N for which N+1 initialisers
+/// no longer compiles).
+struct first_field_universal_init {
+    template<typename U> constexpr operator U() const noexcept;
+};
+
+template<typename T, size_t N, typename Indices = std::make_index_sequence<N>, typename = void>
+struct is_brace_constructible_n : std::false_type {};
+
+template<typename T, size_t N, size_t... Is>
+struct is_brace_constructible_n<T, N, std::index_sequence<Is...>,
+    std::void_t<decltype(T{((void)Is, first_field_universal_init{})...})>>
+    : std::true_type {};
+
+template<typename T, size_t N>
+inline constexpr bool is_brace_constructible_n_v = is_brace_constructible_n<T, N>::value;
+
+/// Exact aggregate field count in [1..8], else 0 (meaning "not in range,
+/// use slow path"). We search for the unique N where `T{N initialisers}`
+/// compiles AND `T{N+1 initialisers}` fails. That excludes both
+/// over-estimates (an N-field struct where extras default-init makes
+/// `T{N-K args}` compile for any K <= N) and out-of-range types: a
+/// 9-field aggregate has `T{8 args}` succeeding (9th default-init'd) so
+/// a naive max-search returns 8, but `auto [a,b,c,d,e,f,g,h] = v` would
+/// then fail because the structured binding requires EXACTLY 9 names
+/// for a 9-field aggregate. The N+1-fails clause catches that.
+template<typename T, size_t Probe>
+struct aggregate_field_count_at_or_below
+    : std::integral_constant<size_t,
+        (is_brace_constructible_n_v<T, Probe>
+         && !is_brace_constructible_n_v<T, Probe + 1>)
+            ? Probe
+            : aggregate_field_count_at_or_below<T, Probe - 1>::value> {};
+
+template<typename T>
+struct aggregate_field_count_at_or_below<T, 0> : std::integral_constant<size_t, 0> {};
+
+template<typename T>
+inline constexpr size_t aggregate_field_count_v =
+    aggregate_field_count_at_or_below<T, 8>::value;
+
+/// Extract the FIRST field of a value type for the reducer-first-writer
+/// check. The REDUCE handler compares `first_field_of(old_value)` to
+/// `first_field_of(default_value())` to decide whether the calling thread
+/// was the unique first writer of the accumulator. Using the whole value
+/// is unsafe for multi-field reducers because separate per-field atomics
+/// can race — see the comment at the call site (andes_fuzz bugs #8 + #11).
+///
+/// Three viable code shapes covered by the fast path:
+///   - `CudaTuple<Ts...>`     — unpack via `.apply(FirstOfPack{})`
+///   - Built-in scalar         — value IS its own first field
+///   - Aggregate struct (1..8 fields) — structured-binding decomposition
+///     after probing the field count via `aggregate_field_count_v`. This
+///     lets opaque multi-field reducers (e.g. `Pair{int a, int b}` with
+///     legacy `accumulate(Pair*, Pair) -> Pair`) get the cheap value-
+///     compare gate the runtime relies on for unique-writer detection.
+///
+/// Anything else falls through to whole-value compare and the REDUCE
+/// handler takes the unconditional-`try_finalize()` slow path (correct
+/// but pays one atomicCAS per block-rank-0 thread). The
+/// `is_first_field_decomposable_v` predicate below tells the runtime
+/// when the fast path is safe.
+///
+/// Convention: when the user reducer's `accumulate()` performs multiple
+/// atomic ops, the FIRST atomic in source order must correspond to the
+/// FIRST field of the returned value (e.g. the first atomicAdd targets
+/// `acc->a` and the return is `{a, b}` not `{b, a}`). Reducers that
+/// violate this convention may fail unique-writer detection.
+template<typename T>
+__host__ __device__ constexpr auto first_field_of(const T& v) {
+    if constexpr (is_cuda_tuple_v<T>) {
+        return v.apply(FirstOfPack{});
+    } else if constexpr (std::is_arithmetic_v<T>) {
+        return v;
+    } else if constexpr (std::is_aggregate_v<T>) {
+        constexpr size_t N = aggregate_field_count_v<T>;
+        if constexpr      (N == 1) { auto& [a] = v; return a; }
+        else if constexpr (N == 2) { auto& [a, b] = v; return a; }
+        else if constexpr (N == 3) { auto& [a, b, c] = v; return a; }
+        else if constexpr (N == 4) { auto& [a, b, c, d] = v; return a; }
+        else if constexpr (N == 5) { auto& [a, b, c, d, e] = v; return a; }
+        else if constexpr (N == 6) { auto& [a, b, c, d, e, f] = v; return a; }
+        else if constexpr (N == 7) { auto& [a, b, c, d, e, f, g] = v; return a; }
+        else if constexpr (N == 8) { auto& [a, b, c, d, e, f, g, h] = v; return a; }
+        else                       { return v; }  // 0 fields or > 8 — slow path
+    } else {
+        return v;
+    }
+}
+
+/// True when `first_field_of(T)` returns a strict subobject (or the value
+/// itself, for scalars and CudaTuple). False for opaque types we can't
+/// decompose — the REDUCE handler then uses the unconditional
+/// `try_finalize()` slow path instead of relying on value-compare.
+///
+/// Dispatched via partial specialization rather than a single
+/// `inline constexpr bool ... = A || B || (C && D)` expression on purpose:
+/// the latter ODR-uses `aggregate_field_count_v<T>` for EVERY T it sees,
+/// which triggered eager template instantiation that conflicted with
+/// later-defined flow machinery in the same TU during testing. The
+/// specialization below only instantiates `aggregate_field_count_v<T>`
+/// when `is_aggregate_v<T>` is actually true.
+template<typename T, bool = std::is_aggregate_v<T>>
+struct is_first_field_decomposable
+    : std::bool_constant<is_cuda_tuple_v<T> || std::is_arithmetic_v<T>> {};
+
+template<typename T>
+struct is_first_field_decomposable<T, /*is_aggregate=*/true>
+    : std::bool_constant<(aggregate_field_count_v<T> >= 1)
+                       && (aggregate_field_count_v<T> <= 8)> {};
+
+template<typename T>
+inline constexpr bool is_first_field_decomposable_v =
+    is_first_field_decomposable<T>::value;
+
 /// Convenience alias for finding REDUCE operations
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindReduceIndex = FindOperationIndex<operator_type::REDUCE, HolderChain, StartIdx, NumHolders>;
@@ -1714,11 +1850,38 @@ public:
                     }
                 }
 
-                ctx.in_recurse = true;
-                ctx.det_subtask_count = 0;  // reset per body invocation (per-tid)
-                auto result = apply_holder(holder, current_args, ctx);
-                ctx.in_recurse = false;
-                // Only wrap in ArgPack if it's not already an ArgPack
+                // Lift ctx into the recurse-flavoured context type so the
+                // user's functor body sees `ctx.subtask(...)`. Operators
+                // OUTSIDE recurse (transform/filter/etc.) see the bare
+                // TaskPathContext which has no subtask method — a misplaced
+                // ctx.subtask call is therefore a compile-time error.
+                //
+                // Per-body reset: each invocation starts with subtask_count=0
+                // and a fresh (lazy) chain. The values inherited from the
+                // parent task describe a DIFFERENT body's chain.
+                ctx.det_subtask_count = 0;
+                ctx.det_subtask_chain = nullptr;
+
+                using CtxT = std::decay_t<decltype(ctx)>;
+                auto invoke = [&]() {
+                    if constexpr (std::is_same_v<CtxT, DummyContext>) {
+                        return apply_holder(holder, current_args, ctx);
+                    } else {
+                        using TPCleanT = std::remove_reference_t<TaskPathType>;
+                        using FlowTaskCleanT = std::remove_reference_t<decltype(*this)>;
+                        typename TPCleanT::template RecurseContext<FlowTaskCleanT> rctx{ctx};
+                        auto r = apply_holder(holder, current_args, rctx);
+                        // Sync base-class state (filter_passed, was_skipped, …)
+                        // back onto ctx. RecurseContext adds no new data
+                        // members, so the slice-assign is a flat copy of all
+                        // TaskPathContext fields (incl. det_subtask_count
+                        // and det_subtask_chain that the body populated).
+                        static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(ctx) =
+                            static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(rctx);
+                        return r;
+                    }
+                };
+                auto result = invoke();
                 if constexpr (is_arg_pack_v<decltype(result)>) {
                     return execute_chain<Index + 1>(result, ctx);
                 } else {
@@ -2747,12 +2910,60 @@ public:
                 if (ctx.get_block_rank() == 0) {
                     auto old_value = current_args.apply_with_context(reducer, ctx);
 
-                    // Determine if this thread should spawn continuation
+                    // Determine which thread spawns the EXTRACT continuation.
+                    // Exactly one thread per task must call try_finalize() OR
+                    // pass the value-compare gate, otherwise the future stays
+                    // unset and finalize_all() flips it to skipped — the caller
+                    // silently sees zero-init (andes_fuzz bugs #8 and #11).
+                    //
+                    // The value-compare is an optimisation: "the unique thread
+                    // whose accumulate() returned the accumulator's pre-add
+                    // identity is the first writer, so only it needs to call
+                    // the atomicCAS-based try_finalize()." It's safe for
+                    // value_types we can decompose to a single discriminator —
+                    // built-in scalars (the value IS its own first field), and
+                    // CudaTuple (extract get<0>() via first_field_of). For
+                    // those types every other thread short-circuits cheaply.
+                    //
+                    // For an OPAQUE USER STRUCT (e.g. Pair{int a, int b}) the
+                    // optimisation is unsafe: when accumulate() does N
+                    // independent atomicAdds, N different threads each "win"
+                    // one field's atomic. first_field_of() can't decompose the
+                    // struct, so it falls back to whole-value compare — and
+                    // NO thread sees the full identity. Result: race-window
+                    // produces a skipped future (bug #8) or a stale-looking
+                    // wrong sum if the EXTRACT chain runs from the wrong code
+                    // path (bug #11).
+                    //
+                    // Fix: when we can't decompose the value type, drop the
+                    // value-compare and have every block-rank-0 thread call
+                    // try_finalize() unconditionally. atomicCAS guarantees a
+                    // unique winner regardless of accumulate's per-field
+                    // race. Cost: one extra atomicCAS per block-rank-0 thread
+                    // per task (typically 32-256, negligible next to the
+                    // existing accumulator atomics).
                     bool should_finalize;
                     if (meta->guaranteed_first) {
                         should_finalize = ctx.is_first;
                     } else {
-                        should_finalize = (old_value == reducer_type::default_value()) && reducer.try_finalize();
+                        using old_t = std::decay_t<decltype(old_value)>;
+                        if constexpr (is_first_field_decomposable_v<old_t>) {
+                            // Fast path: pick a single scalar discriminator
+                            // via first_field_of (CudaTuple get<0>, scalar
+                            // identity, or aggregate structured-binding).
+                            // Exactly one thread sees first_field == identity,
+                            // so try_finalize() is only paid once.
+                            const auto old_first    = first_field_of(old_value);
+                            const auto default_first = first_field_of(reducer_type::default_value());
+                            should_finalize = (old_first == default_first) && reducer.try_finalize();
+                        } else {
+                            // Slow path: opaque non-aggregate (>8 fields, or
+                            // a non-aggregate class type). Rely on the
+                            // atomicCAS in try_finalize() for unique-writer
+                            // guarantee. Costs one atomicCAS per block-rank-0
+                            // thread per task.
+                            should_finalize = reducer.try_finalize();
+                        }
                     }
 
                     if (should_finalize) {

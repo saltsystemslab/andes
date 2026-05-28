@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "device_flow_wrapper.h"
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
@@ -96,7 +103,7 @@ struct DeviceFlowTransformOp {
 // This test just verifies that device-side flow construction + submit compiles
 // and doesn't crash.
 
-__global__ void device_flow_simple_kernel(TestExecutor* executor, int* result) {
+static __global__ void device_flow_simple_kernel(TestExecutor* executor, int* result) {
     if (threadIdx.x == 0) {
         auto f = flow(executor)
             .transform(AddOne{})

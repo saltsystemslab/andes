@@ -50,9 +50,12 @@ struct has_commit<T, std::enable_if_t<has_identity<T>::value,
 template<typename T>
 static constexpr bool reducer_has_fast_path_v = has_identity<T>::value && has_combine<T>::value && has_commit<T>::value;
 
-// True if T is already wrapped (ReducerWrapper / LambdaReducer). Both tag
-// themselves with `using andes_reducer_wrapper_tag = void` so flow.reduce()
-// doesn't double-wrap them.
+// True if T is already wrapped (ReducerWrapper / LambdaReducer / etc.).
+// Both ReducerWrapper and LambdaReducer tag themselves with
+// `using andes_reducer_wrapper_tag = void` so flow.reduce()'s auto-wrap
+// logic doesn't double-wrap them. Tag-based detection (rather than a
+// hardcoded list of specializations) keeps the wrapper trait extensible
+// without touching this file.
 template<typename T, typename = void>
 struct is_reducer_wrapper : std::false_type {};
 
@@ -62,41 +65,144 @@ struct is_reducer_wrapper<T, std::void_t<typename T::andes_reducer_wrapper_tag>>
 template<typename T>
 static constexpr bool is_reducer_wrapper_v = is_reducer_wrapper<T>::value;
 
+// Reducer detection for the .reduce() call-site diagnostic. The framework's
+// actual hard requirement (see flow_types.cuh ComputeFlowResult for REDUCE)
+// is that the reducer has a `get_result()` instance method — the fast-path
+// statics (identity/combine/commit) and the legacy statics (accumulate/
+// get_default) are optimization hints, not validity gates. Atomic-per-thread
+// reducer structs with `operator()(ctx, value)` + `get_result()` are valid
+// even without any of those statics.
+template<typename T, typename = void>
+struct reducer_has_get_result : std::false_type {};
+template<typename T>
+struct reducer_has_get_result<T, std::void_t<decltype(std::declval<T>().get_result())>> : std::true_type {};
+
+/// A type is considered a valid Andes reducer if it has `get_result()` —
+/// that's what the executor actually calls to extract the reduction's value —
+/// OR it's already a wrapped reducer (ReducerWrapper / LambdaReducer / etc.
+/// detected via the `andes_reducer_wrapper_tag` member).
+template<typename T>
+static constexpr bool is_andes_reducer_v =
+    reducer_has_get_result<std::remove_cv_t<std::remove_reference_t<T>>>::value ||
+    is_reducer_wrapper_v<std::remove_cv_t<std::remove_reference_t<T>>>;
+
+
+// SFINAE-detect whether UserReducer exposes a static get_default(). Used
+// alongside `has_identity` to support both the new identity()-based
+// reducer shape and the legacy get_default() one.
+template<typename T, typename = void>
+struct has_get_default : std::false_type {};
+template<typename T>
+struct has_get_default<T, std::void_t<decltype(T::get_default())>> : std::true_type {};
+
+// Pick value_type from whichever of identity() / get_default() the
+// UserReducer provides. Both shapes are static methods returning the
+// reducer's working type.
+template<typename T, typename = void>
+struct reducer_value_type_of { using type = decltype(T::get_default()); };
+template<typename T>
+struct reducer_value_type_of<T, std::enable_if_t<has_identity<T>::value>> {
+    using type = decltype(T::identity());
+};
 
 template<typename UserReducer>
 struct ReducerWrapper {
-    static_assert(reducer_has_fast_path_v<UserReducer>,
-        "ReducerWrapper requires the user struct to provide static identity(), "
-        "combine(value_type, value_type), and commit(value_type*, value_type) "
-        "methods. The legacy accumulate() / get_default() interface has been "
-        "removed — migrate by splitting accumulate into combine + commit and "
-        "renaming get_default to identity.");
+    static_assert(has_identity<UserReducer>::value || has_get_default<UserReducer>::value,
+        "ReducerWrapper requires UserReducer to expose either a static "
+        "identity() (preferred) or a static get_default() (legacy). The "
+        "operator() body dispatches between the fast-path "
+        "combine()+commit() interface and the legacy accumulate() interface "
+        "based on whether commit() is present.");
 
     // Marker so flow.reduce()'s auto-wrap logic doesn't double-wrap us.
     using andes_reducer_wrapper_tag = void;
 
-    using value_type = decltype(UserReducer::identity());
+    using value_type = typename reducer_value_type_of<UserReducer>::type;
 
     value_type accumulator;
     uint32_t finalized = 0;
 
-    // Default ctor is __host__ __device__ so flow.reduce()'s host-side
-    // auto-wrap (`ReducerWrapper<F>{}`) compiles. UserReducer::identity()
-    // is itself __host__ __device__ static, so it's safe to call from
-    // either side.
-    __host__ __device__ ReducerWrapper() : accumulator(UserReducer::identity()) {}
+    // Body-init (rather than member-init) is load-bearing: NVCC 12.8
+    // miscompiles a member-init that names anything other than a
+    // constant — silent runtime crash on the first launch, even when
+    // value_type is a trivial scalar. value_type must therefore be
+    // default-constructible; CudaTuple<Ts...> provides a default ctor
+    // (Ts{}...) for non-empty Ts, so multi-field reducers can still use
+    // it as their accumulator type.
+    //
+    // Both __host__ and __device__ qualifications so flow.reduce()'s
+    // host-side auto-wrap (`ReducerWrapper<F>{}`) compiles. The
+    // identity()/get_default() statics are themselves __host__ __device__,
+    // so calling them from either side is safe.
+    __host__ __device__ ReducerWrapper() {
+        if constexpr (has_identity<UserReducer>::value) {
+            accumulator = UserReducer::identity();
+        } else {
+            accumulator = UserReducer::get_default();
+        }
+    }
+
+    // Detect whether UserReducer::accumulate accepts (value_type*, Vs...)
+    // verbatim. Plain SFINAE via void_t — avoids the C++20 `requires` form
+    // inside `if constexpr` (NVCC 12.8 silently miscompiles that into a
+    // crash on the first launch).
+    template<typename U, typename = void, typename... Vs>
+    struct accumulate_takes_pack : std::false_type {};
+
+    template<typename U, typename... Vs>
+    struct accumulate_takes_pack<U, std::void_t<
+        decltype(std::declval<U&>().accumulate(std::declval<value_type*>(), std::declval<Vs>()...))
+    >, Vs...> : std::true_type {};
 
     /// Called by the flow system's REDUCE operation for each thread.
-    template<typename Context>
-    __device__ value_type operator()(Context& ctx, value_type value) {
-        value_type old = accumulator;
-        UserReducer::commit(&accumulator, value);
-        return old;
+    ///
+    /// Variadic to support two ways of writing the same multi-field
+    /// reducer:
+    ///   - PACKED: accumulate takes a single value_type arg
+    ///     (e.g. `(CudaTuple<int,int>* acc, CudaTuple<int,int> value)`).
+    ///     The wrapper packs the N upstream scalars into value_type
+    ///     via the SFINAE fallback below.
+    ///   - DUAL VALUE / N-ARG: accumulate takes N scalar args directly
+    ///     (e.g. `(CudaTuple<int,int>* acc, int a, int b)`). The
+    ///     wrapper forwards the scalars verbatim.
+    ///
+    /// The flow system recursively flattens CudaTuples at every stage
+    /// boundary (see arg_pack.cuh:apply_flattened_impl), so both reducer
+    /// shapes see the SAME upstream arg pack — the difference lives in
+    /// the reducer's accumulate signature, which we dispatch on via
+    /// `accumulate_takes_pack`. Single-scalar reducers (SumReducerInt,
+    /// MinReducerInt, …) trivially fit the `Vs... = {scalar}` verbatim
+    /// case.
+    template<typename Context, typename... Vs>
+    __device__ auto operator()(Context& ctx, Vs... vs) {
+        if constexpr (has_commit<UserReducer>::value) {
+            static_assert(sizeof...(Vs) == 1,
+                "fast-path reducers (commit + combine) require a single "
+                "value_type input — multi-arg upstream shapes need the "
+                "legacy accumulate() API");
+            value_type old = accumulator;
+            UserReducer::commit(&accumulator, vs...);
+            return old;
+        } else {
+            UserReducer user;
+            if constexpr (accumulate_takes_pack<UserReducer, void, Vs...>::value) {
+                return user.accumulate(&accumulator, vs...);
+            } else {
+                value_type packed{vs...};
+                return user.accumulate(&accumulator, packed);
+            }
+        }
     }
 
     __device__ value_type get_result() const { return accumulator; }
 
-    __device__ static value_type default_value() { return UserReducer::identity(); }
+    __device__ static value_type default_value() {
+        if constexpr (has_identity<UserReducer>::value) {
+            return UserReducer::identity();
+        } else {
+            return UserReducer::get_default();
+        }
+    }
 
     __device__ bool try_finalize() {
         unsigned int old = atomicCAS((unsigned int*)&finalized, 0, 1);

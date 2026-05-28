@@ -8,14 +8,14 @@ This guide walks you through building and running your first Andes flow. You wil
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/core/andes_system.cuh>
+#include <andes/utils/scoped_runtime.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = Executor<GpuTaskBase*>;
+using TestExecutor = Executor<>;
 ```
 
-`<andes/core/andes_system.cuh>` brings in `AndesSystem`, the RAII guard that boots the Gallatin allocator and the executor together.
+`<andes/utils/scoped_runtime.cuh>` brings in `scoped_runtime`, the RAII guard that boots the Gallatin allocator. `Executor<>` uses the default template parameter `GpuTaskBase*` — the only specialization the framework actually supports.
 
 ## Step 2: Define Operations
 
@@ -39,25 +39,35 @@ struct MultiplyTwo {
 
 Functors must be **stateless** — no host-side captures. Use struct fields if you need parameters.
 
+You can also write each operation as a `__device__` lambda for less
+boilerplate:
+
+```cpp
+auto add_one      = [] __device__ (auto& ctx, int x) { return wrap(x + 1); };
+auto multiply_two = [] __device__ (auto& ctx, int x) { return wrap(x * 2); };
+```
+
+The lambda and struct forms compose freely — every operator accepts
+both. See [Writing Functors](../concepts/writing-functors.md) for the
+detailed comparison, capture rules, and the two spots where a struct is
+still required (`make_reducer` and `ctx.subtask`).
+
 ## Step 3: Boot the Runtime
 
-`AndesSystem` initializes Gallatin and creates the executor in one move. The destructor tears both down when the object leaves scope, so cleanup is always paired with construction:
+`scoped_runtime` is one RAII guard for the whole runtime — Gallatin pool and every executor built inside the scope. Construct one near the top of `main` and the destructor handles cleanup in reverse order:
 
 ```cpp
 int main() {
-    AndesSystem<TestExecutor> sys;          // 8 GB pool, sensible defaults
-    TestExecutor* executor = sys.executor;
+    andes::scoped_runtime rt(8ULL << 30);   // 8 GB Gallatin pool
+
+    TestExecutor* executor = TestExecutor::builder()
+        .max_threads_per_task(4)
+        .tasks_per_queue(100)
+        .pool_capacity(640)
+        .build();                            // auto-registered with rt
 ```
 
-Need different sizing? Fill in an `AndesParams` and pass it to the constructor:
-
-```cpp
-AndesParams params;
-params.gallatin_bytes  = 4ULL << 30;   // 4 GB Gallatin pool
-params.n_queues        = 11;           // task-size buckets (2^0 … 2^10 threads/task)
-params.tasks_per_queue = 1'000'000;
-AndesSystem<TestExecutor> sys{params};
-```
+The builder defaults are sane for examples; tune `max_threads_per_task`, `tasks_per_queue`, and `pool_capacity` when you scale up. Build as many executors as you like — every executor created within the scope is freed at scope exit, before the Gallatin pool is released.
 
 ## Step 4: Build the Flow
 
@@ -110,7 +120,7 @@ After `launch_tasks()` returns, every future is ready:
 }
 ```
 
-That's the whole program. The executor and allocator get cleaned up when `sys` goes out of scope.
+That's the whole program. `rt`'s destructor frees the executor first, then the Gallatin pool — no manual cleanup.
 
 ## Complete Example
 
@@ -120,11 +130,11 @@ This is `examples/simple_transform_chain.cu` end-to-end:
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/core/andes_system.cuh>
+#include <andes/utils/scoped_runtime.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = Executor<GpuTaskBase*>;
+using TestExecutor = Executor<>;
 
 struct AddOne {
     template<typename Context>
@@ -141,8 +151,13 @@ struct MultiplyTwo {
 };
 
 int main() {
-    AndesSystem<TestExecutor> sys;
-    TestExecutor* executor = sys.executor;
+    andes::scoped_runtime rt(8ULL << 30);
+
+    TestExecutor* executor = TestExecutor::builder()
+        .max_threads_per_task(4)
+        .tasks_per_queue(100)
+        .pool_capacity(640)
+        .build();
 
     auto my_flow = flow(executor)
         .transform(AddOne{})
@@ -152,10 +167,10 @@ int main() {
     auto handle    = finalized.submit(42);
     executor->launch_tasks();
 
-    auto result_tuple = handle.get();
-    int result = result_tuple.template get<0>();
+    int result = handle.get();
 
     printf("Result: %d (expected 86)\n", result);
+
     return (result == 86) ? 0 : 1;
 }
 ```

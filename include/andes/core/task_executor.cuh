@@ -16,6 +16,7 @@
 #include <andes/utils/andes_stats.cuh>
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
+#include <andes/utils/scoped_runtime.cuh>
 #include <andes/core/holder_queue.cuh>
 
 
@@ -25,6 +26,18 @@
 
 #ifndef ANDES_ONE_TASK_KERNEL
 #define ANDES_ONE_TASK_KERNEL 1
+#endif
+
+// Queues whose threads_per_task meets or exceeds this threshold get the
+// CDP2 recursive dispatcher regardless of n_tasks.
+#ifndef ANDES_LARGE_TASK_THRESHOLD
+#define ANDES_LARGE_TASK_THRESHOLD (128ULL * 1024ULL * 1024ULL)
+#endif
+
+// Max task kernels launched per recursive dispatcher invocation.
+// Keeps the CUDA hardware launch queue from overflowing.
+#ifndef ANDES_LARGE_TASK_DISPATCH_BATCH
+#define ANDES_LARGE_TASK_DISPATCH_BATCH 16
 #endif
 
 #ifndef ANDES_REDUCE_USE_TREE
@@ -349,6 +362,51 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 
 
 
+// Virtual-dispatch kernel for a single task at a specific task_id offset.
+// Grid-stride kernel for the virtual-dispatch path through
+// dispatch_large_tasks_kernel. Mirrors process_single_task_kernel's
+// (tasks_per_block, local_task, block_rank) decomposition so that for
+// block_size > 1, all `bs` threads of one logical task are co-located
+// in a single CUDA block — preserving __syncthreads() / shared-memory
+// semantics that intra-task code relies on. The caller caps the grid
+// at max_blocks(); the outer grid-stride loop covers any logical-task
+// remainder.
+template <typename Executor>
+__global__ void process_tasks_kernel_single(Executor* executor, uint32_t round, uint32_t queue_id,
+                                             uint32_t smem_bytes, uint64_t task_id) {
+    extern __shared__ uint32_t smem[];
+    auto allocator = executor->init_allocator(&smem[0], smem_bytes);
+    __threadfence();
+
+    auto task = executor->get_task(round, queue_id, task_id);
+    andes_assert(task != nullptr, "Bad task in large task single dispatch\n");
+
+    uint32_t bs = task->block_size;
+    uint64_t n_logical_tasks = (uint64_t)task->n_threads_in_task;
+
+    uint32_t tasks_per_block = blockDim.x / (bs > 0 ? bs : 1U);
+    if (tasks_per_block == 0) tasks_per_block = 1;
+    uint32_t local_task = threadIdx.x / (bs > 0 ? bs : 1U);
+    uint32_t block_rank = threadIdx.x % (bs > 0 ? bs : 1U);
+
+    for (uint64_t base = (uint64_t)blockIdx.x * tasks_per_block;
+         base < n_logical_tasks;
+         base += (uint64_t)gridDim.x * tasks_per_block) {
+
+        uint64_t lt = base + local_task;
+        if (lt < n_logical_tasks && threadIdx.x < tasks_per_block * bs) {
+            task->run(allocator, round, lt, block_rank);
+        }
+
+        __syncthreads();
+        if (threadIdx.x == 0) allocator.reset();
+        __syncthreads();
+    }
+
+    __threadfence();
+}
+
+
 // Grid-stride kernel for single-task queues (fallback path).
 // Task pointer passed directly to avoid queue re-derivation.
 template <typename Executor>
@@ -377,6 +435,59 @@ __global__ void process_single_task_kernel(Executor * executor, GpuTaskBase* tas
         }
 
         __syncthreads();
+    }
+}
+
+
+// CDP2 recursive dispatcher for large-task queues (threads_per_task >= ANDES_LARGE_TASK_THRESHOLD).
+// Launches at most ANDES_LARGE_TASK_DISPATCH_BATCH task kernels as FireAndForget per invocation,
+// then tail-launches itself for the remainder, bounding the CUDA hardware launch queue depth.
+template <typename Executor>
+__global__ void dispatch_large_tasks_kernel(Executor* executor, uint32_t round, uint32_t queue_id,
+                                             uint64_t task_offset, uint64_t total_tasks,
+                                             uint64_t queue_threads_per_task) {
+    if (threadIdx.x != 0) return;
+
+    uint64_t batch_end = task_offset + ANDES_LARGE_TASK_DISPATCH_BATCH;
+    if (batch_end > total_tasks) batch_end = total_tasks;
+
+    for (uint64_t task_id = task_offset; task_id < batch_end; task_id++) {
+        auto task = executor->get_task(round, queue_id, task_id);
+        andes_assert(task != nullptr, "dispatch_large_tasks_kernel: null task at id ", task_id, "\n");
+
+        if (ANDES_ONE_TASK_KERNEL && task->run_direct != nullptr) {
+            uint64_t n_logical = task->n_threads_in_task;
+            uint32_t bs = task->block_size;
+            uint32_t tasks_per_cuda_block = Executor::ExecutorBlockSize / bs;
+            if (tasks_per_cuda_block == 0) tasks_per_cuda_block = 1;
+            uint64_t total_blocks_needed = (n_logical + tasks_per_cuda_block - 1) / tasks_per_cuda_block;
+
+            if (task->fast_reduce) {
+                task->launch_custom_kernel((void*)executor, round, n_logical,
+                                           (uint32_t)total_blocks_needed, executor->smem_bytes);
+            } else {
+                uint32_t max_b = executor->max_blocks();
+                uint64_t n_blocks = total_blocks_needed < max_b ? total_blocks_needed : max_b;
+                process_single_task_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(
+                    executor, task, task->run_direct, round, n_logical, executor->smem_bytes, bs, (uint32_t)n_blocks);
+            }
+        } else {
+            // Fallback: virtual dispatch for one task at task_id.
+            // Cap the grid at max_blocks() — process_tasks_kernel_single uses a
+            // grid-stride loop so all logical threads are covered regardless.
+            uint32_t max_b = executor->max_blocks();
+            uint64_t n_blocks_needed = (queue_threads_per_task - 1ULL) / Executor::ExecutorBlockSize + 1;
+            uint64_t n_blocks = n_blocks_needed < max_b ? n_blocks_needed : max_b;
+            process_tasks_kernel_single<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(
+                executor, round, queue_id, executor->smem_bytes, task_id);
+        }
+        ANDES_STATS_INC(stats_cdp_launches);
+    }
+
+    // Tail-launch self for the next batch; takes over our hardware-queue slot.
+    if (batch_end < total_tasks) {
+        dispatch_large_tasks_kernel<Executor><<<1, 1, 0, cudaStreamTailLaunch>>>(
+            executor, round, queue_id, batch_end, total_tasks, queue_threads_per_task);
     }
 }
 
@@ -478,13 +589,31 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                 }
 
             } else {
-                // Fallback: task doesn't support devirtualized dispatch
-                uint64_t n_threads = n_tasks_in_round * my_queue_threads_per_task;
-                uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
-                process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
+                // Fallback: task doesn't support devirtualized dispatch.
+                // Route through process_tasks_kernel_single with a grid
+                // capped at max_blocks() — otherwise a large queue (e.g.
+                // 128M threads_per_task) launches >500K blocks for one
+                // task, wasting hardware queue depth. The single-task
+                // grid-stride kernel covers all logical threads with
+                // any cap. (Was: uncapped process_tasks_kernel.)
+                uint32_t max_b = executor->max_blocks();
+                uint64_t n_blocks_needed = (my_queue_threads_per_task - 1ULL)
+                                           / Executor::ExecutorBlockSize + 1;
+                uint64_t n_blocks = n_blocks_needed < max_b ? n_blocks_needed : max_b;
+                process_tasks_kernel_single<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(
+                    executor, round, queue_id, executor->smem_bytes, 0);
                 ANDES_STATS_INC(stats_cdp_launches);
                 live_kernel_launches = 1;
             }
+
+        } else if (n_tasks_in_round != 0 && my_queue_threads_per_task >= ANDES_LARGE_TASK_THRESHOLD) {
+
+            // Large-task queue with multiple tasks: use the CDP2 recursive dispatcher
+            // to keep the CUDA hardware launch queue bounded.
+            dispatch_large_tasks_kernel<Executor><<<1, 1, 0, cudaStreamFireAndForget>>>(
+                executor, round, queue_id, 0, n_tasks_in_round, my_queue_threads_per_task);
+            ANDES_STATS_INC(stats_cdp_launches);
+            live_kernel_launches = 1;
 
         } else if (n_tasks_in_round != 0){
 
@@ -550,7 +679,9 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 #ifdef ANDES_STATS
             // Track drain volume per-round + total. Replaces a per-round
             // printf that became noisy once Phase 1/2/3 defer_free(N=1)
-            // landed (every aggregate flow now drains every round).
+            // landed (every aggregate flow now drains every round). Same
+            // motivation as main's deletion of the per-round printf; we
+            // simply route the data through the stats counters instead.
             uint32_t stats_slot = round % ANDES_STATS_MAX_ROUNDS;
             atomicAdd(&executor->stats_round_deferred_frees[stats_slot], deferred_frees);
             atomicAdd(&executor->stats_total_deferred_frees, deferred_frees);
@@ -660,7 +791,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
  *  - one queue accumulates new tasks
  *  - one queue releases tasks.
  */
-template <typename Task, uint32_t executorBlockSize=256>
+template <typename Task = GpuTaskBase*, uint32_t executorBlockSize=256>
 class Executor {
 public:
 
@@ -867,8 +998,10 @@ public:
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
 
         host_version->free_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
-        
-        return gpu_error::move_to_device(host_version);
+
+        auto* device_version = gpu_error::move_to_device(host_version);
+        scoped_runtime::register_executor(device_version);
+        return device_version;
 
     }
 
@@ -1154,8 +1287,11 @@ public:
     }
 
     __device__ bool verify_clean(){
-        printf("Debug assertions on, executor beginning cleanup check\n");
-
+        // Hook for future debug-mode cleanup invariants. Returns true
+        // unconditionally today; do NOT add a printf here — this fires
+        // from inside andes_assert at every controller-kernel cleanup
+        // round, which under Debug + a stress test (Bug11) means
+        // hundreds of thousands of lines of pure noise.
         return true;
     }
 

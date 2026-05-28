@@ -21,10 +21,9 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 
 | Component | Role |
 |---|---|
-| `GpuTaskBase` | Abstract base for any GPU task; used as the `Executor`'s template parameter (`Executor<GpuTaskBase*>`). Subclass directly only in the rare cases the flow operators don't cover — see [Custom Tasks](#custom-tasks--the-escape-hatch) |
-| `Executor<Task, BlockSize>` | On-device scheduler; owns queues and memory pool |
-| `AndesSystem<ExecutorType>` | RAII host wrapper: boots Gallatin + Executor, tears both down |
-| `AndesParams` | Configuration struct with sensible defaults |
+| `GpuTaskBase` | Abstract base for any GPU task; the `Executor`'s default template parameter (`Executor<>` == `Executor<GpuTaskBase*>`). Subclass directly only in the rare cases the flow operators don't cover — see [Custom Tasks](#custom-tasks--the-escape-hatch) |
+| `Executor<Task = GpuTaskBase*, BlockSize = 256>` | On-device scheduler; owns queues and memory pool. Builder API: `Executor<>::builder().build()` |
+| `scoped_runtime` | RAII host guard: boots Gallatin, owns every executor built within the scope, tears everything down in reverse order |
 | `flow(executor)` | Entry point for building declarative pipelines |
 | `FinalizedFlow` | A flow compiled and ready for submission |
 | `DeviceFuture` / handle | Async result placeholder; polled from host after `launch_tasks()` |
@@ -34,38 +33,30 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 
 ## Boot Sequence
 
-### Preferred: `AndesSystem` (RAII)
+### Preferred: `scoped_runtime` + `Executor::builder()`
 
 ```cpp
 #include <andes/andes.cuh>
 using namespace andes;
 
-using MyExecutor = Executor<GpuTaskBase*>;
+using MyExecutor = Executor<>;   // defaults to Executor<GpuTaskBase*>
 
 int main() {
-    // Boots Gallatin + Executor with defaults sized for H200-class GPUs.
-    AndesSystem<MyExecutor> sys;
+    andes::scoped_runtime rt(8ULL << 30);          // boots Gallatin (8 GB pool)
 
-    // Access the executor
-    MyExecutor* executor = sys.executor;
+    MyExecutor* executor = MyExecutor::builder()
+        .max_threads_per_task(1024)
+        .tasks_per_queue(1'000'000'000)
+        .pool_capacity(640)
+        .build();                                  // auto-registered with rt
 
     // ... build flows, launch tasks ...
 
-    // sys destructor frees executor + Gallatin automatically
+    // rt's destructor frees the executor first, then the Gallatin pool.
 }
 ```
 
-Custom parameters:
-
-```cpp
-AndesParams params;
-params.gallatin_bytes  = 4ULL << 30;   // 4 GB Gallatin
-params.n_queues        = 16;
-params.blocks_in_pool  = 8192;
-params.slots_per_block = 16384;
-
-AndesSystem<MyExecutor> sys{params};
-```
+Build as many executors inside one scope as you need — every one created via `builder()` (or `generate_on_device`) is registered for cleanup. The scope frees them in reverse-construction order before tearing down the allocator.
 
 ### Legacy: manual init/free
 
@@ -83,17 +74,16 @@ MyExecutor::free_on_device(executor);
 andes::free_global_allocator();
 ```
 
-### `AndesParams` defaults
+### Builder defaults
 
-| Field | Default | Meaning |
+| Builder method | Default | Meaning |
 |---|---|---|
-| `gallatin_bytes` | 8 GB | Total device memory for dynamic task allocation |
-| `seed` | 42 | Gallatin RNG seed |
-| `n_queues` | 32 | Sub-queues per MultiQueue; each doubles threads-per-task |
-| `tasks_per_queue` | 1 billion | Per-queue ring-buffer capacity (sequential, not simultaneous) |
-| `blocks_in_pool` | 16384 | Concurrent block capacity; pool = blocks × slots × 8 B ≈ 2 GB |
-| `slots_per_block` | 16384 | Task pointer slots per pool block |
-| `smem_bytes` | 8192 | Shared memory per executor thread block |
+| `scoped_runtime(pool_bytes)` | (no default; pass explicitly) | Bytes for the Gallatin device pool. 8 GiB is the typical value. |
+| `.max_threads_per_task(n)` | 1024 | Caps the MultiQueue sub-queue range (covers threads-per-task up to `n`). |
+| `.tasks_per_queue(n)` | 1'000'000'000 | Per-queue ring-buffer capacity. |
+| `.pool_capacity(n)` / `.pool_blocks(n)` | derived from defaults | Total task slots across the memory pool. |
+| `.slots_per_block(n)` | 1024 | Slots per pool block. |
+| `.smem_bytes(n)` | `EXECUTOR_SMEM_SIZE_DEFAULT` | Per-block shared-memory budget. |
 
 ---
 
@@ -354,7 +344,7 @@ executor->defer_free(ptr);   // freed after the current round completes
 - Flow-generated task objects — allocated from Gallatin by the framework; freed by the executor's cleanup kernel between rounds
 - Custom tasks (`GpuTaskBase` subclasses) — `global_malloc`'d by you; freed via `global_free` in `destroy()` or by the cleanup kernel
 - User-allocated buffers (from `global_malloc` inside a functor) — your responsibility; free explicitly or `defer_free`
-- `AndesSystem` — frees executor pool then Gallatin on destruction
+- `scoped_runtime` — frees every registered executor (LIFO) then Gallatin on destruction
 
 ---
 
@@ -454,8 +444,8 @@ flow(executor).transform(A{}).block<256>()
 ### `launch_tasks()` is blocking
 It calls `cudaDeviceSynchronize()` internally. Don't hold device locks or streams across `launch_tasks()`.
 
-### Single executor per Gallatin instance
-`AndesSystem` pairs one Gallatin allocator with one Executor. Multiple `AndesSystem` instances simultaneously would require separate GPU contexts or careful sequencing — don't overlap lifetimes.
+### Single `scoped_runtime` per process
+Gallatin is a global singleton, so only one `scoped_runtime` can be live at a time. You can build multiple executors *inside* one scope — they're all registered and freed together — but don't overlap `scoped_runtime` lifetimes.
 
 ### `ANDES_STATS` build flag
 Compile with `-DANDES_STATS` to enable per-round statistics (task counts, clock cycles, Gallatin segment usage). Call `Executor::print_stats(executor)` or `dump_stats(executor, "file.csv")` after `launch_tasks()`.

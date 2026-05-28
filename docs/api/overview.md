@@ -19,15 +19,17 @@ See [Flow Operators](operators.md) for all available operations.
 
 ### Executor
 
-Manages task queues and GPU execution. The recommended boot pattern is `AndesSystem`, which RAII-pairs the executor with the Gallatin allocator:
+Manages task queues and GPU execution. The recommended boot pattern is `scoped_runtime` paired with `Executor::builder()`; the scope owns both the Gallatin allocator and every executor built inside it:
 
 ```cpp
-using TestExecutor = Executor<GpuTaskBase*>;
-AndesSystem<TestExecutor> sys;          // 8 GB default Gallatin pool
-TestExecutor* executor = sys.executor;
+using TestExecutor = Executor<>;            // defaults to GpuTaskBase*
+
+andes::scoped_runtime rt(8ULL << 30);       // 8 GB Gallatin pool
+TestExecutor* executor = TestExecutor::builder().build();
+// rt's destructor frees the executor first, then the pool.
 ```
 
-Pass an `AndesParams` to override the queue count, pool sizing, or allocator budget. See [Quick Start](../getting-started/quickstart.md).
+Tune queue count, pool sizing, and shared-memory budget through builder methods (`.max_threads_per_task(...)`, `.tasks_per_queue(...)`, `.pool_capacity(...)`, `.smem_bytes(...)`). See [Quick Start](../getting-started/quickstart.md).
 
 ### CudaTuple
 

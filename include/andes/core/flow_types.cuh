@@ -217,15 +217,41 @@ struct ComputeHolderOutput {
     using type = typename ComputeResult<UnwrappedArgsTuple>::type;
 };
 
+// ─── Deferred signature check for passthrough specializations ────────
+// FOR_EACH / FILTER / RECURSE / WAVE / FRONTIER all forward Args...
+// unchanged and bypass `Holder::result_type_with_args`. To still emit a
+// friendly diagnostic on signature mismatch we run `assert_callable`
+// here, but first unwrap any `DeviceFuture<T>*` → `T` via
+// `SimpleUnwrapTuple` so the probe sees the same Args the lambda
+// actually receives at runtime — matching what the primary
+// ComputeHolderOutput template does before invoking
+// `result_type_with_args`. Without this unwrap the trace probes with
+// raw wrapped Args and false-positives on legitimate code.
+
+template<typename Lambda, typename Context, typename UnwrappedTuple>
+struct unwrapped_assert_callable;
+
+template<typename Lambda, typename Context, typename... UnwrappedArgs>
+struct unwrapped_assert_callable<Lambda, Context, CudaTuple<UnwrappedArgs...>> {
+    using ok = typename ::andes::diagnostics::assert_callable<
+        Lambda, Context, UnwrappedArgs...>::ok;
+};
+
 // Specialization for FOR_EACH: forwards arguments unchanged
 template<typename Lambda, size_t SourceIndex, uint32_t BlockSize, bool MayBeEmpty, bool MaySmemAlloc, typename Context, typename... Args>
 struct ComputeHolderOutput<for_each_holder<Lambda, SourceIndex, BlockSize, MayBeEmpty, MaySmemAlloc>, Context, Args...> {
+    using _signature_check = typename unwrapped_assert_callable<
+        Lambda, Context,
+        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for FILTER: forwards arguments unchanged
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    using _signature_check = typename unwrapped_assert_callable<
+        Lambda, Context,
+        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
     using type = CudaTuple<Args...>;
 };
 
@@ -236,6 +262,12 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync,
 // to downstream reducers.
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    // RECURSE propagates the body's return type to downstream ops. This is
+    // load-bearing for deterministic_reduce / deterministic_aggregate after
+    // a recurse (the body returns a value per ctx.subtask spawn and that
+    // value flows to the reducer / aggregate). main's pass-through-args
+    // variant would force every chain to inject a transform to surface the
+    // body's result.
     using holder_type = lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
 
@@ -254,12 +286,18 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync
 // Specialization for WAVE: forwards arguments unchanged (same as RECURSE)
 template<typename Lambda, typename Selector, uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize>, Context, Args...> {
+    using _signature_check = typename unwrapped_assert_callable<
+        Lambda, Context,
+        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
     using type = CudaTuple<Args...>;
 };
 
 // Specialization for FRONTIER: forwards arguments unchanged (same as RECURSE)
 template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize>, Context, Args...> {
+    using _signature_check = typename unwrapped_assert_callable<
+        Lambda, Context,
+        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
     using type = CudaTuple<Args...>;
 };
 

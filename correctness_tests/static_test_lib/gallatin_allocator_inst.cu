@@ -12,9 +12,9 @@
 // to make multi-TU test binaries unambiguous.
 static bool s_test_allocator_initialized = false;
 
-void andes_test_init_global_allocator(uint64_t num_bytes, uint64_t seed, bool print_info, bool running_calloc) {
+void andes_test_init_global_allocator(uint64_t num_bytes, uint64_t seed, bool print_info) {
     if (s_test_allocator_initialized) return;
-    andes::init_global_allocator(num_bytes, seed, print_info, running_calloc);
+    andes::init_global_allocator(num_bytes, seed, print_info);
     s_test_allocator_initialized = true;
 }
 

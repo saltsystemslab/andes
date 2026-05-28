@@ -32,6 +32,7 @@ nav:
     - Quick Start: getting-started/quickstart.md
   - Core Concepts:
     - Flow System: concepts/flow-system.md
+    - Writing Functors: concepts/writing-functors.md
     - Architecture: concepts/architecture.md
     - Task Execution: concepts/task-execution.md
     - Futures: concepts/futures.md

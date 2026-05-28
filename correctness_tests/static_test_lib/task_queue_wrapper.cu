@@ -1,3 +1,10 @@
+// ANDES_SPLIT_OK — auto-converted by scripts/make_wrapper_split_safe.py.
+//   * helper __global__ kernels are `static` (internal linkage)
+//   * init helpers (ensure_*/memsafe_*/andes_*) are `inline`
+//   * file-scope init-guard statics moved inside their inline owner.
+// If a build breaks: `git checkout` this file, then read
+// scripts/make_wrapper_split_safe.py for the assumed convention.
+
 #include "task_queue_wrapper.h"
 #include <andes/core/task_queue.cuh>
 #include <andes/utils/mem_pool.cuh>
@@ -14,13 +21,13 @@ struct SimpleTask {
     }
 };
 
-__global__ void bulk_enqueue_kernel(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks) {
+static __global__ void bulk_enqueue_kernel(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         queue->add_bulk_tasks(tasks, n_tasks);
     }
 }
 
-__global__ void verify_tasks_kernel(InternalTaskQueue<SimpleTask>* queue, int* results, uint64_t n_tasks) {
+static __global__ void verify_tasks_kernel(InternalTaskQueue<SimpleTask>* queue, int* results, uint64_t n_tasks) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < n_tasks) {
         SimpleTask task = queue->read_task(tid);
@@ -28,14 +35,14 @@ __global__ void verify_tasks_kernel(InternalTaskQueue<SimpleTask>* queue, int* r
     }
 }
 
-__global__ void concurrent_bulk_enqueue_kernel(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks_per_thread, int n_threads) {
+static __global__ void concurrent_bulk_enqueue_kernel(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks_per_thread, int n_threads) {
     int tid = threadIdx.x;
     if (tid < n_threads) {
         queue->add_bulk_tasks(&tasks[tid * n_tasks_per_thread], n_tasks_per_thread);
     }
 }
 
-__global__ void bulk_enqueue_parallel_kernel(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks) {
+static __global__ void bulk_enqueue_parallel_kernel(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks) {
 
     uint64_t __shared__ memory;
 
@@ -46,7 +53,7 @@ __global__ void bulk_enqueue_parallel_kernel(InternalTaskQueue<SimpleTask>* queu
     queue->add_bulk_tasks_parallel(tasks, n_tasks, &memory);
 }
 
-__global__ void bulk_enqueue_parallel_kernel_multi(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks, int i) {
+static __global__ void bulk_enqueue_parallel_kernel_multi(InternalTaskQueue<SimpleTask>* queue, SimpleTask* tasks, uint64_t n_tasks, int i) {
 
     uint64_t __shared__ memory;
 
@@ -445,13 +452,13 @@ int test_task_queue_bulk_parallel_multi_round(int offset) {
 }
 
 // Tests for uses_mempool=false
-__global__ void bulk_enqueue_kernel_no_pool(InternalTaskQueue<SimpleTask, false>* queue, SimpleTask* tasks, uint64_t n_tasks) {
+static __global__ void bulk_enqueue_kernel_no_pool(InternalTaskQueue<SimpleTask, false>* queue, SimpleTask* tasks, uint64_t n_tasks) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         queue->add_bulk_tasks(tasks, n_tasks);
     }
 }
 
-__global__ void verify_tasks_kernel_no_pool(InternalTaskQueue<SimpleTask, false>* queue, int* results, uint64_t n_tasks) {
+static __global__ void verify_tasks_kernel_no_pool(InternalTaskQueue<SimpleTask, false>* queue, int* results, uint64_t n_tasks) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid < n_tasks) {
         SimpleTask task = queue->read_task(tid);

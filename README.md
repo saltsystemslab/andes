@@ -1,6 +1,8 @@
 # Andes
 
-[![Build](https://github.com/SaltSystemsLab/andes/actions/workflows/build.yml/badge.svg)](https://github.com/SaltSystemsLab/andes/actions/workflows/build.yml)
+[![Compile](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-compile.json)](https://github.com/SaltSystemsLab/andes/commits/main)
+[![Tests](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-tests.json)](https://github.com/SaltSystemsLab/andes/commits/main)
+[![Sanitizer](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-sanitizer.json)](https://github.com/SaltSystemsLab/andes/commits/main)
 
 ![Andes Logo](logo.jpg)
 
@@ -25,25 +27,27 @@ Spawn 100 million tasks on the GPU and reduce them to a single value:
 
 ```cpp
 #include <andes/core/flow.cuh>
-#include <andes/core/andes_system.cuh>
-#include <andes/operations/reducer_wrapper.cuh>
+#include <andes/core/task_executor.cuh>
+#include <andes/utils/scoped_runtime.cuh>
+#include <andes/operations/lambda_reducer.cuh>
 
 using namespace andes;
-using MyExecutor = Executor<GpuTaskBase*>;
+using MyExecutor = Executor<>;   // defaults to Executor<GpuTaskBase*>
 
-AndesSystem<MyExecutor> sys;
+scoped_runtime rt(8ULL << 30);    // boots Gallatin; cleans up everything below
+auto* exec = MyExecutor::builder().build();   // auto-registered with rt
 
-auto skynet = flow(sys.executor)
+auto skynet = flow(exec)
     .for_each([]__device__(auto& ctx, int) { return DIMS<1>(100'000'000); })
     .transform([]__device__(auto& ctx, int) { return wrap(ctx.get_tid()); })
-    .reduce(ReducerWrapper<SumReducer>{});
+    .reduce(sum_reducer<uint64_t>());
 
 auto handle = skynet.finalize_with_result().submit(0);
-sys.executor->launch_tasks();
+exec->launch_tasks();
 // handle.get() → 4,999,999,950,000,000 (sum of 0 to 99,999,999)
 ```
 
-The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are fused where possible. The executor processes everything in rounds on the GPU — `launch_tasks()` is the only host call.
+The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are fused where possible. The executor processes everything in rounds on the GPU — `launch_tasks()` is the only host call. When `rt` falls out of scope, the executor and the Gallatin pool are released in that order.
 
 ## Features
 
@@ -73,7 +77,7 @@ The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are f
 
 ### Prerequisites
 
-- CUDA 11.8 or later
+- CUDA 12.8 or later
 - CMake 3.18+
 - C++20 compatible host compiler
 - NVIDIA GPU with compute capability 7.0+
@@ -97,15 +101,28 @@ cmake --build --preset dev-sanitizer
 
 ### Run Examples
 
-Examples build by default. From the build directory:
+Examples build by default. The `examples/` directory is organised as a chain — start at the top, each one introduces one new concept:
+
+1. [`simple_transform_chain`](examples/simple_transform_chain.cu) — the minimal flow: two transforms, finalize, submit, launch. Your starting template.
+2. [`lambda_pipeline`](examples/lambda_pipeline.cu) — the same shape but every functor is a `__device__` lambda. Shows the terser style most code uses.
+3. [`multi_value_operations`](examples/multi_value_operations.cu) — stages emitting and consuming `CudaTuple` with multiple values.
+4. [`filter_example`](examples/filter_example.cu) — `.filter()` predicates and how they fuse with adjacent transforms.
+5. [`for_each_parallel`](examples/for_each_parallel.cu) — `.for_each()` dynamically spawning N child tasks via `DIMS<1>(N)`.
+6. [`reduce_sum`](examples/reduce_sum.cu) — `.reduce()` with `sum_reducer<T>()` and result retrieval.
+7. [`lambda_custom_reducer`](examples/lambda_custom_reducer.cu) — three-lambda reducers via `make_reducer` when the canned ones don't fit.
+8. [`aggregate_collect`](examples/aggregate_collect.cu) — `.aggregate()` collecting flow output into a device-side `ConcurrentVector`.
+9. [`subflow_basic`](examples/subflow_basic.cu) — nesting a pre-built `Flow` as a single stage.
+10. [`while_loop_basic`](examples/while_loop_basic.cu) — `.while_loop()` re-enqueueing on-device until a predicate flips.
+11. [`autotune_example`](examples/autotune_example.cu) — annotating operations with `.block_range<Min,Max>()` so `scripts/autotune.py` can sweep block sizes.
+
+Build one and run it:
 
 ```bash
-./examples/simple_transform_chain
-./examples/reduce_sum
-./examples/while_loop_basic
+cmake --build build --target simple_transform_chain
+./build/examples/simple_transform_chain
 ```
 
-The `examples/` directory contains runnable programs covering transforms, filters, reductions, subflows, while loops, aggregation, assertions, lambda reducers, multi-value pipelines, and autotuning. See [`examples/README.md`](examples/README.md) for the full list.
+`assertions_example`, `print_flow_structure`, and `print_flow_with_subflow` cover debugging-side concerns; see [`examples/README.md`](examples/README.md) for the full table.
 
 ### Run Tests
 

@@ -337,6 +337,41 @@ struct AggregateNeedsSubtreeSlots {
             || for_each_count(std::make_index_sequence<DetAggIdx>{}) > 1);
 };
 
+/// Whether the Phase 3 cascade needs the stride-2 (body + subtree) slot
+/// layout, OR can use stride-1 (one slot per child). Tighter than
+/// `AggregateNeedsSubtreeSlots`: nested-FOR_EACH-only chains have the
+/// body slot at intermediate levels unused and the subtree slot at the
+/// leaf level unused — half the slots wasted — so they can use stride-1.
+/// Only RECURSE / SUBFLOW / DEVICE_SUBFLOW / WHILE_LOOP genuinely need
+/// stride-2 because their bodies may both return a value (→ body slot)
+/// AND call ctx.subtask (→ subtree slot via chain) on the same logical_tid.
+///
+/// Memory impact at Billion scale (1024³ pure nested for_each): stride-2
+/// per inner AggNode = 64 B header + 2048 × 16 B slots + 136 B FlowTask
+/// = 32976 B; stride-1 = 64 B header + 1024 × 16 B slots + 136 B FlowTask
+/// = 16584 B. At 1M inner nodes that is 33 GB → 17 GB — halves the
+/// pressure on gallatin's tree[0] free list that caused the Billion
+/// flake (see [[billion-tree0-saturation]] memory).
+template<typename HC, size_t DetAggIdx>
+struct AggregateNeedsStride2 {
+    template<size_t I>
+    static constexpr bool is_subtree_writing_op() {
+        constexpr auto op = HC::template holder_at<I>::operation;
+        return op == operator_type::RECURSE
+            || op == operator_type::SUBFLOW
+            || op == operator_type::DEVICE_SUBFLOW
+            || op == operator_type::WHILE_CONDITION
+            || op == operator_type::WHILE_BODY;
+    }
+    template<size_t... Is>
+    static constexpr bool any(std::index_sequence<Is...>) {
+        return (is_subtree_writing_op<Is>() || ...);
+    }
+    static constexpr bool value =
+        (DetAggIdx > 0)
+        && any(std::make_index_sequence<DetAggIdx>{});
+};
+
 /**
  * @brief Convert CudaTuple to DeviceFuture pointer type
  * 
@@ -1549,6 +1584,8 @@ public:
                                 is_local_vector_ptr<agg_lambda_return>::value;
                             constexpr bool agg_needs_subtree_filter =
                                 AggregateNeedsSubtreeSlots<full_filter_chain, agg_idx_filter>::value;
+                            constexpr bool agg_needs_stride2_filter =
+                                AggregateNeedsStride2<full_filter_chain, agg_idx_filter>::value;
 
                             // The cascade epilogue creates a continuation
                             // FlowTask at ContinuationIndex+1. For the leaf-
@@ -1563,32 +1600,40 @@ public:
                             constexpr size_t continuation_idx_filter = det_agg_group_filter + 1;
 
                             if constexpr (agg_needs_subtree_filter) {
-                                // ── Phase 3 stride-2 cleanup ──
+                                // ── Phase 3 cleanup ──
+                                // Mirror the leaf-write site: stride-2
+                                // when chain may use ctx.subtask; stride-1
+                                // otherwise (pure nested FOR_EACH).
                                 using EE = agg_element_filter;
                                 auto* node = static_cast<AggNode<EE>*>(ctx.current_task->det_aggregate_view);
-                                auto* chain = static_cast<AggChain<EE>*>(ctx.det_subtask_chain);
+                                AggChain<EE>* chain = nullptr;
+                                if constexpr (agg_needs_stride2_filter) {
+                                    chain = static_cast<AggChain<EE>*>(ctx.det_subtask_chain);
+                                }
                                 if (node != nullptr) {
-                                    const uint32_t spc = 2u;
+                                    constexpr uint32_t spc = agg_needs_stride2_filter ? 2u : 1u;
                                     const uint32_t dec = (chain == nullptr) ? spc : 1u;
                                     bool node_done = false;
                                     uint32_t prev_node = atomicSub(&node->pending, dec);
                                     node_done = (prev_node == dec);
 
-                                    if (chain != nullptr) {
-                                        uint32_t prev_chain = atomicSub(&chain->pending, 1u);
-                                        if (prev_chain == 1u) {
-                                            __threadfence();
-                                            uint64_t body_slot =
-                                                ctx.current_task->det_view_slot_idx
-                                                + ctx.get_task_id() * spc;
-                                            uint64_t chain_total = agg_chain_total<EE>(chain);
-                                            chain->total_elements = chain_total;
-                                            node->slots()[body_slot + 1u] = AggSlot<EE>{
-                                                chain_total, agg_pack_chain<EE>(chain)
-                                            };
-                                            __threadfence();
-                                            uint32_t prev_sub = atomicSub(&node->pending, 1u);
-                                            if (prev_sub == 1u) node_done = true;
+                                    if constexpr (agg_needs_stride2_filter) {
+                                        if (chain != nullptr) {
+                                            uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                                            if (prev_chain == 1u) {
+                                                __threadfence();
+                                                uint64_t body_slot =
+                                                    ctx.current_task->det_view_slot_idx
+                                                    + ctx.get_task_id() * spc;
+                                                uint64_t chain_total = agg_chain_total<EE>(chain);
+                                                chain->total_elements = chain_total;
+                                                node->slots()[body_slot + 1u] = AggSlot<EE>{
+                                                    chain_total, agg_pack_chain<EE>(chain)
+                                                };
+                                                __threadfence();
+                                                uint32_t prev_sub = atomicSub(&node->pending, 1u);
+                                                if (prev_sub == 1u) node_done = true;
+                                            }
                                         }
                                     }
 
@@ -2161,12 +2206,21 @@ public:
                             "RECURSE, nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW, "
                             "and WHILE_LOOP are permitted.");
 
-                        // Stride-2 when the chain may cascade a sub-view
-                        // contribution into a subtree slot — RECURSE or
-                        // a second FOR_EACH in the prefix.
+                        // `agg_needs_subtree` selects the Phase 3 cascade
+                        // codepath (any non-simple op or nested FOR_EACH in
+                        // the prefix). `agg_needs_stride2` is tighter — it
+                        // only forces the stride-2 (body+subtree) slot
+                        // layout when the chain may actually write both
+                        // slots for the same child (RECURSE / SUBFLOW /
+                        // WHILE_LOOP). Pure nested FOR_EACH stays on Phase
+                        // 3 cascade but uses stride-1 to halve the per-node
+                        // slot allocation.
                         constexpr bool agg_needs_subtree =
                             AggregateNeedsSubtreeSlots<full_holder_chain, det_agg_idx>::value;
-                        constexpr uint32_t agg_slots_per_child = agg_needs_subtree ? 2u : 1u;
+                        constexpr bool agg_needs_stride2 =
+                            AggregateNeedsStride2<full_holder_chain, det_agg_idx>::value;
+                        constexpr uint32_t agg_slots_per_child =
+                            agg_needs_stride2 ? 2u : 1u;
 
 
                         // Deduce the lambda's raw return type and project to
@@ -2217,17 +2271,27 @@ public:
                             uint32_t  new_depth  = 0u;
 
                             if (parent_node != nullptr) {
-                                // Nested FOR_EACH spawn — sub-node cascades
-                                // into a stride-2 subtree slot in the parent.
+                                // Nested FOR_EACH spawn — sub-AggNode
+                                // cascades into the parent's slot for this
+                                // logical_tid. With stride-2 that's the
+                                // subtree slot at (base + 1); with stride-1
+                                // it's the single slot at `base`. The
+                                // body-slot pre-claim only applies to
+                                // stride-2 (it claims the unused body slot
+                                // because the FOR_EACH-spawning thread has
+                                // no value to write).
                                 op_ctx    = parent_node->op;
                                 new_depth = parent_node->depth + 1u;
                                 uint64_t base = ctx.current_task->det_view_slot_idx
-                                              + ctx.get_task_id() * SLOTS_PER_CHILD;
-                                agg_parent_slot    = &parent_node->slots()[base + 1u];
-                                agg_parent_pending = &parent_node->pending;
-                                // Pre-claim the unused body slot (the spawn
-                                // site itself has no value to write).
-                                atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
+                                              + ctx.get_task_id() * agg_slots_per_child;
+                                if constexpr (agg_needs_stride2) {
+                                    agg_parent_slot    = &parent_node->slots()[base + 1u];
+                                    agg_parent_pending = &parent_node->pending;
+                                    atomicSub(agg_parent_pending, agg_slots_per_child - 1u);
+                                } else {
+                                    agg_parent_slot    = &parent_node->slots()[base];
+                                    agg_parent_pending = &parent_node->pending;
+                                }
                             } else {
                                 // Root spawn — allocate the AggOp this whole
                                 // operation's cascade will share.
@@ -2249,10 +2313,13 @@ public:
 #endif
                             }
 
-                            // Stride-2 cascade: each child gets 2 slots
-                            // (body + subtree), so slot count = total*2.
+                            // Slot count per AggNode = total_size *
+                            // agg_slots_per_child (1 for pure nested FOR_EACH,
+                            // 2 for chains that may use ctx.subtask /
+                            // sub-flow / while_loop and thus write both body
+                            // and subtree on the same logical_tid).
                             const uint32_t node_fanout =
-                                static_cast<uint32_t>(total_size) * 2u;
+                                static_cast<uint32_t>(total_size) * agg_slots_per_child;
                             // Coalesce the child FlowTask into the AggNode
                             // allocation. Round 2 of a 3-level Phase 3
                             // dispatch (e.g. Billion) otherwise fires 2M+
@@ -2889,6 +2956,11 @@ public:
                     // The cascade is built via agg_cascade_up; Phase 2 and
                     // Phase 3 finalisation happen via AggMaterializeLevelTask /
                     // AggEpilogueTask (see agg_phase3_join.cuh).
+                    // `agg_needs_stride2_ah` mirrors the spawn site's
+                    // tighter stride-2 check (RECURSE/SUBFLOW/WHILE_LOOP
+                    // only — nested FOR_EACH alone uses stride-1).
+                    constexpr bool agg_needs_stride2_ah =
+                        AggregateNeedsStride2<full_holder_chain_ah, det_agg_idx_ah>::value;
                     using EE   = det_agg_element_type;
                     using NodeT = AggNode<EE>;
                     using SlotT = AggSlot<EE>;
@@ -2931,7 +3003,12 @@ public:
                         }
 #endif
 
-                        const uint32_t spc = 2u;  // Phase 3 is always stride-2
+                        // spc=2 only for chains that may write both body
+                        // and subtree slots for the same logical_tid
+                        // (RECURSE / SUBFLOW / WHILE_LOOP). Pure nested
+                        // FOR_EACH uses stride-1: each child claims a
+                        // single slot, no ctx.subtask possible.
+                        constexpr uint32_t spc = agg_needs_stride2_ah ? 2u : 1u;
                         const uint64_t body_slot =
                             ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
                         andes_assert(body_slot < node->fanout,
@@ -2971,9 +3048,16 @@ public:
                         }
                         __threadfence();
 
-                        // Decrement pending; handle chain release.
+                        // Decrement pending; handle chain release. Chains
+                        // only exist when ctx.subtask was called inside a
+                        // RECURSE/WHILE body — that requires stride-2 by
+                        // construction, so the stride-1 fast path can
+                        // assume chain==nullptr at compile time.
                         bool node_done = false;
-                        auto* chain = static_cast<ChainT*>(ctx.det_subtask_chain);
+                        ChainT* chain = nullptr;
+                        if constexpr (agg_needs_stride2_ah) {
+                            chain = static_cast<ChainT*>(ctx.det_subtask_chain);
+                        }
                         const uint32_t dec = (chain == nullptr) ? spc : 1u;
                         // Phase 3 leaf-write coalesce: at Billion scale 1B
                         // leaves do this atomicSub on `node->pending` with
@@ -2998,18 +3082,20 @@ public:
                         }
                         node_done = (prev_node == dec);
 
-                        if (chain != nullptr) {
-                            uint32_t prev_chain = atomicSub(&chain->pending, 1u);
-                            if (prev_chain == 1u) {
-                                __threadfence();
-                                uint64_t chain_total = agg_chain_total<EE>(chain);
-                                chain->total_elements = chain_total;
-                                node->slots()[body_slot + 1u] = SlotT{
-                                    chain_total, agg_pack_chain<EE>(chain)
-                                };
-                                __threadfence();
-                                uint32_t prev_sub = atomicSub(&node->pending, 1u);
-                                if (prev_sub == 1u) node_done = true;
+                        if constexpr (agg_needs_stride2_ah) {
+                            if (chain != nullptr) {
+                                uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                                if (prev_chain == 1u) {
+                                    __threadfence();
+                                    uint64_t chain_total = agg_chain_total<EE>(chain);
+                                    chain->total_elements = chain_total;
+                                    node->slots()[body_slot + 1u] = SlotT{
+                                        chain_total, agg_pack_chain<EE>(chain)
+                                    };
+                                    __threadfence();
+                                    uint32_t prev_sub = atomicSub(&node->pending, 1u);
+                                    if (prev_sub == 1u) node_done = true;
+                                }
                             }
                         }
 

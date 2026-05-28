@@ -169,6 +169,41 @@ The three methods are:
 
 ---
 
+## deterministic_reduce()
+
+Bitwise-stable parallel reduction. Same reducer interface as `.reduce()` (identity / combine / commit), but the result is computed by an ordered fold of per-strand views indexed by `logical_tid`, so it is bitwise-stable across runs regardless of thread scheduling. For *associative* combines this is also a Cilk-style serial-equivalent left fold.
+
+**Signature:**
+```cpp
+template<typename ReducerType>
+auto deterministic_reduce(ReducerType reducer)
+```
+
+**Fusable:** No
+
+**When to use:** any reduction where a non-deterministic atomic-commit order would change the result. The motivating cases are non-associative float arithmetic (where `(a+b)+c != a+(b+c)` at the bit level) and any pipeline whose output gets compared bitwise (snapshot tests, hash-of-output regressions, etc.). For associative integer reductions where the only goal is the right *value*, plain `.reduce()` is materially faster.
+
+**Reducer interface** — identical to `.reduce()`: pass any of the canned reducers (`sum_reducer<T>()`, `max_reducer<T>()`, etc.), a `make_reducer(identity, combine, commit)` triple, or a bare struct with the three static methods (auto-wrapped). No code change is needed when swapping a reducer between `.reduce()` and `.deterministic_reduce()`.
+
+**Example — float bitwise stability:**
+```cpp
+auto pipeline = flow(executor)
+    .for_each(GenerateFloats{N})       // produces N floats per leaf
+    .deterministic_reduce(andes::sum_reducer<float>());
+
+// Same input → same output bytes, every run.
+auto h1 = pipeline.finalize_with_result().submit(0);
+executor->launch_tasks();
+float v1 = h1.get();
+// (re-run …)  float v2 = h2.get();   memcmp(&v1, &v2, 4) == 0
+```
+
+**Chain shapes** — supports any chain between the root `FOR_EACH` and `deterministic_reduce` made of `TRANSFORM` / `FILTER` / `CARRY` / `READD` (Phase 1, single-level), plus `RECURSE` / `SUBFLOW` / `DEVICE_SUBFLOW` / `WHILE_LOOP` / nested `FOR_EACH` (Phase 2/3 stride-2 cascade). `FILTER` is supported at any position in the chain (including across fused-group boundaries — e.g. `for_each.filter.recurse.deterministic_reduce`), and the framework's chain-walk cleanup ensures filtered leaves correctly release their slot in the cascade.
+
+**Performance** — Phase 1 (`for_each.deterministic_reduce`) is the fast path. Adding `recurse` / nested `for_each` invokes the stride-2 (or stride-1, when the chain has no `RECURSE`/`SUBFLOW`/`WHILE_LOOP`) cascade.
+
+---
+
 ## for_each()
 
 Spawn parallel tasks with dynamic dimensions.
@@ -251,6 +286,81 @@ auto flow1 = flow(executor)
     .aggregate(PassThrough{})      // Collects into auto-created vector
     .transform(PrintVectorSize{}); // Receives vector pointer
 ```
+
+---
+
+## deterministic_aggregate()
+
+Collect values into a result vector in a deterministic, slot-ordered layout. Same lambda interface as `.aggregate()` (the functor returns either a scalar element or a `LocalVector<E>*` of elements), but the output is laid out in `logical_tid` order so the resulting vector is bitwise-stable across runs.
+
+**Signature:**
+```cpp
+template<typename Func>
+auto deterministic_aggregate(Func aggregator)
+```
+
+**Fusable:** No
+
+**When to use:** any pipeline where the *order* of collected elements matters — output streams that get hashed downstream, snapshot diffs, anything compared bitwise. For unordered collection (just need the set of elements), `.aggregate()` is faster.
+
+**Three internal phases**, selected automatically by chain shape. The user-facing API is identical across them; the distinction is purely a performance characterization.
+
+| Phase | Chain shape | Per-leaf return | Internal layout |
+|---|---|---|---|
+| 1 (scalar) | single `for_each` → simple ops → `deterministic_aggregate(scalar)` | one element | flat `DetAggregateView` |
+| 2 (vec) | single `for_each` → simple ops → `deterministic_aggregate(LocalVector<E>*)` | variable count | flat `DetAggregateView<LeafContrib>` |
+| 3 (cascade) | any chain with `RECURSE` / `SUBFLOW` / `WHILE_LOOP` / nested `for_each` | one or variable | tree of `AggNode`s, stride-1 for pure nested `for_each`, stride-2 otherwise |
+
+**Scalar example (Phase 1):**
+```cpp
+struct EmitTid {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& ctx, int /*tid*/) const {
+        return static_cast<int>(ctx.get_task_id());
+    }
+};
+
+auto pipeline = flow(executor)
+    .for_each([] __device__ (auto&, int) { return DIMS<1>(N); })
+    .deterministic_aggregate(EmitTid{})
+    .transform(ReadVector{out_buf, &out_size});
+// out_buf == [0, 1, 2, …, N-1] bitwise-stable across runs
+```
+
+**Variable-count example (Phase 2):**
+```cpp
+auto pipeline = flow(executor)
+    .for_each([] __device__ (auto&, int) { return DIMS<1>(N); })
+    .deterministic_aggregate([] __device__ (auto& ctx, int) {
+        auto* v = ctx.template get_shared_vector<int>(K);
+        int tid = static_cast<int>(ctx.get_task_id());
+        for (int k = 0; k < K; ++k) v->push_back(tid + k);
+        return v;     // K elements per leaf, all laid out in slot order
+    });
+```
+
+**Cascading example (Phase 3, recurse + filter):**
+```cpp
+struct DepthSubtask {
+    template<typename Ctx>
+    __device__ int operator()(Ctx& ctx, int depth) const {
+        if (depth > 0) ctx.subtask(DepthSubtask{}, depth - 1);
+        return depth;
+    }
+};
+auto pipeline = flow(executor)
+    .for_each([] __device__ (auto&, int) { return DIMS<1>(N); })
+    .filter([] __device__ (auto& ctx, int) {
+        return (ctx.get_task_id() & 1) == 0;          // keep even tids
+    })
+    .transform(InjectDepth{D})                          // seed recurse
+    .recurse(DepthSubtask{})
+    .deterministic_aggregate([] __device__ (auto&, int depth) { return depth; });
+```
+
+**Filter** is supported at any position in the chain — including before a non-simple op (`RECURSE`, nested `FOR_EACH`, `SUBFLOW`, `WHILE_LOOP`) that puts `deterministic_aggregate` in a later fused group. The framework's filter cleanup releases the cascade's pending counter for filtered-out leaves so the finalize fires.
+
+**Performance** — Phase 1's lock-free finalize gives near-bandwidth-bound throughput for flat scalar workloads (e.g. 30 G elements/s on Hopper at 1B leaves). Phase 2 amortizes through a single-block prefix scan + multi-block gather. Phase 3 is the heaviest path (per-level `AggMaterializeLevelTask`s); pure nested-`for_each` chains use stride-1 slot layout to halve per-node memory.
 
 ---
 

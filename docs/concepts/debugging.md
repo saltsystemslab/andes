@@ -33,6 +33,8 @@ make
 - **Debug builds** (`-DANDES_DEBUG=ON`): Assertions are active with minimal overhead.
 - **Release builds**: Assertions are compiled out entirely — zero runtime cost.
 
+The same macro is used inside the framework itself (allocator null-checks, cascade invariants, queue corruption guards). If you hit a CUDA "illegal memory access" with no obvious cause, rebuild with `-DANDES_DEBUG=ON` and re-run — internal asserts will usually surface the failing condition with a clear file:line panic.
+
 ## Debugging with cuda-gdb
 
 Andes assertions trigger a trap instruction, which `cuda-gdb` catches automatically:

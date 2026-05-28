@@ -491,6 +491,9 @@ enum class operator_type {
   TRANSFORM,                    ///< Element-wise transformation operation
   FILTER,                       ///< Conditional filtering operation
   REDUCE,                       ///< Parallel reduction operation
+  DETERMINISTIC_REDUCE,         ///< Hyperreducer: ordered fold of per-strand views (serial-equivalent)
+  DETERMINISTIC_AGGREGATE,      ///< Deterministic aggregate: per-leaf slot collection in spawn-index order
+  EXTRACT_AGGREGATE_RESULT,     ///< Injected op that pulls the deterministic aggregate vector from metadata
   FOR_EACH,                     ///< Parallel iteration operation
   AGGREGATE,                    ///< Aggregation operation
   AGGREGATE_BY_KEY,             ///< Aggregate into hash table by key
@@ -554,6 +557,9 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::TRANSFORM: return "TRANSFORM";
         case operator_type::FILTER: return "FILTER";
         case operator_type::REDUCE: return "REDUCE";
+        case operator_type::DETERMINISTIC_REDUCE: return "DETERMINISTIC_REDUCE";
+        case operator_type::DETERMINISTIC_AGGREGATE: return "DETERMINISTIC_AGGREGATE";
+        case operator_type::EXTRACT_AGGREGATE_RESULT: return "EXTRACT_AGGREGATE_RESULT";
         case operator_type::FOR_EACH: return "FOR_EACH";
         case operator_type::AGGREGATE: return "AGGREGATE";
         case operator_type::RECURSE: return "RECURSE";
@@ -584,11 +590,13 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
  * Used to identify what metadata needs to be built before execution.
  */
 enum class metadata_type {
-  REDUCE,           ///< Metadata for reduction operations
-  AGGREGATE,        ///< Metadata for aggregation operations
-  AGGREGATE_BY_KEY, ///< Metadata for aggregate by key operations
-  FOR_EACH,         ///< Metadata for parallel iteration
-  CLOSE             ///< Metadata for close operation
+  REDUCE,                  ///< Metadata for reduction operations
+  DETERMINISTIC_REDUCE,    ///< Metadata for deterministic (ordered) reductions
+  AGGREGATE,               ///< Metadata for aggregation operations
+  DETERMINISTIC_AGGREGATE, ///< Metadata for deterministic (spawn-index ordered) aggregation
+  AGGREGATE_BY_KEY,        ///< Metadata for aggregate by key operations
+  FOR_EACH,                ///< Metadata for parallel iteration
+  CLOSE                    ///< Metadata for close operation
 };
 
 /**
@@ -752,6 +760,27 @@ struct extract_reducer_result_holder {
     }
 
     constexpr extract_reducer_result_holder() = default;
+};
+
+/**
+ * @brief Injected continuation that pulls the deterministic aggregate vector
+ *        from metadata and forwards it downstream.
+ *
+ * Type-erased at chain-construction time. The element type T is recovered
+ * by the runtime handler in `task.cuh execute_chain` via a chain scan of
+ * `flow_type_pairs`. For compile-time type tracing, the upstream
+ * DETERMINISTIC_AGGREGATE holder's ComputeIntermediateResultImpl emits a
+ * `CudaTuple<ConcurrentVector<T>*>` as its output, and this holder then
+ * forwards those args unchanged — so downstream transforms see the vector
+ * pointer at the expected position.
+ */
+template<uint32_t BlockSize = 1>
+struct extract_aggregate_result_holder {
+    static constexpr operator_type operation = operator_type::EXTRACT_AGGREGATE_RESULT;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+
+    constexpr extract_aggregate_result_holder() = default;
 };
 
 // Passthrough holder for aggregate continuation
@@ -1039,7 +1068,8 @@ private:
                 }
                 return execute_chain<Index + 1>(ctx, args...);
             }
-            else if constexpr (current_holder.operation == operator_type::REDUCE) {
+            else if constexpr (current_holder.operation == operator_type::REDUCE ||
+                               current_holder.operation == operator_type::DETERMINISTIC_REDUCE) {
                 // For reduce, first arg is accumulator, rest are data
                 return make_tuple(args...);
                 // auto result = current_holder.apply(ctx, args...);
@@ -1717,43 +1747,106 @@ public:
      */
     template<typename F>
     __host__ __device__ auto reduce(F func) {
-        static_assert(::andes::is_andes_reducer_v<F>,
-            "\n\n"
-            "================================================================================\n"
-            "ERROR: argument to .reduce(...) is not a valid Andes reducer.\n"
-            "--------------------------------------------------------------------------------\n"
-            "Pass ONE of these:\n"
-            "\n"
-            "  (1) A canned reducer (the common case):\n"
-            "        .reduce(andes::sum_reducer<int>())\n"
-            "        .reduce(andes::max_reducer<uint32_t>())\n"
-            "        .reduce(andes::min_reducer<uint64_t>())\n"
-            "        .reduce(andes::bitwise_or_reducer<uint32_t>())\n"
-            "\n"
-            "  (2) Three captureless lambdas via make_reducer:\n"
-            "        .reduce(andes::make_reducer(\n"
-            "            [] __host__ __device__ ()       { return 0; },        // identity\n"
-            "            [] __host__ __device__ (int a, int b) { return a+b; }, // combine\n"
-            "            [] __device__         (int* p, int v) { atomicAdd(p,v); })) // commit\n"
-            "\n"
-            "  (3) A struct with the fast-path static methods, wrapped:\n"
-            "        struct MyR { using value_type = int;\n"
-            "          __host__ __device__ static int identity() { return 0; }\n"
-            "          __device__ static int  combine(int a,int b){ return a+b; }\n"
-            "          __device__ static void commit (int* p,int v){ atomicAdd(p,v); } };\n"
-            "        .reduce(ReducerWrapper<MyR>{})\n"
-            "\n"
-            "Common mistakes:\n"
-            "  - Passing a transform-style lambda `[](auto&,int x){...}` — that's not a reducer.\n"
-            "  - Forgetting the `static` on identity/combine/commit.\n"
-            "  - Using member fields instead of static methods.\n"
-            "================================================================================\n");
-        auto holder = lambda_holder<F, operator_type::REDUCE, false>(func);
-        if constexpr (sizeof...(Holders) == 0) {
-            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        // Auto-wrap a bare reducer struct (one with static identity / combine /
+        // commit methods) in ReducerWrapper<> so users don't need to type the
+        // wrapper at the call site. LambdaReducer (returned by make_reducer /
+        // sum_reducer / etc.) and ReducerWrapper itself both tag themselves
+        // with `using andes_reducer_wrapper_tag = void` so the auto-wrap
+        // doesn't double-wrap them.
+        if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
+            auto wrapped = ReducerWrapper<F>{};
+            auto holder = lambda_holder<decltype(wrapped), operator_type::REDUCE, false>(wrapped);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
-            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            // Catch bad input at the call site with a clear diagnostic before
+            // any downstream template machinery tries to use F as a reducer.
+            static_assert(::andes::is_andes_reducer_v<F>,
+                "\n\n"
+                "================================================================================\n"
+                "ERROR: argument to .reduce(...) is not a valid Andes reducer.\n"
+                "--------------------------------------------------------------------------------\n"
+                "Pass ONE of these:\n"
+                "\n"
+                "  (1) A canned reducer (the common case):\n"
+                "        .reduce(andes::sum_reducer<int>())\n"
+                "        .reduce(andes::max_reducer<uint32_t>())\n"
+                "        .reduce(andes::min_reducer<uint64_t>())\n"
+                "        .reduce(andes::bitwise_or_reducer<uint32_t>())\n"
+                "\n"
+                "  (2) Three captureless lambdas via make_reducer:\n"
+                "        .reduce(andes::make_reducer(\n"
+                "            [] __host__ __device__ ()       { return 0; },        // identity\n"
+                "            [] __host__ __device__ (int a, int b) { return a+b; }, // combine\n"
+                "            [] __device__         (int* p, int v) { atomicAdd(p,v); })) // commit\n"
+                "\n"
+                "  (3) A struct with the fast-path static methods, wrapped:\n"
+                "        struct MyR { using value_type = int;\n"
+                "          __host__ __device__ static int identity() { return 0; }\n"
+                "          __device__ static int  combine(int a,int b){ return a+b; }\n"
+                "          __device__ static void commit (int* p,int v){ atomicAdd(p,v); } };\n"
+                "        .reduce(ReducerWrapper<MyR>{})\n"
+                "\n"
+                "Common mistakes:\n"
+                "  - Passing a transform-style lambda `[](auto&,int x){...}` — that's not a reducer.\n"
+                "  - Forgetting the `static` on identity/combine/commit.\n"
+                "  - Using member fields instead of static methods.\n"
+                "================================================================================\n");
+            auto holder = lambda_holder<F, operator_type::REDUCE, false>(func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        }
+    }
+
+    /**
+     * @brief Deterministic (hyperreducer-style) reduction.
+     *
+     * Same reducer interface as `.reduce()` (identity / combine / commit), but
+     * the result is computed by an ordered fold of per-strand views indexed by
+     * `logical_tid`, so it is bitwise-stable across runs regardless of thread
+     * scheduling. For *associative* combines, the result is also equal to a
+     * single-threaded left-fold over the input — i.e., Cilk-style
+     * serial-equivalent determinism.
+     *
+     * Phase 1 supports `for_each(N) -> ... -> deterministic_reduce(r)`. The
+     * view array is sized to N (one slot per child) and allocated via
+     * `andes::global_malloc`. The fold happens inline on the thread that
+     * completes the last slot write.
+     *
+     * For non-associative combines (e.g. float +), the result is still
+     * deterministic across runs but is a *tree fold*, not a left fold —
+     * document and accept this for Phase 1.
+     */
+    template<typename F>
+    __host__ __device__ auto deterministic_reduce(F func) {
+        // Auto-wrap a bare reducer struct (one with static identity / combine /
+        // commit methods) in ReducerWrapper<> so users don't need to type the
+        // wrapper at the call site. Mirrors `.reduce()` behavior.
+        if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
+            auto wrapped = ReducerWrapper<F>{};
+            auto holder = lambda_holder<decltype(wrapped), operator_type::DETERMINISTIC_REDUCE, false>(wrapped);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        } else {
+            auto holder = lambda_holder<F, operator_type::DETERMINISTIC_REDUCE, false>(func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
         }
     }
 
@@ -1868,6 +1961,36 @@ public:
     __host__ __device__ auto aggregate(F func) {
         ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "aggregate");
         auto holder = lambda_holder<F, operator_type::AGGREGATE, false>(func);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Spawn-index-ordered aggregation (deterministic aggregate).
+     *
+     * Like `.aggregate(F)` but the output `ConcurrentVector<T>*` is populated
+     * in slot-index order — i.e. element k always comes from the leaf whose
+     * spawn position is k. Across runs the vector is bitwise-identical (up to
+     * element type semantics), so downstream consumers can rely on a stable
+     * permutation of inputs.
+     *
+     * Phase 1 surface: F has the same shape as `.transform()` — takes a
+     * `Context&` and the upstream args, returns a single value of type T.
+     * That value lands in the leaf's slot. After every leaf settles, the
+     * cascade allocates a `ConcurrentVector<T>` sized to the slot count and
+     * copies slots into it in order; the next operator receives the vector
+     * pointer through EXTRACT_AGGREGATE_RESULT.
+     *
+     * Variable-count contributions per leaf and recurse-spawned subtree
+     * ordering will be added in subsequent phases.
+     */
+    template<typename F>
+    __host__ __device__ auto deterministic_aggregate(F func) {
+        auto holder = lambda_holder<F, operator_type::DETERMINISTIC_AGGREGATE, false>(func);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {

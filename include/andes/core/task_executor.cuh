@@ -67,7 +67,6 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
 
     auto allocator = executor->init_allocator(&smem[0], smem_bytes);
 
-
     __threadfence();
 
     uint64_t tid = gpu_error::get_tid();
@@ -142,7 +141,10 @@ __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t
                          ", queue_id=", queue_id, ", task_id=", task_id,
                          "/", n_tasks, "); queue likely corrupted\n");
 
-            andes::global_free(task);
+            // Embedded tasks live inside a larger combined allocation (e.g.
+            // Phase 3 AggNode block); the AggNode's free path reclaims the
+            // whole block, so don't free the task pointer here.
+            if (!task->is_embedded) andes::global_free(task);
 
         }
 
@@ -178,7 +180,7 @@ __global__ void close_holder_queue(Executor* executor, uint64_t n_tasks, uint64_
 
     auto task = executor->holder_queue.read_active_task_by_task_id(tid);
     task->cancel_chain();
-    andes::global_free(task);
+    if (!task->is_embedded) andes::global_free(task);
 
     if (tid == 0){
         uint32_t active = executor->holder_queue.get_active_queue();
@@ -254,7 +256,7 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
         // through this task's chain rather than running it.
         if (task->any_input_skipped()){
             task->cancel_chain();
-            andes::global_free(task);
+            if (!task->is_embedded) andes::global_free(task);
         } else {
             executor->submit(task, round);
         }
@@ -293,11 +295,26 @@ __global__ void swap_and_drain_free_queues(Executor * executor, uint64_t active_
 }
 
 
-//signal a drain of the holder queue system.
-// host cleanup calls this kernel.
-//pull from active queue and either 
-// 1) reenqueue into executor.
-// 2) defer to the next iteration of the holder.
+// Process the free queue's active entries at round boundary.
+//
+// Entry encoding: each Task-slot holds (ptr | rounds_remaining), where
+// rounds_remaining occupies the low 4 bits. Gallatin returns 16-byte
+// aligned pointers so the low 4 bits of a real allocation pointer are
+// always zero, leaving room for a 0..15 counter.
+//
+// Per-entry behaviour:
+//   rounds_remaining == 0  -> free the underlying pointer.
+//   rounds_remaining >  0  -> re-enqueue (ptr | rounds_remaining - 1) onto
+//                             the passive queue, so the next round's
+//                             swap promotes it back to active with one
+//                             fewer round to live.
+//
+// This is the per-entry analogue of "in every iteration we swap queues but
+// copy over objects that are not ready to be freed" — the per-entry
+// counter generalises the existing "free at end of this round" semantics
+// to "free at end of round + N" without requiring a separate task to be
+// scheduled in some future round (which the executor can't currently do
+// safely past R+1).
 template <typename Executor>
 __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
 
@@ -309,16 +326,32 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 
     uint32_t active_queue = executor->free_queue.get_active_queue();
 
-    //printf("Reading active queue as %u\n", active_queue);
-
     void * allocation = (void *) executor->free_queue.read_active_task_by_task_id(tid);
+    uint32_t rounds_remaining = static_cast<uint32_t>(reinterpret_cast<uint64_t>(allocation) & 0xFULL);
 
-    andes::global_free(allocation);
-
-    if (tid == 0) {
-        swap_and_drain_free_queues<Executor><<<(active_queue_n_blocks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, active_queue_n_blocks, active_queue, round);
+    if (rounds_remaining == 0u) {
+        andes::global_free(allocation);
+    } else {
+        // Counter-bearing entry: strip the counter and re-enqueue to
+        // passive with one fewer round to live.
+        uint64_t bare       = reinterpret_cast<uint64_t>(allocation) & ~0xFULL;
+        uint64_t re_encoded = bare | static_cast<uint64_t>(rounds_remaining - 1u);
+        executor->free_queue.enqueue_to_passive_queue(
+            reinterpret_cast<typename Executor::TaskType>(re_encoded));
     }
 
+    // NOTE: the swap (switch active↔passive, reset old active) is now
+    // launched by the *parent* kernel (executor_main_kernel) in its own
+    // tail stream, immediately after this drain — see the task_type==2
+    // branch of executor_main_kernel. That keeps drain → swap →
+    // exec_main(round+1) serialized in parent's tail stream FIFO; if we
+    // tail-launched swap from inside drain (drain's own tail stream),
+    // swap would race with the next exec_main(round+1) which lives in
+    // parent's tail stream. That race was previously masked by an
+    // incidental printf inside the parent's task_type==2 branch that
+    // delayed drain's launch enough for swap to win the race; removing
+    // the printf exposed it (ForEach24MVec → Billion crashed with an
+    // illegal memory access in the second test's first launch_tasks).
 }
 
 
@@ -478,6 +511,22 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     round_start_clock = clock64();
 #endif
 
+#ifdef ANDES_PHASE3_TIMING
+    // Log one timestamp + cumulative alloc count per round, from thread 0
+    // of the controller. Lets us reconstruct per-round wall time AND per-
+    // round allocation volume from the PHASE3_TIMING output:
+    //   wall time round R  = ROUND_BOUNDARY[R+1].clock - ROUND_BOUNDARY[R].clock
+    //   allocs  in round R = ROUND_BOUNDARY[R+1].alloc_count - ROUND_BOUNDARY[R].alloc_count
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        unsigned long long _t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));
+        unsigned long long _ac = atomicAdd(&andes_global_malloc_count, 0ULL);
+        unsigned long long _ab = atomicAdd(&andes_global_malloc_bytes, 0ULL);
+        printf("PHASE3_TIMING ROUND_BOUNDARY round=%u clock=%llu alloc_count=%llu alloc_bytes=%llu\n",
+               round, _t, _ac, _ab);
+    }
+#endif
+
     __syncthreads();
 
     //read n_tasks in next round
@@ -575,6 +624,28 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
 
             process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
+#ifdef ANDES_DEBUG
+            {
+                // cudaGetLastError works in device code under CDP2 (CUDA 12+).
+                // Surface CDP launch failures (e.g. cudaErrorInvalidConfiguration
+                // when per-block smem exceeds the device cap) that the runtime
+                // otherwise drops silently for fire-and-forget kernels.
+                cudaError_t err_after = cudaGetLastError();
+                if (err_after != cudaSuccess) {
+                    printf("CDP launch FAILED: process_tasks_kernel "
+                           "queue=%u n_tasks=%llu n_blocks=%llu block=%u smem=%u "
+                           "round=%u -> cudaError=%d (%s)\n",
+                           queue_id,
+                           (unsigned long long)n_tasks_in_round,
+                           (unsigned long long)n_blocks,
+                           Executor::ExecutorBlockSize,
+                           executor->smem_bytes,
+                           round,
+                           (int)err_after,
+                           cudaGetErrorString(err_after));
+                }
+            }
+#endif
             ANDES_STATS_INC(stats_cdp_launches);
             live_kernel_launches = 1;
 
@@ -605,16 +676,29 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
         if (deferred_frees != 0){
 
-            // This used to printf "Freeing %lu deferred allocations in
-            // round %u". Removed — it fires once per round under Debug
-            // for every executor, which means hundreds of thousands of
-            // lines from stress tests like Bug11LegacyReducerStress
-            // and adds zero diagnostic value over the deferred-free
-            // counter itself.
+#ifdef ANDES_STATS
+            // Track drain volume per-round + total. Replaces a per-round
+            // printf that became noisy once Phase 1/2/3 defer_free(N=1)
+            // landed (every aggregate flow now drains every round). Same
+            // motivation as main's deletion of the per-round printf; we
+            // simply route the data through the stats counters instead.
+            uint32_t stats_slot = round % ANDES_STATS_MAX_ROUNDS;
+            atomicAdd(&executor->stats_round_deferred_frees[stats_slot], deferred_frees);
+            atomicAdd(&executor->stats_total_deferred_frees, deferred_frees);
+#endif
 
             uint64_t n_deferred_blocks = (deferred_frees-1)/executor->slots_per_block()+1;
+            uint32_t prev_active_queue = executor->free_queue.get_active_queue();
 
             drain_free_queue<Executor><<<(deferred_frees-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, deferred_frees, n_deferred_blocks, round);
+            // Launch swap in *parent's* tail stream so drain → swap →
+            // exec_main(round+1) serialize FIFO. Previously swap was
+            // tail-launched from inside drain (a different per-grid tail
+            // stream), which raced with the next exec_main and required
+            // a load-bearing printf inside drain to win the race
+            // accidentally. Now that the swap launch lives next to the
+            // drain launch in parent's tail stream, no race window.
+            swap_and_drain_free_queues<Executor><<<(n_deferred_blocks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, n_deferred_blocks, prev_active_queue, round);
 
 
         }
@@ -633,14 +717,27 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         executor->stats_round_clock[slot] = (unsigned long long)(clock64() - round_start_clock);
         atomicAdd(&executor->stats_total_tasks, round_task_count);
         
-        // Count gallatin segments in use
+        // Count gallatin segments in use, broken out by tree_id so we can
+        // see fragmentation across the segregated buckets (the Billion
+        // perf flake was traced to tree-0 32 KB-class exhaustion despite
+        // the global pool having headroom — see TwoFiltersAroundRecurse /
+        // andes_hard_assert commit 274c6d4).
         auto* alloc = andes::global_gallatin_singleton::instance();
         if (alloc != nullptr) {
             uint64_t n_segs = alloc->table->num_segments;
             uint64_t active = 0;
+            for (int t = 0; t < Executor::STATS_MAX_TREES; ++t) {
+                executor->stats_round_segs_per_tree[slot][t] = 0;
+            }
             for (uint64_t s = 0; s < n_segs; s++) {
                 if (alloc->table->active_counts[s] != -1) {
                     active++;
+                    // read_tree_id returns ~0u (uint16_t) for un-assigned
+                    // segments and a 0..num_trees-1 value otherwise.
+                    uint16_t tid_seg = alloc->table->read_tree_id(s);
+                    if (tid_seg < Executor::STATS_MAX_TREES) {
+                        executor->stats_round_segs_per_tree[slot][tid_seg]++;
+                    }
                 }
             }
             executor->stats_round_alloc_segments[slot] = active;
@@ -700,6 +797,11 @@ public:
 
     using my_type = Executor<Task, executorBlockSize>;
 
+    // Public alias so kernels templated on Executor can cast back to the
+    // queue's element type without re-deriving it (drain_free_queue uses
+    // this when re-enqueuing counter-bearing entries).
+    using TaskType = Task;
+
     using MultiQueueType = MultiQueue<Task>;
 
     using smemAllocType = smem_allocator;
@@ -732,10 +834,19 @@ public:
     unsigned long long stats_cdp_launches;
     unsigned long long stats_rounds;
     unsigned long long stats_total_tasks;
+    unsigned long long stats_total_deferred_frees;  // total entries the drain has processed (counter=0 freed + counter>0 re-enqueued)
     // Per-round ring buffer
     unsigned long long stats_round_tasks[ANDES_STATS_MAX_ROUNDS];
     unsigned long long stats_round_clock[ANDES_STATS_MAX_ROUNDS];
     unsigned long long stats_round_alloc_segments[ANDES_STATS_MAX_ROUNDS];  // gallatin segments in use
+    unsigned long long stats_round_deferred_frees[ANDES_STATS_MAX_ROUNDS];  // entries processed by drain_free_queue per round
+    // Per-round gallatin segment count broken out by tree_id. Tracks the
+    // segregated-fit allocator's bucket distribution to diagnose fragmentation:
+    // a tree saturating its allocated segments while other trees stay idle
+    // indicates pool-class imbalance even when total bytes look fine. Gallatin
+    // default config has 9 trees (sizes 16-4096 B); cap at 16 for safety.
+    static constexpr int STATS_MAX_TREES = 16;
+    unsigned long long stats_round_segs_per_tree[ANDES_STATS_MAX_ROUNDS][STATS_MAX_TREES];
 #endif
 
     __device__ uint32_t max_blocks() const { return num_sms * 32; }
@@ -836,6 +947,36 @@ public:
 
         host_version->smem_bytes = ext_smem_bytes;
 
+#ifdef ANDES_DEBUG
+        // Sanity-check process_tasks_kernel's STATIC __shared__ budget. If it
+        // exceeds 256 B per template instantiation in this TU, user code is
+        // likely allocating __shared__ statically inside a task body; that
+        // memory aggregates into process_tasks_kernel's per-block smem and
+        // can push the kernel past the device cap on per-block smem (notably
+        // 48 KB by default on cc 9.x+), which the CDP runtime rejects as
+        // cudaErrorInvalidConfiguration with a silent kernel drop on fire-
+        // and-forget streams. Route allocations through ctx.allocate() /
+        // smem_allocator instead (i.e. DYNAMIC shared memory).
+        //
+        // Both this function and process_tasks_kernel live in the same TU's
+        // anonymous namespace, so we can take the kernel's address directly.
+        {
+            cudaFuncAttributes _attr{};
+            cudaError_t _err = cudaFuncGetAttributes(
+                &_attr, process_tasks_kernel<my_type>);
+            if (_err == cudaSuccess && _attr.sharedSizeBytes > 256) {
+                fprintf(stderr,
+                        "[andes warning] process_tasks_kernel<Executor> uses "
+                        "%zu B of STATIC __shared__ memory (>256 B threshold). "
+                        "Long-lived static __shared__ in task bodies aggregates "
+                        "across template instantiations and can exceed the "
+                        "device's per-block smem cap. Allocate via ctx.allocate() "
+                        "/ smem_allocator (dynamic smem) instead.\n",
+                        _attr.sharedSizeBytes);
+            }
+        }
+#endif
+
         int device = 0;
         cudaGetDevice(&device);
         int sm_count = 0;
@@ -846,9 +987,12 @@ public:
         host_version->stats_cdp_launches = 0;
         host_version->stats_rounds = 0;
         host_version->stats_total_tasks = 0;
+        host_version->stats_total_deferred_frees = 0;
         memset(host_version->stats_round_tasks, 0, sizeof(host_version->stats_round_tasks));
         memset(host_version->stats_round_clock, 0, sizeof(host_version->stats_round_clock));
         memset(host_version->stats_round_alloc_segments, 0, sizeof(host_version->stats_round_alloc_segments));
+        memset(host_version->stats_round_deferred_frees, 0, sizeof(host_version->stats_round_deferred_frees));
+        memset(host_version->stats_round_segs_per_tree, 0, sizeof(host_version->stats_round_segs_per_tree));
 #endif
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
@@ -888,6 +1032,7 @@ public:
         printf("  Executor rounds      : %llu\n", h.stats_rounds);
         printf("  CDP2 kernel launches : %llu\n", h.stats_cdp_launches);
         printf("  Total tasks issued   : %llu\n", h.stats_total_tasks);
+        printf("  Deferred frees drained: %llu\n", h.stats_total_deferred_frees);
         
         if (h.stats_rounds > 0) {
             printf("\n  Per-round breakdown:\n");
@@ -911,8 +1056,27 @@ public:
             
             // Print all rounds
             for (uint32_t i = 0; i < n_rounds; i++) {
-                printf("    Round %4u: %8llu tasks, %12llu clocks, %6llu alloc segments\n",
-                       i, h.stats_round_tasks[i], h.stats_round_clock[i], h.stats_round_alloc_segments[i]);
+                printf("    Round %4u: %8llu tasks, %12llu clocks, %6llu alloc segments, %8llu deferred frees\n",
+                       i, h.stats_round_tasks[i], h.stats_round_clock[i],
+                       h.stats_round_alloc_segments[i], h.stats_round_deferred_frees[i]);
+            }
+
+            // Per-tree segment breakdown (only print trees that ever held a
+            // non-zero count, to keep output compact). Trees with no segments
+            // assigned are skipped — common in flows that only stress a few
+            // size classes.
+            printf("\n  Per-round gallatin segments by tree_id:\n");
+            for (int t = 0; t < my_type::STATS_MAX_TREES; ++t) {
+                unsigned long long any = 0;
+                for (uint32_t i = 0; i < n_rounds; ++i) {
+                    any |= h.stats_round_segs_per_tree[i][t];
+                }
+                if (any == 0) continue;
+                printf("    tree[%2d]: ", t);
+                for (uint32_t i = 0; i < n_rounds; ++i) {
+                    printf("%6llu ", h.stats_round_segs_per_tree[i][t]);
+                }
+                printf("\n");
             }
         }
         
@@ -933,13 +1097,15 @@ public:
         }
         
         // Header
-        fprintf(f, "round,tasks,clocks,alloc_segments\n");
-        
+        fprintf(f, "round,tasks,clocks,alloc_segments,deferred_frees\n");
+
         uint32_t n_rounds = (uint32_t)h.stats_rounds;
         if (n_rounds > ANDES_STATS_MAX_ROUNDS) n_rounds = ANDES_STATS_MAX_ROUNDS;
-        
+
         for (uint32_t i = 0; i < n_rounds; i++) {
-            fprintf(f, "%u,%llu,%llu,%llu\n", i, h.stats_round_tasks[i], h.stats_round_clock[i], h.stats_round_alloc_segments[i]);
+            fprintf(f, "%u,%llu,%llu,%llu,%llu\n", i,
+                    h.stats_round_tasks[i], h.stats_round_clock[i],
+                    h.stats_round_alloc_segments[i], h.stats_round_deferred_frees[i]);
         }
         
         fclose(f);
@@ -951,9 +1117,12 @@ public:
         cudaMemcpy((char*)device_executor + offsetof(my_type, stats_cdp_launches), &zero, sizeof(zero), cudaMemcpyHostToDevice);
         cudaMemcpy((char*)device_executor + offsetof(my_type, stats_rounds), &zero, sizeof(zero), cudaMemcpyHostToDevice);
         cudaMemcpy((char*)device_executor + offsetof(my_type, stats_total_tasks), &zero, sizeof(zero), cudaMemcpyHostToDevice);
+        cudaMemcpy((char*)device_executor + offsetof(my_type, stats_total_deferred_frees), &zero, sizeof(zero), cudaMemcpyHostToDevice);
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_tasks), 0, sizeof(((my_type*)0)->stats_round_tasks));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_clock), 0, sizeof(((my_type*)0)->stats_round_clock));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_alloc_segments), 0, sizeof(((my_type*)0)->stats_round_alloc_segments));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_round_deferred_frees), 0, sizeof(((my_type*)0)->stats_round_deferred_frees));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_round_segs_per_tree), 0, sizeof(((my_type*)0)->stats_round_segs_per_tree));
     }
 #endif
 
@@ -992,11 +1161,33 @@ public:
 
     }  
 
-    __device__ void defer_free(void * allocation){
+    // Defer freeing `allocation` until the end of round R + rounds_remaining,
+    // where R is the round defer_free was called in.
+    //
+    // rounds_remaining == 0 (default): freed at end of THIS round, exactly
+    //                                  the historical semantics every caller
+    //                                  relies on (per-leaf LocalVector,
+    //                                  ConcurrentVector directory chunks, etc.).
+    // rounds_remaining >  0           : the counter is encoded in the low 4 bits
+    //                                  of the pointer and decremented each round
+    //                                  by drain_free_queue. Max 15.
+    //
+    // Requires `allocation` to be 16-byte aligned (gallatin guarantees this
+    // for every allocation it hands out).
+    __device__ void defer_free(void * allocation, uint32_t rounds_remaining = 0){
 
-        free_queue.enqueue_to_active_queue((Task) allocation);
+        andes_assert(rounds_remaining < 16u,
+                     "defer_free: rounds_remaining must be < 16 (got ",
+                     rounds_remaining, "); bump encoding if more delay is needed\n");
+        andes_assert((reinterpret_cast<uint64_t>(allocation) & 0xFULL) == 0u,
+                     "defer_free: allocation is not 16-byte aligned (",
+                     allocation, "); low 4 bits collide with rounds_remaining counter\n");
 
-    }  
+        uint64_t encoded = reinterpret_cast<uint64_t>(allocation)
+                         | static_cast<uint64_t>(rounds_remaining);
+        free_queue.enqueue_to_active_queue(reinterpret_cast<Task>(encoded));
+
+    }
 
     __device__ uint64_t get_deferred_tasks_count(){
 

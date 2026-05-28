@@ -86,13 +86,9 @@ struct GetTid {
 };
 
 struct SumReducer {
-    __device__ int accumulate(int* acc, int value) {
-        return atomicAdd(acc, value);
-    }
-    
-    __device__ static int get_default() {
-        return 0;
-    }
+    __host__ __device__ static int identity() { return 0; }
+    __device__ static int combine(int a, int b) { return a + b; }
+    __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
 struct VerifyReduceResult {

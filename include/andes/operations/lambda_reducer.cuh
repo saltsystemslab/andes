@@ -2,16 +2,33 @@
  * @file lambda_reducer.cuh
  * @brief Build a reducer from captureless device lambdas — no struct boilerplate.
  *
- * Example:
+ * Preferred form — three lambdas, native atomic commit. Fastest path: use a
+ * canned helper (`andes::sum_reducer<T>()`, `max_reducer<T>()`, …) or write
+ * the commit yourself with the right atomic intrinsic:
  * @code
  * auto r = andes::make_reducer(
- *     [] __host__ __device__ ()           { return 0; },
- *     [] __host__ __device__ (int a, int b) { return a + b; },
- *     [] __device__         (int* p, int v) { atomicAdd(p, v); });
+ *     [] __host__ __device__ ()              { return 0; },
+ *     [] __host__ __device__ (int a, int b)  { return a + b; },
+ *     [] __device__          (int* p, int v) { atomicAdd(p, v); });
  * flow.reduce(r);
  * @endcode
  *
- * Or use a convenience helper for the common cases:
+ * Convenience form — two lambdas, commit synthesized via an atomicCAS loop:
+ * @code
+ * auto product = andes::make_reducer(
+ *     [] __host__ __device__ ()                  { return 1.0f; },
+ *     [] __host__ __device__ (float a, float b)  { return a * b; });
+ * flow.reduce(product);
+ * @endcode
+ *
+ * \warning The two-lambda form is materially slower than the three-lambda
+ * form for any commit pattern the hardware has a native atomic for (add,
+ * min, max, and/or). CAS-loop contention scales poorly with the number of
+ * threads committing to the same accumulator — for hot paths, provide the
+ * native atomic commit explicitly via the three-lambda form. Sum/min/max/
+ * bitwise OR/AND are already covered by the canned helpers below.
+ *
+ * Pre-baked helpers for the common cases:
  * @code
  * flow.reduce(andes::sum_reducer<int>());
  * flow.reduce(andes::max_reducer<uint32_t>());
@@ -21,6 +38,7 @@
 #ifndef ANDES_LAMBDA_REDUCER_CUH
 #define ANDES_LAMBDA_REDUCER_CUH
 
+#include <cstring>
 #include <cuda_runtime.h>
 #include <type_traits>
 #include <limits>
@@ -45,6 +63,12 @@ struct LambdaReducer {
         "commit must be a captureless (default-constructible) callable");
 
     using value_type = T;
+
+    // Marker so flow::reduce()'s auto-wrap logic skips this — LambdaReducer
+    // is already in wrapper shape (has the runtime accumulator + finalized
+    // gate). Without this tag, reducer_has_fast_path_v<LambdaReducer<...>>
+    // would be true and the auto-wrap would double-wrap.
+    using andes_reducer_wrapper_tag = void;
 
     T accumulator;
     uint32_t finalized = 0;
@@ -99,6 +123,89 @@ struct LambdaReducer {
 template<typename IdentityFn, typename CombineFn, typename CommitFn>
 __host__ __device__ auto make_reducer(IdentityFn, CombineFn, CommitFn) {
     using T = std::decay_t<decltype(IdentityFn{}())>;
+    return LambdaReducer<T, IdentityFn, CombineFn, CommitFn>{};
+}
+
+// -------------------------------------------------------------------------
+// CAS-loop commit synthesis for the two-lambda make_reducer overload.
+//
+// SLOW PATH. Every committing thread issues an atomicCAS loop:
+//   1. Read the current accumulator bit pattern.
+//   2. Run combine(current, value).
+//   3. CAS the result back; retry on collision.
+//
+// Contention on a single accumulator scales as O(threads) here, vs O(1)
+// for a native atomicAdd/atomicMax. Use the three-lambda make_reducer
+// (or the canned helpers below — sum / max / min / bitwise) for hot paths.
+// -------------------------------------------------------------------------
+namespace lambda_reducer_detail {
+
+template<typename T, typename CombineFn>
+struct CasLoopCommit {
+    static_assert(sizeof(T) == 4 || sizeof(T) == 8,
+        "CAS-loop commit requires sizeof(T) == 4 or 8 (atomicCAS has 32-bit "
+        "and 64-bit variants only). Provide a native atomic commit lambda "
+        "via the three-arg make_reducer for other sizes.");
+    static_assert(std::is_trivially_copyable_v<T>,
+        "CAS-loop commit requires a trivially-copyable T (so we can memcpy "
+        "into / out of the atomicCAS bit pattern).");
+
+    __device__ void operator()(T* addr, T value) const {
+        if constexpr (sizeof(T) == 4) {
+            unsigned int* up = reinterpret_cast<unsigned int*>(addr);
+            unsigned int old = *up;
+            unsigned int assumed;
+            do {
+                assumed = old;
+                T cur;
+                std::memcpy(&cur, &assumed, sizeof(T));
+                T combined = CombineFn{}(cur, value);
+                unsigned int new_bits;
+                std::memcpy(&new_bits, &combined, sizeof(T));
+                old = atomicCAS(up, assumed, new_bits);
+            } while (assumed != old);
+        } else {
+            unsigned long long* up = reinterpret_cast<unsigned long long*>(addr);
+            unsigned long long old = *up;
+            unsigned long long assumed;
+            do {
+                assumed = old;
+                T cur;
+                std::memcpy(&cur, &assumed, sizeof(T));
+                T combined = CombineFn{}(cur, value);
+                unsigned long long new_bits;
+                std::memcpy(&new_bits, &combined, sizeof(T));
+                old = atomicCAS(up, assumed, new_bits);
+            } while (assumed != old);
+        }
+    }
+};
+
+} // namespace lambda_reducer_detail
+
+/**
+ * @brief Build a reducer from (identity, combine) lambdas; commit is
+ *        synthesized as an atomicCAS loop driven by `combine`.
+ *
+ * Use this when:
+ *   - your combine isn't one of the canned helpers (sum / max / min / OR / AND), and
+ *   - you don't have an obvious native atomic for the combine you want.
+ *
+ * Do NOT use this for hot paths or high-contention reductions. The
+ * atomicCAS retry loop serializes committing threads against each other —
+ * empirically 2-10x slower than the three-arg `make_reducer` with a native
+ * atomicAdd/atomicMax/etc. The cost grows with the number of threads
+ * targeting the same accumulator. Prefer either:
+ *   - a canned helper (`andes::sum_reducer<T>()` etc.), or
+ *   - the three-arg make_reducer with the correct atomic intrinsic.
+ *
+ * `T` must be trivially-copyable and 4 or 8 bytes in size (atomicCAS comes
+ * in 32-bit and 64-bit variants on CUDA).
+ */
+template<typename IdentityFn, typename CombineFn>
+__host__ __device__ auto make_reducer(IdentityFn, CombineFn) {
+    using T = std::decay_t<decltype(IdentityFn{}())>;
+    using CommitFn = lambda_reducer_detail::CasLoopCommit<T, CombineFn>;
     return LambdaReducer<T, IdentityFn, CombineFn, CommitFn>{};
 }
 

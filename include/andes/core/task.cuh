@@ -24,10 +24,21 @@
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/dummy_context.cuh>
+#include <andes/utils/block_reduce.cuh>
+#include <andes/utils/block_scan.cuh>
+#include <andes/utils/warp_atomic.cuh>
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/local_vector.cuh>
 #include <andes/operations/for_each.cuh>
 #include <andes/operations/reduce.cuh>
+#include <andes/core/det_reduce_view.cuh>
+#include <andes/core/det_reduce_join.cuh>
+#include <andes/core/det_aggregate_view.cuh>
+#include <andes/core/agg_phase1_join.cuh>
+#include <andes/core/agg_phase2_join.cuh>
+#include <andes/core/det_aggregate_join.cuh>
+#include <andes/core/agg_phase3.cuh>
+#include <andes/core/agg_phase3_join.cuh>
 #include <andes/core/wave.cuh>
 #include <andes/core/frontier.cuh>
 
@@ -232,9 +243,270 @@ inline constexpr bool is_first_field_decomposable_v =
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindReduceIndex = FindOperationIndex<operator_type::REDUCE, HolderChain, StartIdx, NumHolders>;
 
+/// Convenience alias for finding DETERMINISTIC_REDUCE operations
+template<typename HolderChain, size_t StartIdx, size_t NumHolders>
+using FindDeterministicReduceIndex = FindOperationIndex<operator_type::DETERMINISTIC_REDUCE, HolderChain, StartIdx, NumHolders>;
+
+/// Convenience alias for finding DETERMINISTIC_AGGREGATE operations
+template<typename HolderChain, size_t StartIdx, size_t NumHolders>
+using FindDeterministicAggregateIndex = FindOperationIndex<operator_type::DETERMINISTIC_AGGREGATE, HolderChain, StartIdx, NumHolders>;
+
 /// Convenience alias for finding CARRY operations
 template<typename HolderChain, size_t StartIdx, size_t NumHolders>
 using FindCarryIndex = FindOperationIndex<operator_type::CARRY, HolderChain, StartIdx, NumHolders>;
+
+/// Is the closed range `[StartIdx, EndIdx]` of `HolderChain` made up entirely
+/// of operations that never write a subtree slot of an upstream DetView?
+///
+/// "Simple" ops are the ones that pass values through without spawning a
+/// nested DetView or starting a SubtreeChain:
+///   TRANSFORM, FILTER, CARRY, READD, BUILD_METADATA, INIT_AGGREGATE_TABLE,
+///   AGGREGATE_PASSTHROUGH, DETERMINISTIC_REDUCE (the terminal op itself).
+/// Everything else — FOR_EACH, RECURSE, SUBFLOW/DEVICE_SUBFLOW, WHILE_*,
+/// AGGREGATE, WAVE, FRONTIER, CLOSE — can either spawn a sub-DetView whose
+/// fold lands in a subtree slot, or trigger a chain-merge into one.
+///
+/// Used at the FOR_EACH spawn site: when the segment from this FOR_EACH up
+/// through the downstream DETERMINISTIC_REDUCE is simple, the new view's
+/// children only ever write their body slot, so the view can be allocated
+/// with slots_per_child=1 (halving slot memory + init traffic).
+template<typename HolderChain, size_t StartIdx, size_t EndIdx>
+struct SegmentIsSubtreeFree {
+    template<size_t I>
+    static constexpr bool holder_is_simple() {
+        constexpr auto op = HolderChain::template holder_at<I>::operation;
+        return op == operator_type::TRANSFORM
+            || op == operator_type::FILTER
+            || op == operator_type::CARRY
+            || op == operator_type::READD
+            || op == operator_type::BUILD_METADATA
+            || op == operator_type::INIT_AGGREGATE_TABLE
+            || op == operator_type::AGGREGATE_PASSTHROUGH
+            || op == operator_type::DETERMINISTIC_REDUCE
+            || op == operator_type::DETERMINISTIC_AGGREGATE;
+    }
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_is_simple<StartIdx + Is>() && ...);
+    }
+    static constexpr bool value =
+        (StartIdx <= EndIdx)
+        && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
+};
+
+/// True iff any holder in [StartIdx, EndIdx] is a FILTER. Used by the
+/// FOR_EACH spawn site (det_aggregate path) to decide whether the
+/// "every-slot-written" zero-init-skip optimization is safe — when filter
+/// can reject a leaf, that leaf's slot is never written and the view's
+/// pre-zeroed sentinel (count=0 / default-value) is load-bearing.
+template<typename HolderChain, size_t StartIdx, size_t EndIdx>
+struct SegmentHasFilter {
+    template<size_t I>
+    static constexpr bool holder_is_filter() {
+        return HolderChain::template holder_at<I>::operation == operator_type::FILTER;
+    }
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_is_filter<StartIdx + Is>() || ...);
+    }
+    static constexpr bool value =
+        (StartIdx <= EndIdx)
+        && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
+};
+
+/// Permits simple ops, RECURSE, nested FOR_EACH, SUBFLOW / DEVICE_SUBFLOW,
+/// and WHILE_LOOP between FOR_EACH and DETERMINISTIC_AGGREGATE. Used by
+/// the Phase 3 gate; effectively any holder besides AGGREGATE / WAVE /
+/// FRONTIER / CLOSE (which would terminate the aggregate segment).
+template<typename HolderChain, size_t StartIdx, size_t EndIdx>
+struct AggregateSegmentAllowed {
+    template<size_t I>
+    static constexpr bool holder_ok() {
+        constexpr auto op = HolderChain::template holder_at<I>::operation;
+        return op == operator_type::TRANSFORM
+            || op == operator_type::FILTER
+            || op == operator_type::CARRY
+            || op == operator_type::READD
+            || op == operator_type::BUILD_METADATA
+            || op == operator_type::INIT_AGGREGATE_TABLE
+            || op == operator_type::AGGREGATE_PASSTHROUGH
+            || op == operator_type::DETERMINISTIC_REDUCE
+            || op == operator_type::DETERMINISTIC_AGGREGATE
+            || op == operator_type::RECURSE
+            || op == operator_type::FOR_EACH
+            || op == operator_type::SUBFLOW
+            || op == operator_type::DEVICE_SUBFLOW
+            || op == operator_type::WHILE_CONDITION
+            || op == operator_type::WHILE_BODY;
+    }
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_ok<StartIdx + Is>() && ...);
+    }
+    static constexpr bool value =
+        (StartIdx <= EndIdx)
+        && check(std::make_index_sequence<EndIdx - StartIdx + 1>{});
+};
+
+/// Whether a deterministic_aggregate chain matches the fused-dispatch
+/// pattern: every holder in [0, DetAggIdx) is FOR_EACH (no intermediate
+/// transforms), every FOR_EACH lambda opts in via `static_dims_type`,
+/// and there's no recurse/while/subflow anywhere in the segment.
+///
+/// When this trait is true, the framework allocates one
+/// `AggTreeNode<E, D>` (where D = number of FOR_EACHes between root and
+/// DET_AGGREGATE) and dispatches a SINGLE task with
+/// `n_threads_in_task = prod(static fanouts)`. No per-level AggNode
+/// tree, no atomic cascade — leaves compute their absolute output
+/// offset from their tid via the precomputed strides in AggTreeNode and
+/// write directly into the flat data buffer.
+///
+/// Restrictive on purpose for the v1: no TRANSFORM / FILTER / CARRY /
+/// READD between for_eaches. Most real chains will need those eventually;
+/// the v1 scope is the Billion test (pure nested FOR_EACH followed by
+/// DET_AGGREGATE).
+template<typename HC, size_t DetAggIdx>
+struct AggregateChainFusable {
+    template<size_t I>
+    static constexpr bool holder_is_static_for_each() {
+        using H = typename HC::template holder_at<I>;
+        if constexpr (H::operation != operator_type::FOR_EACH) {
+            return false;
+        } else {
+            // BUILD_METADATA / INIT_AGGREGATE_TABLE etc. are not FOR_EACH;
+            // they'd fail the above and disqualify the chain in v1.
+            using lambda_t = std::decay_t<decltype(H::lambda)>;
+            return has_static_dims_marker_v<lambda_t>;
+        }
+    }
+
+    template<size_t... Is>
+    static constexpr bool check(std::index_sequence<Is...>) {
+        return (holder_is_static_for_each<Is>() && ...);
+    }
+
+    // DetAggIdx is the index of DETERMINISTIC_AGGREGATE itself; we
+    // require holders [0, DetAggIdx) to all be static FOR_EACHes.
+    static constexpr bool value =
+        (DetAggIdx > 0) && check(std::make_index_sequence<DetAggIdx>{});
+};
+
+/// Compile-time count of FOR_EACH levels between root and DET_AGGREGATE
+/// on a fusable chain. Equal to DetAggIdx when the chain is fusable
+/// (every holder is FOR_EACH); 0 sentinel when not fusable.
+template<typename HC, size_t DetAggIdx>
+struct AggregateChainStaticDepth {
+    static constexpr size_t value =
+        AggregateChainFusable<HC, DetAggIdx>::value ? DetAggIdx : 0u;
+};
+
+/// Per-level static fanout: the prod-of-counts of the STATIC_DIMS<...>
+/// returned by the FOR_EACH at holder index `Idx`. Caller must have
+/// already verified that the holder at Idx is a FOR_EACH with an opted-in
+/// static_dims_type (i.e. AggregateChainFusable<HC, ...>::value).
+template<typename HC, size_t Idx>
+struct ForEachStaticFanout {
+    using H = typename HC::template holder_at<Idx>;
+    using lambda_t = std::decay_t<decltype(H::lambda)>;
+    static constexpr uint64_t value = functor_static_total<lambda_t>::value;
+};
+
+/// Compile-time product of per-level STATIC_DIMS totals across a
+/// fusable chain. Equals N (total leaf count) for the fused dispatch's
+/// `AggTreeNode<E, D>` allocation. 0 sentinel when not fusable.
+template<typename HC, size_t DetAggIdx>
+struct AggregateChainStaticTotal {
+    template<size_t I>
+    static constexpr uint64_t level_total() {
+        using H = typename HC::template holder_at<I>;
+        using lambda_t = std::decay_t<decltype(H::lambda)>;
+        return functor_static_total<lambda_t>::value;
+    }
+    template<size_t... Is>
+    static constexpr uint64_t product(std::index_sequence<Is...>) {
+        return (1ULL * ... * level_total<Is>());
+    }
+    static constexpr uint64_t value =
+        AggregateChainFusable<HC, DetAggIdx>::value
+            ? product(std::make_index_sequence<DetAggIdx>{})
+            : 0ULL;
+};
+
+/// Whether a deterministic_aggregate chain rooted before DetAggIdx needs the
+/// stride-2 (body + subtree) slot layout. Returns true if any holder in
+/// [0, DetAggIdx) is an op that can cascade a sub-DetAggregateView
+/// contribution into a subtree slot:
+///   - RECURSE — ctx.subtask creates a sub-view that cascades via chain.
+///   - Nested FOR_EACH — detected as more than one FOR_EACH in the prefix
+///     (the outermost is the spawn site; extras are nested).
+///   - SUBFLOW / DEVICE_SUBFLOW — the subflow continuation runs its own
+///     chain that ends at DETERMINISTIC_AGGREGATE, with parent_slot in
+///     the outer view's subtree slot.
+///   - WHILE_LOOP — the loop body / condition tasks reuse the parent
+///     view's subtree slot across iterations.
+template<typename HC, size_t DetAggIdx>
+struct AggregateNeedsSubtreeSlots {
+    template<size_t I>
+    static constexpr bool is_recurse_or_subflow_or_while() {
+        constexpr auto op = HC::template holder_at<I>::operation;
+        return op == operator_type::RECURSE
+            || op == operator_type::SUBFLOW
+            || op == operator_type::DEVICE_SUBFLOW
+            || op == operator_type::WHILE_CONDITION
+            || op == operator_type::WHILE_BODY;
+    }
+    template<size_t I>
+    static constexpr int is_for_each() {
+        return HC::template holder_at<I>::operation == operator_type::FOR_EACH ? 1 : 0;
+    }
+    template<size_t... Is>
+    static constexpr bool any_subtree_spawn(std::index_sequence<Is...>) {
+        return (is_recurse_or_subflow_or_while<Is>() || ...);
+    }
+    template<size_t... Is>
+    static constexpr int for_each_count(std::index_sequence<Is...>) {
+        return (is_for_each<Is>() + ... + 0);
+    }
+    static constexpr bool value =
+        (DetAggIdx > 0)
+        && (any_subtree_spawn(std::make_index_sequence<DetAggIdx>{})
+            || for_each_count(std::make_index_sequence<DetAggIdx>{}) > 1);
+};
+
+/// Whether the Phase 3 cascade needs the stride-2 (body + subtree) slot
+/// layout, OR can use stride-1 (one slot per child). Tighter than
+/// `AggregateNeedsSubtreeSlots`: nested-FOR_EACH-only chains have the
+/// body slot at intermediate levels unused and the subtree slot at the
+/// leaf level unused — half the slots wasted — so they can use stride-1.
+/// Only RECURSE / SUBFLOW / DEVICE_SUBFLOW / WHILE_LOOP genuinely need
+/// stride-2 because their bodies may both return a value (→ body slot)
+/// AND call ctx.subtask (→ subtree slot via chain) on the same logical_tid.
+///
+/// Memory impact at Billion scale (1024³ pure nested for_each): stride-2
+/// per inner AggNode = 64 B header + 2048 × 16 B slots + 136 B FlowTask
+/// = 32976 B; stride-1 = 64 B header + 1024 × 16 B slots + 136 B FlowTask
+/// = 16584 B. At 1M inner nodes that is 33 GB → 17 GB — halves the
+/// pressure on gallatin's tree[0] free list that caused the Billion
+/// flake (see [[billion-tree0-saturation]] memory).
+template<typename HC, size_t DetAggIdx>
+struct AggregateNeedsStride2 {
+    template<size_t I>
+    static constexpr bool is_subtree_writing_op() {
+        constexpr auto op = HC::template holder_at<I>::operation;
+        return op == operator_type::RECURSE
+            || op == operator_type::SUBFLOW
+            || op == operator_type::DEVICE_SUBFLOW
+            || op == operator_type::WHILE_CONDITION
+            || op == operator_type::WHILE_BODY;
+    }
+    template<size_t... Is>
+    static constexpr bool any(std::index_sequence<Is...>) {
+        return (is_subtree_writing_op<Is>() || ...);
+    }
+    static constexpr bool value =
+        (DetAggIdx > 0)
+        && any(std::make_index_sequence<DetAggIdx>{});
+};
 
 /**
  * @brief Convert CudaTuple to DeviceFuture pointer type
@@ -379,37 +651,60 @@ struct GetInjectedChain<TaskPathType, std::enable_if_t<!std::is_void_v<TaskPathT
     using type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
 };
 
-/// Detect whether a HolderChain ends with a REDUCE whose reducer supports fast-path tree reduction
+/// Detect whether a HolderChain is eligible for the typed_reduce_kernel fast
+/// path. typed_reduce_kernel only handles chains of length 1 ([REDUCE]) or 2
+/// ([TRANSFORM, REDUCE]) — longer chains (e.g. with a FILTER, AGGREGATE, or
+/// multiple TRANSFORMs preceding the REDUCE) must fall back to FlowTask::run
+/// with TaskPathContext, which walks the full execute_chain pipeline.
 template<typename HolderChainType>
 struct LastHolderIsFastReduce {
     static constexpr size_t N = HolderChainType::num_holders;
-    
+
     template<size_t Num, typename = void>
     struct check : std::false_type {};
-    
+
     template<size_t Num>
     struct check<Num, std::enable_if_t<(Num > 0)>> {
         using last_holder = typename HolderChainType::template holder_at<Num - 1>;
-        
+
         template<typename H, typename = void>
         struct has_supports_fast : std::false_type {};
-        
+
         template<typename H>
         struct has_supports_fast<H, std::void_t<decltype(H::lambda_type::supports_fast_reduce)>>
             : std::bool_constant<H::lambda_type::supports_fast_reduce> {};
-        
-        static constexpr bool value = 
-            (last_holder::operation == operator_type::REDUCE) && has_supports_fast<last_holder>::value;
+
+        // For chains of length 2, the first holder must be a TRANSFORM
+        // (no FILTER/AGGREGATE/etc) — typed_reduce_kernel runs holder[0]
+        // unconditionally as if it were a transform.
+        template<size_t M, typename = void>
+        struct first_is_transform_compatible : std::true_type {};
+
+        template<size_t M>
+        struct first_is_transform_compatible<M, std::enable_if_t<(M >= 2)>>
+            : std::bool_constant<
+                HolderChainType::template holder_at<0>::operation == operator_type::TRANSFORM> {};
+
+        static constexpr bool value =
+            (Num <= 2) &&
+            (last_holder::operation == operator_type::REDUCE) &&
+            has_supports_fast<last_holder>::value &&
+            first_is_transform_compatible<Num>::value;
     };
-    
+
     static constexpr bool value = check<N>::value;
 };
 
 
-// Lightweight context for typed kernels — minimal register footprint
-template<uint32_t BS>
+// Lightweight context for typed kernels — minimal register footprint.
+// Templated on the executor type so we can expose defer_free without a vtable
+// indirection: typed kernels already carry the executor pointer as a kernel
+// argument, so storing one extra pointer in LightCtx is the cheapest possible
+// way to forward defer_free to the per-executor queue.
+template<uint32_t BS, typename ExecutorType = void>
 struct LightCtx {
     smem_allocator& alloc;
+    ExecutorType* executor;
     uint64_t tid;
     uint32_t block_rank_val;
     bool filter_passed = true;
@@ -440,6 +735,45 @@ struct LightCtx {
         return ptr;
     }
     __device__ void kill_task() { filter_passed = false; }
+
+    // rounds_remaining: 0 (default) = free at end of current round;
+    // 1 = end of next round; ... up to 15. See Executor::defer_free.
+    template<typename T>
+    __device__ void defer_free(T* allocation, uint32_t rounds_remaining = 0) {
+        executor->defer_free((void*)allocation, rounds_remaining);
+    }
+
+    // Task-scoped global-memory scratch — see TaskPathContext::allocate_scratch
+    // for the contract. Lives here too so functors that may run under either
+    // context (TaskPathContext for heavy tasks, LightCtx for typed kernels)
+    // can use the same call site.
+    template<typename T>
+    __device__ T* allocate_scratch(uint64_t n) {
+        T* p = static_cast<T*>(andes::global_malloc(n * sizeof(T)));
+        if (p != nullptr) {
+            executor->defer_free(static_cast<void*>(p));
+        }
+        return p;
+    }
+
+    // Block-wide (task-team-wide) tree reduction — see TaskPathContext for
+    // the contract. Reducer needs identity()/combine() statics.
+    template<typename Reducer, typename T>
+    __device__ T reduce_block(T value) {
+        return ::andes::reduce_block<Reducer>(*this, value);
+    }
+
+    /// Block-wide inclusive prefix scan.
+    template<typename Reducer, typename T>
+    __device__ T scan_block(T value) {
+        return ::andes::scan_block<Reducer>(*this, value);
+    }
+
+    /// Block-wide exclusive prefix scan.
+    template<typename Reducer, typename T>
+    __device__ T exclusive_scan_block(T value) {
+        return ::andes::exclusive_scan_block<Reducer>(*this, value);
+    }
 };
 
 // POD struct for typed kernels — no vtable, decoupled from FlowTask
@@ -498,7 +832,7 @@ __device__ auto run_holder_chain(HolderChainType& holders, Ctx& ctx, ArgPackType
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS>;
+    using LCtx = LightCtx<BS, ExecutorType>;
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t N = HCT::num_holders;
     constexpr bool last_is_close = (HCT::template holder_at<N - 1>::operation == operator_type::CLOSE);
@@ -515,7 +849,7 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
     for (uint64_t base = blockIdx.x * tasks_per_cuda_block; base < n_logical_tasks; base += gridDim.x * tasks_per_cuda_block) {
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
-        LCtx ctx{allocator, valid ? logical_tid : 0, block_rank};
+        LCtx ctx{allocator, executor, valid ? logical_tid : 0, block_rank};
         if (valid) {
             if constexpr (run_count == 0) {
                 // CLOSE-only group: thread 0 writes input args directly
@@ -544,7 +878,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     using reducer_wrapper_type = typename HCT::template holder_at<HCT::num_holders - 1>::lambda_type;
     using value_type = typename reducer_wrapper_type::value_type;
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS>;
+    using LCtx = LightCtx<BS, ExecutorType>;
 
     // Detect the standalone-reduce case: the holder chain contains only the
     // reducer (no upstream transform fused in). This happens when an upstream
@@ -572,7 +906,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
         if (valid) {
-            LCtx ctx{allocator, logical_tid, block_rank};
+            LCtx ctx{allocator, executor, logical_tid, block_rank};
             if constexpr (first_is_reducer) {
                 // Standalone reduce: args already hold the per-task value(s).
                 // Pull the value out directly and combine, without invoking the
@@ -1217,22 +1551,317 @@ public:
                     // propagation in run() gates on was_skipped so it only
                     // fires for actual user-filter rejection.
                     ctx.was_skipped = true;
+
+                    // Hyperreducer cleanup: when the chain has a downstream
+                    // DETERMINISTIC_REDUCE, our DET_REDUCE op would have
+                    // claimed this thread's body + subtree slots in the
+                    // DetView. Since we're returning early, do that claim
+                    // here. If our decrement brings the view's pending to
+                    // zero, kick off the JoinTask so the eventual root fold
+                    // still fires.
+                    if (ctx.get_block_rank() == 0) {
+                        using injected_ft = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                        using full_ft = typename ConvertTupleToHolderChain<injected_ft>::type;
+                        constexpr size_t det_idx_ft =
+                            FindDeterministicReduceIndex<full_ft, 0, full_ft::num_holders>::value;
+                        if constexpr (det_idx_ft < full_ft::num_holders) {
+                            using det_holder_ft = typename full_ft::template holder_at<det_idx_ft>;
+                            using det_reducer_ft = std::decay_t<decltype(det_holder_ft::lambda)>;
+                            using det_value_ft = typename det_reducer_ft::value_type;
+                            auto* view = static_cast<DetView<det_value_ft>*>(ctx.current_task->det_view_array);
+                            auto* chain = static_cast<SubtreeChain<det_value_ft>*>(ctx.det_subtask_chain);
+                            // Two cases — mirror DET_REDUCE op's logic but skip the body
+                            // value write (slot stays at identity, since filter rejected):
+                            //   (a) No subtasks (chain == nullptr): claim body+subtree
+                            //       in one atomicSub by view->slots_per_child.
+                            //   (b) Subtasks present (chain != nullptr): claim only the
+                            //       body slot (1) and release the body token on the chain.
+                            //       Subtask folds + chain merge fill the subtree slot.
+                            //       This case only fires with slots_per_child==2 — a
+                            //       simple-segment view (slots_per_child==1) has no
+                            //       RECURSE between FOR_EACH and DET_REDUCE.
+                            const uint32_t spc = (view != nullptr) ? view->slots_per_child : 2u;
+                            uint32_t dec = (chain == nullptr) ? spc : 1u;
+                            bool view_done = false;
+                            if (view != nullptr) {
+                                uint32_t prev = atomicSub(&view->pending, dec);
+                                view_done = (prev == dec);
+                            }
+                            if (chain != nullptr) {
+                                uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                                if (prev_chain == 1u) {
+                                    // We released the last chain token — run the inline
+                                    // merge: fold chain slots into the subtree slot,
+                                    // then atomicSub view.pending by 1.
+                                    uint64_t body_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                                    det_value_ft acc = chain->identity;
+                                    uint32_t total = chain->count;
+                                    SubtreeChunk<det_value_ft>* cur = chain->head;
+                                    uint32_t i = 0;
+                                    while (cur != nullptr && i < total) {
+                                        uint32_t in_chunk = total - i;
+                                        if (in_chunk > SubtreeChunk<det_value_ft>::CAPACITY) {
+                                            in_chunk = SubtreeChunk<det_value_ft>::CAPACITY;
+                                        }
+                                        for (uint32_t k = 0; k < in_chunk; ++k) {
+                                            acc = det_reducer_ft::combine(acc, cur->slots[k]);
+                                        }
+                                        i += in_chunk;
+                                        auto* next_chunk = cur->next;
+                                        andes::global_free(cur);
+                                        cur = next_chunk;
+                                    }
+                                    view->slots()[body_slot_idx + 1u] =
+                                        det_reducer_ft::combine(view->slots()[body_slot_idx + 1u], acc);
+                                    __threadfence();
+                                    uint32_t prev_subtree = atomicSub(&view->pending, 1u);
+                                    if (prev_subtree == 1u) view_done = true;
+                                    andes::global_free(chain);
+                                }
+                            }
+                            if (view != nullptr && view_done) {
+                                // We brought view->pending to 0 — fire the inline-fold-
+                                // or-JoinTask cascade on this view, same as the main
+                                // DETERMINISTIC_REDUCE handler. The cascade epilogue
+                                // creates a continuation FlowTask at ContinuationIndex
+                                // (the EXTRACT_REDUCER_RESULT group). When filter and
+                                // det_reduce sit in the SAME fused group, TaskIndex+1
+                                // points at that continuation. When filter sits in an
+                                // EARLIER group (e.g. for_each.filter.recurse.det_reduce
+                                // or for_each.filter.for_each.det_reduce), TaskIndex+1
+                                // is the group right after the filter, not the group
+                                // after det_reduce — using it would spawn the JoinTask's
+                                // continuation at the wrong FlowTask group with an
+                                // incompatible InitialArgsTuple. Resolve det_reduce's
+                                // actual group via GetGroupContainingHolder so the
+                                // ContinuationIndex is correct for both layouts.
+                                constexpr size_t det_reduce_group_filter =
+                                    std::remove_reference_t<TaskPathType>::template GetGroupContainingHolder<det_idx_ft>::value;
+                                constexpr size_t det_reduce_continuation_idx =
+                                    det_reduce_group_filter + 1;
+                                using JoinTask = DeterministicJoinTask<
+                                    det_reducer_ft,
+                                    std::remove_reference_t<TaskPathType>,
+                                    det_reduce_continuation_idx,
+                                    InitialArgsTuple,
+                                    std::decay_t<decltype(current_args)>,
+                                    std::remove_reference_t<decltype(*ctx.executor)>>;
+                                auto* det_meta = static_cast<DeterministicReducerMetadata<det_reducer_ft>*>(
+                                    ctx.current_task->reducer_ptr);
+                                JoinTask::fold_view_or_spawn(
+                                    view, det_meta, task_path_ptr, ctx.executor,
+                                    current_args, /*guaranteed_first=*/ctx.is_first,
+                                    ctx.round,
+                                    this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr, ctx.is_first);
+                            }
+                        }
+                    }
+
+                    // Cleanup mirror for downstream DETERMINISTIC_AGGREGATE.
+                    // Generic: works for ANY chain shape where DET_AGGREGATE
+                    // appears downstream of this FILTER, including chains
+                    // with TRANSFORM / RECURSE / SUBFLOW / WHILE_LOOP /
+                    // nested FOR_EACH between filter and det_agg.
+                    //
+                    // The trick: walk the injected chain forward from
+                    // THIS filter's position with the live `current_args`
+                    // type as the starting state. That gives us each
+                    // downstream holder's input arg types — including the
+                    // det_agg lambda's input args — which is what we need
+                    // to deduce its return type. This succeeds where the
+                    // spawn-site-style "walk from index 0 with the group's
+                    // InitialArgsTuple" approach fails (group-local args
+                    // aren't the right starting state for index 0 of the
+                    // full chain).
+                    //
+                    // Phase 1 scalar still doesn't need any pending-counter
+                    // work: its lock-free finalize is pre-queued at the
+                    // FOR_EACH spawn (round R+2) and reads all N slots
+                    // blindly. The SegmentHasFilter gate at the spawn
+                    // site re-enables the slot pre-zero so filtered
+                    // positions read as the default value.
+                    if (ctx.get_block_rank() == 0) {
+                        using injected_filter_chain = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                        using full_filter_chain = typename ConvertTupleToHolderChain<injected_filter_chain>::type;
+                        constexpr size_t agg_idx_filter =
+                            FindDeterministicAggregateIndex<full_filter_chain, 0, full_filter_chain::num_holders>::value;
+                        if constexpr (agg_idx_filter < full_filter_chain::num_holders) {
+                            // Locate this filter's position in the injected
+                            // chain. GetInjectedStartIndex<TaskIndex> gives
+                            // the offset of this group's first holder; add
+                            // the in-group Index to get the absolute index.
+                            constexpr size_t filter_idx_injected =
+                                std::remove_reference_t<TaskPathType>::template GetInjectedStartIndex<TaskIndex>::value
+                                + Index;
+                            // Convert ArgPack<...> → CudaTuple<...> for
+                            // the chain-walk seed (DetermineOriginalArguments
+                            // operates on CudaTuple types).
+                            using filter_current_args_tuple =
+                                typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                            using pairs_from_filter =
+                                typename DetermineOriginalArguments<full_filter_chain, DummyContext,
+                                                                    filter_idx_injected,
+                                                                    filter_current_args_tuple>::type;
+                            // Pairs are indexed from 0 starting at
+                            // filter_idx_injected. Det_agg's pair is at
+                            // offset (agg_idx_filter - filter_idx_injected).
+                            constexpr size_t agg_pair_offset =
+                                agg_idx_filter - filter_idx_injected;
+                            using agg_input_args =
+                                typename GetInputTypesAt<pairs_from_filter, agg_pair_offset>::type;
+                            using agg_holder =
+                                typename full_filter_chain::template holder_at<agg_idx_filter>;
+                            using agg_lambda_return =
+                                typename ApplyArgsToHolderWithContext<agg_holder, DummyContext, agg_input_args>::type;
+                            using agg_element_filter =
+                                typename det_agg_element_of<agg_lambda_return>::type;
+                            constexpr bool agg_is_vec_filter =
+                                is_local_vector_ptr<agg_lambda_return>::value;
+                            constexpr bool agg_needs_subtree_filter =
+                                AggregateNeedsSubtreeSlots<full_filter_chain, agg_idx_filter>::value;
+                            constexpr bool agg_needs_stride2_filter =
+                                AggregateNeedsStride2<full_filter_chain, agg_idx_filter>::value;
+
+                            // The cascade epilogue creates a continuation
+                            // FlowTask at ContinuationIndex+1. For the leaf-
+                            // write site (where TaskIndex == det_agg's group)
+                            // that's just TaskIndex+1. From the filter handler
+                            // (which may be in an earlier group), we have to
+                            // resolve det_agg's actual group via
+                            // GetGroupContainingHolder<det_agg_idx>::value;
+                            // ContinuationIndex = that + 1.
+                            constexpr size_t det_agg_group_filter =
+                                std::remove_reference_t<TaskPathType>::template GetGroupContainingHolder<agg_idx_filter>::value;
+                            constexpr size_t continuation_idx_filter = det_agg_group_filter + 1;
+
+                            if constexpr (agg_needs_subtree_filter) {
+                                // ── Phase 3 cleanup ──
+                                // Mirror the leaf-write site: stride-2
+                                // when chain may use ctx.subtask; stride-1
+                                // otherwise (pure nested FOR_EACH).
+                                using EE = agg_element_filter;
+                                auto* node = static_cast<AggNode<EE>*>(ctx.current_task->det_aggregate_view);
+                                AggChain<EE>* chain = nullptr;
+                                if constexpr (agg_needs_stride2_filter) {
+                                    chain = static_cast<AggChain<EE>*>(ctx.det_subtask_chain);
+                                }
+                                if (node != nullptr) {
+                                    constexpr uint32_t spc = agg_needs_stride2_filter ? 2u : 1u;
+                                    const uint32_t dec = (chain == nullptr) ? spc : 1u;
+                                    bool node_done = false;
+                                    uint32_t prev_node = atomicSub(&node->pending, dec);
+                                    node_done = (prev_node == dec);
+
+                                    if constexpr (agg_needs_stride2_filter) {
+                                        if (chain != nullptr) {
+                                            uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                                            if (prev_chain == 1u) {
+                                                __threadfence();
+                                                uint64_t body_slot =
+                                                    ctx.current_task->det_view_slot_idx
+                                                    + ctx.get_task_id() * spc;
+                                                uint64_t chain_total = agg_chain_total<EE>(chain);
+                                                chain->total_elements = chain_total;
+                                                node->slots()[body_slot + 1u] = AggSlot<EE>{
+                                                    chain_total, agg_pack_chain<EE>(chain)
+                                                };
+                                                __threadfence();
+                                                uint32_t prev_sub = atomicSub(&node->pending, 1u);
+                                                if (prev_sub == 1u) node_done = true;
+                                            }
+                                        }
+                                    }
+
+                                    if (node_done) {
+                                        ctx.current_task->det_aggregate_view = nullptr;
+                                        agg_cascade_up<EE, TaskPathType, continuation_idx_filter,
+                                                       InitialArgsTuple,
+                                                       std::decay_t<decltype(current_args)>,
+                                                       std::remove_reference_t<decltype(*ctx.executor)>>(
+                                            node, task_path_ptr, ctx.executor, current_args,
+                                            this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                            this->parent_reducer_ptr,
+                                            ctx.is_first, ctx.round);
+                                    }
+                                }
+                            } else if constexpr (agg_is_vec_filter) {
+                                // ── Phase 2 vec cleanup ──
+                                using EE = agg_element_filter;
+                                using SlotT = LeafContrib<EE>;
+                                auto* view = static_cast<DetAggregateView<SlotT>*>(
+                                    ctx.current_task->det_aggregate_view);
+                                if (view != nullptr) {
+                                    uint32_t prev = warp_coalesced_atomic_sub_u32(&view->pending, 1u);
+                                    if (prev == 1u) {
+                                        using meta_t = DeterministicAggregateMetadata<EE>;
+                                        auto* meta = static_cast<meta_t*>(ctx.current_task->reducer_ptr);
+                                        ctx.current_task->det_aggregate_view = nullptr;
+                                        aggregate_phase2_finalize<EE, TaskPathType, continuation_idx_filter,
+                                                                  InitialArgsTuple,
+                                                                  std::decay_t<decltype(current_args)>,
+                                                                  std::remove_reference_t<decltype(*ctx.executor)>>(
+                                            view, meta,
+                                            task_path_ptr, ctx.executor, current_args,
+                                            this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                            this->parent_reducer_ptr, meta->guaranteed_first,
+                                            ctx.round);
+                                    }
+                                }
+                            }
+                            // Phase 1 scalar: nothing to do (see comment above).
+                        }
+                    }
+
                     using success_type = decltype(execute_chain<Index + 1>(current_args, ctx));
                     return success_type{};
                 }
                 return execute_chain<Index + 1>(current_args, ctx);
             }
             else if constexpr (holder.operation == operator_type::RECURSE) {
+                // Hyperreducer hook: if a DETERMINISTIC_REDUCE sits downstream
+                // of this RECURSE and no upstream FOR_EACH has already set
+                // det_view_array on this task, allocate a fanout=1 root
+                // DetView so the recurse body's value has a slot to land in.
+                // (parent=nullptr signals "cascade directly to
+                // meta->reducer.accumulator" at the join.)
+                using injected_chain_type_r = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                using full_holder_chain_r = typename ConvertTupleToHolderChain<injected_chain_type_r>::type;
+                constexpr size_t det_reduce_idx_r =
+                    FindDeterministicReduceIndex<full_holder_chain_r, 0, full_holder_chain_r::num_holders>::value;
+                constexpr bool has_downstream_det_reduce_r = det_reduce_idx_r < full_holder_chain_r::num_holders;
+
+                if constexpr (has_downstream_det_reduce_r) {
+                    using det_reduce_holder_type_r = typename full_holder_chain_r::template holder_at<det_reduce_idx_r>;
+                    using det_reducer_type_r = std::decay_t<decltype(det_reduce_holder_type_r::lambda)>;
+                    using det_value_type_r = typename det_reducer_type_r::value_type;
+                    if (ctx.current_task->det_view_array == nullptr && ctx.get_block_rank() == 0) {
+                        auto* root = DetView<det_value_type_r>::allocate(
+                            /*fanout=*/1u,
+                            /*parent=*/nullptr,
+                            /*parent_slot=*/nullptr,
+                            /*parent_pending=*/nullptr,
+                            det_reducer_type_r::default_value());
+                        andes_assert(root != nullptr,
+                                     "RECURSE/deterministic_reduce: failed to allocate root DetView\n");
+                        ctx.current_task->det_view_array   = static_cast<void*>(root);
+                        ctx.current_task->det_view_slot_idx = 0;
+                        __threadfence();
+                    }
+                }
+
                 // Lift ctx into the recurse-flavoured context type so the
                 // user's functor body sees `ctx.subtask(...)`. Operators
                 // OUTSIDE recurse (transform/filter/etc.) see the bare
                 // TaskPathContext which has no subtask method — a misplaced
                 // ctx.subtask call is therefore a compile-time error.
                 //
-                // For the standalone-test DummyContext path (no real
-                // TaskPath), just call apply_holder with the dummy ctx
-                // directly — DummyContext already exposes no-op subtask
-                // overloads for the trace.
+                // Per-body reset: each invocation starts with subtask_count=0
+                // and a fresh (lazy) chain. The values inherited from the
+                // parent task describe a DIFFERENT body's chain.
+                ctx.det_subtask_count = 0;
+                ctx.det_subtask_chain = nullptr;
+
                 using CtxT = std::decay_t<decltype(ctx)>;
                 auto invoke = [&]() {
                     if constexpr (std::is_same_v<CtxT, DummyContext>) {
@@ -1245,7 +1874,8 @@ public:
                         // Sync base-class state (filter_passed, was_skipped, …)
                         // back onto ctx. RecurseContext adds no new data
                         // members, so the slice-assign is a flat copy of all
-                        // TaskPathContext fields.
+                        // TaskPathContext fields (incl. det_subtask_count
+                        // and det_subtask_chain that the body populated).
                         static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(ctx) =
                             static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(rctx);
                         return r;
@@ -1406,6 +2036,16 @@ public:
 
                     andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for SUBFLOW continuation (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
+                    // Propagate deterministic_reduce/aggregate view + chain
+                    // state so the downstream DET_REDUCE/DET_AGGREGATE can
+                    // find its slot. At most one of det_view_array /
+                    // det_aggregate_view is non-null in any given flow.
+                    continuation_task->det_view_array     = ctx.current_task->det_view_array;
+                    continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                    continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                    continuation_task->det_subtask_count  = ctx.det_subtask_count;
+                    continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
+
                     ctx.executor->defer(continuation_task);
 
                 } else {
@@ -1457,6 +2097,13 @@ public:
                         ctx.is_first
                     );
                     andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for DEVICE_SUBFLOW continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+                    // Propagate hyperreducer state for downstream DET_REDUCE
+                    // / DET_AGGREGATE.
+                    continuation_task->det_view_array     = ctx.current_task->det_view_array;
+                    continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                    continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                    continuation_task->det_subtask_count  = ctx.det_subtask_count;
+                    continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
                     ctx.executor->defer(continuation_task);
                 } else {
                     // Last task in flow — chain device_future to output future so
@@ -1496,6 +2143,14 @@ public:
                             this->parent_reducer_ptr,
                             ctx.is_first
                         );
+                        // The loop just exited — its successor (typically a
+                        // det_reduce/det_aggregate or further chain) inherits
+                        // this task's hyperreducer slot.
+                        skip_task->det_view_array     = ctx.current_task->det_view_array;
+                        skip_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                        skip_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                        skip_task->det_subtask_count  = ctx.det_subtask_count;
+                        skip_task->det_subtask_chain  = ctx.det_subtask_chain;
                         andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WHILE_CONDITION skip task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->submit(skip_task, ctx.round);
                     } else if (this->future_ptr != nullptr) {
@@ -1586,12 +2241,21 @@ public:
                     ctx.is_first
                 );
                 andes_assert(condition_task != nullptr, "global_malloc returned nullptr for WHILE_BODY condition re-check task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
-                
+
+                // Carry hyperreducer state across loop iterations so the
+                // eventual loop-exit (WHILE_CONDITION skip branch) hands the
+                // det_view / det_aggregate_view to the downstream operator.
+                condition_task->det_view_array     = ctx.current_task->det_view_array;
+                condition_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+                condition_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                condition_task->det_subtask_count  = ctx.det_subtask_count;
+                condition_task->det_subtask_chain  = ctx.det_subtask_chain;
+
                 // If this task has a reducer, increment pending_defers
                 if (ctx.current_task->reducer_ptr != nullptr) {
                     atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
                 }
-                
+
                 ctx.executor->defer(condition_task);
                 
                 // Mark filter_passed=false so current task doesn't create continuation
@@ -1601,9 +2265,9 @@ public:
             }
             else if constexpr (holder.operation == operator_type::FOR_EACH) {
                 // FOR_EACH always spawns a multi-threaded task for the next group
-                static_assert(TaskIndex + 1 < TaskPathType::task_count, 
+                static_assert(TaskIndex + 1 < TaskPathType::task_count,
                              "FOR_EACH must not be the last operation in a flow");
-                
+
                 // Get dims from the holder
                 auto dims = apply_holder(holder, current_args, ctx);
                 uint64_t total_size = dims.get_size();
@@ -1612,12 +2276,362 @@ public:
                     andes_assert(total_size != 0, "for_each returned 0 dimensions without .may_be_empty() annotation\n");
                 }
 
-                if (total_size != 0){
+                // Hyperreducer hook: if the downstream reducer is deterministic, allocate
+                // a per-spawn DetView<T> for this FOR_EACH's children. Each child
+                // inherits det_view_array=this_view, det_view_slot_idx=2*logical_tid
+                // (slot 2k is body, slot 2k+1 is subtree fold). When no subtasks are
+                // spawned in this segment, the subtree slot stays at identity; the
+                // DETERMINISTIC_REDUCE op decrements pending by 2 to claim both
+                // slots in one shot. parent_slot/parent_pending are inherited from
+                // the current task: the FOR_EACH-task itself sits in some parent
+                // view (or, at the top level, the root view allocated by BUILD_METADATA).
+                using injected_chain_type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+                constexpr size_t det_reduce_idx =
+                    FindDeterministicReduceIndex<full_holder_chain, 0, full_holder_chain::num_holders>::value;
+                constexpr bool has_downstream_det_reduce = det_reduce_idx < full_holder_chain::num_holders;
+                constexpr size_t det_agg_idx =
+                    FindDeterministicAggregateIndex<full_holder_chain, 0, full_holder_chain::num_holders>::value;
+                constexpr bool has_downstream_det_aggregate = det_agg_idx < full_holder_chain::num_holders;
+                static_assert(!(has_downstream_det_reduce && has_downstream_det_aggregate),
+                              "FOR_EACH cannot currently feed both DETERMINISTIC_REDUCE and "
+                              "DETERMINISTIC_AGGREGATE downstream in the same chain.");
 
-                    // Create next task with the dims (N_DIMS deduced from dims)
-                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
+                if (total_size != 0){
+                    void* spawned_view_ptr = nullptr;
+                    // Phase 3 stride-2 spawn coalesces the AggNode + the
+                    // child FlowTask into one global_malloc. When that
+                    // happens, this is the address inside the AggNode block
+                    // where the FlowTask is placement-new'd (else nullptr,
+                    // meaning createNextTask should allocate fresh).
+                    void* embedded_next_task_mem = nullptr;
+                    if constexpr (has_downstream_det_reduce) {
+                        using det_reduce_holder_type = typename full_holder_chain::template holder_at<det_reduce_idx>;
+                        using det_reducer_type = std::decay_t<decltype(det_reduce_holder_type::lambda)>;
+                        using det_value_type = typename det_reducer_type::value_type;
+
+                        // Compile-time check: if every holder between this
+                        // FOR_EACH and the DETERMINISTIC_REDUCE is simple (no
+                        // RECURSE / nested FOR_EACH / SUBFLOW / WHILE_LOOP),
+                        // none of the children can ever write a subtree slot.
+                        // Allocate the view with slots_per_child=1.
+                        constexpr bool simple_segment =
+                            SegmentIsSubtreeFree<full_holder_chain,
+                                                 Index + 1, det_reduce_idx>::value;
+                        constexpr uint32_t this_slots_per_child = simple_segment ? 1u : 2u;
+
+                        // Resolve where THIS FOR_EACH-task's spawning thread writes:
+                        // its body slot is at (slot_idx + my_tid*SLOTS_PER_CHILD) in
+                        // the parent view (if any). The grandchildren's fold cascades
+                        // into the first subtree slot at (base + 1).
+                        auto* cur_view = static_cast<DetView<det_value_type>*>(ctx.current_task->det_view_array);
+                        det_value_type* parent_slot   = nullptr;
+                        uint32_t*       parent_pending = nullptr;
+                        if (cur_view != nullptr) {
+                            // cur_view is a nested-spawn parent — it must have
+                            // slots_per_child=2 since its segment contains this
+                            // FOR_EACH (not simple). The constant 2 here matches
+                            // cur_view->slots_per_child by construction.
+                            uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                            parent_slot   = &cur_view->slots()[base + 1];
+                            parent_pending = &cur_view->pending;
+                            // FOR_EACH-spawning thread has no body and uses exactly
+                            // one subtree slot (the one its grandchildren will
+                            // cascade into). Claim body + (MAX-1) unused subtree
+                            // slots in one atomicSub. The 1 used subtree slot is
+                            // claimed when the sub-DetView fold lands there.
+                            atomicSub(parent_pending, SLOTS_PER_CHILD - 1u);
+                        }
+
+                        auto* new_view = DetView<det_value_type>::allocate(
+                            total_size, cur_view, parent_slot, parent_pending,
+                            det_reducer_type::default_value(),
+                            /*parent_chain=*/nullptr,
+                            /*slots_per_child=*/this_slots_per_child);
+                        andes_assert(new_view != nullptr,
+                                     "FOR_EACH/deterministic_reduce: DetView allocation failed (fanout=", total_size, ")\n");
+                        spawned_view_ptr = static_cast<void*>(new_view);
+                        __threadfence();
+                    }
+
+                    void* spawned_agg_view_ptr = nullptr;
+                    if constexpr (has_downstream_det_aggregate) {
+                        // Phase 3 gate: chain may contain simple ops, RECURSE,
+                        // nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW, or
+                        // WHILE_LOOP. AGGREGATE / WAVE / FRONTIER / CLOSE
+                        // would terminate the segment and are rejected here.
+                        static_assert(
+                            AggregateSegmentAllowed<full_holder_chain,
+                                                    Index + 1, det_agg_idx>::value,
+                            "deterministic_aggregate does not support the "
+                            "given segment between FOR_EACH and "
+                            "DETERMINISTIC_AGGREGATE — only simple ops, "
+                            "RECURSE, nested FOR_EACH, SUBFLOW/DEVICE_SUBFLOW, "
+                            "and WHILE_LOOP are permitted.");
+
+                        // `agg_needs_subtree` selects the Phase 3 cascade
+                        // codepath (any non-simple op or nested FOR_EACH in
+                        // the prefix). `agg_needs_stride2` is tighter — it
+                        // only forces the stride-2 (body+subtree) slot
+                        // layout when the chain may actually write both
+                        // slots for the same child (RECURSE / SUBFLOW /
+                        // WHILE_LOOP). Pure nested FOR_EACH stays on Phase
+                        // 3 cascade but uses stride-1 to halve the per-node
+                        // slot allocation.
+                        constexpr bool agg_needs_subtree =
+                            AggregateNeedsSubtreeSlots<full_holder_chain, det_agg_idx>::value;
+                        constexpr bool agg_needs_stride2 =
+                            AggregateNeedsStride2<full_holder_chain, det_agg_idx>::value;
+                        constexpr uint32_t agg_slots_per_child =
+                            agg_needs_stride2 ? 2u : 1u;
+
+
+                        // Deduce the lambda's raw return type and project to
+                        // (element type T, slot storage type). Stride-1 with
+                        // scalar lambda return keeps slot type == T (Phase 1
+                        // fast path); stride-1 with LocalVector<T>* return
+                        // uses LeafContrib<T> (Phase 2); stride-2 always
+                        // uses LeafContrib<T> so subtree slots can hold
+                        // concatenated sub-view contributions.
+                        //
+                        // det_agg_idx is the index in the INJECTED chain
+                        // (full_holder_chain) — so both the type-pair lookup
+                        // and the holder lookup must use the injected chain
+                        // too. Using flow_type_pairs / flow_chain_type here
+                        // (un-injected) would silently misalign indices when
+                        // metadata holders are inserted before the det_agg,
+                        // yielding a wrong lambda return type at the spawn
+                        // site while the finalize site (which uses runtime
+                        // decltype) still sees the right one.
+                        using injected_type_pairs =
+                            typename DetermineOriginalArguments<full_holder_chain, DummyContext, 0, InitialArgsTuple>::type;
+                        using det_agg_input_args =
+                            typename GetInputTypesAt<injected_type_pairs, det_agg_idx>::type;
+                        using det_agg_holder_type =
+                            typename full_holder_chain::template holder_at<det_agg_idx>;
+                        using det_agg_lambda_return =
+                            typename ApplyArgsToHolderWithContext<det_agg_holder_type, DummyContext, det_agg_input_args>::type;
+                        using det_agg_element_type =
+                            typename det_agg_element_of<det_agg_lambda_return>::type;
+                        constexpr bool det_agg_is_vec = is_local_vector_ptr<det_agg_lambda_return>::value;
+                        using det_agg_slot_type = std::conditional_t<
+                            det_agg_is_vec || agg_needs_subtree,
+                            LeafContrib<det_agg_element_type>,
+                            det_agg_element_type>;
+
+                        if constexpr (agg_needs_subtree) {
+                            // Phase 3 path — new AggNode/AggOp structures
+                            // (see agg_phase3.cuh).
+                            using NodeT = AggNode<det_agg_element_type>;
+                            using OpT   = AggOp<det_agg_element_type>;
+                            using SlotT = AggSlot<det_agg_element_type>;
+
+                            auto* parent_node = static_cast<NodeT*>(
+                                ctx.current_task->det_aggregate_view);
+                            SlotT*    agg_parent_slot   = nullptr;
+                            uint32_t* agg_parent_pending = nullptr;
+                            OpT*      op_ctx     = nullptr;
+                            uint32_t  new_depth  = 0u;
+
+                            if (parent_node != nullptr) {
+                                // Nested FOR_EACH spawn — sub-AggNode
+                                // cascades into the parent's slot for this
+                                // logical_tid. With stride-2 that's the
+                                // subtree slot at (base + 1); with stride-1
+                                // it's the single slot at `base`. The
+                                // body-slot pre-claim only applies to
+                                // stride-2 (it claims the unused body slot
+                                // because the FOR_EACH-spawning thread has
+                                // no value to write).
+                                op_ctx    = parent_node->op;
+                                new_depth = parent_node->depth + 1u;
+                                uint64_t base = ctx.current_task->det_view_slot_idx
+                                              + ctx.get_task_id() * agg_slots_per_child;
+                                if constexpr (agg_needs_stride2) {
+                                    agg_parent_slot    = &parent_node->slots()[base + 1u];
+                                    agg_parent_pending = &parent_node->pending;
+                                    atomicSub(agg_parent_pending, agg_slots_per_child - 1u);
+                                } else {
+                                    agg_parent_slot    = &parent_node->slots()[base];
+                                    agg_parent_pending = &parent_node->pending;
+                                }
+                            } else {
+                                // Root spawn — allocate the AggOp this whole
+                                // operation's cascade will share.
+                                using meta_t = DeterministicAggregateMetadata<det_agg_element_type>;
+                                auto* meta_at_spawn = reinterpret_cast<meta_t*>(
+                                    ctx.current_task->reducer_ptr);
+                                void* op_mem = andes::global_malloc(sizeof(OpT));
+                                andes_hard_assert(op_mem != nullptr,
+                                             "FOR_EACH/det_agg: AggOp alloc failed\n");
+                                op_ctx = static_cast<OpT*>(op_mem);
+                                agg_op_init<det_agg_element_type>(
+                                    op_ctx, static_cast<void*>(meta_at_spawn));
+#ifdef ANDES_PHASE3_TIMING
+                                {
+                                    unsigned long long _t;
+                                    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));
+                                    printf("PHASE3_TIMING WRITE_START clock=%llu\n", _t);
+                                }
+#endif
+                            }
+
+                            // Slot count per AggNode = total_size *
+                            // agg_slots_per_child (1 for pure nested FOR_EACH,
+                            // 2 for chains that may use ctx.subtask /
+                            // sub-flow / while_loop and thus write both body
+                            // and subtree on the same logical_tid).
+                            const uint32_t node_fanout =
+                                static_cast<uint32_t>(total_size) * agg_slots_per_child;
+                            // Coalesce the child FlowTask into the AggNode
+                            // allocation. Round 2 of a 3-level Phase 3
+                            // dispatch (e.g. Billion) otherwise fires 2M+
+                            // gallatin allocs back-to-back; combining the
+                            // AggNode and its corresponding FlowTask halves
+                            // that. The task lives in the tail of the
+                            // AggNode block and is reclaimed when the
+                            // AggNode is freed at cascade-up.
+                            constexpr size_t embedded_task_sz =
+                                std::remove_reference_t<TaskPathType>::template next_task_size_for<TaskIndex + 1, InitialArgsTuple>(current_args, dims);
+                            auto* new_node = agg_node_alloc<det_agg_element_type>(
+                                op_ctx, parent_node, agg_parent_slot,
+                                agg_parent_pending, /*parent_chain=*/nullptr,
+                                node_fanout, new_depth,
+                                /*extra_bytes=*/embedded_task_sz);
+                            // Hard trap on alloc failure. andes_assert is a
+                            // no-op in Release, so without this the next
+                            // line silently dereferences nullptr and the
+                            // kernel crashes with the very generic "illegal
+                            // memory access" — leaving callers to guess.
+                            // Phase 3 routinely allocates ~32 KB AggNodes
+                            // by the million (Billion fires 1M of them
+                            // in one round), so an OOM here is the most
+                            // common failure mode.
+                            if (new_node == nullptr) {
+                                printf("FATAL: agg_node_alloc returned nullptr "
+                                       "(depth=%u, fanout=%u, embedded_task_sz=%llu, bytes~=%llu)\n",
+                                       new_depth, node_fanout,
+                                       (unsigned long long)embedded_task_sz,
+                                       (unsigned long long)(sizeof(AggNode<det_agg_element_type>)
+                                                            + static_cast<uint64_t>(node_fanout) * sizeof(AggSlot<det_agg_element_type>)
+                                                            + embedded_task_sz));
+                                __trap();
+                            }
+                            agg_node_register<det_agg_element_type>(op_ctx, new_node);
+                            spawned_agg_view_ptr = static_cast<void*>(new_node);
+                            embedded_next_task_mem = agg_node_extra_region<det_agg_element_type>(new_node);
+                            __threadfence();
+                        } else {
+                            // Phase 1/2 path — existing DetAggregateView code.
+                            auto* cur_view_agg = static_cast<DetAggregateView<det_agg_slot_type>*>(
+                                ctx.current_task->det_aggregate_view);
+                            det_agg_slot_type* agg_parent_slot   = nullptr;
+                            uint32_t*          agg_parent_pending = nullptr;
+                            if (cur_view_agg != nullptr) {
+                                uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                                agg_parent_slot    = &cur_view_agg->slots()[base + 1];
+                                agg_parent_pending = &cur_view_agg->pending;
+                                atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
+                            }
+                            // slots_per_child==1 means there's no subtree
+                            // slot to leave zero. In that case every leaf
+                            // writes its own body slot — Phase 1 scalar
+                            // writes the value directly, Phase 2 vec writes
+                            // LeafContrib{detach_or_nullptr, count} (empty
+                            // vec → {nullptr, 0}, but the slot is still
+                            // explicitly assigned). No slot is left to read
+                            // from un-init'd memory.
+                            //
+                            // Skipping the pre-zero loop removes the single-
+                            // threaded N-byte memset that dominates the
+                            // FOR_EACH spawn site at large fanouts —
+                            // FlatBillion's 4 GB view was ~15 s of serial
+                            // memset on the lone root-task thread.
+                            //
+                            // Phase 3 stride-2 still needs zero-init: the
+                            // subtree slot adjacent to each body slot is
+                            // only written when a cascade lands there, so
+                            // empty children must read as count=0.
+                            //
+                            // FILTER in the segment also re-enables zero-
+                            // init: filter-rejected leaves never reach the
+                            // det_aggregate leaf write, so their slot stays
+                            // unwritten. Phase 1's lock-free finalize blindly
+                            // copies all N slots; Phase 2's materialize reads
+                            // every LeafContrib's count. Both depend on the
+                            // unwritten slot reading as the default/empty
+                            // sentinel — which only the pre-zero guarantees.
+                            constexpr bool segment_has_filter =
+                                SegmentHasFilter<full_holder_chain, Index + 1, det_agg_idx>::value;
+                            constexpr bool slots_all_written =
+                                (agg_slots_per_child == 1u) && !segment_has_filter;
+                            auto* new_agg_view = DetAggregateView<det_agg_slot_type>::allocate(
+                                total_size,
+                                /*parent=*/cur_view_agg,
+                                /*parent_slot=*/agg_parent_slot,
+                                /*parent_pending=*/agg_parent_pending,
+                                /*slots_per_child=*/agg_slots_per_child,
+                                /*parent_chain=*/nullptr,
+                                /*skip_zero_init=*/slots_all_written);
+                            andes_assert(new_agg_view != nullptr,
+                                         "FOR_EACH/deterministic_aggregate: DetAggregateView allocation failed (fanout=", total_size, ")\n");
+                            spawned_agg_view_ptr = static_cast<void*>(new_agg_view);
+                            __threadfence();
+
+                            // The Phase 1 lock-free finalize is triggered from
+                            // inside the leaf handler (by logical_tid 0), not
+                            // here at spawn time. submit(task, round) is only
+                            // safe for round ∈ {ctx.round, ctx.round + 1} —
+                            // beyond that the framework's cleanup pass
+                            // (queues[(round + 1) % 3].reset_queue) wipes the
+                            // queue before it can be read. The leaf task
+                            // runs one round after this FOR_EACH, so its
+                            // logical_tid-0 thread is the right place to
+                            // submit the finalize for one-round-later.
+                            // (See agg_phase1_join.cuh + det_agg leaf handler.)
+                        }
+                    }
+
+                    // Create next task with the dims (N_DIMS deduced from dims).
+                    // If embedded_next_task_mem != nullptr, the Phase 3 spawn
+                    // above carved its task out of the AggNode block — use
+                    // placement-new there instead of allocating a separate
+                    // FlowTask. is_embedded=true tells clean_tasks_kernel to
+                    // skip the per-task global_free.
+                    GpuTaskBase* next_task = (embedded_next_task_mem != nullptr)
+                        ? task_path_ptr->template createNextTaskInPlace<TaskIndex + 1, InitialArgsTuple>(
+                              embedded_next_task_mem, current_args, dims,
+                              ctx.current_task->reducer_ptr, ctx.current_task->future_ptr,
+                              ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr,
+                              ctx.is_first)
+                        : task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                              current_args, dims,
+                              ctx.current_task->reducer_ptr, ctx.current_task->future_ptr,
+                              ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr,
+                              ctx.is_first);
                     next_task->n_threads_in_task = total_size;
+
+                    if constexpr (has_downstream_det_reduce) {
+                        // Wire the children's shared DetView<T>. The DETERMINISTIC_REDUCE
+                        // op computes per-thread slot index from logical_tid, so the
+                        // task-level det_view_slot_idx stays 0 (it's only meaningful
+                        // for single-thread tasks like a recurse continuation).
+                        next_task->det_view_array = spawned_view_ptr;
+                        next_task->det_view_slot_idx = 0;
+                        next_task->det_subtask_count = 0;
+                    }
+                    if constexpr (has_downstream_det_aggregate) {
+                        // FOR_EACH children compute slot from logical_tid:
+                        //   slot = det_view_slot_idx + tid * slots_per_child
+                        // For the root FOR_EACH, det_view_slot_idx = 0 so the
+                        // children write at tid * spc. Recurse continuations
+                        // (set up by RecurseTask) will overwrite slot_idx with
+                        // the per-tid offset.
+                        next_task->det_aggregate_view = spawned_agg_view_ptr;
+                        next_task->det_view_slot_idx = 0;
+                        next_task->det_subtask_count = 0;
+                        next_task->det_subtask_chain = nullptr;
+                    }
 
                     // Ensure task is fully initialized before submitting
                     __threadfence();
@@ -1703,49 +2717,97 @@ public:
             }
             else if constexpr (holder.operation == operator_type::BUILD_METADATA) {
                 // BUILD_METADATA: allocate reducer/vector for upcoming REDUCE/AGGREGATE operation
-                
+
                 if constexpr (holder.meta_type == metadata_type::REDUCE) {
                     // Find the REDUCE holder in the FULL flow (before fusion)
                     // BUILD_METADATA and REDUCE may be in different fused groups
                     using injected_chain_type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
                     using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
-                    
+
                     // Find REDUCE in the full chain (search from current index forward)
                     constexpr size_t reduce_index = FindReduceIndex<full_holder_chain, Index, full_holder_chain::num_holders>::value;
                     static_assert(reduce_index < full_holder_chain::num_holders, "REDUCE not found in flow");
-                    
+
                     // Get the reduce holder type
                     using reduce_holder_type = typename full_holder_chain::template holder_at<reduce_index>;
                     using reducer_type = std::decay_t<decltype(reduce_holder_type::lambda)>;
-                    
+
                     // Allocate and construct reducer
                     void* mem = andes::global_malloc(sizeof(ReducerMetadata<reducer_type>));
                     auto* meta = new(mem) ReducerMetadata<reducer_type>(reducer_type{});
                     meta->guaranteed_first = holder.guaranteed_first;
                     meta->chained_free_ptr = ctx.current_task->reducer_ptr;
                     ctx.current_task->reducer_ptr = meta;
+                } else if constexpr (holder.meta_type == metadata_type::DETERMINISTIC_REDUCE) {
+                    // Hyperreducer metadata. Same lookup pattern as REDUCE, but allocate
+                    // DeterministicReducerMetadata — the upstream spawn site (FOR_EACH)
+                    // will fill in view_slots / fanout / pending before children run.
+                    using injected_chain_type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                    using full_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+
+                    constexpr size_t det_reduce_index =
+                        FindDeterministicReduceIndex<full_holder_chain, Index, full_holder_chain::num_holders>::value;
+                    static_assert(det_reduce_index < full_holder_chain::num_holders,
+                                  "DETERMINISTIC_REDUCE not found in flow");
+
+                    using det_reduce_holder_type = typename full_holder_chain::template holder_at<det_reduce_index>;
+                    using reducer_type = std::decay_t<decltype(det_reduce_holder_type::lambda)>;
+
+                    void* mem = andes::global_malloc(sizeof(DeterministicReducerMetadata<reducer_type>));
+                    andes_assert(mem != nullptr,
+                                 "global_malloc returned nullptr for DeterministicReducerMetadata; allocator likely exhausted\n");
+                    auto* meta = new(mem) DeterministicReducerMetadata<reducer_type>(reducer_type{});
+                    meta->guaranteed_first = holder.guaranteed_first;
+                    meta->chained_free_ptr = ctx.current_task->reducer_ptr;
+                    ctx.current_task->reducer_ptr = meta;
                 } else if constexpr (holder.meta_type == metadata_type::AGGREGATE) {
                     // Use pre-computed type information from FlowTask
                     constexpr size_t aggregate_index = holder.source_index;
-                    
+
                     // Get input args for this aggregate from pre-computed type pairs
                     using aggregate_input_args = typename GetInputTypesAt<flow_type_pairs, aggregate_index>::type;
-                    
+
                     // Get the aggregate holder from original flow
                     using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
                     using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
                     using aggregate_holder_type = typename original_flow_type::template holder_at<aggregate_index>;
                     using result_type = typename ApplyArgsToHolderWithContext<aggregate_holder_type, DummyContext, aggregate_input_args>::type;
-                    
+
                     // Allocate ConcurrentVector
                     void* vec_mem = andes::global_malloc(sizeof(ConcurrentVector<result_type>));
                     auto* vec = new(vec_mem) ConcurrentVector<result_type>();
                     vec->init();
-                    
+
                     // Wrap in AggregateMetadata
                     void* meta_mem = andes::global_malloc(sizeof(AggregateMetadata<result_type>));
                     auto* meta = new(meta_mem) AggregateMetadata<result_type>(vec);
                     meta->guaranteed_first = holder.guaranteed_first;
+                    ctx.current_task->reducer_ptr = meta;
+                } else if constexpr (holder.meta_type == metadata_type::DETERMINISTIC_AGGREGATE) {
+                    // Mirror of AGGREGATE's BUILD_METADATA path: deduce the
+                    // DETERMINISTIC_AGGREGATE lambda's element type T (stripping
+                    // the LocalVector wrapper if the lambda returns one for the
+                    // Phase 2 variable-count path), allocate
+                    // DeterministicAggregateMetadata<T> with vector=nullptr.
+                    // The cascade's terminal pass populates the vector and
+                    // queues EXTRACT_AGGREGATE_RESULT; we don't allocate the
+                    // vector here (size isn't known until the FOR_EACH expands).
+                    constexpr size_t det_agg_index = holder.source_index;
+
+                    using det_agg_input_args = typename GetInputTypesAt<flow_type_pairs, det_agg_index>::type;
+                    using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
+                    using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
+                    using det_agg_holder_type = typename original_flow_type::template holder_at<det_agg_index>;
+                    using det_agg_lambda_return =
+                        typename ApplyArgsToHolderWithContext<det_agg_holder_type, DummyContext, det_agg_input_args>::type;
+                    using result_type = typename det_agg_element_of<det_agg_lambda_return>::type;
+
+                    void* meta_mem = andes::global_malloc(sizeof(DeterministicAggregateMetadata<result_type>));
+                    andes_assert(meta_mem != nullptr,
+                                 "global_malloc returned nullptr for DeterministicAggregateMetadata; allocator likely exhausted\n");
+                    auto* meta = new(meta_mem) DeterministicAggregateMetadata<result_type>();
+                    meta->guaranteed_first = holder.guaranteed_first;
+                    meta->chained_free_ptr = ctx.current_task->reducer_ptr;
                     ctx.current_task->reducer_ptr = meta;
                 } else if constexpr (holder.meta_type == metadata_type::CLOSE) {
                     // Use pre-computed type information from FlowTask
@@ -1903,7 +2965,7 @@ public:
                             should_finalize = reducer.try_finalize();
                         }
                     }
-                    
+
                     if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                             current_args,
@@ -1918,9 +2980,632 @@ public:
                     }
                 }
                 ctx.filter_passed = false;
-                
+
                 // REDUCE returns empty - result extracted by EXTRACT_REDUCER_RESULT
                 return make_arg_pack();
+            }
+            else if constexpr (holder.operation == operator_type::DETERMINISTIC_REDUCE) {
+                static_assert(Index + 1 >= num_holders,
+                             "DETERMINISTIC_REDUCE must be the last operation in a fused group");
+
+                using reducer_type = std::decay_t<decltype(holder.lambda)>;
+                using det_value_type = typename reducer_type::value_type;
+
+                auto* meta = static_cast<DeterministicReducerMetadata<reducer_type>*>(ctx.current_task->reducer_ptr);
+                auto* view = static_cast<DetView<det_value_type>*>(ctx.current_task->det_view_array);
+                andes_assert(view != nullptr,
+                             "DETERMINISTIC_REDUCE: det_view_array is null — upstream spawn site missing?\n");
+
+                // One contribution per logical task (block_rank 0).
+                if (ctx.get_block_rank() == 0) {
+                    // Pull the per-task value. Use apply_with_context with a
+                    // passthrough so DeviceFuture<T>* args (from subflow,
+                    // while_loop, etc.) get unwrapped + CudaTuple-flattened,
+                    // matching how the regular REDUCE op consumes its args.
+                    auto val = current_args.apply_with_context(
+                        [] __device__ (auto& /*ctx_*/, auto v) { return v; }, ctx);
+
+                    // Body slot index. Two sources contribute:
+                    //   - det_view_slot_idx on the task itself: meaningful for
+                    //     single-thread tasks (recurse continuations) where the
+                    //     spawn site stamped the index at task creation. Those
+                    //     spawn sites always use slots_per_child=2 (recurse can
+                    //     re-call ctx.subtask), so the stride baked into
+                    //     det_view_slot_idx is 2.
+                    //   - slots_per_child * ctx.get_task_id(): meaningful for
+                    //     multi-thread tasks (FOR_EACH children) where every
+                    //     CUDA thread maps to a distinct logical_tid;
+                    //     det_view_slot_idx is 0 on those tasks since one task
+                    //     object backs many slots. Read the stride from the
+                    //     view itself so the FOR_EACH stride-1 case works.
+                    // The two never both contribute, so we just add them.
+                    const uint32_t spc = view->slots_per_child;
+                    uint64_t body_slot = ctx.current_task->det_view_slot_idx
+                                         + ctx.get_task_id() * spc;
+                    andes_assert(body_slot < view->slot_count(),
+                                 "DETERMINISTIC_REDUCE: slot index out of bounds (logical_tid=",
+                                 ctx.get_task_id(), ", slot_count=", view->slot_count(), ")\n");
+                    view->slots()[body_slot] = static_cast<det_value_type>(val);
+                    __threadfence();
+
+                    // Two cases:
+                    //  (a) No ctx.subtask was called by this tid's body. With
+                    //      slots_per_child=2 the subtree slot stays at identity
+                    //      and we claim both slots in one atomicSub by 2; with
+                    //      slots_per_child=1 there's only the body slot to
+                    //      claim — atomicSub by 1.
+                    //  (b) ctx.subtask was called K>=1 times. A SubtreeChain
+                    //      exists; claim the body slot now (1-decrement) and
+                    //      release the body token on the chain. Whoever drains
+                    //      chain.pending to 0 runs the chain merge, writes the
+                    //      folded value into the subtree slot, and atomicSubs
+                    //      parent_view.pending by 1 for the subtree slot. This
+                    //      case only arises when slots_per_child==2 — a
+                    //      simple-segment FOR_EACH (slots_per_child=1) has no
+                    //      RECURSE between it and DETERMINISTIC_REDUCE, so no
+                    //      ctx.subtask can ever fire here.
+                    auto* chain = static_cast<SubtreeChain<det_value_type>*>(ctx.det_subtask_chain);
+                    uint32_t dec = (chain == nullptr) ? spc : 1u;
+                    uint32_t prev_view = atomicSub(&view->pending, dec);
+                    bool view_done = (prev_view == dec);
+
+                    if (chain != nullptr) {
+                        // Release the body token on the chain. If we're the
+                        // last one (all sub-DetView folds already completed),
+                        // run the merge here.
+                        uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                        if (prev_chain == 1u) {
+                            det_value_type acc = chain->identity;
+                            uint32_t total = chain->count;
+                            SubtreeChunk<det_value_type>* cur = chain->head;
+                            uint32_t i = 0;
+                            while (cur != nullptr && i < total) {
+                                uint32_t in_chunk = total - i;
+                                if (in_chunk > SubtreeChunk<det_value_type>::CAPACITY) {
+                                    in_chunk = SubtreeChunk<det_value_type>::CAPACITY;
+                                }
+                                for (uint32_t k = 0; k < in_chunk; ++k) {
+                                    acc = reducer_type::combine(acc, cur->slots[k]);
+                                }
+                                i += in_chunk;
+                                auto* next_chunk = cur->next;
+                                andes::global_free(cur);
+                                cur = next_chunk;
+                            }
+                            view->slots()[body_slot + 1u] =
+                                reducer_type::combine(view->slots()[body_slot + 1u], acc);
+                            // Flag the view so its eventual fold knows to iterate
+                            // subtree slots (not just body slots).
+                            atomicOr(&view->has_subtree, 1u);
+                            __threadfence();
+                            uint32_t prev_subtree = atomicSub(&view->pending, 1u);
+                            if (prev_subtree == 1u) view_done = true;
+                            andes::global_free(chain);
+                        }
+                    }
+
+                    if (view_done) {
+                        // I'm the last writer for this DetView — fold inline
+                        // if small, else launch a parallel JoinTask. The
+                        // helper walks the cascade up the parent chain inline,
+                        // eliminating per-level JoinTask launches for
+                        // tree-recurse pipelines.
+                        using JoinTask = DeterministicJoinTask<
+                            reducer_type,
+                            std::remove_reference_t<TaskPathType>,
+                            TaskIndex + 1,
+                            InitialArgsTuple,
+                            std::decay_t<decltype(current_args)>,
+                            std::remove_reference_t<decltype(*ctx.executor)>>;
+
+                        JoinTask::fold_view_or_spawn(
+                            view, meta, task_path_ptr, ctx.executor,
+                            current_args, meta->guaranteed_first, ctx.round,
+                            this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                            this->parent_reducer_ptr, ctx.is_first);
+                    }
+                }
+                ctx.filter_passed = false;
+
+                // Result is extracted by EXTRACT_REDUCER_RESULT downstream.
+                return make_arg_pack();
+            }
+            else if constexpr (holder.operation == operator_type::DETERMINISTIC_AGGREGATE) {
+                // deterministic_aggregate handler. Three shapes (compile-time):
+                //   Phase 1 (stride-1, scalar lambda return T):
+                //       slot stores T directly; last writer walks slots into a CV.
+                //   Phase 2 (stride-1, LocalVector<T>* lambda return):
+                //       leaf copies LocalVector contents into a per-leaf global
+                //       buffer; slot stores LeafContrib<T>{data, count}; last
+                //       writer walks slots into a CV freeing per-leaf buffers.
+                //   Phase 3 (stride-2, RECURSE in segment):
+                //       slot type is LeafContrib<T> (even for scalar lambdas —
+                //       scalar leaves wrap their T in a 1-element buffer).
+                //       Each leaf writes a body slot at det_view_slot_idx +
+                //       tid*spc. ctx.subtask calls during a recurse body
+                //       attach AggregateSubtreeChain<T>; the chain drain
+                //       writes the concatenated subtree contribution into the
+                //       body's subtree slot at body_slot+1. When the view's
+                //       pending drains, the cascade walks slots → concat
+                //       buffer → writes LeafContrib into parent's slot or
+                //       parent chain slot → atomicSubs parent_pending →
+                //       repeats. At root (parent==nullptr && parent_chain==
+                //       nullptr) the concatenated buffer is copied into a
+                //       ConcurrentVector and EXTRACT_AGGREGATE_RESULT is
+                //       queued.
+                static_assert(Index + 1 >= num_holders,
+                              "DETERMINISTIC_AGGREGATE must be the last operation in a fused group");
+
+                using det_agg_lambda_return =
+                    std::decay_t<decltype(current_args.apply_with_context(holder.lambda, ctx))>;
+                using det_agg_element_type =
+                    typename det_agg_element_of<det_agg_lambda_return>::type;
+                constexpr bool det_agg_is_vec =
+                    is_local_vector_ptr<det_agg_lambda_return>::value;
+
+                // Re-derive the same stride-2 decision the FOR_EACH spawn site
+                // used. Both sites observe the same TaskPathType and the same
+                // injected holder chain, so the answer agrees by construction.
+                using injected_chain_type_ah =
+                    typename std::remove_reference_t<TaskPathType>::injected_chain_type;
+                using full_holder_chain_ah =
+                    typename ConvertTupleToHolderChain<injected_chain_type_ah>::type;
+                constexpr size_t det_agg_idx_ah =
+                    FindDeterministicAggregateIndex<full_holder_chain_ah, 0, full_holder_chain_ah::num_holders>::value;
+                constexpr bool agg_needs_subtree =
+                    AggregateNeedsSubtreeSlots<full_holder_chain_ah, det_agg_idx_ah>::value;
+
+                using det_agg_slot_type = std::conditional_t<
+                    det_agg_is_vec || agg_needs_subtree,
+                    LeafContrib<det_agg_element_type>,
+                    det_agg_element_type>;
+                using det_agg_meta_type = DeterministicAggregateMetadata<det_agg_element_type>;
+                auto* meta_for_return = static_cast<det_agg_meta_type*>(ctx.current_task->reducer_ptr);
+
+                if constexpr (agg_needs_subtree) {
+                    // ── Phase 3 path: new AggNode / AggOp / AggSlot. ──
+                    // The cascade is built via agg_cascade_up; Phase 2 and
+                    // Phase 3 finalisation happen via AggMaterializeLevelTask /
+                    // AggEpilogueTask (see agg_phase3_join.cuh).
+                    // `agg_needs_stride2_ah` mirrors the spawn site's
+                    // tighter stride-2 check (RECURSE/SUBFLOW/WHILE_LOOP
+                    // only — nested FOR_EACH alone uses stride-1).
+                    constexpr bool agg_needs_stride2_ah =
+                        AggregateNeedsStride2<full_holder_chain_ah, det_agg_idx_ah>::value;
+                    using EE   = det_agg_element_type;
+                    using NodeT = AggNode<EE>;
+                    using SlotT = AggSlot<EE>;
+                    using ChainT = AggChain<EE>;
+
+                    if (ctx.get_block_rank() == 0) {
+                        auto element = current_args.apply_with_context(holder.lambda, ctx);
+                        auto* node = static_cast<NodeT*>(ctx.current_task->det_aggregate_view);
+                        andes_assert(node != nullptr,
+                                     "DET_AGGREGATE Phase 3: AggNode is null\n");
+
+#ifdef ANDES_PHASE3_TIMING
+                        // One-shot probes for first/last leaf observation,
+                        // gated by atomicCAS so contention is bounded: only
+                        // one leaf in the whole flow wins each cell. The
+                        // earlier atomicMin/Max-from-every-leaf version
+                        // added 25 ms of contention overhead by itself, so
+                        // it lied about the actual leaf duration. This
+                        // gates each cell to a single global atomic.
+                        {
+                            unsigned long long _t;
+                            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));
+                            // first_leaf_ns: stays at -1 until first claim.
+                            // Other leaves see != -1 and skip the CAS.
+                            if (node->op->first_leaf_ns == (unsigned long long)(-1)) {
+                                atomicCAS(&node->op->first_leaf_ns,
+                                          (unsigned long long)(-1), _t);
+                            }
+                            // last_leaf_ns: per-warp atomicMax (1 atomic per
+                            // 32 lanes via warp-level max), not per leaf.
+                            // Use the lane's _t directly — they'll all be
+                            // within tens of ns of each other anyway.
+                            namespace cg = cooperative_groups;
+                            auto warp = cg::tiled_partition<32>(cg::this_thread_block());
+                            unsigned long long warp_t =
+                                cg::reduce(warp, _t, cg::greater<unsigned long long>());
+                            if (warp.thread_rank() == 0) {
+                                atomicMax(&node->op->last_leaf_ns, warp_t);
+                            }
+                        }
+#endif
+
+                        // spc=2 only for chains that may write both body
+                        // and subtree slots for the same logical_tid
+                        // (RECURSE / SUBFLOW / WHILE_LOOP). Pure nested
+                        // FOR_EACH uses stride-1: each child claims a
+                        // single slot, no ctx.subtask possible.
+                        constexpr uint32_t spc = agg_needs_stride2_ah ? 2u : 1u;
+                        const uint64_t body_slot =
+                            ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                        andes_assert(body_slot < node->fanout,
+                                     "DET_AGGREGATE Phase 3: body_slot ", body_slot,
+                                     " out of bounds (fanout=", node->fanout, ")\n");
+
+                        // Write leaf data into body_slot.
+                        if constexpr (det_agg_is_vec) {
+                            // Steal LocalVector's global-memory backing buffer
+                            // directly (see Phase 2 path above for rationale).
+                            uint64_t count = (element != nullptr) ? element->size() : 0;
+                            EE* buf = nullptr;
+                            if (element != nullptr && count > 0) {
+                                buf = element->detach();
+                            }
+                            node->slots()[body_slot] = SlotT{
+                                count, agg_pack_leaf<EE>(buf)
+                            };
+                            if (element != nullptr) element->release();
+                        } else {
+                            // Scalar — try inline; fallback to leaf buf.
+                            if constexpr (agg_inline_fits<EE>::value) {
+                                node->slots()[body_slot] = SlotT{
+                                    1u,
+                                    agg_pack_inline_p3<EE>(static_cast<EE>(element))
+                                };
+                            } else {
+                                void* bm = andes::global_malloc(sizeof(EE));
+                                andes_assert(bm != nullptr,
+                                             "DET_AGGREGATE Phase 3 scalar: buf alloc failed\n");
+                                auto* buf = static_cast<EE*>(bm);
+                                buf[0] = static_cast<EE>(element);
+                                node->slots()[body_slot] = SlotT{
+                                    1u, agg_pack_leaf<EE>(buf)
+                                };
+                            }
+                        }
+                        __threadfence();
+
+                        // Decrement pending; handle chain release. Chains
+                        // only exist when ctx.subtask was called inside a
+                        // RECURSE/WHILE body — that requires stride-2 by
+                        // construction, so the stride-1 fast path can
+                        // assume chain==nullptr at compile time.
+                        bool node_done = false;
+                        ChainT* chain = nullptr;
+                        if constexpr (agg_needs_stride2_ah) {
+                            chain = static_cast<ChainT*>(ctx.det_subtask_chain);
+                        }
+                        const uint32_t dec = (chain == nullptr) ? spc : 1u;
+                        // Phase 3 leaf-write coalesce: at Billion scale 1B
+                        // leaves do this atomicSub on `node->pending` with
+                        // 1024 contenders per node. When a warp's lanes all
+                        // target the same node and have the same `dec`,
+                        // coalesce into one atomicSub per warp; otherwise
+                        // fall back to per-lane (chain mixes break the
+                        // uniformity precondition). __match_all_sync
+                        // returns the same predicate for every participating
+                        // lane, so the if-branch is uniform within the warp.
+                        const uint32_t lane_mask = __activemask();
+                        int chain_pred;
+                        const uint32_t same_node = __match_all_sync(lane_mask, reinterpret_cast<uintptr_t>(node), &chain_pred);
+                        const uint32_t any_chain_mask = __ballot_sync(lane_mask, chain != nullptr);
+                        const bool warp_can_coalesce =
+                            (same_node == lane_mask) && (any_chain_mask == 0u);
+                        uint32_t prev_node;
+                        if (warp_can_coalesce) {
+                            prev_node = warp_coalesced_atomic_sub_u32(&node->pending, dec);
+                        } else {
+                            prev_node = atomicSub(&node->pending, dec);
+                        }
+                        node_done = (prev_node == dec);
+
+                        if constexpr (agg_needs_stride2_ah) {
+                            if (chain != nullptr) {
+                                uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                                if (prev_chain == 1u) {
+                                    __threadfence();
+                                    uint64_t chain_total = agg_chain_total<EE>(chain);
+                                    chain->total_elements = chain_total;
+                                    node->slots()[body_slot + 1u] = SlotT{
+                                        chain_total, agg_pack_chain<EE>(chain)
+                                    };
+                                    __threadfence();
+                                    uint32_t prev_sub = atomicSub(&node->pending, 1u);
+                                    if (prev_sub == 1u) node_done = true;
+                                }
+                            }
+                        }
+
+                        if (node_done) {
+                            ctx.current_task->det_aggregate_view = nullptr;
+                            agg_cascade_up<EE, TaskPathType, TaskIndex + 1,
+                                           InitialArgsTuple,
+                                           std::decay_t<decltype(current_args)>,
+                                           std::remove_reference_t<decltype(*ctx.executor)>>(
+                                node, task_path_ptr, ctx.executor, current_args,
+                                this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr,
+                                meta_for_return->guaranteed_first, ctx.round);
+                        }
+                    }
+
+                    ctx.filter_passed = false;
+                    DetAggResult<det_agg_element_type>* vec_for_return = nullptr;
+                    if (meta_for_return != nullptr) {
+                        vec_for_return = meta_for_return->vector;
+                    }
+                    return make_arg_pack(vec_for_return);
+                }
+
+                // ── Phase 1/2 path: existing DetAggregateView code below. ──
+
+                if (ctx.get_block_rank() == 0) {
+                    auto element = current_args.apply_with_context(holder.lambda, ctx);
+
+                    auto* view = static_cast<DetAggregateView<det_agg_slot_type>*>(
+                        ctx.current_task->det_aggregate_view);
+                    andes_assert(view != nullptr,
+                                 "DETERMINISTIC_AGGREGATE: det_aggregate_view is null — upstream spawn site missing?\n");
+
+                    // Body slot. Phase 1/2: spc==1 and det_view_slot_idx==0
+                    // for FOR_EACH children, so body_slot == get_task_id(),
+                    // matching the original Phase 1 fast path. Phase 3: spc
+                    // ==2 and det_view_slot_idx is the per-task offset stamped
+                    // by recurse continuation plumbing (or 0 for the root
+                    // FOR_EACH); body_slot = det_view_slot_idx + tid*2.
+                    const uint32_t spc = view->slots_per_child;
+                    const uint64_t body_slot =
+                        ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                    andes_assert(body_slot < view->slot_count(),
+                                 "DETERMINISTIC_AGGREGATE: slot index out of bounds (body_slot=",
+                                 body_slot, ", slot_count=", view->slot_count(), ")\n");
+
+                    // Write the leaf's contribution into body_slot.
+                    if constexpr (det_agg_is_vec) {
+                        // Phase 2 / Phase 3 vector: the lambda's LocalVector
+                        // already owns a global-memory buffer (populated by
+                        // push_back). Steal that buffer directly as the slot's
+                        // LeafContrib.data — saves one global_malloc + a per-
+                        // element copy + one global_free per leaf, halving the
+                        // gallatin traffic at scale (50 M ops → 25 M ops on
+                        // the 24 M-leaf vec test).
+                        uint64_t count = (element != nullptr) ? element->size() : 0;
+                        det_agg_element_type* buf = nullptr;
+                        if (element != nullptr && count > 0) {
+                            buf = element->detach();
+                        }
+                        view->slots()[body_slot] = LeafContrib<det_agg_element_type>{buf, count};
+                        // detach() left LocalVector empty, so release() is a
+                        // no-op for stolen buffers. We still call it to free
+                        // the underlying data_ in degenerate cases (e.g. the
+                        // LocalVector grew past size_ and we didn't take it).
+                        if (element != nullptr) {
+                            element->release();
+                        }
+                    } else if constexpr (agg_needs_subtree) {
+                        // Phase 3 scalar: store the value in the LeafContrib
+                        // slot (uniform shape with subtree slots).
+                        //
+                        // Fast path — for E that fits in the inline-encoded
+                        // data field (sizeof(E) <= 4), pack the value
+                        // directly into slot.data with AGG_TAG_INLINE. No
+                        // per-leaf global_malloc, no per-leaf free at
+                        // finalize. Dominant perf win on stride-2 scalar
+                        // workloads (LargeRoot etc.).
+                        //
+                        // Fallback — for E that doesn't fit, wrap in a
+                        // 1-element global buffer (AGG_TAG_LEAF, freed by
+                        // the finalize walker).
+                        if constexpr (agg_inline_fits<det_agg_element_type>::value) {
+                            view->slots()[body_slot] = LeafContrib<det_agg_element_type>{
+                                agg_pack_inline<det_agg_element_type>(
+                                    static_cast<det_agg_element_type>(element)),
+                                1u
+                            };
+                        } else {
+                            void* buf_mem = andes::global_malloc(sizeof(det_agg_element_type));
+                            andes_assert(buf_mem != nullptr,
+                                         "DETERMINISTIC_AGGREGATE: per-leaf scalar wrap alloc failed\n");
+                            auto* buf = static_cast<det_agg_element_type*>(buf_mem);
+                            buf[0] = static_cast<det_agg_element_type>(element);
+                            view->slots()[body_slot] = LeafContrib<det_agg_element_type>{buf, 1u};
+                        }
+                    } else {
+                        // Phase 1 fast path: direct scalar store.
+                        view->slots()[body_slot] = static_cast<det_agg_element_type>(element);
+
+                        // ── Lock-free finalize: logical_tid 0 submits the
+                        // finalize task for the next round (X = ctx.round + 1).
+                        // Round transitions (cudaStreamTailLaunch) are the
+                        // natural barrier — by the time the finalize runs, the
+                        // whole leaf kernel has completed and all 1 B slot
+                        // writes are visible. No atomicSub on view->pending
+                        // anywhere; this is the degenerate single-node case
+                        // of the planned parallel-tree aggregate model
+                        // (see agg_phase1_join.cuh).
+                        if constexpr (!agg_needs_subtree) {
+                            if (ctx.get_task_id() == 0) {
+                                using E_local = det_agg_element_type;
+                                using FinT = Phase1FlatFinalizeTask<
+                                    E_local, TaskPathType,
+                                    /*ContinuationIndex=*/TaskIndex + 1,
+                                    InitialArgsTuple,
+                                    std::decay_t<decltype(current_args)>,
+                                    std::remove_reference_t<decltype(*ctx.executor)>>;
+                                void* fm = andes::global_malloc(sizeof(FinT));
+                                andes_assert(fm != nullptr,
+                                             "DET_AGGREGATE: Phase1 finalize task alloc failed\n");
+                                auto* ft = new (fm) FinT(
+                                    view, meta_for_return, view->slot_count(),
+                                    task_path_ptr, ctx.executor, current_args,
+                                    meta_for_return->guaranteed_first);
+                                ft->reducer_ptr        = this->reducer_ptr;
+                                ft->future_ptr         = this->future_ptr;
+                                ft->carry_ptr          = this->carry_ptr;
+                                ft->parent_reducer_ptr = this->parent_reducer_ptr;
+                                __threadfence();
+                                // defer() (not submit) → holder_queue, which
+                                // the executor checks every round and keeps
+                                // alive until drained. submit(ft, round+1)
+                                // lands in a specific future-round queue
+                                // that the executor's "no work, terminate"
+                                // check doesn't see, so it can shut down
+                                // before reading our finalize.
+                                ctx.executor->defer(ft);
+                            }
+                        }
+                    }
+                    __threadfence();
+
+                    // Decrement pending. Mirrors det_reduce: stride-2 with no
+                    // chain claims both slots in one atomicSub by spc;
+                    // stride-2 with chain claims only the body slot now (the
+                    // chain drain claims the subtree slot when it lands).
+                    bool view_done = false;
+                    if constexpr (agg_needs_subtree) {
+                        auto* chain = static_cast<AggregateSubtreeChain<det_agg_element_type>*>(
+                            ctx.det_subtask_chain);
+                        const uint32_t dec = (chain == nullptr) ? spc : 1u;
+                        uint32_t prev_view = atomicSub(&view->pending, dec);
+                        view_done = (prev_view == dec);
+
+                        if (chain != nullptr) {
+                            // Release the body token on the chain. If we're
+                            // the last (all sub-view cascades already landed),
+                            // signal the chain into the parent subtree slot.
+                            uint32_t prev_chain = atomicSub(&chain->pending, 1u);
+                            if (prev_chain == 1u) {
+                                // Consumer-side fence: the other contributors
+                                // (sub-view cascades) all wrote their tagged
+                                // LeafContrib into chunk slots then
+                                // __threadfence()'d before their atomicSub
+                                // on chain->pending. Fence here so our reads
+                                // of chunk slot counts (in aggregate_chain_total)
+                                // see those writes.
+                                __threadfence();
+                                // Deferred-flatten: write a tagged chain
+                                // pointer into the subtree slot. count =
+                                // total elements in the chain (sum of chunk
+                                // slot counts). The chain and its chunks are
+                                // freed by the AggregateFinalizeTask walker.
+                                uint64_t chain_total =
+                                    aggregate_chain_total<det_agg_element_type>(chain);
+                                view->slots()[body_slot + 1u] = LeafContrib<det_agg_element_type>{
+                                    agg_tag_chain<det_agg_element_type>(chain), chain_total
+                                };
+                                atomicOr(&view->has_subtree, 1u);
+                                __threadfence();
+                                uint32_t prev_subtree = atomicSub(&view->pending, 1u);
+                                if (prev_subtree == 1u) view_done = true;
+                            }
+                        }
+                    } else if constexpr (det_agg_is_vec) {
+                        // Phase 2 stride-1 vec: still uses the warp-coalesced
+                        // atomicSub to detect drain → triggers the Phase 2
+                        // scan+gather pipeline. (Could be moved to the same
+                        // round-based pre-queued scheme as Phase 1 below
+                        // once the scan task can be parameterised at spawn
+                        // time — see agg_phase1_join.cuh for the rationale.)
+                        uint32_t prev = warp_coalesced_atomic_sub_u32(&view->pending, 1u);
+                        view_done = (prev == 1u);
+                    } else {
+                        // Phase 1 stride-1 scalar flat: NO atomic. The
+                        // finalize task was pre-queued at the FOR_EACH
+                        // spawn site for round + 2; round transitions are
+                        // the natural barrier. Leaves just write their slot
+                        // and exit. `view_done` stays false here so the
+                        // `if (view_done)` branch below is not taken.
+                        // (See agg_phase1_join.cuh.)
+                    }
+
+                    if (view_done) {
+                        if constexpr (agg_needs_subtree) {
+                            // Phase 3: dispatch to aggregate_cascade_finalize.
+                            // The cascade is signal-only — at each intermediate
+                            // level it writes a tagged LeafContrib into the
+                            // parent slot, atomicSubs parent.pending, and
+                            // either stops or continues up. At root it
+                            // submits AggregateFinalizeTask (TILE=256 threads)
+                            // which walks subtrees in parallel and copies
+                            // leaf data into the output buffer.
+                            using E = det_agg_element_type;
+                            ctx.current_task->det_aggregate_view = nullptr;
+                            aggregate_cascade_finalize<E, TaskPathType, TaskIndex + 1,
+                                                       InitialArgsTuple,
+                                                       std::decay_t<decltype(current_args)>,
+                                                       std::remove_reference_t<decltype(*ctx.executor)>>(
+                                view, meta_for_return, task_path_ptr, ctx.executor, current_args,
+                                this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr, ctx.is_first,
+                                meta_for_return->guaranteed_first, ctx.round);
+                        } else {
+                            using E_local = det_agg_element_type;
+                            auto* meta = meta_for_return;
+                            const uint64_t n = view->slot_count();
+
+                            if constexpr (det_agg_is_vec) {
+                                // Phase 2: slots hold LeafContrib<E>{ptr,count}
+                                // and total output length is the sum of counts.
+                                // Dispatch the parallel scan+tile pipeline in
+                                // agg_phase2_join.cuh — single-block prefix
+                                // scan over counts, then multi-block gather +
+                                // per-leaf free. Replaces a single-thread loop
+                                // that took ~59 s for 100 M elements at the
+                                // baseline.
+                                ctx.current_task->det_aggregate_view = nullptr;
+                                aggregate_phase2_finalize<E_local, TaskPathType, TaskIndex + 1,
+                                                          InitialArgsTuple,
+                                                          std::decay_t<decltype(current_args)>,
+                                                          std::remove_reference_t<decltype(*ctx.executor)>>(
+                                    view, meta, task_path_ptr, ctx.executor, current_args,
+                                    this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr,
+                                    meta->guaranteed_first, ctx.round);
+                            } else {
+                                // Phase 1 scalar: slots ARE the contiguous
+                                // E_local[]. Zero-copy — hand view->slots()
+                                // directly as the result buffer and let the
+                                // view back the allocation. Skips a 25 M-iter
+                                // single-threaded memcpy that was the actual
+                                // bottleneck on ForEach24M (slot type ==
+                                // element type, so reinterpret is sound).
+                                det_agg_slot_type* slots = view->slots();
+                                E_local* result_buf = (n > 0)
+                                    ? reinterpret_cast<E_local*>(slots)
+                                    : nullptr;
+                                const uint64_t total = n;
+                                // Don't free view: it's now the storage
+                                // backing result_buf. Reclaimed at executor
+                                // teardown via the framework allocation
+                                // registry, same as Phase 3's out_buf.
+                                ctx.current_task->det_aggregate_view = nullptr;
+
+                                void* rm = andes::global_malloc(sizeof(DetAggResult<E_local>));
+                                andes_assert(rm != nullptr,
+                                             "DETERMINISTIC_AGGREGATE: DetAggResult alloc failed\n");
+                                auto* vec = new (rm) DetAggResult<E_local>{result_buf, total};
+                                meta->vector = vec;
+                                __threadfence();
+
+                                auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                    make_arg_pack(vec),
+                                    this->reducer_ptr,
+                                    this->future_ptr,
+                                    this->carry_ptr,
+                                    this->parent_reducer_ptr,
+                                    meta->guaranteed_first);
+                                andes_assert(next_task != nullptr,
+                                             "DETERMINISTIC_AGGREGATE: failed to allocate EXTRACT_AGGREGATE_RESULT continuation\n");
+                                next_task->det_view_array    = nullptr;
+                                next_task->det_view_slot_idx = 0;
+                                next_task->det_subtask_count = 0;
+                                next_task->det_subtask_chain = nullptr;
+                                next_task->det_aggregate_view = nullptr;
+                                ctx.executor->defer(next_task);
+                            }
+                        }
+                    }
+                }
+                ctx.filter_passed = false;
+                DetAggResult<det_agg_element_type>* vec_for_return = nullptr;
+                if (meta_for_return != nullptr) {
+                    vec_for_return = meta_for_return->vector;
+                }
+                return make_arg_pack(vec_for_return);
             }
             else if constexpr (holder.operation == operator_type::AGGREGATE) {
                 // AGGREGATE must be the last operation in its fused group
@@ -2173,7 +3858,32 @@ public:
                 auto result = apply_holder(holder, current_args, ctx);
                 auto result_pack = tuple_to_argpack(result);
                 return execute_chain<Index + 1>(result_pack, ctx);
-            } 
+            }
+            else if constexpr (holder.operation == operator_type::EXTRACT_AGGREGATE_RESULT) {
+                // Mirror of aggregate_passthrough_holder: DETERMINISTIC_AGGREGATE
+                // already handed the assembled vector pointer to this
+                // continuation as `current_args[0]`. All this holder does is
+                // release the metadata block (and any chained metadata) and
+                // forward the args unchanged so the next holder downstream
+                // sees `ConcurrentVector<T>*` as its first argument.
+                //
+                // Element type T is not needed at this site — the metadata's
+                // `release_resources()` virtual handles the typed cleanup
+                // (the per-T DeterministicAggregateMetadata may override it
+                // later for Phase 2/3 when there's per-leaf state to free).
+                auto* meta_base = ctx.current_task->reducer_ptr;
+                if (meta_base != nullptr) {
+                    auto* chained = meta_base->chained_free_ptr;
+                    ctx.current_task->reducer_ptr = nullptr;
+                    meta_base->release_resources();
+                    andes::global_free(meta_base);
+                    if (chained != nullptr) {
+                        chained->release_resources();
+                        andes::global_free(chained);
+                    }
+                }
+                return execute_chain<Index + 1>(current_args, ctx);
+            }
             else {
                 // Other operations - apply and continue with result
                 auto result = apply_holder(holder, current_args, ctx);

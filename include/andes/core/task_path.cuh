@@ -297,6 +297,17 @@ public:
         // patterns.
         bool was_skipped;
         bool is_first;       // True if this thread is the designated "first" (tid==0)
+        bool in_recurse;     // True when executing inside a recurse functor
+        // Per-tid hyperreducer subtask counter. ctx.subtask() increments this
+        // and the downstream DETERMINISTIC_REDUCE op uses it to tell "no
+        // subtasks" from "has subtasks — chain merge owes the subtree slot".
+        // Lives on ctx rather than current_task because a single RecurseTask
+        // is shared across multiple tids.
+        uint32_t det_subtask_count = 0;
+        // Per-tid SubtreeChain<T>*, allocated lazily by the first ctx.subtask
+        // call in the body. Type-erased so TaskPathContext stays non-templated
+        // on T. Propagated to the continuation FlowTask at body end.
+        void*    det_subtask_chain = nullptr;
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
 
@@ -314,11 +325,52 @@ public:
             return ptr;
         }
 
+        // rounds_remaining: 0 (default) = free at end of current round;
+        // 1 = end of next round; ... up to 15. See Executor::defer_free.
         template <typename T>
-        __device__ void defer_free(T * allocation){
-            executor->defer_free((void *) allocation);
+        __device__ void defer_free(T * allocation, uint32_t rounds_remaining = 0){
+            executor->defer_free((void *) allocation, rounds_remaining);
         };
-        
+
+        // Task-scoped global-memory scratch. Allocates N elements of T from
+        // Gallatin and registers the buffer for defer_free, so the allocation
+        // is reclaimed at the end of the current round automatically. Returns
+        // nullptr on allocator exhaustion (caller decides how to handle).
+        //
+        // Use this for per-task temporary buffers that are too large for the
+        // smem bump allocator (ctx.allocate). Lifetime is "until end of this
+        // round" — do NOT return the pointer to the next task in the chain.
+        template <typename T>
+        __device__ T* allocate_scratch(uint64_t n) {
+            T* p = static_cast<T*>(andes::global_malloc(n * sizeof(T)));
+            if (p != nullptr) {
+                executor->defer_free(static_cast<void*>(p));
+            }
+            return p;
+        }
+
+        // Block-wide (task-team-wide) tree reduction. See
+        // andes/utils/block_reduce.cuh for the contract. The Reducer type
+        // must expose static identity()/combine(); commit() is unused.
+        template <typename Reducer, typename T>
+        __device__ T reduce_block(T value) {
+            return ::andes::reduce_block<Reducer>(*this, value);
+        }
+
+        /// Block-wide inclusive prefix scan. See andes/utils/block_scan.cuh.
+        template <typename Reducer, typename T>
+        __device__ T scan_block(T value) {
+            return ::andes::scan_block<Reducer>(*this, value);
+        }
+
+        /// Block-wide exclusive prefix scan. See andes/utils/block_scan.cuh.
+        template <typename Reducer, typename T>
+        __device__ T exclusive_scan_block(T value) {
+            return ::andes::exclusive_scan_block<Reducer>(*this, value);
+        }
+
+
+
         // Convenience accessor for user metadata (futures, etc)
         __device__ void* metadata() const {
             void* ptr = current_task->future_ptr;
@@ -330,9 +382,20 @@ public:
         __device__ void submit_next_task(ArgPack<Args...> results) {
             // Only block_id=0 should spawn the next task
             if (block_id != 0) return;
-            
+
             auto* next = current_task->getNextTask(is_first, results);
             if (next != nullptr) {
+                // Hyperreducer plumbing: the current task may sit inside a
+                // DetView (top-level FOR_EACH allocated it, or a recurse body
+                // received it via ctx.subtask). The next FlowTask in the
+                // chain — typically the DETERMINISTIC_REDUCE task — needs
+                // the same view + per-tid slot offset + subtask count to
+                // write its contribution to the right slot.
+                next->det_view_array      = current_task->det_view_array;
+                next->det_aggregate_view  = current_task->det_aggregate_view;
+                next->det_view_slot_idx   = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                next->det_subtask_count   = det_subtask_count;
+                next->det_subtask_chain   = det_subtask_chain;
                 if constexpr (!std::is_same_v<ExecutorType, void>) {
                     executor->submit(next, round);
                 }
@@ -344,48 +407,261 @@ public:
             filter_passed = false;
         }
 
-        // ─── subtask() — locked to .recurse() ─────────────────────────
-        //
-        // The real `subtask(...)` implementations live on RecurseContext
-        // (defined below; inherits from this class). The framework only
-        // hands the user a RecurseContext when entering a `.recurse()`
-        // functor; every other operator's user functor sees the bare
-        // TaskPathContext.
-        //
-        // The pair of declarations below exist purely for diagnostics:
-        // they ensure that calling `ctx.subtask(...)` from a
-        // transform/filter/reduce/etc. body produces an explanatory
-        // compile-time error rather than the much terser
-        // "'subtask' is not a member of TaskPathContext<...>".
-        //
-        // Mechanism: the bodies static_assert on a value that depends on
-        // the call's template parameter, so the assertion fires only
-        // when the function is *odr-used* (actually called). SFINAE/
-        // decltype probes that don't evaluate the call (e.g. trait
-        // detection) instantiate only the signature, not the body, and
-        // therefore don't trigger the message — leaving the trait
-        // machinery free to detect membership without breaking the
-        // build.
-        template<typename T> static constexpr bool subtask_outside_recurse = false;
+    private:
+        // Hyperreducer spawn-site setup, shared between the two subtask()
+        // overloads. The body's subtask contributions are accumulated through
+        // a lazily-allocated SubtreeChain<T>: the first ctx.subtask call in a
+        // body allocates the chain (rooted at the caller's subtree slot in
+        // its parent_view); each subsequent call reserves another slot in the
+        // chunked chain. Whoever drains chain.pending to 0 walks the chain
+        // in order, folds, and writes the result into the caller's subtree
+        // slot. This lifts the previous fixed cap on subtask calls per body —
+        // additional chunks are allocated on demand via global_malloc.
+        template<typename NewTaskType>
+        __device__ void det_view_setup_for_subtask(NewTaskType* new_task, uint64_t spawn_count) {
+            if constexpr (!std::is_void_v<FlowTaskType>) {
+                using TP_local = typename FlowTaskType::task_path_type;
+                using injected_chain_local = typename std::remove_reference_t<TP_local>::injected_chain_type;
+                using full_chain_local = typename ConvertTupleToHolderChain<injected_chain_local>::type;
+                constexpr size_t det_idx_local =
+                    FindDeterministicReduceIndex<full_chain_local, 0, full_chain_local::num_holders>::value;
+                constexpr bool has_det_local = det_idx_local < full_chain_local::num_holders;
 
+                if constexpr (has_det_local) {
+                    using det_holder_local = typename full_chain_local::template holder_at<det_idx_local>;
+                    using det_reducer_local = std::decay_t<decltype(det_holder_local::lambda)>;
+                    using det_value_local = typename det_reducer_local::value_type;
+
+                    auto* parent_view = static_cast<DetView<det_value_local>*>(current_task->det_view_array);
+                    andes_assert(parent_view != nullptr,
+                                 "ctx.subtask: parent task has no det_view_array — recurse body running outside a deterministic_reduce flow?\n");
+
+                    // Caller's body slot in parent_view; subtree slot is at body_slot + 1.
+                    uint64_t body_slot = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                    uint64_t subtree_slot = body_slot + 1u;
+
+                    // Allocate the chain on the first call inside this body.
+                    auto* chain = static_cast<SubtreeChain<det_value_local>*>(det_subtask_chain);
+                    if (chain == nullptr) {
+                        void* cmem = andes::global_malloc(sizeof(SubtreeChain<det_value_local>));
+                        andes_assert(cmem != nullptr,
+                                     "ctx.subtask: failed to allocate SubtreeChain\n");
+                        chain = static_cast<SubtreeChain<det_value_local>*>(cmem);
+                        chain->parent_view      = parent_view;
+                        chain->subtree_slot_idx = subtree_slot;
+                        chain->count            = 0u;
+                        // Start at 1 — the body's DETERMINISTIC_REDUCE op
+                        // will release this token after writing the body
+                        // slot. Each ctx.subtask call below atomicAdds 1.
+                        chain->pending          = 1u;
+                        chain->head             = nullptr;
+                        chain->tail             = nullptr;
+                        chain->identity         = det_reducer_local::default_value();
+                        det_subtask_chain = static_cast<void*>(chain);
+                    }
+
+                    // Reserve a chain slot for this call's sub-DetView fold.
+                    det_value_local* slot_ptr = subtree_chain_reserve_slot<det_value_local>(chain);
+                    andes_assert(slot_ptr != nullptr,
+                                 "ctx.subtask: failed to allocate SubtreeChunk\n");
+
+                    // Outstanding contributions += 1 (this sub-DetView's fold
+                    // is now owed). Decremented when the fold lands.
+                    atomicAdd(&chain->pending, 1u);
+
+                    auto* sub_view = DetView<det_value_local>::allocate(
+                        spawn_count,
+                        /*parent=*/nullptr,            // cascade is into the chain, not a DetView
+                        /*parent_slot=*/slot_ptr,
+                        /*parent_pending=*/&chain->pending,
+                        chain->identity,
+                        /*parent_chain=*/chain);
+                    andes_assert(sub_view != nullptr,
+                                 "ctx.subtask: failed to allocate sub-DetView (M=", spawn_count, ")\n");
+
+                    new_task->det_view_array    = static_cast<void*>(sub_view);
+                    new_task->det_view_slot_idx = 0;
+                    new_task->det_subtask_count = 0;
+                    new_task->det_subtask_chain = nullptr;
+
+                    det_subtask_count = static_cast<uint32_t>(chain->count);
+                    __threadfence();
+                }
+            }
+        }
+
+        // deterministic_aggregate analog of det_view_setup_for_subtask.
+        // The chain stored on ctx (det_subtask_chain) is shared with the
+        // det_reduce path — at most one of det_reduce / det_aggregate
+        // appears in a flow (enforced by the FOR_EACH static_assert), so
+        // only one of these setup paths fires per ctx.subtask call.
+        template<typename NewTaskType>
+        __device__ void det_aggregate_view_setup_for_subtask(NewTaskType* new_task, uint64_t spawn_count) {
+            if constexpr (!std::is_void_v<FlowTaskType>) {
+                using TP_local = typename FlowTaskType::task_path_type;
+                using injected_chain_local = typename std::remove_reference_t<TP_local>::injected_chain_type;
+                using full_chain_local = typename ConvertTupleToHolderChain<injected_chain_local>::type;
+                constexpr size_t det_agg_idx_local =
+                    FindDeterministicAggregateIndex<full_chain_local, 0, full_chain_local::num_holders>::value;
+                constexpr bool has_det_agg_local = det_agg_idx_local < full_chain_local::num_holders;
+
+                if constexpr (has_det_agg_local) {
+                    // Recover the lambda return type → element type. Stride-2
+                    // sub-views always use LeafContrib<E> as their slot type
+                    // (matches the parent's slot type by construction — only
+                    // recurse-bearing chains spawn here, and AggregateNeeds-
+                    // SubtreeSlots forces LeafContrib<E> for those).
+                    //
+                    // det_agg_idx_local is the index in the INJECTED chain
+                    // (full_chain_local). The matching type-pairs and holder
+                    // lookups must use that same chain — using the un-injected
+                    // flow_chain_type silently misaligns indices when metadata
+                    // holders are inserted before the det_aggregate (which is
+                    // the common case once BUILD_METADATA is in the segment).
+                    using IAT_local = typename FlowTaskType::initial_args_tuple;
+                    using injected_type_pairs_local =
+                        typename DetermineOriginalArguments<full_chain_local, DummyContext, 0, IAT_local>::type;
+                    using det_agg_input_args_local =
+                        typename GetInputTypesAt<injected_type_pairs_local, det_agg_idx_local>::type;
+                    using det_agg_holder_local =
+                        typename full_chain_local::template holder_at<det_agg_idx_local>;
+                    using det_agg_lambda_return_local =
+                        typename ApplyArgsToHolderWithContext<det_agg_holder_local, DummyContext, det_agg_input_args_local>::type;
+                    using E_local = typename det_agg_element_of<det_agg_lambda_return_local>::type;
+                    using SlotT_local = LeafContrib<E_local>;
+
+                    // Phase 3 (stride-2) cascade now uses AggNode + AggChain
+                    // (see agg_phase3.cuh). The parent task carries an
+                    // AggNode* via det_aggregate_view; this ctx.subtask call
+                    // appends a slot to the body's AggChain and allocates a
+                    // sub-AggNode whose cascade lands in that chain slot.
+                    using ParentNodeT = AggNode<E_local>;
+                    using ChainT      = AggChain<E_local>;
+                    using SlotT       = AggSlot<E_local>;
+
+                    auto* parent_node = static_cast<ParentNodeT*>(
+                        current_task->det_aggregate_view);
+                    andes_assert(parent_node != nullptr,
+                                 "ctx.subtask: parent task has no AggNode — recurse body running outside a deterministic_aggregate flow?\n");
+
+                    const uint64_t body_slot = current_task->det_view_slot_idx + my_tid * SLOTS_PER_CHILD;
+                    const uint32_t subtree_slot_idx = static_cast<uint32_t>(body_slot + 1u);
+
+                    // Lazy chain allocation on first ctx.subtask in this body.
+                    auto* chain = static_cast<ChainT*>(det_subtask_chain);
+                    if (chain == nullptr) {
+                        void* cmem = andes::global_malloc(sizeof(ChainT));
+                        andes_assert(cmem != nullptr,
+                                     "ctx.subtask: AggChain alloc failed\n");
+                        chain = static_cast<ChainT*>(cmem);
+                        chain->parent_node     = parent_node;
+                        chain->parent_slot_idx = subtree_slot_idx;
+                        chain->count           = 0u;
+                        chain->pending         = 1u;  // body release token
+                        chain->_pad            = 0u;
+                        chain->total_elements  = 0;
+                        chain->head            = nullptr;
+                        chain->tail            = nullptr;
+                        det_subtask_chain = static_cast<void*>(chain);
+                    }
+
+                    SlotT* slot_ptr = agg_chain_reserve_slot<E_local>(chain);
+                    andes_assert(slot_ptr != nullptr,
+                                 "ctx.subtask: AggChunk reserve_slot failed\n");
+
+                    // Sub-view cascade owes one decrement on chain.pending
+                    // when it lands its tagged-CHILD slot.
+                    atomicAdd(&chain->pending, 1u);
+
+                    // Allocate sub-AggNode for the spawned subtask. Stride-2.
+                    // Inherits op context from the parent.
+                    const uint32_t sub_fanout = static_cast<uint32_t>(spawn_count) * 2u;
+                    auto* sub_node = agg_node_alloc<E_local>(
+                        parent_node->op,
+                        /*parent=*/nullptr,        // cascade goes through chain
+                        /*parent_slot=*/slot_ptr,
+                        /*parent_pending=*/&chain->pending,
+                        /*parent_chain=*/chain,
+                        /*fanout=*/sub_fanout,
+                        /*depth=*/parent_node->depth + 1u);
+                    andes_assert(sub_node != nullptr,
+                                 "ctx.subtask: AggNode alloc failed (M=", spawn_count, ")\n");
+                    agg_node_register<E_local>(parent_node->op, sub_node);
+
+                    new_task->det_aggregate_view = static_cast<void*>(sub_node);
+                    new_task->det_view_array    = nullptr;
+                    new_task->det_view_slot_idx = 0;
+                    new_task->det_subtask_count = 0;
+                    new_task->det_subtask_chain = nullptr;
+
+                    det_subtask_count = static_cast<uint32_t>(chain->count);
+                    __threadfence();
+                }
+            }
+        }
+
+    public:
+
+        // Spawn a recursive subtask with a lambda and args
+        // The subtask acts as the same chain position and enqueues the next group on completion
         template<typename F, typename... SubArgs>
-        __device__ void subtask(F /*func*/, SubArgs... /*sub_args*/) {
-            static_assert(subtask_outside_recurse<F>,
-                "ctx.subtask(...) can only be called from inside a "
-                ".recurse() functor. Move the call into a "
-                ".recurse([] __device__ (auto& ctx, ...){ "
-                "ctx.subtask(...); }) stage, or — if you don't need "
-                "recursive task spawning — use .for_each() / .subflow() "
-                "instead.");
+        __device__ void subtask(F func, SubArgs... sub_args) {
+            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
+                andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
+
+                constexpr size_t continuation = FlowTaskType::task_index + 1;
+                using TP = typename FlowTaskType::task_path_type;
+                using IAT = typename FlowTaskType::initial_args_tuple;
+
+                auto arg_pack = make_arg_pack(sub_args...);
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, block_size, F, SubArgs...>;
+
+                void* mem = global_malloc(sizeof(TaskType));
+                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
+
+                auto* new_task = new (mem) TaskType(
+                    current_task->task_path_ptr, executor, func, arg_pack, DIMS<1>(1));
+                new_task->reducer_ptr = current_task->reducer_ptr;
+                new_task->parent_reducer_ptr = current_task->reducer_ptr;
+                new_task->future_ptr = current_task->future_ptr;
+                new_task->carry_ptr = current_task->carry_ptr;
+
+                det_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
+                det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
+
+                __threadfence();
+                executor->submit(new_task, round);
+            }
         }
 
         template<uint32_t M, typename F, typename... SubArgs>
-        __device__ void subtask(DIMS<M> /*sub_dims*/, F /*func*/, SubArgs... /*sub_args*/) {
-            static_assert(subtask_outside_recurse<F>,
-                "ctx.subtask(DIMS<>, ...) can only be called from "
-                "inside a .recurse() functor. Move the call into a "
-                ".recurse([] __device__ (auto& ctx, ...){ "
-                "ctx.subtask(DIMS<>{...}, ...); }) stage.");
+        __device__ void subtask(DIMS<M> sub_dims, F func, SubArgs... sub_args) {
+            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
+                andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
+
+                constexpr size_t continuation = FlowTaskType::task_index + 1;
+                using TP = typename FlowTaskType::task_path_type;
+                using IAT = typename FlowTaskType::initial_args_tuple;
+
+                auto arg_pack = make_arg_pack(sub_args...);
+                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, block_size, F, SubArgs...>;
+
+                void* mem = global_malloc(sizeof(TaskType));
+                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
+
+                auto* new_task = new (mem) TaskType(
+                    current_task->task_path_ptr, executor, func, arg_pack, sub_dims);
+                new_task->reducer_ptr = current_task->reducer_ptr;
+                new_task->parent_reducer_ptr = current_task->reducer_ptr;
+                new_task->future_ptr = current_task->future_ptr;
+                new_task->carry_ptr = current_task->carry_ptr;
+
+                det_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
+                det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
+
+                __threadfence();
+                executor->submit(new_task, round);
+            }
         }
 
         // Helper methods for for_each
@@ -457,12 +733,17 @@ public:
             if (block_id == 0){
 
                 void* mem = shared_allocator.allocate(sizeof(LocalVector<T>));
-                vector = new(mem) LocalVector<T>();
+                // Pre-allocate the backing buffer at the requested capacity.
+                // Previously the constructor argument was dropped (vector got
+                // capacity=0), forcing grow() to fire on the first push_back.
+                // Honouring the hint removes that branch from the hot path
+                // and gives gallatin a uniform size up front.
+                vector = new(mem) LocalVector<T>(default_capacity);
 
             }
 
             vector = block_team.shfl(vector, 0);
-            
+
             return vector;
 
         }
@@ -481,6 +762,13 @@ public:
         // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false
         auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false};
         ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
+        // Carry the task-level det_subtask_count into ctx so the per-tid path
+        // in DETERMINISTIC_REDUCE op sees it. RecurseTask propagates the count
+        // on the continuation task; without this copy, the continuation's
+        // freshly-made ctx would always show 0 and the op would
+        // over-decrement, finalizing the view before the subtasks land.
+        ctx.det_subtask_count = task->det_subtask_count;
+        ctx.det_subtask_chain = task->det_subtask_chain;
         return ctx;
     }
 
@@ -502,60 +790,20 @@ public:
 
         // Slice-copy from a base TaskPathContext. Used by the framework
         // to lift a regular ctx into a recurse-flavoured one for the
-        // duration of a recurse functor invocation.
-        __device__ explicit RecurseContext(const base& b) : base(b) {}
+        // duration of a recurse functor invocation. We flip in_recurse=true
+        // so the base class's subtask() (which carries the
+        // hyperreducer/det_aggregate setup helpers) doesn't trip its
+        // andes_assert(in_recurse) guard.
+        __device__ explicit RecurseContext(const base& b) : base(b) { this->in_recurse = true; }
 
-        // Single-thread recursive subtask.
-        template<typename F, typename... SubArgs>
-        __device__ void subtask(F func, SubArgs... sub_args) {
-            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
-                constexpr size_t continuation = FlowTaskType::task_index + 1;
-                using TP = typename FlowTaskType::task_path_type;
-                using IAT = typename FlowTaskType::initial_args_tuple;
-
-                auto arg_pack = make_arg_pack(sub_args...);
-                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, base::block_size, F, SubArgs...>;
-
-                void* mem = global_malloc(sizeof(TaskType));
-                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
-
-                auto* new_task = new (mem) TaskType(
-                    this->current_task->task_path_ptr, this->executor, func, arg_pack, DIMS<1>(1));
-                new_task->reducer_ptr        = this->current_task->reducer_ptr;
-                new_task->parent_reducer_ptr = this->current_task->reducer_ptr;
-                new_task->future_ptr         = this->current_task->future_ptr;
-                new_task->carry_ptr          = this->current_task->carry_ptr;
-
-                __threadfence();
-                this->executor->submit(new_task, this->round);
-            }
-        }
-
-        // Multi-thread recursive subtask with explicit DIMS.
-        template<uint32_t M, typename F, typename... SubArgs>
-        __device__ void subtask(DIMS<M> sub_dims, F func, SubArgs... sub_args) {
-            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
-                constexpr size_t continuation = FlowTaskType::task_index + 1;
-                using TP = typename FlowTaskType::task_path_type;
-                using IAT = typename FlowTaskType::initial_args_tuple;
-
-                auto arg_pack = make_arg_pack(sub_args...);
-                using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, base::block_size, F, SubArgs...>;
-
-                void* mem = global_malloc(sizeof(TaskType));
-                andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
-
-                auto* new_task = new (mem) TaskType(
-                    this->current_task->task_path_ptr, this->executor, func, arg_pack, sub_dims);
-                new_task->reducer_ptr        = this->current_task->reducer_ptr;
-                new_task->parent_reducer_ptr = this->current_task->reducer_ptr;
-                new_task->future_ptr         = this->current_task->future_ptr;
-                new_task->carry_ptr          = this->current_task->carry_ptr;
-
-                __threadfence();
-                this->executor->submit(new_task, this->round);
-            }
-        }
+        // No override of subtask() — we deliberately inherit
+        // TaskPathContext::subtask(...) and subtask(DIMS<M>, ...) so the
+        // det_view_setup_for_subtask / det_aggregate_view_setup_for_subtask
+        // helpers run for recurse-with-deterministic_reduce and
+        // recurse-with-deterministic_aggregate chains. The type-level
+        // discrimination "subtask only legal inside recurse" is still
+        // provided by the runtime in_recurse check (set to true here, set
+        // to false on bare TaskPathContext).
     };
 
     // Build a RecurseContext directly (used by RecurseTask::run, which
@@ -733,25 +981,65 @@ private:
     __device__ static DIMS<N_DIMS> make_default_dims() {
         return make_default_dims_impl<N_DIMS>(std::make_index_sequence<N_DIMS>{});
     }
-    
+
     template<uint32_t N_DIMS, size_t... Is>
     __device__ static DIMS<N_DIMS> make_default_dims_impl(std::index_sequence<Is...>) {
         return DIMS<N_DIMS>(((void)Is, 1)...);  // Each dimension = 1, (void)Is suppresses warning
     }
-    
-    // Map fused group index to starting holder index in injected chain
+
+public:
+    // Map fused group index to starting holder index in injected chain.
+    // Public so handlers in task.cuh (e.g. FILTER cleanup) can locate the
+    // current holder's position in the full injected chain.
     template<size_t GroupIdx>
     struct GetInjectedStartIndex {
         template<size_t Idx, size_t HolderIdx, typename = void>
         struct Impl { static constexpr size_t value = HolderIdx; };
-        
+
         template<size_t Idx, size_t HolderIdx>
         struct Impl<Idx, HolderIdx, std::enable_if_t<(Idx < GroupIdx)>> {
             using group = std::decay_t<decltype(std::declval<fused_groups_type>().template get<Idx>())>;
             static constexpr size_t value = Impl<Idx + 1, HolderIdx + group::size()>::value;
         };
-        
+
         static constexpr size_t value = Impl<0, 0>::value;
+    };
+
+    // Inverse of GetInjectedStartIndex: given a holder index in the
+    // injected chain, find the fused group that contains it.
+    //
+    // Used by the static-fanout fused-dispatch path (task #83): the
+    // outermost FOR_EACH spawn site computes the group containing
+    // DETERMINISTIC_AGGREGATE and uses it as the createNextTask jump
+    // target, bypassing every intermediate FOR_EACH spawn.
+    //
+    // Walks groups linearly: group K covers holder range
+    //   [GetInjectedStartIndex<K>::value, GetInjectedStartIndex<K+1>::value)
+    // Returns the first K where HolderIdx falls in that range. If
+    // HolderIdx exceeds every group's range, returns
+    // fused_groups_type::size() (out-of-bounds sentinel — caller should
+    // detect and treat as "no such group").
+    template<size_t HolderIdx>
+    struct GetGroupContainingHolder {
+        template<size_t GroupIdx, typename = void>
+        struct Impl {
+            static constexpr size_t group_start =
+                GetInjectedStartIndex<GroupIdx>::value;
+            static constexpr size_t group_end =
+                GetInjectedStartIndex<GroupIdx + 1>::value;
+            static constexpr size_t value =
+                (HolderIdx >= group_start && HolderIdx < group_end)
+                    ? GroupIdx
+                    : Impl<GroupIdx + 1>::value;
+        };
+
+        // Sentinel: hit end-of-groups without finding HolderIdx.
+        template<typename Dummy>
+        struct Impl<fused_groups_type::size(), Dummy> {
+            static constexpr size_t value = fused_groups_type::size();
+        };
+
+        static constexpr size_t value = Impl<0>::value;
     };
 
 public:
@@ -765,19 +1053,62 @@ public:
     
 public:
     
+    // Compile-time size of the FlowTask that createNextTask would allocate.
+    // Phase 3 FOR_EACH spawn uses this to pre-reserve space in a combined
+    // AggNode + FlowTask block; passing the args / dims values (rather than
+    // their types) lets template-argument deduction handle OutputArgs... and
+    // N_DIMS without the caller spelling them out.
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
+    __host__ __device__ static constexpr size_t next_task_size_for(const ArgPack<OutputArgs...>&, const DIMS<N_DIMS>&) {
+        static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
+        using FG = std::decay_t<decltype(std::declval<fused_groups_type>().template get<Index>())>;
+        using HC = decltype(HolderChain(std::declval<FG>()));
+        constexpr uint32_t BlockSize = std::decay_t<decltype(std::declval<HC>().holders.template get<0>())>::block_size;
+        using task_type = FlowTask<TaskPath, Index, HC, N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
+        return sizeof(task_type);
+    }
+
+    // In-place variant: placement-new the next FlowTask into caller-provided
+    // memory. Caller is responsible for reserving at least
+    // `next_task_size<Index, InitialArgsTuple, OutputArgs..., N_DIMS>()`
+    // bytes. The task is constructed with `is_embedded=true` so the executor's
+    // per-task `global_free` path skips it.
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
+    __device__ GpuTaskBase* createNextTaskInPlace(void* mem, ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
+        static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
+
+        auto current_fused_group = fused_groups.template get<Index>();
+        auto holder_chain = HolderChain(current_fused_group);
+
+        constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
+
+        using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
+
+        auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
+        task->reducer_ptr = reducer;
+        task->future_ptr = future;
+        task->carry_ptr = carry;
+        task->parent_reducer_ptr = parent_reducer;
+        task->is_first = is_first;
+        task->is_embedded = true;
+
+        if (args_out) *args_out = &task->args;
+        return task;
+    }
+
     // Generic: create task with N_DIMS dimensions (N_DIMS deduced from dims argument)
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
     __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
-        
+
         auto current_fused_group = fused_groups.template get<Index>();
         auto holder_chain = HolderChain(current_fused_group);
-        
+
         // Extract block_size from first holder
         constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
 
         using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
-        
+
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 
         void* mem = andes::global_malloc(sizeof(task_type));
@@ -794,16 +1125,16 @@ public:
             ", holder_chain_offset=", (uintptr_t)&task->holder_chain - (uintptr_t)task,
             ", args_offset=", (uintptr_t)&task->args - (uintptr_t)task,
             ", tp_offset=", (uintptr_t)&task->task_path_ptr - (uintptr_t)task, "\n");
-        
+
         // Pass reducer, future, carry, and parent_reducer to child task
         task->reducer_ptr = reducer;
         task->future_ptr = future;
         task->carry_ptr = carry;
         task->parent_reducer_ptr = parent_reducer;
         task->is_first = is_first;
-        
+
         if (args_out) *args_out = &task->args;
-        
+
         return task;
     }
 

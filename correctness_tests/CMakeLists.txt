@@ -163,6 +163,66 @@ ConfigureTestExecutable(lambda_reducer_tests
     ${WRAPPER_DIR}/lambda_reducer_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(deterministic_reduce_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_reduce_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/deterministic_reduce_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(deterministic_aggregate_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_aggregate_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/deterministic_aggregate_wrapper.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard.cu
+    ${GALLATIN_SRC})
+# Host-side (gtest listener) half of the leak guard. Lives on the exe, not
+# the _culib, so it picks up gtest include paths via gtest_main's INTERFACE.
+target_sources(deterministic_aggregate_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard_host.cpp)
+
+# Stability + perf live in their own binaries because Andes typed kernels
+# resolve via per-TU anonymous-namespace symbols; linking multiple test TUs
+# against the same Executor<...> instantiation produces wrong runtime
+# dispatch for integer reducer pipelines (verified 2026-05-16).
+ConfigureTestExecutable(deterministic_reduce_stability_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_reduce_stability_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/det_reduce_stability_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(deterministic_reduce_perf_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_reduce_perf_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/det_reduce_perf_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(deterministic_aggregate_perf_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_aggregate_perf_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/det_agg_perf_wrapper.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard.cu
+    ${GALLATIN_SRC})
+target_sources(deterministic_aggregate_perf_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/leak_guard_host.cpp)
+
+# Standalone unit tests for the new Phase 3 data structures (AggOp,
+# AggNode, AggSlot, AggChain). Tests them in isolation without the full
+# deterministic_aggregate executor pipeline.
+ConfigureTestExecutable(agg_phase3_unit_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/agg_phase3_unit_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/agg_phase3_unit_wrapper.cu
+    ${GALLATIN_SRC})
+
+# Standalone unit tests for AggTreeNode<E, D> — the depth-D lock-free tree
+# primitive for deterministic_aggregate (static-fanout, no recurse). Each
+# test exercises offset math / allocation / concurrent writes in isolation.
+ConfigureTestExecutable(agg_tree_node_unit_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/agg_tree_node_unit_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/agg_tree_node_unit_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(close_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -197,6 +257,12 @@ ConfigureTestExecutable(ctx_allocate_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/ctx_allocate_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/ctx_allocate_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(with_timer_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/with_timer_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/with_timer_wrapper.cu
     ${GALLATIN_SRC})
 
 ConfigureTestExecutable(device_flow_tests
@@ -318,12 +384,20 @@ gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(wave_in_while_loop_tests)
 gtest_discover_tests(reducer_tests)
 gtest_discover_tests(lambda_reducer_tests)
+gtest_discover_tests(deterministic_reduce_tests)
+gtest_discover_tests(deterministic_reduce_stability_tests)
+gtest_discover_tests(deterministic_reduce_perf_tests)
+gtest_discover_tests(deterministic_aggregate_tests)
+gtest_discover_tests(deterministic_aggregate_perf_tests)
+gtest_discover_tests(agg_phase3_unit_tests)
+gtest_discover_tests(agg_tree_node_unit_tests)
 gtest_discover_tests(close_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
 gtest_discover_tests(carry_readd_tests)
 gtest_discover_tests(aggregate_by_key_tests)
 gtest_discover_tests(ctx_allocate_tests)
+gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
 gtest_discover_tests(dynamic_hash_table_tests)
@@ -350,12 +424,20 @@ add_dependencies(all_tests
     wave_in_while_loop_tests
     reducer_tests
     lambda_reducer_tests
+    deterministic_reduce_tests
+    deterministic_reduce_stability_tests
+    deterministic_reduce_perf_tests
+    deterministic_aggregate_tests
+    deterministic_aggregate_perf_tests
+    agg_phase3_unit_tests
+    agg_tree_node_unit_tests
     close_tests
     local_vector_tests
     recurse_tests
     carry_readd_tests
     aggregate_by_key_tests
     ctx_allocate_tests
+    with_timer_tests
     device_flow_tests
     frontier_tests
     dynamic_hash_table_tests

@@ -98,6 +98,28 @@ public:
     __device__ T* end() { return data_ + size_; }
     __device__ const T* begin() const { return data_; }
     __device__ const T* end() const { return data_ + size_; }
+
+    /// Raw pointer to the (global-memory) backing array. Read-only access;
+    /// owner still releases via release()/release_deferred() unless detach()
+    /// has transferred ownership elsewhere.
+    __device__ T* data() { return data_; }
+    __device__ const T* data() const { return data_; }
+
+    /// Transfer ownership of the backing buffer to the caller. After detach(),
+    /// the vector is empty (size=0, data=nullptr) and release() / the
+    /// destructor become no-ops. Callers must arrange their own global_free
+    /// for the returned pointer (or hand it to something that will).
+    ///
+    /// Used by deterministic_aggregate's Phase 2 slot-write path: each
+    /// leaf's LocalVector buffer becomes its LeafContrib.data directly,
+    /// avoiding a redundant malloc + copy + free per leaf.
+    __device__ T* detach() {
+        T* p = data_;
+        data_     = nullptr;
+        size_     = 0;
+        capacity_ = 0;
+        return p;
+    }
 };
 
 // Trait to detect LocalVector

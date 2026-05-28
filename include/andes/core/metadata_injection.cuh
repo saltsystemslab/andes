@@ -22,7 +22,9 @@ namespace andes {
 template<typename Holder>
 constexpr bool needs_metadata() {
     return Holder::operation == operator_type::REDUCE ||
+           Holder::operation == operator_type::DETERMINISTIC_REDUCE ||
            Holder::operation == operator_type::AGGREGATE ||
+           Holder::operation == operator_type::DETERMINISTIC_AGGREGATE ||
            Holder::operation == operator_type::CLOSE;
 }
 
@@ -36,8 +38,12 @@ template<typename Holder>
 constexpr metadata_type get_metadata_type() {
     if constexpr (Holder::operation == operator_type::REDUCE) {
         return metadata_type::REDUCE;
+    } else if constexpr (Holder::operation == operator_type::DETERMINISTIC_REDUCE) {
+        return metadata_type::DETERMINISTIC_REDUCE;
     } else if constexpr (Holder::operation == operator_type::AGGREGATE) {
         return metadata_type::AGGREGATE;
+    } else if constexpr (Holder::operation == operator_type::DETERMINISTIC_AGGREGATE) {
+        return metadata_type::DETERMINISTIC_AGGREGATE;
     } else {
         return metadata_type::CLOSE;
     }

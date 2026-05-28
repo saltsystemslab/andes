@@ -42,6 +42,7 @@
 #include <andes/utils/dummy_context.cuh>
 #include <andes/core/flow.cuh>
 #include <andes/core/holder_chain.cuh>
+#include <andes/core/det_aggregate_view.cuh>  // for det_agg_element_of
 #include <andes/operations/for_each.cuh>
 #include <andes/operations/reduce.cuh>
 
@@ -254,13 +255,32 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync,
     using type = CudaTuple<Args...>;
 };
 
-// Specialization for RECURSE: forwards arguments unchanged
+// Specialization for RECURSE: derive output from the body's return type
+// (same shape as the default TRANSFORM path). The body may take any
+// arity of args but always produces a single tuple of results that feeds
+// the next op, so multi-arg recurse bodies don't propagate input arity
+// to downstream reducers.
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
-    using _signature_check = typename unwrapped_assert_callable<
-        Lambda, Context,
-        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
-    using type = CudaTuple<Args...>;
+    // RECURSE propagates the body's return type to downstream ops. This is
+    // load-bearing for deterministic_reduce / deterministic_aggregate after
+    // a recurse (the body returns a value per ctx.subtask spawn and that
+    // value flows to the reducer / aggregate). main's pass-through-args
+    // variant would force every chain to inject a transform to surface the
+    // body's result.
+    using holder_type = lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    template<typename UnwrappedTuple>
+    struct ComputeResult;
+
+    template<typename... UnwrappedArgs>
+    struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
+        using raw_result = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+        using type = typename EnsureCudaTuple<raw_result>::type;
+    };
+
+    using type = typename ComputeResult<UnwrappedArgsTuple>::type;
 };
 
 // Specialization for WAVE: forwards arguments unchanged (same as RECURSE)
@@ -393,6 +413,14 @@ struct ComputeHolderOutput<aggregate_passthrough_holder<BlockSize>, Context, Arg
     using type = CudaTuple<Args...>;
 };
 
+// Specialization for EXTRACT_AGGREGATE_RESULT: passthrough. The upstream
+// DETERMINISTIC_AGGREGATE already projected to CudaTuple<vec*>; this holder
+// just forwards them after freeing metadata.
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<extract_aggregate_result_holder<BlockSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 // Specialization for SET_TABLE_SIZE: passes through args unchanged
 template<typename DimsFunctor, uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<set_table_size_holder<DimsFunctor, BlockSize>, Context, Args...> {
@@ -474,15 +502,44 @@ private:
     // Check if Lambda has get_result() method
     template<typename T, typename = void>
     struct has_get_result : std::false_type {};
-    
+
     template<typename T>
     struct has_get_result<T, std::void_t<decltype(std::declval<T>().get_result())>> : std::true_type {};
-    
-    static_assert(has_get_result<Lambda>::value, 
+
+    static_assert(has_get_result<Lambda>::value,
                   "REDUCE operation requires the reducer to have a get_result() method. "
                   "Please add: __device__ YourReturnType get_result() const { return your_accumulated_result; }");
 public:
     using type = CudaTuple<decltype(std::declval<Lambda>().get_result())>;
+};
+
+// Specialization for DETERMINISTIC_REDUCE: same shape as REDUCE — returns get_result() type.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::DETERMINISTIC_REDUCE, IsAsync, SourceIndex, BlockSize>, Context, Args...> {
+private:
+    template<typename T, typename = void>
+    struct has_get_result : std::false_type {};
+    template<typename T>
+    struct has_get_result<T, std::void_t<decltype(std::declval<T>().get_result())>> : std::true_type {};
+
+    static_assert(has_get_result<Lambda>::value,
+                  "DETERMINISTIC_REDUCE requires the reducer to expose get_result() — same contract as reduce().");
+public:
+    using type = CudaTuple<decltype(std::declval<Lambda>().get_result())>;
+};
+
+// Specialization for DETERMINISTIC_AGGREGATE. The lambda has two valid shapes:
+//   Phase 1: (ctx, args...) -> T               — one T per leaf
+//   Phase 2: (ctx, args...) -> LocalVector<T>* — 0..K Ts per leaf
+// In both cases the operator's effective output is a `ConcurrentVector<T>*`
+// that downstream consumers see (via EXTRACT_AGGREGATE_RESULT). Strip the
+// LocalVector wrapper if present so the projected element type is T either
+// way; the runtime handler then dispatches on the raw return type.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::DETERMINISTIC_AGGREGATE, IsAsync, SourceIndex, BlockSize>, Context, Args...> {
+    using lambda_return = decltype(std::declval<Lambda>()(std::declval<Context&>(), std::declval<Args>()...));
+    using element_type = typename det_agg_element_of<lambda_return>::type;
+    using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 
 // Helper to extract args from CudaTuple

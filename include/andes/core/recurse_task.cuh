@@ -3,6 +3,7 @@
 
 #include <andes/core/task_base.cuh>
 #include <andes/core/reducer_base.cuh>
+#include <andes/core/det_reduce_view.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_assert.cuh>
@@ -55,6 +56,12 @@ struct RecurseTask : GpuTaskBase {
         // TaskPathContext doesn't expose subtask, so user code that
         // misplaces a subtask call fails to compile.
         auto ctx = task_path_ptr->make_recurse_context(this, allocator, round, tid, block_id);
+        // Recurse bodies start with fresh subtask state: per-tid count is 0;
+        // chain is lazily allocated by the first ctx.subtask call. The
+        // det_subtask_count/chain values copied by make_context (from the
+        // parent task) describe the PARENT's chain, not this body's.
+        ctx.det_subtask_count = 0;
+        ctx.det_subtask_chain = nullptr;
 
         auto result = args.apply_with_context(func, ctx);
 
@@ -70,6 +77,21 @@ struct RecurseTask : GpuTaskBase {
                     false
                 );
                 if (next != nullptr) {
+                    // Propagate hyperreducer state to the continuation. The
+                    // RecurseTask's det_view_array / det_aggregate_view is
+                    // the shared view for all its tids; each tid's body slot
+                    // lives at (det_view_slot_idx + tid * SLOTS_PER_CHILD),
+                    // with subtree slots immediately after. det_subtask_count
+                    // is per-tid — copy from ctx, not from this->det_subtask_count.
+                    // At most one of det_view_array / det_aggregate_view is
+                    // non-null in any given flow (the FOR_EACH spawn site's
+                    // static_assert enforces this), so both can be propagated
+                    // safely.
+                    next->det_view_array      = this->det_view_array;
+                    next->det_aggregate_view  = this->det_aggregate_view;
+                    next->det_view_slot_idx   = this->det_view_slot_idx + tid * SLOTS_PER_CHILD;
+                    next->det_subtask_count   = ctx.det_subtask_count;
+                    next->det_subtask_chain   = ctx.det_subtask_chain;
                     executor->submit(next, round);
                 }
             }

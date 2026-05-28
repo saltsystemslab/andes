@@ -6,5 +6,9 @@
 
 int test_ctx_allocate_basic();
 int test_ctx_allocate_multiple();
+int test_ctx_allocate_scratch();
+int test_ctx_reduce_block();
+int test_ctx_scan_block();
+int test_ctx_exclusive_scan_block();
 
 #endif

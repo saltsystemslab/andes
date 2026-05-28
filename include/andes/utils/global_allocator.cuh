@@ -290,7 +290,10 @@ __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t seed, bo
   if (global_gallatin_singleton::read_instance() != nullptr) return;
 
   printf("Init Gallatin\n");
-  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, seed, print_info);
+  // Upstream gallatin (origin/inlined_commands) dropped the seed parameter;
+  // keep the wrapper signature stable but ignore it internally.
+  (void)seed;
+  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
   init_framework_registry();
 #ifdef ANDES_TRACK_ALLOCS
@@ -531,6 +534,14 @@ __host__ inline void free_global_allocator(){
 // but namespace-respecting and free of preprocessor collisions.
 // =========================================================================
 
+#ifdef ANDES_PHASE3_TIMING
+// Global counter of every successful global_malloc call. Read from the
+// executor's per-round timing markers so we can attribute allocations to
+// rounds. Initialized to 0 at allocator boot (see init_global_allocator).
+__device__ inline unsigned long long andes_global_malloc_count = 0ULL;
+__device__ inline unsigned long long andes_global_malloc_bytes = 0ULL;
+#endif
+
 __device__ inline void* global_malloc(uint64_t num_bytes,
                                        const char* file = __builtin_FILE(),
                                        int line         = __builtin_LINE()) {
@@ -543,6 +554,12 @@ __device__ inline void* global_malloc(uint64_t num_bytes,
   track_alloc(p, num_bytes, file, line);
 #else
   (void)file; (void)line;
+#endif
+#ifdef ANDES_PHASE3_TIMING
+  if (p != nullptr) {
+    atomicAdd(&andes_global_malloc_count, 1ULL);
+    atomicAdd(&andes_global_malloc_bytes, (unsigned long long)num_bytes);
+  }
 #endif
   return p;
 }
@@ -569,7 +586,10 @@ __host__ inline void print_global_stats(){
 }
 
 __host__ inline void init_global_allocator_host(uint64_t num_bytes, uint64_t seed, bool print_info=true){
-  global_allocator_type* local_copy = global_allocator_type::generate_on_device_host(num_bytes, seed, print_info);
+  // Upstream gallatin (origin/inlined_commands) dropped the seed parameter;
+  // keep the wrapper signature stable but ignore it internally.
+  (void)seed;
+  global_allocator_type* local_copy = global_allocator_type::generate_on_device_host(num_bytes, print_info);
   global_host_gallatin_singleton::write_instance(local_copy);
 }
 
@@ -618,9 +638,12 @@ __host__ inline void print_global_stats_host(){
 
 __host__ inline void init_global_allocator_combined(uint64_t num_bytes, uint64_t host_bytes, uint64_t seed, bool print_info=true){
   printf("Init Gallatin\n");
-  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, seed, print_info);
+  // Upstream gallatin (origin/inlined_commands) dropped the seed parameter;
+  // keep the wrapper signature stable but ignore it internally.
+  (void)seed;
+  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
-  global_allocator_type* local_copy_h = global_allocator_type::generate_on_device_host(host_bytes, seed, print_info);
+  global_allocator_type* local_copy_h = global_allocator_type::generate_on_device_host(host_bytes, print_info);
   global_host_gallatin_singleton::write_instance(local_copy_h);
   init_framework_registry();
 #ifdef ANDES_TRACK_ALLOCS

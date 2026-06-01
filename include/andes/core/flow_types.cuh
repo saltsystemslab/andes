@@ -340,21 +340,38 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync
     };
     using _signature_check = typename dispatch<UnwrappedArgsTuple>::ok;
 
-    // Body's return type, computed against the effective args (unwrapped
-    // for the monadic-single-arg case, raw otherwise). Wrap in a
-    // CudaTuple if the body returns a scalar — matches the existing
-    // EnsureCudaTuple convention from upstream's recurse path.
-    template<typename UnwrappedTuple>
+    // Pick the effective args we pass to result_type_with_args:
+    //   - non-monadic recurse: raw UnwrappedArgs (matches upstream)
+    //   - monadic-callable recurse: monad-unwrapped (so the body's
+    //     return type is computed against inner T, not Maybe<T>)
+    //
+    // Gated on lift_recurse_dispatch_v so a lambda that explicitly
+    // takes the wrapped form (no monadic lift) stays on the raw path
+    // — unconditionally unwrapping would static_assert away those
+    // users.
+    template<typename Tup> struct ChooseEffectiveArgs;
+    template<typename... U>
+    struct ChooseEffectiveArgs<CudaTuple<U...>> {
+        static constexpr bool use_monadic = HolderT::template lift_recurse_dispatch_v<U...>;
+        template<bool, typename...> struct Pick { using type = CudaTuple<U...>; };
+        template<typename... V> struct Pick<true, V...> {
+            using type = CudaTuple<typename UnwrapOne<V>::type...>;
+        };
+        using type = typename Pick<use_monadic, U...>::type;
+    };
+    using EffectiveArgsTuple = typename ChooseEffectiveArgs<UnwrappedArgsTuple>::type;
+
+    // Body's return type computed against the effective args, then
+    // wrapped in a CudaTuple if the body returned a scalar.
+    template<typename EffTuple>
     struct ComputeResult;
-    template<typename... UnwrappedArgs>
-    struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
-        using raw_result = typename HolderT::template result_type_with_args<
-            Context,
-            typename UnwrapOne<UnwrappedArgs>::type...>;
+    template<typename... E>
+    struct ComputeResult<CudaTuple<E...>> {
+        using raw_result = typename HolderT::template result_type_with_args<Context, E...>;
         using type = typename EnsureCudaTuple<raw_result>::type;
     };
 
-    using type = typename ComputeResult<UnwrappedArgsTuple>::type;
+    using type = typename ComputeResult<EffectiveArgsTuple>::type;
 };
 
 // Helper: detect single monadic arg in a pack and produce the unwrapped tuple.

@@ -73,7 +73,7 @@ target_include_directories(andes INTERFACE
 CPMAddPackage(
   NAME gallatin
   GITHUB_REPOSITORY saltsystemslab/gallatin
-  GIT_TAG origin/inlined_commands
+  GIT_TAG origin/main
 )
 
 CPMAddPackage (

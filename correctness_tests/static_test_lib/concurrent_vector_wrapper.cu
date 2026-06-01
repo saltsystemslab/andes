@@ -13,6 +13,7 @@
 #include <gpu_error/log.cuh>
 #include <cuda_runtime.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 using namespace andes;
 
@@ -252,28 +253,36 @@ int test_concurrent_vector_growth() {
 
 int test_concurrent_vector_large_scale() {
     printf("\n=== Testing ConcurrentVector Large Scale (1M items) ===\n");
-    
+
     ensure_cv_allocator();
-    
+
     // Use larger capacity for this test
     ConcurrentVector<int, 1, 2097152>* d_vec;
     cudaMalloc(&d_vec, sizeof(ConcurrentVector<int, 1, 2097152>));
-    
+
     init_vector_kernel<<<1, 1>>>(d_vec);
     cudaDeviceSynchronize();
-    
+
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         printf("Init error: %s\n", cudaGetErrorString(err));
         return TEST_FAILURE;
     }
-    
-    // Insert 1 million items with many threads
+
+    // Insert 1 million items with many threads.  Under compute-sanitizer the
+    // per-atomic instrumentation overhead × 1M concurrent push_back's pushes
+    // wall-clock past any reasonable SLURM budget.  Honor ANDES_SANITIZER=1
+    // (set by run_tests.sh ahead of compute-sanitizer) by dropping the
+    // workload an order of magnitude — still exercises the same growth +
+    // concurrent-insert paths.
+    const bool sanitizer_mode = (std::getenv("ANDES_SANITIZER") != nullptr);
     const int n_threads = 256;
-    const int n_blocks = 4096;
+    const int n_blocks  = sanitizer_mode ? 64 : 4096;
     const int total = n_threads * n_blocks;
-    
-    printf("Inserting %d items with %d blocks x %d threads...\n", total, n_blocks, n_threads);
+
+    printf("Inserting %d items with %d blocks x %d threads%s...\n",
+           total, n_blocks, n_threads,
+           sanitizer_mode ? " (sanitizer-scaled)" : "");
     
     multi_thread_insert_kernel<<<n_blocks, n_threads>>>(d_vec, 1);
     cudaDeviceSynchronize();

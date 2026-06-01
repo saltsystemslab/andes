@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <chrono>
 
 using namespace andes;
@@ -178,7 +179,15 @@ static TestExecutor* make_executor() {
 //
 // To stress-test with larger N, increase the Gallatin pool proportionally
 // (N × 96 B for WaitFunctor tasks is the dominant cost).
-static constexpr uint64_t N_KEYS = 1'000'000;
+//
+// Under compute-sanitizer per-alloc cost balloons by ~30x and 1M
+// concurrent task allocations push the suite past any practical SLURM
+// budget. Honor ANDES_SANITIZER=1 (set by run_tests.sh ahead of
+// compute-sanitizer) by dropping to 1k keys — still exercises the
+// resize machinery (1024→2k slots fires a single resize) without
+// hitting runtime gallatin contention.
+static const uint64_t N_KEYS =
+    (std::getenv("ANDES_SANITIZER") != nullptr) ? 1'000ULL : 1'000'000ULL;
 
 int test_dht_insert_1m_from_1024() {
     ensure_dht_allocator();

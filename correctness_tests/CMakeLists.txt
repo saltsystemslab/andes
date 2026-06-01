@@ -133,6 +133,13 @@ ConfigureTestExecutable(aggregate_tests
     ${WRAPPER_DIR}/aggregate_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(monad_flow_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/monad_flow_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/monad_flow_wrapper.cu
+    ${WRAPPER_DIR}/monad_flow_wave_frontier_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(subflow_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/subflow_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -379,6 +386,7 @@ gtest_discover_tests(metadata_injection_tests)
 gtest_discover_tests(block_tile_tests)
 gtest_discover_tests(concurrent_vector_tests)
 gtest_discover_tests(aggregate_tests)
+gtest_discover_tests(monad_flow_tests)
 gtest_discover_tests(subflow_tests)
 gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(wave_in_while_loop_tests)
@@ -419,6 +427,7 @@ add_dependencies(all_tests
     block_tile_tests
     concurrent_vector_tests
     aggregate_tests
+    monad_flow_tests
     subflow_tests
     while_loop_tests
     wave_in_while_loop_tests

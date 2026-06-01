@@ -268,7 +268,13 @@ struct ComputeIntermediateResultImpl<Context, operator_type::EXTRACT_AGGREGATE_R
     using type = CudaTuple<Args...>;
 };
 
-// CLOSE specialization - forwards input args unchanged
+// CLOSE specialization - forwards input args unchanged.
+//
+// Monadic-aware behavior is in task.cuh: empty Maybe inputs skip
+// try_finalize entirely; only present inputs compete for the winner
+// slot. The stored type stays Maybe<T> (the winner writes its raw
+// Maybe value, guaranteed to be present), so the continuation sees
+// Maybe<T> just like the non-monadic path.
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::CLOSE, Holder, Args...> {
     using type = CudaTuple<Args...>;
@@ -280,7 +286,12 @@ struct ComputeIntermediateResultImpl<Context, operator_type::CLOSE_PASSTHROUGH, 
     using type = CudaTuple<Args...>;
 };
 
-// SUBFLOW specialization - trace through subflow to get result type
+// SUBFLOW specialization - trace through subflow to get result type.
+//
+// Monadic-aware: a single Maybe-arg from the parent chain is unwrapped to
+// its value_type before tracing the inner flow. The inner is "fresh"
+// (non-monadic) with respect to the parent's monad context — design doc
+// decision. Matches the runtime unwrap in task.cuh's SUBFLOW branch.
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::SUBFLOW, Holder, Args...> {
     using subflow_type = typename std::decay_t<Holder>::SubFlowType_t;
@@ -288,9 +299,31 @@ struct ComputeIntermediateResultImpl<Context, operator_type::SUBFLOW, Holder, Ar
     using subflow_chain_type = decltype(std::declval<subflow_type>().to_chain());
     using injected_subflow_chain = typename ApplyMetadataInjectionToTuple<subflow_chain_type>::type;
     using InjectedSubFlowType = typename ConvertTupleToFlow<subflow_executor, injected_subflow_chain>::type;
-    
-    // Recursively trace through the subflow with the current arguments
-    using type = typename TraceFlowTypes<Context, InjectedSubFlowType, Args...>::type;
+
+    static constexpr bool single_monadic_arg =
+        sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+    struct UnwrapOne { using type = T; };
+    template<typename T>
+    struct UnwrapOne<T, true> {
+        using type = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
+    };
+
+    template<typename Tup> struct TraceWith;
+    template<typename... A>
+    struct TraceWith<CudaTuple<A...>> {
+        using type = typename TraceFlowTypes<Context, InjectedSubFlowType, A...>::type;
+    };
+
+    using EffectiveArgsTuple = std::conditional_t<
+        single_monadic_arg,
+        CudaTuple<typename UnwrapOne<Args>::type...>,
+        CudaTuple<Args...>>;
+
+    using type = typename TraceWith<EffectiveArgsTuple>::type;
 };
 
 // DEVICE_SUBFLOW: functor returns DeviceFuture<Ts...>*, continuation receives Ts...
@@ -398,6 +431,47 @@ struct ComputeIntermediateResultImpl<Context, operator_type::FILTER, Holder, Arg
 };
 
 template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::UNWRAP_OR, Holder, Args...> {
+    // Like UNWRAP_PRESENT: strip Maybe<T> -> T. Element count preserved
+    // (the holder substitutes the default when empty rather than dropping).
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+    template<typename Tup> struct deduce;
+    template<typename... UnwrappedArgs>
+    struct deduce<CudaTuple<UnwrappedArgs...>> {
+        using type = typename Holder::template result_type_with_args<Context, UnwrappedArgs...>;
+    };
+    using type = typename deduce<UnwrappedArgsTuple>::type;
+};
+
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::WRAP_IN, Holder, Args...> {
+    // Each plain T becomes M<T> via the holder's pure call.
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+    template<typename Tup> struct deduce;
+    template<typename... UnwrappedArgs>
+    struct deduce<CudaTuple<UnwrappedArgs...>> {
+        using type = typename Holder::template result_type_with_args<Context, UnwrappedArgs...>;
+    };
+    using type = typename deduce<UnwrappedArgsTuple>::type;
+};
+
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::UNWRAP_PRESENT, Holder, Args...> {
+    // Monadic exit: strip Maybe<T> -> T on the single arg. result_type_with_args
+    // on the holder yields CudaTuple<value_type<M>>; SimpleUnwrapTuple unwraps
+    // any DeviceFuture wrappers, matching the TRANSFORM trace shape.
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    template<typename Tup> struct deduce;
+    template<typename... UnwrappedArgs>
+    struct deduce<CudaTuple<UnwrappedArgs...>> {
+        using type = typename Holder::template result_type_with_args<Context, UnwrappedArgs...>;
+    };
+
+    using type = typename deduce<UnwrappedArgsTuple>::type;
+};
+
+template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::BUILD_METADATA, Holder, Args...> {
     using type = CudaTuple<Args...>;  // Pass through
 };
@@ -411,8 +485,27 @@ struct ComputeIntermediateResultImpl<Context, operator_type::AGGREGATE, Holder, 
 
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::WHILE_CONDITION, Holder, Args...> {
-    // WHILE_CONDITION returns same types as input
-    using type = CudaTuple<Args...>;
+    // WHILE_CONDITION normally passes args through. Monadic-aware: a single
+    // Maybe-arg from upstream is unwrapped at the loop boundary so the loop
+    // body and subsequent iterations run on the raw value type. Matches the
+    // "fresh inner" semantic used by SUBFLOW. The runtime WHILE_CONDITION
+    // branch performs the matching unwrap (or exits the loop on empty).
+    static constexpr bool single_monadic_arg =
+        sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+    struct UnwrapOne { using type = T; };
+    template<typename T>
+    struct UnwrapOne<T, true> {
+        using type = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
+    };
+
+    using type = std::conditional_t<
+        single_monadic_arg,
+        CudaTuple<typename UnwrapOne<Args>::type...>,
+        CudaTuple<Args...>>;
 };
 
 template<typename Context, typename Holder, typename... Args>
@@ -455,14 +548,47 @@ struct ComputeIntermediateResultImpl<Context, operator_type::RECURSE, Holder, Ar
     using type = typename ComputeResult<UnwrappedArgsTuple>::type;
 };
 
+// Monadic-aware: a single Maybe-arg from the parent chain is unwrapped to
+// its value_type. Mirrors RECURSE — the wave/frontier kernel runs against
+// the raw T (lambda takes T directly) and the downstream chain sees T.
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::WAVE, Holder, Args...> {
-    using type = CudaTuple<Args...>;
+    static constexpr bool single_monadic_arg =
+        sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+    struct UnwrapOne { using type = T; };
+    template<typename T>
+    struct UnwrapOne<T, true> {
+        using type = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
+    };
+
+    using type = std::conditional_t<
+        single_monadic_arg,
+        CudaTuple<typename UnwrapOne<Args>::type...>,
+        CudaTuple<Args...>>;
 };
 
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::FRONTIER, Holder, Args...> {
-    using type = CudaTuple<Args...>;
+    static constexpr bool single_monadic_arg =
+        sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+    struct UnwrapOne { using type = T; };
+    template<typename T>
+    struct UnwrapOne<T, true> {
+        using type = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
+    };
+
+    using type = std::conditional_t<
+        single_monadic_arg,
+        CudaTuple<typename UnwrapOne<Args>::type...>,
+        CudaTuple<Args...>>;
 };
 
 template<typename Context, typename Holder, typename... Args>

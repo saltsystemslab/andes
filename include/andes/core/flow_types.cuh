@@ -237,68 +237,191 @@ struct unwrapped_assert_callable<Lambda, Context, CudaTuple<UnwrappedArgs...>> {
         Lambda, Context, UnwrappedArgs...>::ok;
 };
 
-// Specialization for FOR_EACH: forwards arguments unchanged
+// Lazy diagnostic dispatch — only instantiates assert_callable on the
+// false branch, so a monadic-callable lambda doesn't trigger the
+// non-monadic-shape static_assert. Used by FILTER and FOR_EACH specs below.
+template<bool MonadicOk, typename Lambda, typename Context, typename... U>
+struct filter_signature_dispatch {
+    using ok = typename ::andes::diagnostics::assert_callable<Lambda, Context, U...>::ok;
+};
+template<typename Lambda, typename Context, typename... U>
+struct filter_signature_dispatch<true, Lambda, Context, U...> {
+    using ok = std::true_type;
+};
+
+// Specialization for FOR_EACH: forwards arguments unchanged.
+//
+// Monadic-aware: if the holder's lift_for_each_dispatch_v matches and the
+// lambda is callable against the unwrapped value type, skip the diagnostic.
+// Reuses filter_signature_dispatch to defer assert_callable instantiation.
 template<typename Lambda, size_t SourceIndex, uint32_t BlockSize, bool MayBeEmpty, bool MaySmemAlloc, typename Context, typename... Args>
 struct ComputeHolderOutput<for_each_holder<Lambda, SourceIndex, BlockSize, MayBeEmpty, MaySmemAlloc>, Context, Args...> {
-    using _signature_check = typename unwrapped_assert_callable<
-        Lambda, Context,
-        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
-    using type = CudaTuple<Args...>;
-};
-
-// Specialization for FILTER: forwards arguments unchanged
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
-    using _signature_check = typename unwrapped_assert_callable<
-        Lambda, Context,
-        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
-    using type = CudaTuple<Args...>;
-};
-
-// Specialization for RECURSE: derive output from the body's return type
-// (same shape as the default TRANSFORM path). The body may take any
-// arity of args but always produces a single tuple of results that feeds
-// the next op, so multi-arg recurse bodies don't propagate input arity
-// to downstream reducers.
-template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
-struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
-    // RECURSE propagates the body's return type to downstream ops. This is
-    // load-bearing for deterministic_reduce / deterministic_aggregate after
-    // a recurse (the body returns a value per ctx.subtask spawn and that
-    // value flows to the reducer / aggregate). main's pass-through-args
-    // variant would force every chain to inject a transform to surface the
-    // body's result.
-    using holder_type = lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
+    using HolderT = for_each_holder<Lambda, SourceIndex, BlockSize, MayBeEmpty, MaySmemAlloc>;
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
 
+    template<typename Tup> struct dispatch;
+    template<typename... U>
+    struct dispatch<CudaTuple<U...>> {
+        static constexpr bool monadic_ok =
+            HolderT::template lift_for_each_dispatch_v<U...>
+            && HolderT::template is_callable_with_context<Context, U...>;
+        using ok = typename filter_signature_dispatch<monadic_ok, Lambda, Context, U...>::ok;
+    };
+    using _signature_check = typename dispatch<UnwrappedArgsTuple>::ok;
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for FILTER: forwards arguments unchanged.
+//
+// Monadic-aware: when the holder's lift_filter_dispatch_v matches (single
+// monadic arg, MonadPlus) and the lambda is callable against the unwrapped
+// value type, skip the diagnostic — the holder's apply() will route through
+// the lift. Otherwise fall through to assert_callable, which fires the
+// friendly diagnostic against the original args.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    using HolderT = lambda_holder<Lambda, operator_type::FILTER, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    template<typename Tup> struct dispatch;
+    template<typename... U>
+    struct dispatch<CudaTuple<U...>> {
+        static constexpr bool monadic_ok =
+            HolderT::template lift_filter_dispatch_v<U...>
+            && HolderT::template is_callable_with_context<Context, U...>;
+        using ok = typename filter_signature_dispatch<monadic_ok, Lambda, Context, U...>::ok;
+    };
+    using _signature_check = typename dispatch<UnwrappedArgsTuple>::ok;
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for RECURSE.
+//
+// Two concerns merge here:
+//
+//   1. Output type follows the body's return (NOT the args). This is
+//      load-bearing for deterministic_reduce / deterministic_aggregate
+//      after a recurse — the body returns a value per ctx.subtask spawn
+//      and that value flows to the reducer / aggregate. A pass-through-
+//      args variant would force every chain to inject a transform to
+//      surface the body's result.
+//
+//   2. Monadic-aware input: a single Maybe-arg from the parent chain
+//      is unwrapped to its value_type before instantiating the body's
+//      return type, so a monadic recurse lambda is type-checked against
+//      the raw value type rather than the wrapped one. Matches the
+//      runtime unwrap in task.cuh's RECURSE branch via
+//      lambda_holder::apply_recurse_lifted. The signature check is
+//      gated behind filter_signature_dispatch so the non-monadic-shape
+//      assert doesn't fire on monadic-callable lambdas.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    using HolderT = lambda_holder<Lambda, operator_type::RECURSE, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    // PCT-style monad-unwrap helper (lazy — value_type only accessed on
+    // the is-monadic specialization, so non-monadic T doesn't require
+    // monad_traits<T> to be defined).
+    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+    struct UnwrapOne { using type = T; };
+    template<typename T>
+    struct UnwrapOne<T, true> {
+        using type = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
+    };
+
+    template<typename Tup> struct dispatch;
+    template<typename... U>
+    struct dispatch<CudaTuple<U...>> {
+        static constexpr bool monadic_ok =
+            HolderT::template lift_recurse_dispatch_v<U...>
+            && HolderT::template is_callable_with_context<Context, U...>;
+        using ok = typename filter_signature_dispatch<monadic_ok, Lambda, Context, U...>::ok;
+    };
+    using _signature_check = typename dispatch<UnwrappedArgsTuple>::ok;
+
+    // Body's return type, computed against the effective args (unwrapped
+    // for the monadic-single-arg case, raw otherwise). Wrap in a
+    // CudaTuple if the body returns a scalar — matches the existing
+    // EnsureCudaTuple convention from upstream's recurse path.
     template<typename UnwrappedTuple>
     struct ComputeResult;
-
     template<typename... UnwrappedArgs>
     struct ComputeResult<CudaTuple<UnwrappedArgs...>> {
-        using raw_result = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+        using raw_result = typename HolderT::template result_type_with_args<
+            Context,
+            typename UnwrapOne<UnwrappedArgs>::type...>;
         using type = typename EnsureCudaTuple<raw_result>::type;
     };
 
     using type = typename ComputeResult<UnwrappedArgsTuple>::type;
 };
 
-// Specialization for WAVE: forwards arguments unchanged (same as RECURSE)
-template<typename Lambda, typename Selector, uint32_t BlockSize, typename Context, typename... Args>
-struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize>, Context, Args...> {
-    using _signature_check = typename unwrapped_assert_callable<
-        Lambda, Context,
-        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
-    using type = CudaTuple<Args...>;
+// Helper: detect single monadic arg in a pack and produce the unwrapped tuple.
+// Used by WAVE/FRONTIER to skip signature-diagnostic when the user lambda is
+// callable against the inner value type.
+//
+// The inner UnwrapOne dispatch must use class-template-partial-specialization
+// rather than std::conditional_t on monad_traits<T>::value_type, because the
+// conditional eagerly instantiates both branches — and monad_traits<T> is
+// **undefined** for non-monadic T (e.g. uint32_t). The PCT pattern lets us
+// reach value_type only on the is-monadic specialization.
+template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+struct UnwrapSingleMonadicOne { using type = T; };
+template<typename T>
+struct UnwrapSingleMonadicOne<T, true> {
+    using type = typename ::andes::monad_traits<
+        std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
 };
 
-// Specialization for FRONTIER: forwards arguments unchanged (same as RECURSE)
+template<typename Tup> struct UnwrapSingleMonadic { using type = Tup; static constexpr bool unwrapped = false; };
+template<typename T>
+struct UnwrapSingleMonadic<CudaTuple<T>> {
+    static constexpr bool unwrapped = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>;
+    using type = CudaTuple<typename UnwrapSingleMonadicOne<T>::type>;
+};
+
+// Specialization for WAVE.
+//
+// Monadic-aware: if the parent delivers a single Maybe-arg, unwrap to value
+// type for both the lambda's signature check and the downstream chain type.
+template<typename Lambda, typename Selector, uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize>, Context, Args...> {
+    using OuterTuple = CudaTuple<Args...>;
+    using PreUnwrap = typename SimpleUnwrapTuple<OuterTuple>::type;
+    using MaybeUnwrapped = UnwrapSingleMonadic<PreUnwrap>;
+    using EffectiveTuple = typename MaybeUnwrapped::type;
+
+    template<typename Tup> struct dispatch;
+    template<typename... U>
+    struct dispatch<CudaTuple<U...>> {
+        static constexpr bool monadic_ok =
+            MaybeUnwrapped::unwrapped
+            && std::is_invocable_v<Lambda, Context&, U...>;
+        using ok = typename filter_signature_dispatch<monadic_ok, Lambda, Context, U...>::ok;
+    };
+    using _signature_check = typename dispatch<EffectiveTuple>::ok;
+    using type = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, CudaTuple<Args...>>;
+};
+
+// Specialization for FRONTIER: same monadic treatment as WAVE.
 template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize>, Context, Args...> {
-    using _signature_check = typename unwrapped_assert_callable<
-        Lambda, Context,
-        typename SimpleUnwrapTuple<CudaTuple<Args...>>::type>::ok;
-    using type = CudaTuple<Args...>;
+    using OuterTuple = CudaTuple<Args...>;
+    using PreUnwrap = typename SimpleUnwrapTuple<OuterTuple>::type;
+    using MaybeUnwrapped = UnwrapSingleMonadic<PreUnwrap>;
+    using EffectiveTuple = typename MaybeUnwrapped::type;
+
+    template<typename Tup> struct dispatch;
+    template<typename... U>
+    struct dispatch<CudaTuple<U...>> {
+        static constexpr bool monadic_ok =
+            MaybeUnwrapped::unwrapped
+            && std::is_invocable_v<Lambda, Context&, U...>;
+        using ok = typename filter_signature_dispatch<monadic_ok, Lambda, Context, U...>::ok;
+    };
+    using _signature_check = typename dispatch<EffectiveTuple>::ok;
+    using type = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, CudaTuple<Args...>>;
 };
 
 // Specialization for AGGREGATE: returns ConcurrentVector*

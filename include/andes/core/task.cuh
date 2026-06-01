@@ -22,6 +22,7 @@
 #include <andes/core/future.cuh>
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/arg_pack.cuh>
+#include <andes/utils/monad_traits.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/dummy_context.cuh>
 #include <andes/utils/block_reduce.cuh>
@@ -1528,7 +1529,19 @@ public:
                 ctx.filter_passed = false;
                 return current_args;
             }
-            else if constexpr (holder.operation == operator_type::TRANSFORM || 
+            else if constexpr (holder.operation == operator_type::UNWRAP_OR
+                               || holder.operation == operator_type::WRAP_IN) {
+                // Pure monad-boundary value transformers — one-in, one-out,
+                // no filtering. Same shape as TRANSFORM through apply_holder.
+                auto result = apply_holder(holder, current_args, ctx);
+                if constexpr (is_arg_pack_v<decltype(result)>) {
+                    return execute_chain<Index + 1>(result, ctx);
+                } else {
+                    auto wrapped_result = make_arg_pack(result);
+                    return execute_chain<Index + 1>(wrapped_result, ctx);
+                }
+            }
+            else if constexpr (holder.operation == operator_type::TRANSFORM ||
                           holder.operation == operator_type::AGGREGATE_PASSTHROUGH) {
                 //printf("execute_chain: applying TRANSFORM at Index=%lu\n", Index);
                 auto result = apply_holder(holder, current_args, ctx);
@@ -1818,6 +1831,33 @@ public:
                 }
                 return execute_chain<Index + 1>(current_args, ctx);
             }
+            else if constexpr (holder.operation == operator_type::UNWRAP_PRESENT) {
+                // Monadic exit: drop empties, hand the inner value to the
+                // next step. The downstream chain's args type changes from
+                // M<T> to T, so the success_type is computed against the
+                // unwrapped value rather than current_args.
+                using args_tuple = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                static_assert(args_tuple::size() == 1,
+                    "UNWRAP_PRESENT requires exactly one monadic arg");
+                auto unwrap_one = [&](auto& m) {
+                    // wrap(*m) -> CudaTuple<T>; make_arg_pack flattens it
+                    // into ArgPack<T> for the next chain step.
+                    using inner_t = typename ::andes::monad_traits<
+                        std::remove_cv_t<std::remove_reference_t<decltype(m)>>>::value_type;
+                    using NewPack = ArgPack<inner_t>;
+                    using success_type = decltype(execute_chain<Index + 1>(
+                        std::declval<NewPack&>(), ctx));
+                    if (m.has_value()) {
+                        auto new_pack = make_arg_pack(*m);
+                        return execute_chain<Index + 1>(new_pack, ctx);
+                    } else {
+                        ctx.filter_passed = false;
+                        ctx.was_skipped = true;
+                        return success_type{};
+                    }
+                };
+                return unwrap_one(current_args.template get<0>());
+            }
             else if constexpr (holder.operation == operator_type::RECURSE) {
                 // Hyperreducer hook: if a DETERMINISTIC_REDUCE sits downstream
                 // of this RECURSE and no upstream FOR_EACH has already set
@@ -1862,6 +1902,34 @@ public:
                 ctx.det_subtask_count = 0;
                 ctx.det_subtask_chain = nullptr;
 
+                // For the standalone-test DummyContext path (no real
+                // TaskPath), just call apply_holder with the dummy ctx
+                // directly — DummyContext already exposes no-op subtask
+                // overloads for the trace.
+
+                // Monadic skip detection: empty Maybe → no recurse call, no
+                // recursive subtask, no chain continuation. The lambda's
+                // return type for the present case drives the deduced
+                // return; empty short-circuits to a default of that type.
+                using args_tuple_for_recurse = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_recurse =
+                    args_tuple_for_recurse::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<args_tuple_for_recurse>;
+
+                if constexpr (monadic_recurse) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    if (!maybe_first.has_value()) {
+                        ctx.filter_passed = false;
+                        ctx.was_skipped = true;
+                        using inner_t = typename ::andes::monad_traits<
+                            std::remove_cv_t<std::remove_reference_t<decltype(maybe_first)>>>::value_type;
+                        using unwrapped_pack_t = ArgPack<inner_t>;
+                        using ret_t = decltype(execute_chain<Index + 1>(
+                            std::declval<unwrapped_pack_t&>(), ctx));
+                        return ret_t{};
+                    }
+                }
+
                 using CtxT = std::decay_t<decltype(ctx)>;
                 auto invoke = [&]() {
                     if constexpr (std::is_same_v<CtxT, DummyContext>) {
@@ -1895,6 +1963,76 @@ public:
                 static_assert(Index + 1 >= num_holders,
                              "WAVE must be the last operation in a fused group");
 
+                // Monadic-aware: parent may deliver a single Maybe-arg. Empty
+                // → skip wave entirely (submit continuation with default-init
+                // unwrapped pack so downstream chain types stay consistent).
+                // Present → unwrap to T and launch the wave kernel with that
+                // ArgPack<T>; the user lambda is called with raw T.
+                using parent_args_tuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                constexpr bool monadic_wave_v =
+                    parent_args_tuple::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<parent_args_tuple>;
+
+                if constexpr (monadic_wave_v) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    using inner_t = typename ::andes::monad_traits<
+                        std::remove_cv_t<std::remove_reference_t<decltype(maybe_first)>>>::value_type;
+                    using unwrapped_pack_t = ArgPack<inner_t>;
+
+                    if (!maybe_first.has_value()) {
+                        unwrapped_pack_t empty_pack{};
+                        if constexpr (has_valid_executor<TaskPathType>::value) {
+                            if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                                if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
+                                    auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                        empty_pack,
+                                        this->reducer_ptr,
+                                        this->future_ptr,
+                                        this->carry_ptr,
+                                        this->parent_reducer_ptr,
+                                        ctx.is_first
+                                    );
+                                    andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WAVE monadic-empty skip task\n");
+                                    ctx.executor->submit(skip_task, ctx.round);
+                                } else if (this->future_ptr != nullptr) {
+                                    ctx.was_skipped = true;
+                                }
+                            }
+                        }
+                        ctx.filter_passed = false;
+                        return empty_pack;
+                    }
+
+                    // Present → unwrap and launch wave on the inner value.
+                    unwrapped_pack_t unwrapped_pack = make_arg_pack(*maybe_first);
+                    if constexpr (has_valid_executor<TaskPathType>::value) {
+                        if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                            using TP = std::remove_reference_t<TaskPathType>;
+                            using ET = typename TP::executor_type;
+                            constexpr size_t continuation = TaskIndex + 1;
+
+                            using HolderT_wave = std::decay_t<decltype(holder)>;
+                            launch_wave<continuation, InitialArgsTuple,
+                                        decltype(holder.lambda), decltype(holder.selector),
+                                        HolderT_wave::block_size,
+                                        TP, ET>(
+                                holder.lambda,
+                                holder.selector,
+                                task_path_ptr,
+                                ctx.executor,
+                                this->n_threads_in_task,
+                                unwrapped_pack,
+                                this->reducer_ptr,
+                                this->future_ptr,
+                                this->carry_ptr,
+                                this->parent_reducer_ptr,
+                                ctx.executor->smem_bytes);
+                        }
+                    }
+                    ctx.filter_passed = false;
+                    return unwrapped_pack;
+                } else {
+
                 if constexpr (has_valid_executor<TaskPathType>::value) {
                     // Only block_id 0, tid 0 launches the wave
                     if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
@@ -1923,12 +2061,80 @@ public:
 
                 ctx.filter_passed = false;
                 return current_args;
+                }  // end else (non-monadic)
             }
             else if constexpr (holder.operation == operator_type::FRONTIER) {
                 // FRONTIER: double-buffered self-relaunching kernel chain.
                 // Must be the last operation in its fused group.
                 static_assert(Index + 1 >= num_holders,
                              "FRONTIER must be the last operation in a fused group");
+
+                // Monadic-aware: mirrors WAVE — empty parent Maybe short-circuits
+                // the frontier kernel and submits the continuation directly with
+                // an empty unwrapped pack; present unwraps T and launches.
+                using parent_args_tuple_f = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                constexpr bool monadic_frontier_v =
+                    parent_args_tuple_f::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<parent_args_tuple_f>;
+
+                if constexpr (monadic_frontier_v) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    using inner_t = typename ::andes::monad_traits<
+                        std::remove_cv_t<std::remove_reference_t<decltype(maybe_first)>>>::value_type;
+                    using unwrapped_pack_t = ArgPack<inner_t>;
+
+                    if (!maybe_first.has_value()) {
+                        unwrapped_pack_t empty_pack{};
+                        if constexpr (has_valid_executor<TaskPathType>::value) {
+                            if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                                if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
+                                    auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                        empty_pack,
+                                        this->reducer_ptr,
+                                        this->future_ptr,
+                                        this->carry_ptr,
+                                        this->parent_reducer_ptr,
+                                        ctx.is_first
+                                    );
+                                    andes_assert(skip_task != nullptr, "global_malloc returned nullptr for FRONTIER monadic-empty skip task\n");
+                                    ctx.executor->submit(skip_task, ctx.round);
+                                } else if (this->future_ptr != nullptr) {
+                                    ctx.was_skipped = true;
+                                }
+                            }
+                        }
+                        ctx.filter_passed = false;
+                        return empty_pack;
+                    }
+
+                    unwrapped_pack_t unwrapped_pack = make_arg_pack(*maybe_first);
+                    if constexpr (has_valid_executor<TaskPathType>::value) {
+                        if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                            using TP = std::remove_reference_t<TaskPathType>;
+                            using ET = typename TP::executor_type;
+                            constexpr size_t continuation = TaskIndex + 1;
+
+                            using HolderT_frontier = std::decay_t<decltype(holder)>;
+                            launch_frontier<continuation, InitialArgsTuple,
+                                            decltype(holder.lambda),
+                                            decltype(holder.capacity_func),
+                                            HolderT_frontier::block_size,
+                                            TP, ET>(
+                                holder.lambda,
+                                holder.capacity_func,
+                                task_path_ptr,
+                                ctx.executor,
+                                unwrapped_pack,
+                                this->reducer_ptr,
+                                this->future_ptr,
+                                this->carry_ptr,
+                                this->parent_reducer_ptr,
+                                ctx.executor->smem_bytes);
+                        }
+                    }
+                    ctx.filter_passed = false;
+                    return unwrapped_pack;
+                } else {
 
                 if constexpr (has_valid_executor<TaskPathType>::value) {
                     if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
@@ -1957,18 +2163,49 @@ public:
 
                 ctx.filter_passed = false;
                 return current_args;
+                }  // end else (non-monadic)
             }
             else if constexpr (holder.operation == operator_type::SUBFLOW) {
                 // SUBFLOW: Like REDUCE/AGGREGATE, this breaks fusion and spawns a task
                 // Must be the last operation in its fused group
                 static_assert(Index + 1 >= num_holders,
                              "SUBFLOW must be the last operation in a fused group");
-                
+
+                // Monadic subflow dispatch: parent chain delivers a single
+                // Maybe-arg → inner runs against the unwrapped value type
+                // (fresh, per design doc). Empty input short-circuits the
+                // entire subflow — no future allocation, no task creation.
+                using parent_args_tuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                constexpr bool monadic_subflow_v =
+                    ::andes::cuda_tuple_first_is_monadic_v<parent_args_tuple>
+                    && parent_args_tuple::size() == 1;
+
+                if constexpr (monadic_subflow_v) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    if (!maybe_first.has_value()) {
+                        // Skip entire subflow: no future, no inner task, no
+                        // continuation. Mark the parent task as "skipped" so
+                        // the existing filter-drops-all machinery handles
+                        // result propagation (future stays unset and the
+                        // framework's finalize_all() flips it to skipped).
+                        ctx.filter_passed = false;
+                        ctx.was_skipped = true;
+                        // Need a value-stable return so this branch and the
+                        // present branch agree on type. The existing path
+                        // returns a default-constructed subflow_result_type.
+                        using inner_t = typename ::andes::monad_traits<
+                            std::remove_cv_t<std::remove_reference_t<decltype(maybe_first)>>>::value_type;
+                        using monadic_args_tuple = CudaTuple<inner_t>;
+                        using skipped_result_t = typename ExtractArgsForSubflow<monadic_args_tuple>::template apply<std::decay_t<decltype(holder)>, decltype(ctx)>;
+                        return make_default_for_type_deduction<skipped_result_t>();
+                    }
+                }
+
                 auto* subflow_taskpath = holder.device_taskpath;
-                
+
                 // Set executor on subflow TaskPath
                 subflow_taskpath->set_executor(ctx.executor, ctx.round);
-                
+
                 // Compute the subflow's result type
                 using args_tuple_type = typename std::decay_t<decltype(current_args)>::as_tuple_type;
                 using subflow_result_type = typename ExtractArgsForSubflow<args_tuple_type>::template apply<std::decay_t<decltype(holder)>, decltype(ctx)>;
@@ -1985,17 +2222,34 @@ public:
                 subflow_future->flow_managed = true;
                 subflow_future->fw_slot = andes::register_framework_alloc(future_mem);
 
-                // Create the first task with current args and the future
-                using ArgsTuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
-                auto* subflow_task = subflow_taskpath->template createNextTask<0, ArgsTuple>(
-                    current_args,
-                    DIMS<1>(1),
-                    nullptr,
-                    subflow_future,  // Pass future so subflow writes result
-                    nullptr,  // Subflows don't inherit carry_ptr from parent
-                    ctx.current_task->reducer_ptr,  // Pass current reducer as parent
-                    true  // Subflow starts fresh — its first task is always first
-                );
+                // Create the first task with current args and the future.
+                // For monadic-subflow-present, unwrap the Maybe so the inner
+                // flow sees the raw value type.
+                auto subflow_task = [&]() {
+                    if constexpr (monadic_subflow_v) {
+                        auto const& m = current_args.template get<0>();
+                        auto unwrapped_pack = make_arg_pack(*m);
+                        using ArgsTuple = typename std::decay_t<decltype(unwrapped_pack)>::as_tuple_type;
+                        return subflow_taskpath->template createNextTask<0, ArgsTuple>(
+                            unwrapped_pack,
+                            DIMS<1>(1),
+                            nullptr,
+                            subflow_future,
+                            nullptr,
+                            ctx.current_task->reducer_ptr,
+                            true);
+                    } else {
+                        using ArgsTuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;
+                        return subflow_taskpath->template createNextTask<0, ArgsTuple>(
+                            current_args,
+                            DIMS<1>(1),
+                            nullptr,
+                            subflow_future,
+                            nullptr,
+                            ctx.current_task->reducer_ptr,
+                            true);
+                    }
+                }();
 
                 andes_assert(subflow_task != nullptr, "global_malloc returned nullptr for SUBFLOW child task (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
@@ -2074,7 +2328,64 @@ public:
                 // DEVICE_SUBFLOW: Call user functor which returns DeviceFuture*
                 static_assert(Index + 1 >= num_holders,
                              "DEVICE_SUBFLOW must be the last operation in a fused group");
-                
+
+                // Monadic-aware: parent may deliver a single Maybe-arg. Empty
+                // short-circuits the whole step — no future is allocated, no
+                // continuation is scheduled, no reducer pending_defers is
+                // bumped. The downstream chain's input type is the unwrapped
+                // future-content type (same as the present path); the type
+                // stability of the auto return comes from
+                // make_default_for_type_deduction.
+                using parent_args_tuple_ds = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_devsub_v =
+                    parent_args_tuple_ds::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<parent_args_tuple_ds>;
+
+                if constexpr (monadic_devsub_v) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    using inner_t = typename ::andes::monad_traits<
+                        std::remove_cv_t<std::remove_reference_t<decltype(maybe_first)>>>::value_type;
+                    using future_ptr_type = decltype(holder.lambda(ctx, std::declval<inner_t>()));
+
+                    if (!maybe_first.has_value()) {
+                        ctx.filter_passed = false;
+                        ctx.was_skipped = true;
+                        return make_default_for_type_deduction<CudaTuple<future_ptr_type>>();
+                    }
+
+                    future_ptr_type device_future = holder.lambda(ctx, *maybe_first);
+                    device_future->flow_managed = true;
+
+                    if (ctx.current_task->reducer_ptr != nullptr) {
+                        atomicAdd(&ctx.current_task->reducer_ptr->pending_defers, 1);
+                        device_future->parent_reducer = ctx.current_task->reducer_ptr;
+                    }
+
+                    if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
+                        auto continuation_args = make_arg_pack(device_future);
+                        auto* continuation_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            continuation_args,
+                            ctx.current_task->reducer_ptr,
+                            this->future_ptr,
+                            ctx.current_task->carry_ptr,
+                            ctx.current_task->parent_reducer_ptr,
+                            ctx.is_first
+                        );
+                        andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for DEVICE_SUBFLOW monadic continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+                        ctx.executor->defer(continuation_task);
+                    } else {
+                        if (this->future_ptr != nullptr) {
+                            device_future->chained_future = this->future_ptr;
+                        }
+                        if (this->parent_reducer_ptr != nullptr) {
+                            atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+                        }
+                    }
+
+                    ctx.filter_passed = false;
+                    return make_default_for_type_deduction<CudaTuple<future_ptr_type>>();
+                } else {
+
                 auto* device_future = apply_holder(holder, current_args, ctx);
                 device_future->flow_managed = true;
                 
@@ -2117,15 +2428,88 @@ public:
                 }
                 
                 ctx.filter_passed = false;
-                
+
                 using future_type = decltype(device_future);
                 return make_default_for_type_deduction<CudaTuple<future_type>>();
+                }  // end else (non-monadic)
             }
             else if constexpr (holder.operation == operator_type::WHILE_CONDITION) {
-                // WHILE_CONDITION: Evaluate condition and decide whether to continue loop
-                // This is its own task, WHILE_BODY is the next task
+                // WHILE_CONDITION: Evaluate condition and decide whether to continue loop.
+                // WHILE_BODY is the next task.
+                //
+                // Monadic-aware: at iter 1 the parent chain may deliver a single
+                // Maybe-arg. Empty → exit loop (no body, jump to after); present
+                // → unwrap, call user condition with T, and forward the
+                // unwrapped args. Iter 2+ runs on T naturally because the
+                // body returns T (fresh subflow) and the future carries T.
+                using parent_args_tuple = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_while_cond =
+                    parent_args_tuple::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<parent_args_tuple>;
+
+                if constexpr (monadic_while_cond) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    using inner_t = typename ::andes::monad_traits<
+                        std::remove_cv_t<std::remove_reference_t<decltype(maybe_first)>>>::value_type;
+                    using unwrapped_pack_t = ArgPack<inner_t>;
+
+                    if (!maybe_first.has_value()) {
+                        // Empty → exit loop. Jump to the task after WHILE_BODY
+                        // (TaskIndex + 2), forwarding default-init unwrapped args
+                        // to match the chain's post-loop type.
+                        unwrapped_pack_t empty_pack{};
+                        if constexpr (TaskIndex + 2 < TaskPathType::task_count) {
+                            auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 2, InitialArgsTuple>(
+                                empty_pack,
+                                this->reducer_ptr,
+                                this->future_ptr,
+                                this->carry_ptr,
+                                this->parent_reducer_ptr,
+                                ctx.is_first
+                            );
+                            andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WHILE_CONDITION monadic-empty skip task\n");
+                            ctx.executor->submit(skip_task, ctx.round);
+                        } else if (this->future_ptr != nullptr) {
+                            // Loop is last in chain. Mark future as skipped via
+                            // the same path filter-drops-all uses.
+                            ctx.was_skipped = true;
+                        }
+                        ctx.filter_passed = false;
+                        return empty_pack;
+                    }
+
+                    // Present case: build unwrapped pack and call user cond.
+                    unwrapped_pack_t unwrapped_pack = make_arg_pack(*maybe_first);
+                    bool continue_loop = unwrapped_pack.apply_with_context(holder.condition, ctx);
+                    if (continue_loop) {
+                        ctx.filter_passed = true;
+                        return unwrapped_pack;
+                    } else {
+                        if constexpr (TaskIndex + 2 < TaskPathType::task_count) {
+                            auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 2, InitialArgsTuple>(
+                                unwrapped_pack,
+                                this->reducer_ptr,
+                                this->future_ptr,
+                                this->carry_ptr,
+                                this->parent_reducer_ptr,
+                                ctx.is_first
+                            );
+                            andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WHILE_CONDITION monadic-false skip task\n");
+                            ctx.executor->submit(skip_task, ctx.round);
+                        } else if (this->future_ptr != nullptr) {
+                            auto unwrapped_result = unwrapped_pack.unwrap_all();
+                            using ResultTuple = decltype(unwrapped_result);
+                            using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                            auto* future = reinterpret_cast<typename std::remove_pointer<FutureType>::type*>(this->future_ptr);
+                            future->set(unwrapped_result);
+                        }
+                        ctx.filter_passed = false;
+                        return unwrapped_pack;
+                    }
+                } else {
+
                 bool continue_loop = apply_holder(holder, current_args, ctx);
-                
+
                 if (continue_loop) {
                     // Continue to WHILE_BODY (next task, TaskIndex + 1)
                     // Create continuation task normally - the run() method will handle it
@@ -2157,7 +2541,7 @@ public:
                         // Loop is last task - manually set the future
                         // Unwrap any DeviceFutures in current_args
                         auto unwrapped_result = current_args.unwrap_all();
-                        
+
                         // Now set the future with the unwrapped result
                         using ResultTuple = decltype(unwrapped_result);
                         using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
@@ -2168,6 +2552,7 @@ public:
                     ctx.filter_passed = false;
                     return current_args;
                 }
+                }  // end else (non-monadic)
             }
             else if constexpr (holder.operation == operator_type::WHILE_BODY) {
                 // WHILE_BODY: Execute the subflow, then re-enqueue the condition
@@ -2686,13 +3071,57 @@ public:
                 return current_args;
             }
             else if constexpr (holder.operation == operator_type::CARRY) {
-                // CARRY: Apply holder to get nested tuple, store carried data in carry_ptr
+                // CARRY: Apply holder to get nested tuple, store carried data in carry_ptr.
+                //
+                // Monadic-aware: parent may deliver a single Maybe-arg. Empty
+                // short-circuits the entire downstream chain (no lambda call,
+                // no carry stored, no continuation). Present unwraps to T,
+                // calls the lambda with raw T (lift_carry_dispatch_v on the
+                // holder makes the return type CudaTuple<carried, passthrough>),
+                // stashes the carried half, and continues downstream with
+                // passthrough as concrete types.
+                using parent_args_tuple_c = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_carry_v =
+                    parent_args_tuple_c::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<parent_args_tuple_c>;
+
+                if constexpr (monadic_carry_v) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    using inner_t = typename ::andes::monad_traits<
+                        std::remove_cv_t<std::remove_reference_t<decltype(maybe_first)>>>::value_type;
+                    using unwrapped_pack_t = ArgPack<inner_t>;
+                    using success_type = decltype(execute_chain<Index + 1>(
+                        std::declval<unwrapped_pack_t&>(), ctx));
+
+                    if (!maybe_first.has_value()) {
+                        ctx.filter_passed = false;
+                        ctx.was_skipped = true;
+                        return success_type{};
+                    }
+
+                    unwrapped_pack_t unwrapped_pack = make_arg_pack(*maybe_first);
+                    auto result = unwrapped_pack.apply_with_context(holder.lambda, ctx);
+
+                    auto carried_data = result.template get<0>();
+                    auto passthrough_args = result.template get<1>();
+
+                    if (ctx.get_task_id() == 0) {
+                        using carry_tuple_type = decltype(carried_data);
+                        void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
+                        auto* carry_ptr_typed = new(carry_mem) carry_tuple_type(carried_data);
+                        ctx.current_task->carry_ptr = carry_ptr_typed;
+                    }
+
+                    auto next_args = tuple_to_argpack(passthrough_args);
+                    return execute_chain<Index + 1>(next_args, ctx);
+                } else {
+
                 auto result = current_args.apply_with_context(holder.lambda, ctx);
-                
+
                 // result is CudaTuple<CudaTuple<CarriedTypes...>, CudaTuple<Args...>>
                 auto carried_data = result.template get<0>();  // CudaTuple<CarriedTypes...>
                 auto passthrough_args = result.template get<1>();  // CudaTuple<Args...>
-                
+
                 // Store carried data in carry_ptr (only once per task)
                 if (ctx.get_task_id() == 0) {
                     using carry_tuple_type = decltype(carried_data);
@@ -2700,10 +3129,11 @@ public:
                     auto* carry_ptr_typed = new(carry_mem) carry_tuple_type(carried_data);
                     ctx.current_task->carry_ptr = carry_ptr_typed;
                 }
-                
+
                 // Convert passthrough CudaTuple to ArgPack and continue to next holder
                 auto next_args = tuple_to_argpack(passthrough_args);
                 return execute_chain<Index + 1>(next_args, ctx);
+                }  // end else (non-monadic)
             }
             else if constexpr (holder.operation == operator_type::READD) {
                 auto* carry_data = static_cast<carried_type*>(ctx.current_task->carry_ptr);
@@ -2903,10 +3333,38 @@ public:
                 
                 auto* meta = static_cast<ReducerMetadata<reducer_type>*>(ctx.current_task->reducer_ptr);
                 auto& reducer = meta->reducer;
-                
+
+                // Monadic-skip detection: if current_args is a single monadic
+                // value (e.g. Maybe<T>) and it's empty, this task contributes
+                // nothing — skip the accumulate AND the try_finalize gate.
+                // Present values get unwrapped (the user's reducer takes the
+                // inner type, not the Maybe). If all tasks are empty, no
+                // EXTRACT is spawned and the future is marked skipped by the
+                // framework's finalize_all() — same path as filter-drops-all.
+                using args_tuple_for_reduce = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_reduce =
+                    args_tuple_for_reduce::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<args_tuple_for_reduce>;
+
+                bool reduce_should_run = true;
+                if constexpr (monadic_reduce) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    reduce_should_run = maybe_first.has_value();
+                }
+
                 // Only one thread per block should reduce
-                if (ctx.get_block_rank() == 0) {
-                    auto old_value = current_args.apply_with_context(reducer, ctx);
+                if (ctx.get_block_rank() == 0 && reduce_should_run) {
+                    auto old_value = [&]() {
+                        if constexpr (monadic_reduce) {
+                            // Unwrap the single Maybe<T> and hand the inner
+                            // value to the reducer in a new arg pack.
+                            auto const& m = current_args.template get<0>();
+                            auto unwrapped = make_arg_pack(*m);
+                            return unwrapped.apply_with_context(reducer, ctx);
+                        } else {
+                            return current_args.apply_with_context(reducer, ctx);
+                        }
+                    }();
 
                     // Determine which thread spawns the EXTRACT continuation.
                     // Exactly one thread per task must call try_finalize() OR
@@ -3609,10 +4067,59 @@ public:
                 // AGGREGATE must be the last operation in its fused group
                 static_assert(Index + 1 >= num_holders,
                              "AGGREGATE must be the last operation in a fused group");
-                
-                // All threads execute the aggregate lambda
-                auto result = current_args.apply_with_context(holder.lambda, ctx);
+
+                // Monadic skip detection: single Maybe-shape arg → unwrap on
+                // present, skip on empty. Constrained to scalar-returning
+                // lambdas in this phase (LocalVector returns would allocate
+                // a vec for the empty input and push spurious values into
+                // the aggregate; the workaround is .unwrap_present().aggregate()).
+                using args_tuple_for_agg = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_aggregate =
+                    args_tuple_for_agg::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<args_tuple_for_agg>;
+
+                bool agg_present = true;
+                if constexpr (monadic_aggregate) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    agg_present = maybe_first.has_value();
+                }
+
+                // Get the lambda result. On the monadic path we unwrap *m
+                // when present; on empty we skip the lambda invocation
+                // entirely by computing a default value of the result type
+                // and gating the actual push below on `agg_present`.
+                auto result = [&]() {
+                    if constexpr (monadic_aggregate) {
+                        auto const& m = current_args.template get<0>();
+                        using inner_t = typename ::andes::monad_traits<
+                            std::remove_cv_t<std::remove_reference_t<decltype(m)>>>::value_type;
+                        if (m.has_value()) {
+                            auto pack = make_arg_pack(*m);
+                            return pack.apply_with_context(holder.lambda, ctx);
+                        } else {
+                            // Default-constructed inner_t. Used only to give
+                            // the lambda *something* type-stable to return —
+                            // the actual value is discarded (agg_present=false
+                            // gates the push below). Constrains monadic
+                            // aggregate to lambdas that don't have meaningful
+                            // side effects on the default value.
+                            auto pack = make_arg_pack(inner_t{});
+                            return pack.apply_with_context(holder.lambda, ctx);
+                        }
+                    } else {
+                        return current_args.apply_with_context(holder.lambda, ctx);
+                    }
+                }();
                 using result_type = std::decay_t<decltype(result)>;
+
+                if constexpr (monadic_aggregate) {
+                    static_assert(!is_local_vector_ptr<result_type>::value
+                                  && !is_local_vector<result_type>::value,
+                        "Monadic aggregate (single Maybe-shape arg) currently "
+                        "supports only scalar-returning aggregate lambdas. For "
+                        "LocalVector-returning aggregates on a monadic flow, "
+                        "use .unwrap_present().aggregate(...) explicitly.");
+                }
                 
                 // Check if result is a LocalVector pointer (shared)
                 if constexpr (is_local_vector_ptr<result_type>::value) {
@@ -3709,9 +4216,12 @@ public:
                     // Regular aggregate - single value
                     auto* meta = reinterpret_cast<AggregateMetadata<result_type>*>(ctx.current_task->reducer_ptr);
                     auto* vec = meta->vector;
-                    vec->push_back(result);
-                    
-                    // Only one thread should spawn the next task
+                    if (agg_present) {
+                        vec->push_back(result);
+                    }
+                    // Always participate in try_finalize so the framework's
+                    // task-completion accounting stays consistent even when
+                    // monadic-empty tasks contribute nothing.
                     bool should_finalize = meta->guaranteed_first ? ctx.is_first : vec->try_finalize();
                     if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
@@ -3726,7 +4236,7 @@ public:
                         ctx.executor->defer(next_task);
                     }
                     ctx.filter_passed = false;
-                    
+
                     return make_arg_pack(vec);
                 }
             }
@@ -3734,10 +4244,52 @@ public:
                 // AGGREGATE_BY_KEY must be the last operation in its fused group
                 static_assert(Index + 1 >= num_holders,
                              "AGGREGATE_BY_KEY must be the last operation in a fused group");
-                
-                // Execute the lambda to get key-value pair(s)
-                auto result = current_args.apply_with_context(holder.lambda, ctx);
+
+                // Monadic skip detection (same shape as AGGREGATE): single
+                // Maybe-arg → unwrap on present, skip the hash-table insert
+                // on empty. Constrained to single-KV-pair lambdas (not the
+                // LocalVector cooperative path).
+                using args_tuple_for_abk = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_abk =
+                    args_tuple_for_abk::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<args_tuple_for_abk>;
+
+                bool abk_present = true;
+                if constexpr (monadic_abk) {
+                    auto const& maybe_first = current_args.template get<0>();
+                    abk_present = maybe_first.has_value();
+                }
+
+                // Compute the lambda result with monadic-aware dispatch.
+                auto result = [&]() {
+                    if constexpr (monadic_abk) {
+                        auto const& m = current_args.template get<0>();
+                        using inner_t = typename ::andes::monad_traits<
+                            std::remove_cv_t<std::remove_reference_t<decltype(m)>>>::value_type;
+                        if (m.has_value()) {
+                            auto pack = make_arg_pack(*m);
+                            return pack.apply_with_context(holder.lambda, ctx);
+                        } else {
+                            // Default inner_t — value is discarded (abk_present
+                            // gates the hash-table insert below). Lambda must
+                            // be side-effect-free on the default value.
+                            auto pack = make_arg_pack(inner_t{});
+                            return pack.apply_with_context(holder.lambda, ctx);
+                        }
+                    } else {
+                        return current_args.apply_with_context(holder.lambda, ctx);
+                    }
+                }();
                 using result_type = std::decay_t<decltype(result)>;
+
+                if constexpr (monadic_abk) {
+                    static_assert(!is_local_vector_ptr<result_type>::value,
+                        "Monadic aggregate_by_key (single Maybe-shape arg) "
+                        "currently supports only single-KV-pair lambdas. For "
+                        "LocalVector-returning aggregate_by_key on a monadic "
+                        "flow, use .unwrap_present().aggregate_by_key(...) "
+                        "explicitly.");
+                }
                 
                 // Check if result is LocalVector pointer (cooperative insertion)
                 if constexpr (is_local_vector_ptr<result_type>::value) {
@@ -3785,15 +4337,18 @@ public:
                     // Single key-value pair insertion
                     using key_type = std::decay_t<decltype(std::declval<result_type>().template get<0>())>;
                     using value_type = std::decay_t<decltype(std::declval<result_type>().template get<1>())>;
-                    
+
                     auto* meta = reinterpret_cast<AggregateByKeyMetadata<key_type, value_type>*>(ctx.current_task->reducer_ptr);
-                    
-                    auto key = result.template get<0>();
-                    auto value = result.template get<1>();
-                    
-                    meta->get_table()->insert_or_append(key, value);
-                    
-                    // Only one thread spawns continuation
+
+                    if (abk_present) {
+                        auto key = result.template get<0>();
+                        auto value = result.template get<1>();
+                        meta->get_table()->insert_or_append(key, value);
+                    }
+
+                    // Only one thread spawns continuation. Even monadic-empty
+                    // tasks call try_finalize so the framework's task-counter
+                    // stays consistent.
                     bool should_finalize = meta->guaranteed_first ? ctx.is_first : meta->try_finalize(this->n_threads_in_task);
                     if (should_finalize) {
                         auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
@@ -3816,13 +4371,69 @@ public:
                 // CLOSE must be the last operation in its fused group
                 static_assert(Index + 1 >= num_holders,
                              "CLOSE must be the last operation in a fused group");
-                
+
+                // Monadic-aware: when parent delivers a single Maybe-arg,
+                // empty tasks don't participate in finalize (they neither
+                // try_finalize nor write the stored value); present tasks
+                // unwrap to T and run the normal single-winner barrier with
+                // the inner value. If ALL tasks happen to be empty the
+                // CloseMetadata never finalizes — the framework's existing
+                // reducer-decrement-to-zero machinery propagates the
+                // skipped state up the chain.
+                using parent_args_tuple_close = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+                constexpr bool monadic_close_v =
+                    parent_args_tuple_close::size() == 1
+                    && ::andes::cuda_tuple_first_is_monadic_v<parent_args_tuple_close>;
+
+                if constexpr (monadic_close_v) {
+                    // Stored type unchanged (CloseMetadata was allocated by
+                    // BUILD_METADATA against the parent's input type, which
+                    // is Maybe<T>). Empty tasks bail before try_finalize so
+                    // they can't win; present tasks compete normally and the
+                    // winner stores its still-Maybe-wrapped args.
+                    auto const& maybe_first = current_args.template get<0>();
+                    using stored_type = std::decay_t<decltype(current_args)>;
+                    auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
+
+                    if (!maybe_first.has_value()) {
+                        ctx.filter_passed = false;
+                        ctx.was_skipped = true;
+                        return meta->get_stored_value();
+                    }
+
+                    bool is_winner;
+                    if (meta->guaranteed_first) {
+                        is_winner = ctx.is_first;
+                    } else if constexpr (std::decay_t<decltype(holder)>::block_size > 1) {
+                        is_winner = (threadIdx.x == 0) && meta->try_finalize();
+                    } else {
+                        is_winner = meta->try_finalize();
+                    }
+
+                    if (is_winner) {
+                        new (&meta->get_stored_value()) stored_type(current_args);
+
+                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            meta->get_stored_value(),
+                            this->reducer_ptr,
+                            this->future_ptr,
+                            this->carry_ptr,
+                            this->parent_reducer_ptr,
+                            ctx.is_first
+                        );
+                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for CLOSE monadic continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+                        ctx.executor->defer(next_task);
+                    }
+                    ctx.filter_passed = false;
+                    return meta->get_stored_value();
+                } else {
+
                 //printf("CLOSE: tid=%llu executing\n", ctx.get_task_id());
-                
+
                 // Get metadata with stored value type
                 using stored_type = std::decay_t<decltype(current_args)>;
                 auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
-                
+
                 // Determine if this thread wins finalization
                 bool is_winner;
                 if (meta->guaranteed_first) {
@@ -3832,10 +4443,10 @@ public:
                 } else {
                     is_winner = meta->try_finalize();
                 }
-                
+
                 if (is_winner) {
                     new (&meta->get_stored_value()) stored_type(current_args);
-                    
+
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         meta->get_stored_value(),
                         this->reducer_ptr,
@@ -3848,8 +4459,9 @@ public:
                     ctx.executor->defer(next_task);
                 }
                 ctx.filter_passed = false;
-                
+
                 return meta->get_stored_value();
+                }  // end else (non-monadic)
             }
             else if constexpr (holder.operation == operator_type::EXTRACT_REDUCER_RESULT) {
                 // Extract result from reducer
@@ -3932,8 +4544,27 @@ public:
             // SET_TABLE_SIZE: Call lambda and return args unchanged
             return args.apply_with_context(holder.lambda, ctx);
         } else if constexpr (requires { holder.lambda; }) {
-            // Holders with lambda member
-            return args.apply_with_context(holder.lambda, ctx);
+            // Monadic TRANSFORM lift dispatch: route through holder's
+            // operator() (delegates to apply()) so the unwrap/call/rewrap
+            // path in lambda_holder runs. Single-arg only; multi-arg
+            // monadic flows are out of Phase 1 scope.
+            using args_tuple = typename std::decay_t<CurrentArgPack>::as_tuple_type;
+            constexpr bool monadic_single =
+                args_tuple::size() == 1
+                && ::andes::cuda_tuple_first_is_monadic_v<args_tuple>;
+            if constexpr (monadic_single
+                          && (Holder::operation == operator_type::TRANSFORM
+                              || Holder::operation == operator_type::FILTER
+                              || Holder::operation == operator_type::FOR_EACH
+                              || Holder::operation == operator_type::RECURSE)) {
+                // Route through holder operator() so lambda_holder::apply
+                // can perform the monadic lift dispatch (transform: wrap
+                // each result in M; filter: empty-or-pred-false → drop).
+                return args.apply_with_context(holder, ctx);
+            } else {
+                // Default path: call the user lambda directly.
+                return args.apply_with_context(holder.lambda, ctx);
+            }
         } else {
             // Holders with operator() directly (e.g., spawn_table_init_holder)
             return args.apply_with_context(holder, ctx);
@@ -3960,14 +4591,48 @@ public:
         using type = CudaTuple<Ts...>;
     };
     
-    // Helper to unpack tuple args for SUBFLOW
+    // Helper to unpack tuple args for SUBFLOW. When the parent chain delivers
+    // a single monadic arg (e.g. Maybe<T>), the subflow runs against the
+    // unwrapped value type (T) — the inner flow is "fresh" with respect to
+    // the parent's monadic context, per the design doc. The unwrap happens
+    // both here at trace time and in the SUBFLOW execute_chain branch at
+    // runtime.
     template<typename ArgsTuple>
     struct ExtractArgsForSubflow;
-    
+
     template<typename... ArgTypes>
     struct ExtractArgsForSubflow<CudaTuple<ArgTypes...>> {
+    private:
+        // Unwrap a single arg if it's monadic; otherwise passthrough.
+        template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+        struct MaybeUnwrap { using type = T; };
+        template<typename T>
+        struct MaybeUnwrap<T, true> {
+            using type = typename ::andes::monad_traits<
+                std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
+        };
+
+        static constexpr bool single_monadic_arg =
+            sizeof...(ArgTypes) == 1
+            && (... && ::andes::is_monadic_v<
+                std::remove_cv_t<std::remove_reference_t<ArgTypes>>>);
+
+        // Forwarding helper to splat tuple args back into ComputeHolderOutput.
+        template<typename Holder, typename Context, typename Tup>
+        struct Apply;
+        template<typename Holder, typename Context, typename... Ts>
+        struct Apply<Holder, Context, CudaTuple<Ts...>> {
+            using type = typename ComputeHolderOutput<Holder, Context, Ts...>::type;
+        };
+
+        using EffectiveTup = std::conditional_t<
+            single_monadic_arg,
+            CudaTuple<typename MaybeUnwrap<ArgTypes>::type...>,
+            CudaTuple<ArgTypes...>>;
+
+    public:
         template<typename Holder, typename Context>
-        using apply = typename ComputeHolderOutput<Holder, Context, ArgTypes...>::type;
+        using apply = typename Apply<Holder, Context, EffectiveTup>::type;
     };
     
     // Specialization for WHILE_BODY - unwrap futures before passing to subflow

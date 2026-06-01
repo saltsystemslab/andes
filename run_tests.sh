@@ -88,6 +88,7 @@ TEST_TARGETS=(
     "traceflow_access_tests"
     "lambda_diagnostics_tests"
     "lambda_coverage_tests"
+    "monad_flow_tests"
 )
 
 # Build all test targets in parallel via umbrella target

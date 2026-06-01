@@ -441,6 +441,7 @@
 #include <andes/utils/autotune.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/lambda_diagnostics.cuh>
+#include <andes/utils/monad_traits.cuh>
 #include <andes/operations/reduce.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 #include <andes/core/holder_chain.cuh>
@@ -513,7 +514,10 @@ enum class operator_type {
   SPAWN_TABLE_INIT,             ///< Spawn tasks to initialize aggregate_by_key table
   DEVICE_SUBFLOW,               ///< User functor returns DeviceFuture* from device-constructed work
   WAVE,                          ///< Self-relaunching wavefront operation (bypasses executor rounds)
-  FRONTIER                       ///< Double-buffered frontier operation (bypasses executor rounds)
+  FRONTIER,                      ///< Double-buffered frontier operation (bypasses executor rounds)
+  UNWRAP_PRESENT,                ///< Exit a monadic chain: drops empties, hands through value_type
+  UNWRAP_OR,                     ///< Exit a monadic chain: replaces empties with a stored default
+  WRAP_IN                        ///< Enter a monadic chain: wraps each value via M::pure()
 };
 
 /**
@@ -580,6 +584,9 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::DEVICE_SUBFLOW: return "DEVICE_SUBFLOW";
         case operator_type::WAVE: return "WAVE";
         case operator_type::FRONTIER: return "FRONTIER";
+        case operator_type::UNWRAP_PRESENT: return "UNWRAP_PRESENT";
+        case operator_type::UNWRAP_OR: return "UNWRAP_OR";
+        case operator_type::WRAP_IN: return "WRAP_IN";
         default: return "UNKNOWN";
     }
 }
@@ -970,15 +977,46 @@ struct aggregate_by_key_holder {
     static constexpr bool fusable = false;
     static constexpr uint32_t block_size = BlockSize;
     using context_tag = task_path_context_tag;
-    
+
     F lambda;
-    
+
+    // Monadic dispatch — same pattern as lambda_holder's aggregate path.
+    // Single Maybe-shape arg → unwrap, then compute the lambda's KV pair.
+    template<typename... Args>
+    static constexpr bool lift_monadic_v =
+        sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
-    
+
+    // For non-monadic: use the lambda's raw return type. For monadic: use
+    // the return type from invoking with the unwrapped value (the chain's
+    // hash table keys/values come from there).
     template<typename Ctx, typename... Args>
-    using result_type_with_args = decltype(std::declval<F>()(std::declval<Ctx&>(), std::declval<Args>()...));
-    
+    struct result_dispatch_plain {
+        using type = decltype(std::declval<F>()(std::declval<Ctx&>(), std::declval<Args>()...));
+    };
+
+    template<typename Ctx, typename... Args>
+    struct result_dispatch_monadic {
+        using type = CudaTuple<>;  // unreachable fallback for arity != 1
+    };
+
+    template<typename Ctx, typename M>
+    struct result_dispatch_monadic<Ctx, M> {
+        using inner_t = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<M>>>::value_type;
+        using type = decltype(std::declval<F>()(std::declval<Ctx&>(), std::declval<inner_t>()));
+    };
+
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = typename std::conditional_t<
+        lift_monadic_v<Args...>,
+        result_dispatch_monadic<Ctx, Args...>,
+        result_dispatch_plain<Ctx, Args...>
+    >::type;
+
     constexpr aggregate_by_key_holder(F f) : lambda(f) {}
 };
 
@@ -1086,6 +1124,35 @@ private:
                 // auto result = current_holder.apply(ctx, args...);
                 // return execute_chain<Index + 1>(ctx, result);
             }
+            else if constexpr (current_holder.operation == operator_type::UNWRAP_OR
+                               || current_holder.operation == operator_type::WRAP_IN) {
+                // Pure value transformers — one-in, one-out, no filtering.
+                // Mirrors TRANSFORM: apply, then re-unwrap the result tuple
+                // into args for the next step.
+                auto result = current_holder.apply(ctx, args...);
+                return execute_chain_unwrapped<Index + 1>(ctx, result,
+                    std::make_index_sequence<result.size()>{});
+            }
+            else if constexpr (current_holder.operation == operator_type::UNWRAP_PRESENT) {
+                // Monadic exit: filter-and-extract. Args is expected to be a single
+                // monadic value (e.g. Maybe<T>). On has_value() we continue with
+                // *m (the inner T); on empty we short-circuit like FILTER's
+                // no-pass path. Both branches must return the same deduced type,
+                // so we name it once via decltype on the has_value() expression
+                // (decltype is unevaluated — *m never actually runs on empty).
+                static_assert(sizeof...(Args) == 1,
+                    "unwrap_present requires exactly one monadic arg");
+                auto unwrap_one = [&](auto& m) {
+                    using final_type = decltype(execute_chain<Index + 1>(ctx, *m));
+                    if (m.has_value()) {
+                        return execute_chain<Index + 1>(ctx, *m);
+                    } else {
+                        passed_filter = false;
+                        return final_type::make_empty();
+                    }
+                };
+                return unwrap_one(args...);
+            }
         }
     }
 };
@@ -1186,25 +1253,127 @@ struct lambda_holder {
     static constexpr bool is_tunable = (MinBlock > 0 && MaxBlock > 0);
     
     using lambda_type = LambdaType;  // Expose lambda type for type checking
-    
+
     LambdaType lambda;  // Store the lambda instance
-    
+
+    // ── Monadic-lift dispatch (Phase 1: TRANSFORM only) ────────────────────
+    // When the chain delivers a single monadic arg (e.g. `Maybe<int>`) to a
+    // TRANSFORM step, the user's lambda is written against the unwrapped
+    // value type. The holder unwraps, calls the user lambda, and re-wraps
+    // each scalar of the auto-wrapped result in the monad. Empty inputs
+    // short-circuit to an all-empty CudaTuple without invoking the lambda.
+    //
+    // `lift_dispatch_v<Ctx, Args...>` is `true` iff this step should take the
+    // monadic path. All other holders, operators, and Args... shapes fall
+    // through to the existing non-monadic behavior bit-for-bit.
+    template<typename... Args>
+    static constexpr bool lift_dispatch_v =
+        op == operator_type::TRANSFORM
+        && sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // FILTER monadic dispatch: present-and-pred-true passes; empty or
+    // pred-false fails. Requires the monad to be MonadPlus (i.e. have a
+    // notion of empty) — fires a clean compile error on Expected and
+    // similar.
+    template<typename... Args>
+    static constexpr bool lift_filter_dispatch_v =
+        op == operator_type::FILTER
+        && sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>)
+        && (... && ::andes::is_monad_plus_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // REDUCE monadic dispatch: present values are unwrapped and accumulated;
+    // empty values skip the contribution (skip-empty semantics — matches the
+    // ergonomics of .unwrap_present().reduce() but without the explicit step).
+    // Result type stays as the user's reducer's get_result() — no Maybe wrap.
+    template<typename... Args>
+    static constexpr bool lift_reduce_dispatch_v =
+        op == operator_type::REDUCE
+        && sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // AGGREGATE monadic dispatch: present values are unwrapped, lambda
+    // computes the to-be-collected value, vec->push_back happens. Empty
+    // values skip the push (but still participate in try_finalize so the
+    // framework's task-completion counting stays correct).
+    template<typename... Args>
+    static constexpr bool lift_aggregate_dispatch_v =
+        op == operator_type::AGGREGATE
+        && sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // AGGREGATE_BY_KEY monadic dispatch — same shape as AGGREGATE but the
+    // lambda's return is a CudaTuple<Key, Value> destined for a hash table.
+    template<typename... Args>
+    static constexpr bool lift_aggregate_by_key_dispatch_v =
+        op == operator_type::AGGREGATE_BY_KEY
+        && sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // RECURSE monadic dispatch. Empty inputs are short-circuited by the
+    // RECURSE branch in task.cuh::execute_chain (no user lambda call, no
+    // recursive subtask). For present inputs, the lambda receives the
+    // unwrapped value; the lambda's return type is opaque (the user's
+    // choice) so we don't auto-wrap or lift it.
+    template<typename... Args>
+    static constexpr bool lift_recurse_dispatch_v =
+        op == operator_type::RECURSE
+        && sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // CARRY monadic dispatch. Empty short-circuits the entire downstream
+    // chain (no carry stored, no continuation). Present unwraps to T,
+    // user lambda returns CudaTuple<carried, passthrough> on the raw
+    // value; carry is stashed and the passthrough continues downstream
+    // as concrete types (no re-wrapping).
+    template<typename... Args>
+    static constexpr bool lift_carry_dispatch_v =
+        op == operator_type::CARRY
+        && sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
     // Helper to check if lambda is callable with context (SFINAE-friendly)
     template<typename Ctx, typename... Args>
     struct is_callable_with_context_impl {
     private:
         template<typename L, typename C, typename... A>
         static auto test(int) -> decltype(std::declval<L>()(std::declval<C&>(), std::declval<A>()...), std::true_type{});
-        
+
         template<typename, typename, typename...>
         static std::false_type test(...);
-        
+
     public:
         static constexpr bool value = decltype(test<LambdaType, Ctx, Args...>(0))::value;
     };
-    
+
+    // Lifted variant: check callability against the unwrapped value type.
+    // Variadic primary acts as the type-substitution fallback when Args
+    // doesn't have arity 1 — keeps the name resolvable so lazy_callable_select
+    // can short-circuit before instantiation. The single-arg specialization
+    // is the real implementation; it's only instantiated when ::value is
+    // accessed, which lazy_callable_select skips on the non-monadic path.
     template<typename Ctx, typename... Args>
-    static constexpr bool is_callable_with_context = is_callable_with_context_impl<Ctx, Args...>::value;
+    struct is_callable_with_context_lifted_impl {
+        static constexpr bool value = false;
+    };
+
+    template<typename Ctx, typename M>
+    struct is_callable_with_context_lifted_impl<Ctx, M> {
+        static constexpr bool value = is_callable_with_context_impl<Ctx,
+            typename ::andes::monad_traits<std::remove_cv_t<std::remove_reference_t<M>>>::value_type>::value;
+    };
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context =
+        ::andes::lazy_callable_select<
+            (lift_dispatch_v<Args...> || lift_filter_dispatch_v<Args...>
+             || lift_reduce_dispatch_v<Args...> || lift_aggregate_dispatch_v<Args...>
+             || lift_aggregate_by_key_dispatch_v<Args...>
+             || lift_recurse_dispatch_v<Args...>
+             || lift_carry_dispatch_v<Args...>),
+            is_callable_with_context_impl<Ctx, Args...>,
+            is_callable_with_context_lifted_impl<Ctx, Args...>>::value;
 
     // Auto-wrap helper: TRANSFORM ops promote a raw scalar return into
     // CudaTuple<T> so users can write `return x + 1;` without `wrap()`.
@@ -1229,13 +1398,91 @@ struct lambda_holder {
     // original lambda return type unchanged. Leaving that diagnostic off
     // for now.
     template<typename Ctx, typename... Args>
-    using result_type_with_args = typename maybe_wrap_result<
-        ::andes::diagnostics::safe_invoke_result_t<LambdaType, Ctx, Args...>,
-        op == operator_type::TRANSFORM
+    struct result_dispatch {
+        using inner = ::andes::diagnostics::safe_invoke_result_t<LambdaType, Ctx, Args...>;
+        using type = typename maybe_wrap_result<inner, op == operator_type::TRANSFORM>::type;
+    };
+
+    // Variadic primary — fallback when Args isn't arity 1. Never reached
+    // because std::conditional_t gates this branch on lift_dispatch_v.
+    // Kept here so the type name resolves under any Args pack.
+    template<typename Ctx, typename... Args>
+    struct result_dispatch_lifted {
+        using type = CudaTuple<>;
+    };
+
+    template<typename Ctx, typename M>
+    struct result_dispatch_lifted<Ctx, M> {
+        using M_clean = std::remove_cv_t<std::remove_reference_t<M>>;
+        using InnerT = typename ::andes::monad_traits<M_clean>::value_type;
+        using raw_inner = ::andes::diagnostics::safe_invoke_result_t<LambdaType, Ctx, InnerT>;
+        using wrapped = typename maybe_wrap_result<raw_inner, true>::type;
+
+        // bind-vs-fmap detect: if the auto-wrapped result is CudaTuple<R0>
+        // with R0 in the same monad family as M_clean, the user functor is
+        // already returning M<U> — pass through (true bind, no pure-wrap).
+        // Otherwise lift each tuple element via monad_traits::pure (fmap).
+        template <typename W> struct is_bind : std::false_type {};
+        template <typename R0>
+        struct is_bind<CudaTuple<R0>> : ::andes::same_monad_family<M_clean, R0> {};
+
+        using type = std::conditional_t<is_bind<wrapped>::value,
+            wrapped,
+            ::andes::lift_tuple_in_monad_t<M_clean, wrapped>>;
+    };
+
+    // Monadic-aware aggregate result type — variadic primary fallback,
+    // single-arg specialization computes the lambda's return type for the
+    // unwrapped value. Unlike transform's lifted path this does NOT
+    // re-wrap the result in the monad: aggregate collects the raw scalar
+    // (or LocalVector) into a ConcurrentVector regardless of upstream
+    // monad shape; empty inputs are simply skipped from the collection.
+    template<typename Ctx, typename... Args>
+    struct result_dispatch_lifted_aggregate {
+        using type = CudaTuple<>;  // unreachable fallback
+    };
+
+    template<typename Ctx, typename M>
+    struct result_dispatch_lifted_aggregate<Ctx, M> {
+        using M_clean = std::remove_cv_t<std::remove_reference_t<M>>;
+        using InnerT = typename ::andes::monad_traits<M_clean>::value_type;
+        using type = ::andes::diagnostics::safe_invoke_result_t<LambdaType, Ctx, InnerT>;
+    };
+
+    // Monadic-aware CARRY result type. The lambda is called on the
+    // unwrapped value; its raw return (CudaTuple<carried, passthrough>)
+    // is passed through unchanged — passthrough is concrete types
+    // downstream (no re-wrap into the monad).
+    template<typename Ctx, typename... Args>
+    struct result_dispatch_lifted_carry {
+        using type = CudaTuple<>;  // unreachable fallback
+    };
+
+    template<typename Ctx, typename M>
+    struct result_dispatch_lifted_carry<Ctx, M> {
+        using M_clean = std::remove_cv_t<std::remove_reference_t<M>>;
+        using InnerT = typename ::andes::monad_traits<M_clean>::value_type;
+        using type = ::andes::diagnostics::safe_invoke_result_t<LambdaType, Ctx, InnerT>;
+    };
+
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = typename std::conditional_t<
+        lift_carry_dispatch_v<Args...>,
+        result_dispatch_lifted_carry<Ctx, Args...>,
+        std::conditional_t<
+            lift_dispatch_v<Args...>,
+            result_dispatch_lifted<Ctx, Args...>,
+            std::conditional_t<
+                (lift_aggregate_dispatch_v<Args...>
+                 || lift_aggregate_by_key_dispatch_v<Args...>),
+                result_dispatch_lifted_aggregate<Ctx, Args...>,
+                result_dispatch<Ctx, Args...>
+            >
+        >
     >::type;
-    
+
     __host__ __device__ lambda_holder(LambdaType lam) : lambda(lam) {}
-    
+
     __host__ __device__ void debug_print_addresses() const {
         #ifdef __CUDA_ARCH__
         printf("Device lambda_holder: this=%p, lambda=%p, sizeof(lambda)=%lu, block_size=%u\n",
@@ -1245,22 +1492,99 @@ struct lambda_holder {
                (void*)this, (void*)&lambda, sizeof(lambda));
         #endif
     }
-    
+
+    // ── Lifted-apply helper: exactly one monadic arg ──────────────────────
+    // Extracted as its own overload so the lifted unwrap/call/rewrap doesn't
+    // share variadic-pack scaffolding with the plain path. Only instantiated
+    // when `lift_dispatch_v<Args...>` is true, so the wrap_tuple_in_monad /
+    // monad_traits references stay dead-code on every non-monadic chain.
+    //
+    // bind-vs-fmap dispatch matches result_dispatch_lifted: if the user
+    // functor's auto-wrapped return is CudaTuple<R0> with R0 in the same
+    // monad family, treat the call as `bind` (pass through without
+    // pure-wrapping — avoids producing M<M<U>>). Otherwise treat as `fmap`
+    // and lift each element of the auto-wrapped tuple.
+    template<typename ContextType, typename M_>
+    __host__ __device__ auto apply_lifted(ContextType& ctx, M_ const& m) const {
+        using M_clean = std::remove_cv_t<std::remove_reference_t<M_>>;
+        using ResultT = result_type_with_args<ContextType, M_>;
+        if (m.has_value()) {
+            auto raw = lambda(ctx, *m);
+            // Auto-wrap scalar -> CudaTuple<scalar> (mirrors trace and
+            // non-monadic path), then check bind vs fmap on the wrapped tuple.
+            if constexpr (is_cuda_tuple_v<decltype(raw)>) {
+                using raw_t = decltype(raw);
+                if constexpr (result_dispatch_lifted<ContextType, M_>::template is_bind<raw_t>::value) {
+                    return raw;  // bind: user already produced M<U>
+                } else {
+                    return ::andes::detail::wrap_tuple_in_monad<M_clean>(raw);
+                }
+            } else {
+                auto wrapped_val = wrap(raw);
+                using wrapped_t = decltype(wrapped_val);
+                if constexpr (result_dispatch_lifted<ContextType, M_>::template is_bind<wrapped_t>::value) {
+                    return wrapped_val;
+                } else {
+                    return ::andes::detail::wrap_tuple_in_monad<M_clean>(wrapped_val);
+                }
+            }
+        } else {
+            return ResultT{};  // CudaTuple<Maybe<U>, ...> default-init = all empty.
+        }
+    }
+
+    // ── Filter-lifted: pred(*m) on present, false on empty ───────────────
+    // Used by op == FILTER with a single monadic arg. The user's pred takes
+    // the unwrapped value type; empty inputs are treated as "fail" so the
+    // chain's filter machinery drops them.
+    template<typename ContextType, typename M_>
+    __host__ __device__ bool apply_filter_lifted(ContextType& ctx, M_ const& m) const {
+        if (!m.has_value()) return false;
+        return static_cast<bool>(lambda(ctx, *m));
+    }
+
+    // ── Recurse-lifted: unwrap *m and call lambda ─────────────────────────
+    // The empty case is short-circuited by the RECURSE branch in
+    // task.cuh::execute_chain before apply_holder is invoked, so this is
+    // always called with a present Maybe. Return type is whatever the
+    // user's lambda yields — no auto-wrap, no lift.
+    template<typename ContextType, typename M_>
+    __host__ __device__ auto apply_recurse_lifted(ContextType& ctx, M_ const& m) const {
+        return lambda(ctx, *m);
+    }
+
     // Apply using stored lambda instance
     template<typename ContextType, typename... Args>
     __host__ __device__ auto apply(ContextType& ctx, Args&&... args) const {
-        auto result = lambda(ctx, std::forward<Args>(args)...);
-        
-        // Auto-wrap for TRANSFORM operations if result is not already a CudaTuple
-        if constexpr (op == operator_type::TRANSFORM) {
-            if constexpr (is_cuda_tuple_v<decltype(result)>) {
-                return result;
-            } else {
-                return wrap(result);
-            }
+        if constexpr (lift_dispatch_v<Args...>) {
+            return apply_lifted(ctx, std::forward<Args>(args)...);
+        } else if constexpr (lift_filter_dispatch_v<Args...>) {
+            return apply_filter_lifted(ctx, std::forward<Args>(args)...);
+        } else if constexpr (lift_recurse_dispatch_v<Args...>) {
+            return apply_recurse_lifted(ctx, std::forward<Args>(args)...);
         } else {
-            return result;
+            auto result = lambda(ctx, std::forward<Args>(args)...);
+
+            // Auto-wrap for TRANSFORM operations if result is not already a CudaTuple
+            if constexpr (op == operator_type::TRANSFORM) {
+                if constexpr (is_cuda_tuple_v<decltype(result)>) {
+                    return result;
+                } else {
+                    return wrap(result);
+                }
+            } else {
+                return result;
+            }
         }
+    }
+
+    // operator() delegate. Lets `args.apply_with_context(holder, ctx)` route
+    // through `apply()` (and thus through the monadic-lift dispatch) instead
+    // of calling `holder.lambda` directly, which would bypass the lift.
+    // task.cuh::apply_holder uses this for the monadic TRANSFORM path.
+    template<typename ContextType, typename... Args>
+    __host__ __device__ auto operator()(ContextType& ctx, Args&&... args) const {
+        return apply(ctx, std::forward<Args>(args)...);
     }
     
     // Apply without context (backward compatibility)
@@ -1278,6 +1602,138 @@ struct lambda_holder {
         } else {
             return result;
         }
+    }
+};
+
+// Holder for `.unwrap_present()` — monadic exit operator.
+//
+// Conceptually a fused filter+extract: drops every empty `Maybe<T>` element
+// and hands the unwrapped `T` to the next chain step. Has no user lambda;
+// the behavior is fixed by the operator's semantics.
+//
+// Type semantics:
+//   - Accepts exactly one arg, and that arg must satisfy `is_monadic_v` and
+//     `is_monad_plus_v` (we need a notion of "empty" to filter on).
+//   - Output type is the monad's `value_type`, threaded into downstream
+//     holders. So `Flow<Maybe<int>>::unwrap_present()` becomes `Flow<int>`.
+//
+// Fusion: fusable. The evaluator inlines the has_value() check inline with
+// the surrounding fused kernel, so empty inputs cost a branch and nothing
+// more.
+struct unwrap_present_holder {
+    static constexpr operator_type operation = operator_type::UNWRAP_PRESENT;
+    static constexpr bool fusable = true;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    using context_tag = task_path_context_tag;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context =
+        sizeof...(Args) == 1 &&
+        (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // Output type: the inner value of the single monadic arg, threaded into
+    // a CudaTuple<T> so it slots into the chain like a transform output.
+    template<typename Ctx, typename M>
+    using result_type_with_args = CudaTuple<
+        typename ::andes::monad_traits<std::remove_cv_t<std::remove_reference_t<M>>>::value_type>;
+
+    constexpr unwrap_present_holder() = default;
+
+    __host__ __device__ unwrap_present_holder(int /*ignored*/) {}  // for parity with lambda_holder ctor
+
+    // apply() is invoked by the evaluator's UNWRAP_PRESENT branch only on the
+    // has_value() path; the empty path is handled by the evaluator directly
+    // (it short-circuits to make_empty() before this is called).
+    template<typename ContextType, typename M>
+    __host__ __device__ auto apply(ContextType& /*ctx*/, M const& m) const {
+        return wrap(*m);
+    }
+};
+
+// Holder for `.unwrap_or(default)` — monadic exit operator that does NOT drop
+// empties. Instead emits the stored default value for any empty Maybe. Output
+// type is the monad's value_type; element count is preserved (no filtering).
+//
+// Fusable. Each call is `m.has_value() ? *m : default_value` — one branch,
+// no queue hops.
+template <typename DefaultType>
+struct unwrap_or_holder {
+    static constexpr operator_type operation = operator_type::UNWRAP_OR;
+    static constexpr bool fusable = true;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    using context_tag = task_path_context_tag;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+
+    DefaultType default_value;
+
+    unwrap_or_holder() = default;
+    __host__ __device__ unwrap_or_holder(DefaultType d) : default_value(d) {}
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context =
+        sizeof...(Args) == 1 &&
+        (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // Output type: the monad's inner value_type, threaded into a CudaTuple
+    // so the chain re-flattens it for the next holder.
+    template<typename Ctx, typename M>
+    using result_type_with_args = CudaTuple<
+        typename ::andes::monad_traits<std::remove_cv_t<std::remove_reference_t<M>>>::value_type>;
+
+    template<typename ContextType, typename M>
+    __host__ __device__ auto apply(ContextType& /*ctx*/, M const& m) const {
+        using InnerT = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<M>>>::value_type;
+        return wrap(m.has_value() ? *m : static_cast<InnerT>(default_value));
+    }
+
+    // operator() delegate so args.apply_with_context(holder, ctx) — the
+    // default lambda-less route in apply_holder — finds it.
+    template<typename ContextType, typename M>
+    __host__ __device__ auto operator()(ContextType& ctx, M const& m) const {
+        return apply(ctx, m);
+    }
+};
+
+// Holder for `.wrap_in<M>()` — monadic entry operator that lifts each plain
+// T into M<T> via `monad_traits<M<T>>::pure(x)`. The template-template
+// parameter constrains it to monads of shape `M<T>` (single value type);
+// multi-parameter monads (Expected, State) need their own entry helpers.
+template <template <typename> class MTmpl>
+struct wrap_in_holder {
+    static constexpr operator_type operation = operator_type::WRAP_IN;
+    static constexpr bool fusable = true;
+    static constexpr size_t metadata_slot = (size_t)-1;
+    static constexpr uint32_t block_size = 1;
+    using context_tag = task_path_context_tag;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+
+    constexpr wrap_in_holder() = default;
+    __host__ __device__ wrap_in_holder(int /*ignored*/) {}
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = sizeof...(Args) == 1;
+
+    template<typename Ctx, typename T>
+    using result_type_with_args = CudaTuple<MTmpl<T>>;
+
+    template<typename ContextType, typename T>
+    __host__ __device__ auto apply(ContextType& /*ctx*/, T x) const {
+        return wrap(::andes::monad_traits<MTmpl<T>>::pure(x));
+    }
+
+    template<typename ContextType, typename T>
+    __host__ __device__ auto operator()(ContextType& ctx, T x) const {
+        return apply(ctx, x);
     }
 };
 
@@ -1305,9 +1761,90 @@ struct for_each_holder {
 
     __host__ __device__ for_each_holder(LambdaType lam) : lambda(lam) {}
 
+    // ── Monadic dispatch (single MonadPlus arg) ───────────────────────────
+    // User lambda takes the unwrapped value type and returns DIMS<N>. Empty
+    // input spawns zero children — uses the DIMS default-init, which yields
+    // a zero-sized DIMS so the host-side for_each branch's get_size() == 0
+    // check kicks in. Requires MonadPlus so "empty" is well-defined.
+    template<typename... Args>
+    static constexpr bool lift_for_each_dispatch_v =
+        sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>)
+        && (... && ::andes::is_monad_plus_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    template<typename Ctx, typename... Args>
+    struct is_callable_impl {
+    private:
+        template<typename L, typename C, typename... A>
+        static auto test(int) -> decltype(std::declval<L>()(std::declval<C&>(), std::declval<A>()...), std::true_type{});
+        template<typename, typename, typename...>
+        static std::false_type test(...);
+    public:
+        static constexpr bool value = decltype(test<LambdaType, Ctx, Args...>(0))::value;
+    };
+
+    // Variadic primary + single-arg specialization, same pattern as the
+    // lambda_holder version. The primary keeps the type name resolvable for
+    // non-single-arg Args so lazy_callable_select can short-circuit before
+    // instantiation.
+    template<typename Ctx, typename... Args>
+    struct is_callable_lifted_impl {
+        static constexpr bool value = false;
+    };
+
+    template<typename Ctx, typename M>
+    struct is_callable_lifted_impl<Ctx, M> {
+        static constexpr bool value = is_callable_impl<Ctx,
+            typename ::andes::monad_traits<std::remove_cv_t<std::remove_reference_t<M>>>::value_type>::value;
+    };
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context =
+        ::andes::lazy_callable_select<
+            lift_for_each_dispatch_v<Args...>,
+            is_callable_impl<Ctx, Args...>,
+            is_callable_lifted_impl<Ctx, Args...>>::value;
+
+    template<typename DimsT, size_t... Is>
+    __host__ __device__ static DimsT make_zero_dims_impl(std::index_sequence<Is...>) {
+        return DimsT(((void)Is, uint64_t{0})...);
+    }
+
+    template<typename DimsT, uint32_t N>
+    __host__ __device__ static DimsT make_zero_dims_arity(std::integral_constant<uint32_t, N>) {
+        return make_zero_dims_impl<DimsT>(std::make_index_sequence<N>{});
+    }
+
+    template<typename ContextType, typename M_>
+    __host__ __device__ auto apply_lifted(ContextType& ctx, M_ const& m) const {
+        using DimsT = decltype(lambda(ctx, *m));
+        if (m.has_value()) {
+            return lambda(ctx, *m);
+        } else {
+            // DIMS<N> has no default ctor; build an N-zero instance from the
+            // arity baked into DimsT. The user's for_each handler interprets
+            // zero-sized dims as "no children to spawn", same as the
+            // non-monadic .may_be_empty() path.
+            return make_zero_dims_arity<DimsT>(
+                std::integral_constant<uint32_t,
+                    sizeof(decltype(std::declval<DimsT>().dimensions)) / sizeof(uint64_t)>{});
+        }
+    }
+
     template<typename ContextType, typename... Args>
     __host__ __device__ auto apply(ContextType& ctx, Args&&... args) const {
-        return lambda(ctx, std::forward<Args>(args)...);
+        if constexpr (lift_for_each_dispatch_v<Args...>) {
+            return apply_lifted(ctx, std::forward<Args>(args)...);
+        } else {
+            return lambda(ctx, std::forward<Args>(args)...);
+        }
+    }
+
+    // operator() delegate so the apply_holder default path routes the lifted
+    // case through apply().
+    template<typename ContextType, typename... Args>
+    __host__ __device__ auto operator()(ContextType& ctx, Args&&... args) const {
+        return apply(ctx, std::forward<Args>(args)...);
     }
 };
 
@@ -1379,18 +1916,52 @@ struct device_subflow_holder {
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
     using context_tag = task_path_context_tag;
-    
+
     using lambda_type = LambdaType;
-    
+
     LambdaType lambda;
-    
+
     __host__ __device__ device_subflow_holder(LambdaType f) : lambda(f) {}
-    
+
     template<typename Ctx, typename... Args>
     static constexpr bool is_callable_with_context = true;
-    
+
+    // Monadic dispatch flag — same shape as the other operators: a
+    // single Maybe-arg input means the user lambda is written against
+    // the unwrapped value type. Empty short-circuits the whole step
+    // (no future allocated). Present unwraps T and the lambda still
+    // returns DeviceFuture<U>* — the inner future type drives the
+    // downstream chain.
+    template<typename... Args>
+    static constexpr bool lift_device_subflow_dispatch_v =
+        sizeof...(Args) == 1
+        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
+
+    // Variadic primary fallback — never reached because the
+    // std::conditional_t below gates on lift_device_subflow_dispatch_v.
     template<typename Ctx, typename... Args>
-    using result_type_with_args = decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<Args>()...));
+    struct result_dispatch_plain {
+        using type = decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<Args>()...));
+    };
+
+    template<typename Ctx, typename... Args>
+    struct result_dispatch_lifted_devsub {
+        using type = void;  // unreachable fallback
+    };
+
+    template<typename Ctx, typename M>
+    struct result_dispatch_lifted_devsub<Ctx, M> {
+        using M_clean = std::remove_cv_t<std::remove_reference_t<M>>;
+        using InnerT = typename ::andes::monad_traits<M_clean>::value_type;
+        using type = decltype(std::declval<LambdaType>()(std::declval<Ctx&>(), std::declval<InnerT>()));
+    };
+
+    template<typename Ctx, typename... Args>
+    using result_type_with_args = typename std::conditional_t<
+        lift_device_subflow_dispatch_v<Args...>,
+        result_dispatch_lifted_devsub<Ctx, Args...>,
+        result_dispatch_plain<Ctx, Args...>
+    >::type;
     
     // Validate return type at instantiation — catches 'auto' returns
     template<typename Ctx, typename... Args>
@@ -1641,7 +2212,66 @@ public:
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
-    
+
+    /**
+     * @brief Exit a monadic chain: drop empty elements, hand through the inner value.
+     *
+     * `Flow<Maybe<T>>::unwrap_present()` becomes `Flow<T>`. Empty `Maybe<T>`
+     * elements are filtered out; present elements are unwrapped and passed
+     * along. The operator requires that the incoming type is monadic with a
+     * notion of "empty" (i.e. satisfies both `is_monadic_v` and
+     * `is_monad_plus_v`); the check fires inside the evaluator's
+     * `is_callable_with_context` SFINAE.
+     *
+     * Fusable: the has_value() check inlines with surrounding transform/filter
+     * steps, so empty inputs cost a branch and nothing more.
+     */
+    __host__ __device__ auto unwrap_present() {
+        auto holder = unwrap_present_holder{};
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Exit a monadic chain by replacing empties with a default.
+     *
+     * `Flow<Maybe<T>>::unwrap_or(d)` becomes `Flow<T>` where each empty
+     * `Maybe` becomes `d` and each present value is unwrapped. No filtering
+     * — element count is preserved.
+     */
+    template<typename DefaultType>
+    __host__ __device__ auto unwrap_or(DefaultType default_value) {
+        auto holder = unwrap_or_holder<DefaultType>{default_value};
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Enter a monadic chain by wrapping each value via M::pure().
+     *
+     * Usage: `.wrap_in<andes::Maybe>()`. The template-template parameter
+     * names the target monad. Subsequent transform/filter steps are then
+     * implicitly lifted by the lambda_holder dispatch.
+     */
+    template<template<typename> class MTmpl>
+    __host__ __device__ auto wrap_in() {
+        auto holder = wrap_in_holder<MTmpl>{};
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
     // Filter with op_builder
     template<typename F, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock>
     __host__ __device__ auto filter(op_builder<F, BlockSize, MinBlock, MaxBlock> builder) {

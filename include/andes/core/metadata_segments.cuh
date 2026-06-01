@@ -708,6 +708,15 @@ private:
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();
             return InjHolder{orig_holder.lambda, orig_holder.selector};
+        } else if constexpr (InjHolder::operation == operator_type::UNWRAP_PRESENT
+                             || InjHolder::operation == operator_type::WRAP_IN) {
+            // Lambda-less; default-construct.
+            return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::UNWRAP_OR) {
+            // unwrap_or carries its default value (no lambda). Forward it.
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& orig_holder = orig.template get<orig_idx>();
+            return InjHolder{orig_holder.default_value};
         } else {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();

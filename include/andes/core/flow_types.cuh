@@ -353,11 +353,13 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::RECURSE, IsAsync
     template<typename... U>
     struct ChooseEffectiveArgs<CudaTuple<U...>> {
         static constexpr bool use_monadic = HolderT::template lift_recurse_dispatch_v<U...>;
-        template<bool, typename...> struct Pick { using type = CudaTuple<U...>; };
-        template<typename... V> struct Pick<true, V...> {
-            using type = CudaTuple<typename UnwrapOne<V>::type...>;
-        };
-        using type = typename Pick<use_monadic, U...>::type;
+        // UnwrapOne is PCT-gated on is_monadic_v so the unwrap branch is
+        // safe to mention even when use_monadic is false (it'll just yield
+        // the raw type for non-monadic Us).
+        using type = std::conditional_t<
+            use_monadic,
+            CudaTuple<typename UnwrapOne<U>::type...>,
+            CudaTuple<U...>>;
     };
     using EffectiveArgsTuple = typename ChooseEffectiveArgs<UnwrappedArgsTuple>::type;
 

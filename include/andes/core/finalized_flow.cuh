@@ -532,7 +532,33 @@ struct ComputeIntermediateResultImpl<Context, operator_type::RECURSE, Holder, Ar
     // Derive output from the body's return type (matches TRANSFORM). A
     // recurse body taking N args still produces a single result tuple, so
     // downstream ops see the body's return shape — not the input arity.
+    //
+    // Monadic-aware: a single Maybe-arg upstream is unwrapped to value_type
+    // before computing the body's return — matches the runtime unwrap in
+    // task.cuh's RECURSE branch (apply_recurse_lifted). Gated on
+    // lift_recurse_dispatch_v so non-monadic recurse with wrapped-arg
+    // lambdas (rare but legal) stays on the raw path.
     using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    // PCT-gated unwrap: value_type only accessed when T is monadic.
+    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
+    struct UnwrapOne { using type = T; };
+    template<typename T>
+    struct UnwrapOne<T, true> {
+        using type = typename ::andes::monad_traits<
+            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
+    };
+
+    template<typename Tup> struct ChooseEffectiveArgs;
+    template<typename... U>
+    struct ChooseEffectiveArgs<CudaTuple<U...>> {
+        static constexpr bool use_monadic = Holder::template lift_recurse_dispatch_v<U...>;
+        using type = std::conditional_t<
+            use_monadic,
+            CudaTuple<typename UnwrapOne<U>::type...>,
+            CudaTuple<U...>>;
+    };
+    using EffectiveArgsTuple = typename ChooseEffectiveArgs<UnwrappedArgsTuple>::type;
 
     template<typename UnwrappedTuple>
     struct ComputeResult;
@@ -545,7 +571,7 @@ struct ComputeIntermediateResultImpl<Context, operator_type::RECURSE, Holder, Ar
         using type = typename EnsureCudaTuple<raw_result>::type;
     };
 
-    using type = typename ComputeResult<UnwrappedArgsTuple>::type;
+    using type = typename ComputeResult<EffectiveArgsTuple>::type;
 };
 
 // Monadic-aware: a single Maybe-arg from the parent chain is unwrapped to

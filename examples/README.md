@@ -50,6 +50,23 @@ cmake --build . --target simple_transform_chain
 | `print_flow_with_subflow` | The same, with a nested subflow — useful for verifying fusion boundaries. |
 | `autotune_example` | Annotating operations with `.block_range<Min, Max>()` so `scripts/autotune.py` can sweep block sizes. |
 
+### Showcase
+
+Larger, visually striking examples — each one is self-contained and shows
+off a different mix of Andes operators on a non-trivial workload. Most
+write a PPM image; one emits a video as a sequence of PPM frames (encode
+with `ffmpeg -framerate 30 -i frames/frame_%06d.ppm -pix_fmt yuv420p out.mp4`).
+
+| Example | Andes structure | Output |
+|---|---|---|
+| `adaptive_mandelbrot` | `.recurse()` subdivides image tiles by escape-time variance; uniform regions flood-fill. One root task spawns the entire subdivision tree on-device. | `mandelbrot.ppm` |
+| `mandelbrot_zoom_wave` | A 120 s / 1080² double-precision deep zoom into the Seahorse Valley. Single `.wave()`: each generation is one wave, the selector advances frame state and tail-launches — the whole 3600-frame animation is one `launch_tasks()`. | `mandel_frames/frame_*.ppm` |
+| `sdf_ray_marcher` | `for_each(W*H) → transform`: one task per pixel marches, shades, applies glossy/metallic Blinn-Phong, single-bounce reflection for the metal torus. | `raymarch.ppm` |
+| `deterministic_billion_histogram` | `deterministic_reduce(sum_reducer<float>)` over 1 B on-the-fly pseudo-random events. Runs twice and asserts the float sum is bit-identical across runs. | stdout + exit code |
+| `adaptive_mesh_refinement` | 2D quadtree AMR via `.recurse()`. Cells split where the field has high gradient; each leaf paints its rectangle directly into the output image, with 1-px borders showing the quadtree structure. | `amr.ppm` |
+| `game_of_life` | Conway's CA simulated entirely inside one `.wave()` chain. Each generation is one wave; the selector advances `gen` and tail-launches the next. Age-based colouring. | `gol_frames/frame_*.ppm` |
+| `marching_cubes` | 3D isosurface extraction over a metaball field. `for_each(NX*NY*NZ)` → `transform`: one task per cube, looks up the standard MC tables, emits 0–5 triangles into a managed vertex buffer via atomic append. | `mesh.obj` |
+
 ## Output Convention
 
 Each example prints its computed result and the expected value, and returns 0 on success or 1 on failure:

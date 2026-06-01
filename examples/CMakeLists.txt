@@ -21,3 +21,12 @@ ConfigureExecutableAndes(print_flow_with_subflow "${CMAKE_CURRENT_SOURCE_DIR}/pr
 
 # Autotuning example
 ConfigureExecutableAndes(autotune_example "${CMAKE_CURRENT_SOURCE_DIR}/autotune_example.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Showcase examples — non-trivial workloads that demonstrate Andes' power.
+ConfigureExecutableAndes(adaptive_mandelbrot "${CMAKE_CURRENT_SOURCE_DIR}/adaptive_mandelbrot.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(sdf_ray_marcher "${CMAKE_CURRENT_SOURCE_DIR}/sdf_ray_marcher.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(deterministic_billion_histogram "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_billion_histogram.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(adaptive_mesh_refinement "${CMAKE_CURRENT_SOURCE_DIR}/adaptive_mesh_refinement.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(mandelbrot_zoom_wave "${CMAKE_CURRENT_SOURCE_DIR}/mandelbrot_zoom_wave.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(game_of_life "${CMAKE_CURRENT_SOURCE_DIR}/game_of_life.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(marching_cubes "${CMAKE_CURRENT_SOURCE_DIR}/marching_cubes.cu" "${CMAKE_CURRENT_BINARY_DIR}")

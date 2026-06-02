@@ -686,7 +686,10 @@ struct MMSCCombine {
     }
 };
 struct MMSCCommit {
-    __device__ void operator()(MinMaxSumCount* dst, MinMaxSumCount v) const {
+    // deterministic_reduce never invokes this commit path, but make_reducer
+    // requires a commit op — [[maybe_unused]] silences the "declared but never
+    // referenced" (#177-D) warning for the uninstantiated operator().
+    [[maybe_unused]] __device__ void operator()(MinMaxSumCount* dst, MinMaxSumCount v) const {
         // Slow CAS-loop commit; deterministic_reduce never invokes this path,
         // but the reducer interface requires a commit op.
         unsigned long long* up = reinterpret_cast<unsigned long long*>(dst);

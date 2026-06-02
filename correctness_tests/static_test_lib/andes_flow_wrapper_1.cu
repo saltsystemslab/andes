@@ -210,9 +210,7 @@ int test_fusion_true_and_false() {
     // Pattern: [T, T, R] -> Expected: 1 group of size 3 (reduce ends the group)
     auto f1 = [] __host__ __device__ (int x) { return x * 2; };
     auto f2 = [] __host__ __device__ (int x) { return x + 1; };
-    auto f3 = [] __host__ __device__ (int x) { return x - 1; };
-    
-    (void)f3;
+
     auto chain = flow<void>{nullptr}.transform(f1).transform(f2).reduce(FusionTestReducerStub{}).to_chain();
     auto fused = fusion(chain);
     
@@ -232,11 +230,6 @@ int test_fusion_true_and_false() {
 
 int test_fusion_all_false() {
     // Pattern: [R, R, R] -> Expected: 3 groups of size 1 each
-    auto f1 = [] __host__ __device__ (int x) { return x * 2; };
-    auto f2 = [] __host__ __device__ (int x) { return x + 1; };
-    auto f3 = [] __host__ __device__ (int x) { return x - 1; };
-    
-    (void)f1; (void)f2; (void)f3;
     auto chain = flow<void>{nullptr}.reduce(FusionTestReducerStub{}).reduce(FusionTestReducerStub{}).reduce(FusionTestReducerStub{}).to_chain();
     const auto fused = fusion(chain);
     
@@ -260,11 +253,9 @@ int test_fusion_break_in_middle() {
     // Pattern: [T, T, R, T, T] -> Expected: 2 groups of sizes 3, 2
     auto f1 = [] __host__ __device__ (int x) { return x * 2; };
     auto f2 = [] __host__ __device__ (int x) { return x + 1; };
-    auto f3 = [] __host__ __device__ (int x) { return x - 1; };
     auto f4 = [] __host__ __device__ (int x) { return x * 3; };
     auto f5 = [] __host__ __device__ (int x) { return x + 2; };
-    
-    (void)f3;
+
     auto chain = flow<void>{nullptr}.transform(f1).transform(f2).reduce(FusionTestReducerStub{}).transform(f4).transform(f5).to_chain();
     auto fused = fusion(chain);
     
@@ -287,13 +278,10 @@ int test_fusion_break_in_middle() {
 int test_fusion_variety() {
     // Pattern: [T, R, T, T, R, T] -> Expected: 4 groups of sizes 2, 1, 3, 1
     auto f1 = [] __host__ __device__ (int x) { return x * 2; };
-    auto f2 = [] __host__ __device__ (int x) { return x + 1; };
     auto f3 = [] __host__ __device__ (int x) { return x - 1; };
     auto f4 = [] __host__ __device__ (int x) { return x * 3; };
-    auto f5 = [] __host__ __device__ (int x) { return x + 2; };
     auto f6 = [] __host__ __device__ (int x) { return x - 2; };
-    
-    (void)f2; (void)f5;
+
     auto chain = flow<void>{nullptr}.transform(f1).reduce(FusionTestReducerStub{}).transform(f3).transform(f4).reduce(FusionTestReducerStub{}).transform(f6).to_chain();
     auto fused = fusion(chain);
     
@@ -336,8 +324,6 @@ int test_fusion_single_true() {
 
 int test_fusion_single_false() {
     // Pattern: [R] -> Expected: 1 group of size 1
-    auto f1 = [] __host__ __device__ (int x) { return x * 2; };
-    (void)f1;
     auto chain = flow<void>{nullptr}.reduce(FusionTestReducerStub{}).to_chain();
     auto fused = fusion(chain);
     
@@ -349,11 +335,9 @@ int test_fusion_single_false() {
 
 int test_fusion_starts_with_false() {
     // Pattern: [R, T, T] -> Expected: 2 groups of sizes 1, 2
-    auto f1 = [] __host__ __device__ (int x) { return x * 2; };
     auto f2 = [] __host__ __device__ (int x) { return x + 1; };
     auto f3 = [] __host__ __device__ (int x) { return x - 1; };
-    
-    (void)f1;
+
     auto chain = flow<void>{nullptr}.reduce(FusionTestReducerStub{}).transform(f2).transform(f3).to_chain();
     auto fused = fusion(chain);
     
@@ -367,11 +351,8 @@ int test_fusion_starts_with_false() {
 int test_fusion_alternating() {
     // Pattern: [T, R, T, R] -> Expected: 2 groups of sizes 2, 2
     auto f1 = [] __host__ __device__ (int x) { return x * 2; };
-    auto f2 = [] __host__ __device__ (int x) { return x + 1; };
     auto f3 = [] __host__ __device__ (int x) { return x - 1; };
-    auto f4 = [] __host__ __device__ (int x) { return x * 3; };
-    
-    (void)f2; (void)f4;
+
     auto chain = flow<void>{nullptr}.transform(f1).reduce(FusionTestReducerStub{}).transform(f3).reduce(FusionTestReducerStub{}).to_chain();
     auto fused = fusion(chain);
     

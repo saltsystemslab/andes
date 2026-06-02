@@ -413,9 +413,11 @@ int run_for_each_pipeline(Maybe<int> input, int& out_counter) {
     cudaDeviceSynchronize();
 
     // Maybe<int> input → for_each (lifted; empty → spawn 0) → ChildCounterBump
-    // per spawned child task.
+    // per spawned child task. An empty Maybe spawns 0 children, so the
+    // for_each must be marked .may_be_empty() (the ForEachEmpty case yields
+    // DIMS 0, which otherwise trips the framework's empty-dims assertion).
     auto test_flow = flow(executor)
-        .for_each(SpawnDoubleAsChildren{})
+        .for_each(for_each_builder(SpawnDoubleAsChildren{}).may_be_empty())
         .transform(ChildCounterBump{d_counter});
 
     auto finalized = test_flow.finalize();

@@ -22,7 +22,7 @@ namespace agg_tree_node_ut {
 void ensure_allocator() {
     static bool initialized = false;
     if (!initialized) {
-        andes_test_init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
         initialized = true;
     }

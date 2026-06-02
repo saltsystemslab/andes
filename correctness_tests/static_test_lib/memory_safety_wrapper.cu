@@ -8,9 +8,11 @@
 #include <cstdio>
 #include <cuda_runtime.h>
 
-// 1 GiB pool — small enough that the tracker stays bounded even when
-// ANDES_TRACK_ALLOCS is on (with default min_alloc=32, load=2 -> 1 GiB managed).
-static constexpr uint64_t POOL_BYTES = 1ULL * 1024 * 1024 * 1024;
+// 8 GiB pool — matches the project-wide floor (the allocator's perf rewrite
+// trades higher memory use for speed, so every test now boots at least 8 GiB).
+// Note: with ANDES_TRACK_ALLOCS on, the tracker's managed-memory table scales
+// with pool size (default min_alloc=32, load=2 -> ~8 GiB managed).
+static constexpr uint64_t POOL_BYTES = 8ULL * 1024 * 1024 * 1024;
 
 extern "C" int memsafe_poison_enabled() {
 #ifdef ANDES_POISON

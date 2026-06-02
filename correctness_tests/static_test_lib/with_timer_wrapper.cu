@@ -13,7 +13,7 @@ using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 static void ensure_allocator_initialized() {
     static bool initialized = false;
     if (!initialized) {
-        andes_test_init_global_allocator(512ULL * 1024 * 1024, 42);
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
         initialized = true;
     }
 }

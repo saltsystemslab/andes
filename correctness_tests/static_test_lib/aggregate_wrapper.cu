@@ -23,7 +23,7 @@ inline void ensure_allocator_aggregate() {
     if (!allocator_initialized) {
         printf("Initializing allocator...\n");
         // Removed gpu_error::init_gpu_log - using andes_assert now
-        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        andes_test_init_global_allocator(16ULL * 1024 * 1024 * 1024, 42);
         #ifndef NDEBUG
         cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
         #endif

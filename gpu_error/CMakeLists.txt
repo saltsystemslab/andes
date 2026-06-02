@@ -49,7 +49,9 @@ include(cmake/ConfigureExecutable.cmake)
 CPMAddPackage(
   NAME gallatin
   GITHUB_REPOSITORY saltsystemslab/gallatin
-  GIT_TAG origin/inlined_commands
+  # Keep in sync with the top-level andes pin (CPM dedups by package name, so
+  # whichever configures first wins — they must agree).
+  GIT_TAG origin/main
 )
 
 ## Package Target

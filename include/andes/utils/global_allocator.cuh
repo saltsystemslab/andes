@@ -290,7 +290,7 @@ __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t seed, bo
   if (global_gallatin_singleton::read_instance() != nullptr) return;
 
   printf("Init Gallatin\n");
-  // Upstream gallatin (origin/inlined_commands) dropped the seed parameter;
+  // Upstream gallatin (origin/main) dropped the seed parameter;
   // keep the wrapper signature stable but ignore it internally.
   (void)seed;
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
@@ -586,7 +586,7 @@ __host__ inline void print_global_stats(){
 }
 
 __host__ inline void init_global_allocator_host(uint64_t num_bytes, uint64_t seed, bool print_info=true){
-  // Upstream gallatin (origin/inlined_commands) dropped the seed parameter;
+  // Upstream gallatin (origin/main) dropped the seed parameter;
   // keep the wrapper signature stable but ignore it internally.
   (void)seed;
   global_allocator_type* local_copy = global_allocator_type::generate_on_device_host(num_bytes, print_info);
@@ -638,7 +638,7 @@ __host__ inline void print_global_stats_host(){
 
 __host__ inline void init_global_allocator_combined(uint64_t num_bytes, uint64_t host_bytes, uint64_t seed, bool print_info=true){
   printf("Init Gallatin\n");
-  // Upstream gallatin (origin/inlined_commands) dropped the seed parameter;
+  // Upstream gallatin (origin/main) dropped the seed parameter;
   // keep the wrapper signature stable but ignore it internally.
   (void)seed;
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);

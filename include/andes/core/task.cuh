@@ -923,7 +923,36 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
                 // reducer's operator() (which would atomically commit too early).
                 if (block_rank == 0) {
                     auto val = local_args.template get<0>();
-                    local_accum = reducer_wrapper_type::combine(local_accum, val);
+                    using val_t = std::decay_t<decltype(val)>;
+                    if constexpr (is_device_future_ptr<val_t>::value) {
+                        // A SUBFLOW / DEVICE_SUBFLOW continuation delivers its
+                        // result as a DeviceFuture<...>* argument rather than a
+                        // resolved value. Unwrap it before combining — mirrors
+                        // apply_flattened_impl's future unwrap on the non-fast
+                        // (member-operator) reduce path. The continuation only
+                        // runs once FlowTask::ready() observes the future ready,
+                        // so the read is safe.
+                        andes_assert(val != nullptr && val->is_ready(),
+                            "DeviceFuture not ready in typed_reduce_kernel standalone reduce; "
+                            "subflow result was consumed before it resolved\n");
+                        // resolve_arg returns the future's whole result pack
+                        // (a CudaTuple<Ts...>). This fast path only runs for
+                        // commit+combine reducers, which take exactly one
+                        // value_type input — the chain flattens any multi-value
+                        // subflow result and the wrapper rejects multi-arg, so
+                        // a fast reducer's future always carries that single
+                        // value_type as a 1-element pack. get<0>() unwraps it
+                        // (combine() wants value_type, not a 1-tuple of it).
+                        // Multi-arg fan-in uses the legacy accumulate() reducer,
+                        // which runs on the non-fast apply_flattened path.
+                        local_accum = reducer_wrapper_type::combine(
+                            local_accum, resolve_arg(val).template get<0>());
+                        // Eagerly reclaim the flow-managed future, matching
+                        // free_consumed_device_futures() in the non-fast path.
+                        free_consumed_device_future(val);
+                    } else {
+                        local_accum = reducer_wrapper_type::combine(local_accum, val);
+                    }
                 }
             } else {
                 auto& transform_lambda = kargs.holder_chain.holders.template get<0>().lambda;

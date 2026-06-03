@@ -11,6 +11,7 @@
 #include <andes/core/task_executor.cuh>
 #include "gallatin_allocator_inst.h"
 #include <andes/operations/reducer_wrapper.cuh>
+#include <andes/operations/lambda_reducer.cuh>
 #include <stdio.h>
 
 using namespace andes;
@@ -77,6 +78,58 @@ struct SumReducer {
         unsigned int old = atomicCAS((unsigned int*)&finalized, 0, 1);
         return (old == 0);
     }
+};
+
+// Fast-path reducer: static identity/combine/commit (NOT a member operator()).
+// This is the reducer *kind* that .reduce() auto-wraps in ReducerWrapper<> and
+// that the user's failing autotune example used. Distinct from SumReducer above,
+// which is the legacy member-operator()/get_result() form.
+struct FastSum {
+    using value_type = int;
+    __host__ __device__ static int identity() { return 0; }
+    __device__ static int combine(int a, int b) { return a + b; }
+    __device__ static void commit(int* p, int v) { atomicAdd(p, v); }
+};
+
+// ── Type-coverage helpers for subflow -> fast-path reduce ──────────────────
+// Subflow body transforms that retype the int per-element value (1..10 after
+// GetTid) into the reducer's value_type, so the subflow's DeviceFuture carries
+// that type into typed_reduce_kernel's combine().
+struct ToU64        { template<typename C> __device__ CudaTuple<uint64_t> operator()(C&, int x) const { return wrap((uint64_t)x); } };
+struct ToU32        { template<typename C> __device__ CudaTuple<uint32_t> operator()(C&, int x) const { return wrap((uint32_t)x); } };
+struct ToFloatHalf  { template<typename C> __device__ CudaTuple<float>    operator()(C&, int x) const { return wrap(0.5f * (float)x); } };
+
+// A non-scalar (struct) value_type: stresses get<0>() pulling a struct out of
+// the future and combine()/commit() on it.
+struct Vec2 { int a; int b; };
+struct MakeVec2 { template<typename C> __device__ CudaTuple<Vec2> operator()(C&, int x) const { return wrap(Vec2{x, 2 * x}); } };
+struct Vec2Sum {
+    using value_type = Vec2;
+    __host__ __device__ static Vec2 identity() { return Vec2{0, 0}; }
+    __device__ static Vec2 combine(Vec2 a, Vec2 b) { return Vec2{a.a + b.a, a.b + b.b}; }
+    __device__ static void commit(Vec2* p, Vec2 v) { atomicAdd(&p->a, v.a); atomicAdd(&p->b, v.b); }
+};
+
+// Multi-arg: the subflow returns TWO values (a CudaTuple<int,int>). Fast-path
+// reducers (commit+combine) require a single value_type input, so multi-arg
+// fan-in uses a LEGACY reducer — a member operator()(ctx, a, b) + get_result()
+// — which runs on the non-fast pipeline (FlowTask::run -> apply_flattened),
+// the path that flattens the future's multi-element result into the reducer's
+// args. Returns a Vec2 so the result type is a plain struct.
+struct MakePair { template<typename C> __device__ CudaTuple<int, int> operator()(C&, int x) const { return wrap(x, 2 * x); } };
+struct PairReducerLegacy {
+    int sa = 0;
+    int sb = 0;
+    uint32_t fin = 0;
+    template<typename Ctx>
+    __device__ int operator()(Ctx&, int a, int b) {
+        atomicAdd(&sa, a);
+        atomicAdd(&sb, b);
+        return 0;  // pre-add value irrelevant; finalize is gated by try_finalize
+    }
+    __device__ Vec2 get_result() const { return Vec2{sa, sb}; }
+    __device__ static Vec2 default_value() { return Vec2{0, 0}; }
+    __device__ bool try_finalize() { return atomicCAS(&fin, 0u, 1u) == 0; }
 };
 
 struct GenerateRange {
@@ -348,6 +401,303 @@ int test_subflow_complicated() {
 
     TestExecutor::free_on_device(executor);
 
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// for_each → subflow → reduce: the reduce sits directly downstream of the
+// subflow at the *parent* level (distinct from test_subflow_reduce, where the
+// reduce lives inside the subflow, and from test_subflow_complicated, where a
+// for_each/transform separates the subflow from the reduce). Each of the N
+// for_each-spawned threads runs the subflow and produces one value; the parent
+// reduce must fan all N subflow results into a single sum.
+//
+//   for_each(10)            -> spawn logical tids 0..9
+//   transform(GetTid)       -> tid+1, i.e. 1..10
+//   subflow(transform +1)   -> 2..11   (one subflow per element)
+//   reduce(sum)             -> 2+3+...+11 = 65
+int test_subflow_then_reduce() {
+    ensure_subflow_allocator_initialized();
+
+    const uint32_t n_queues = 15;
+    const uint32_t tasks_per_queue = 10000;
+    const uint64_t blocks_in_pool = 100;
+    const uint64_t slots_per_block = 1024;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    // Inner subflow: x -> x+1
+    auto subflow_chain = flow(executor)
+        .transform(AddOne{});
+
+    // Parent: for_each -> per-thread distinct value -> subflow -> reduce sum
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})   // DIMS<1>(10)
+        .transform(GetTid{})         // 1..10
+        .subflow(subflow_chain)      // 2..11
+        .reduce(SumReducer{});
+
+    auto finalized_main = main_flow.finalize_with_result();
+    auto handle = finalized_main.submit(1);
+
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int value = handle.get();
+    printf("test_subflow_then_reduce: value=%d, expected=65\n", value);
+
+    bool success = (value == 65);
+
+    TestExecutor::free_on_device(executor);
+
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Variant: the subflow itself contains for_each -> reduce, so each parent
+// element's subflow takes several rounds and produces a reduced scalar; the
+// parent reduce then fans those in.
+//   inner:  for_each(10) -> GetTid(1..10) -> reduce(sum) = 55
+//   parent: for_each(10) -> subflow(inner) -> reduce(sum) = 10*55 = 550
+int test_subflow_then_reduce_nested() {
+    ensure_subflow_allocator_initialized();
+
+    TestExecutor* executor = TestExecutor::generate_on_device(20, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(GetTid{})
+        .reduce(SumReducer{});
+
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .subflow(inner)
+        .reduce(SumReducer{});
+
+    auto finalized_main = main_flow.finalize_with_result();
+    auto handle = finalized_main.submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int value = handle.get();
+    printf("test_subflow_then_reduce_nested: value=%d, expected=550\n", value);
+    bool success = (value == 550);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// The exact shape from the user's failing autotune example: subflow transforms
+// and the reduce are all wrapped in op(...).block_range<>(), and the reducer is
+// an explicitly-typed ReducerWrapper<FastSum> (not auto-wrapped). Pre-fix this
+// failed at compile in typed_reduce_kernel because the fast-path reduce fed the
+// subflow's DeviceFuture<int>* straight into combine(int,int).
+//   for_each(10) -> subflow(+1, *2) -> reduce(FastSum) = 10 * ((1+1)*2) = 40
+int test_subflow_then_reduce_autotune_shape() {
+    ensure_subflow_allocator_initialized();
+
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor)
+        .transform(op(AddOne{}).block_range<1, 8>())
+        .transform(op(MultiplyByTwo{}).block_range<1, 8>());
+
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .subflow(inner)
+        .reduce(op(ReducerWrapper<FastSum>{}).block_range<1, 4>());
+
+    auto finalized_main = main_flow.finalize_with_result();
+    auto handle = finalized_main.submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int value = handle.get();
+    printf("test_subflow_then_reduce_autotune_shape: value=%d, expected=40\n", value);
+    bool success = (value == 40);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Minimal isolation of the user's failing shape: a FAST-PATH reducer
+// (static identity/combine/commit, auto-wrapped in ReducerWrapper<>) directly
+// downstream of a subflow. The member-operator() reducer variants above all
+// compile + pass; this isolates whether the fast-path reducer *kind* is the
+// trigger.
+//   for_each(10) -> subflow(+1) -> reduce(FastSum) = 10*2 = 20
+int test_subflow_then_reduce_fastpath() {
+    ensure_subflow_allocator_initialized();
+
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto subflow_chain = flow(executor).transform(AddOne{});
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .subflow(subflow_chain)
+        .reduce(FastSum{});
+
+    auto finalized_main = main_flow.finalize_with_result();
+    auto handle = finalized_main.submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int value = handle.get();
+    printf("test_subflow_then_reduce_fastpath: value=%d, expected=20\n", value);
+    bool success = (value == 20);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ── Type/form coverage for subflow -> fast-path reduce ────────────────────
+// All share the shape: for_each(10) -> GetTid (1..10) -> subflow(retype) ->
+// reduce(<canned or struct reducer>). They exercise the DeviceFuture-unwrap
+// in typed_reduce_kernel across value_types and reducer forms.
+
+// uint64_t sum via canned LambdaReducer: sum(1..10) = 55.
+int test_subflow_reduce_u64_sum() {
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor).transform(ToU64{});
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(GetTid{})
+        .subflow(inner)
+        .reduce(andes::sum_reducer<uint64_t>());
+
+    auto handle = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t value = handle.get();
+    printf("test_subflow_reduce_u64_sum: value=%llu, expected=55\n", (unsigned long long)value);
+    bool success = (value == 55);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// float sum: sum(0.5 * (1..10)) = 0.5 * 55 = 27.5.
+int test_subflow_reduce_float_sum() {
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor).transform(ToFloatHalf{});
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(GetTid{})
+        .subflow(inner)
+        .reduce(andes::sum_reducer<float>());
+
+    auto handle = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    float value = handle.get();
+    printf("test_subflow_reduce_float_sum: value=%f, expected=27.5\n", value);
+    bool success = (value > 27.49f && value < 27.51f);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// int max via canned max_reducer: max(1..10) = 10.
+int test_subflow_reduce_max_int() {
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor).transform(PassThrough{});
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(GetTid{})
+        .subflow(inner)
+        .reduce(andes::max_reducer<int>());
+
+    auto handle = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int value = handle.get();
+    printf("test_subflow_reduce_max_int: value=%d, expected=10\n", value);
+    bool success = (value == 10);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// uint32_t min via canned min_reducer: min(1..10) = 1.
+int test_subflow_reduce_min_u32() {
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor).transform(ToU32{});
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(GetTid{})
+        .subflow(inner)
+        .reduce(andes::min_reducer<uint32_t>());
+
+    auto handle = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint32_t value = handle.get();
+    printf("test_subflow_reduce_min_u32: value=%u, expected=1\n", value);
+    bool success = (value == 1);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// struct value_type: the future carries a Vec2; combine sums both fields.
+//   a = sum(1..10) = 55, b = sum(2*(1..10)) = 110.
+int test_subflow_reduce_struct() {
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor).transform(MakeVec2{});
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(GetTid{})
+        .subflow(inner)
+        .reduce(Vec2Sum{});
+
+    auto handle = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    Vec2 value = handle.get();
+    printf("test_subflow_reduce_struct: a=%d (exp 55), b=%d (exp 110)\n", value.a, value.b);
+    bool success = (value.a == 55 && value.b == 110);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Multi-arg: subflow returns (x, 2x) for x in 1..10; the two-arg legacy reducer
+// sums both lanes. lane0 = sum(1..10) = 55, lane1 = sum(2..20) = 110.
+int test_subflow_reduce_multiarg() {
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor).transform(MakePair{});
+    auto main_flow = flow(executor)
+        .for_each(GenerateRange{})
+        .transform(GetTid{})
+        .subflow(inner)
+        .reduce(PairReducerLegacy{});
+
+    auto handle = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    Vec2 value = handle.get();
+    printf("test_subflow_reduce_multiarg: lane0=%d (exp 55), lane1=%d (exp 110)\n",
+           value.a, value.b);
+    bool success = (value.a == 55 && value.b == 110);
+    TestExecutor::free_on_device(executor);
     return success ? TEST_SUCCESS : TEST_FAILURE;
 }
 

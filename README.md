@@ -6,16 +6,16 @@
 
 ![Andes Logo](logo.jpg)
 
-**A library for recursive, device-side task graph construction on GPUs.**
+**A library for recursive, on-the-fly task graph construction on GPUs.**
 
-Andes brings functional programming patterns to GPU computing. Where existing frameworks require the host to build task graphs, Andes constructs and schedules work entirely on the device — tasks spawn tasks, subflows nest arbitrarily, and the entire execution proceeds without returning to the CPU.
+Andes brings functional programming patterns to GPU computing. You describe a pipeline on the host like any task-graph framework — but Andes can also grow that graph at runtime: tasks discover and spawn new work on the fly, directly on the device, without returning to the CPU.
 
 ## Why Andes?
 
-Traditional GPU programming requires the host to orchestrate every kernel launch. Even recent task-graph frameworks (CUDA Graphs, cuDAST/F) build their graphs on the host side. Andes takes a different approach: the task graph is constructed incrementally on the device as work executes.
+Most task-graph frameworks — CUDA Graphs, [CUDASTF](https://github.com/NVIDIA/cccl), and Andes included — let you assemble a graph on the host. Where Andes stands out is that the graph doesn't have to be fully known up front: tasks construct new pieces of it incrementally and discover them on the fly as work executes. `recurse()` lets a task re-submit itself to grow a computation to data-dependent depth, and `device_subflow()` builds and launches an entirely new flow from inside a running task — both with no host round-trip.
 
 This means:
-- **Device-side graph construction** — Tasks create new tasks without host involvement
+- **On-the-fly graph growth** — Tasks discover and spawn new work at runtime via `recurse()` and `device_subflow()`, no host involvement
 - **Recursive nesting** — Subflows within loops within subflows, to arbitrary depth
 - **Automatic fusion** — Adjacent operations compile into single kernels
 - **Functional composition** — Chain `.transform()`, `.filter()`, `.reduce()` into pipelines
@@ -181,7 +181,7 @@ Build output goes to `build/<preset-name>/` so multiple configurations coexist.
 Andes includes an autotuner that searches for optimal block sizes per operation:
 
 ```cpp
-auto pipeline = flow(sys.executor)
+auto pipeline = flow(executor)
     .for_each(SpawnTasks{})
     .transform(HeavyCompute{}).block_range<1, 256>()
     .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>());

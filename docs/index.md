@@ -1,8 +1,8 @@
 ![Andes Logo](../logo.jpg)
 
-**A library for recursive, device-side task graph construction on GPUs.**
+**A library for recursive, on-the-fly task graph construction on GPUs.**
 
-Andes brings functional programming patterns to GPU computing. Where existing frameworks require the host to build task graphs, Andes constructs and schedules work entirely on the device — tasks spawn tasks, subflows nest arbitrarily, and the entire execution proceeds without returning to the CPU.
+Andes brings functional programming patterns to GPU computing. You describe a pipeline on the host like any task-graph framework — but Andes can also grow that graph at runtime: tasks discover and spawn new work on the fly, directly on the device, without returning to the CPU. The standout primitives are `recurse()` (a task re-submits itself to data-dependent depth) and `device_subflow()` (build and launch a whole new flow from inside a running task).
 
 If you're new here, start with the [Quick Start](getting-started/quickstart.md) — it walks through a complete working program in about thirty lines. For the elevator pitch and an end-to-end "Skynet" example, see the [README on GitHub](https://github.com/SaltSystemsLab/andes#readme).
 
@@ -28,4 +28,4 @@ If you're new here, start with the [Quick Start](getting-started/quickstart.md) 
     - [Full API (Doxygen)](doxygen/html/index.html) — every class and function
 - **Tools & Examples**
     - [Autotuning](autotuning.md) — sweeping block sizes for your hardware
-    - [Examples](examples/index.md) — the fourteen runnable examples and what each shows
+    - [Examples](examples/index.md) — the runnable examples and what each shows

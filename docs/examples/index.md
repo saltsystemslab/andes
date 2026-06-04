@@ -1,6 +1,6 @@
 # Examples
 
-Andes ships fourteen single-file examples in `examples/`. Each one builds to a binary in `build/examples/` and prints a success/failure line, so they double as regression checks and as the shortest path to "show me code that works."
+Andes ships a set of single-file examples in `examples/`. Each one builds to a binary in `build/examples/` and prints a success/failure line, so they double as regression checks and as the shortest path to "show me code that works."
 
 ## Start here
 

@@ -15,7 +15,7 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/operations/lambda_reducer.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include <andes/utils/scoped_runtime.cuh>
 #include <stdio.h>
 
 using namespace andes;
@@ -28,7 +28,7 @@ struct OrCommit     { __device__         void     operator()(uint32_t* p, uint32
 }
 
 int main() {
-    andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+    andes::scoped_runtime rt(8ULL << 30);
     Exec* exec = Exec::builder()
         .max_threads_per_task(128)
         .tasks_per_queue(1000)
@@ -53,6 +53,5 @@ int main() {
     uint32_t result = handle.get();
     printf("OR of (1<<i) for i in 0..9 = 0x%X (expected 0x3FF)\n", result);
 
-    Exec::free_on_device(exec);
     return (result == 0x3FFu) ? 0 : 1;
 }

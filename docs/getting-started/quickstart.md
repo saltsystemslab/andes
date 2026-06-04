@@ -223,4 +223,4 @@ auto fused = flow(executor)
 - [Flow System concepts](../concepts/flow-system.md) — the mental model behind the builder
 - [Architecture](../concepts/architecture.md) — how rounds, queues, and CDP2 tail-launches fit together
 - [Flow Operators](../api/operators.md) — the full operator reference
-- [Examples](../examples/index.md) — fourteen runnable programs covering every operator
+- [Examples](../examples/index.md) — runnable programs covering every operator

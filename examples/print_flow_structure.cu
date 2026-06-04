@@ -4,12 +4,15 @@
 using namespace andes;
 
 int main() {
-    // Initialize allocator
-    andes::init_global_allocator(1ULL * 1024 * 1024 * 1024, 42);
-    
-    // Create executor
+    andes::scoped_runtime rt(8ULL << 30);
+
     using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
-    TestExecutor* executor = TestExecutor::generate_on_device(32, 100'000, 1'000, 1024);
+    TestExecutor* executor = TestExecutor::builder()
+        .max_threads_per_task(1u << 31)
+        .tasks_per_queue(100'000)
+        .pool_blocks(1'000)
+        .slots_per_block(1024)
+        .build();
     
     // Create a flow with various operations
     auto test_flow = flow(executor)
@@ -38,9 +41,6 @@ int main() {
 
     printf("And a flow with the close fused!\n");
     test_flow_fused.finalize_with_result().print();
-    
-    // Clean up
-    TestExecutor::free_on_device(executor);
     
     return 0;
 }

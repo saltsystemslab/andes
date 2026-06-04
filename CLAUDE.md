@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What Andes Is
 
-Andes is a header-only CUDA C++20 library for **device-side task graph construction**. Unlike CUDA Graphs or cuDAST/F (which build graphs on the host), Andes tasks spawn new tasks directly on the GPU — subflows nest arbitrarily, transforms and filters fuse automatically, and the executor runs entirely on-device until all work drains. The host's only involvement is a single `launch_tasks()` call.
+Andes is a header-only CUDA C++20 library for **device-side task graph construction**. Unlike CUDA Graphs or CUDASTF (which build graphs on the host), Andes tasks spawn new tasks directly on the GPU — subflows nest arbitrarily, transforms and filters fuse automatically, and the executor runs entirely on-device until all work drains. The host's only involvement is a single `launch_tasks()` call.
 
 ## Build & Test Commands
 

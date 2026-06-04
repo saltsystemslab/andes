@@ -27,7 +27,7 @@
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include <andes/utils/scoped_runtime.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 #include <stdio.h>
 
@@ -86,9 +86,14 @@ struct SumReducer {
 };
 
 int main() {
-    andes::init_global_allocator(16ULL * 1024 * 1024 * 1024, 42);
+    andes::scoped_runtime rt(16ULL << 30);
 
-    TestExecutor* executor = TestExecutor::generate_on_device(32, 10000000, 100000, 1024);
+    TestExecutor* executor = TestExecutor::builder()
+        .max_threads_per_task(1u << 31)
+        .tasks_per_queue(10000000)
+        .pool_blocks(100000)
+        .slots_per_block(1024)
+        .build();
 
     auto pipeline = flow(executor)
         .for_each(SpawnN{})                                          // step 0
@@ -106,6 +111,5 @@ int main() {
         h.get();
         #endif
 
-    TestExecutor::free_on_device(executor);
     return 0;
 }

@@ -56,23 +56,7 @@ int main() {
 }
 ```
 
-Build as many executors inside one scope as you need — every one created via `builder()` (or `generate_on_device`) is registered for cleanup. The scope frees them in reverse-construction order before tearing down the allocator.
-
-### Legacy: manual init/free
-
-The old API still works and is used throughout the test suite:
-
-```cpp
-andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, /*seed=*/42);
-auto* executor = MyExecutor::generate_on_device(
-    /*n_queues=*/32, /*tasks_per_queue=*/1'000'000'000,
-    /*blocks_in_pool=*/16384, /*slots_per_block=*/16384);
-
-// ... use executor ...
-
-MyExecutor::free_on_device(executor);
-andes::free_global_allocator();
-```
+Build as many executors inside one scope as you need — every one created via `builder()` is registered for cleanup. The scope frees them in reverse-construction order before tearing down the allocator.
 
 ### Builder defaults
 

@@ -1,7 +1,7 @@
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
-#include <andes/utils/global_allocator.cuh>
+#include <andes/utils/scoped_runtime.cuh>
 #include <andes/utils/andes_assert.cuh>
 #include <stdio.h>
 
@@ -29,9 +29,14 @@ int main() {
 
     #ifdef ANDES_DEBUG
 
-    andes::init_global_allocator(8ULL*1024*1024*1024, 42);
-    
-    TestExecutor* executor = TestExecutor::generate_on_device(3, 100, 10, 64);
+    andes::scoped_runtime rt(8ULL << 30);
+
+    TestExecutor* executor = TestExecutor::builder()
+        .max_threads_per_task(4)
+        .tasks_per_queue(100)
+        .pool_blocks(10)
+        .slots_per_block(64)
+        .build();
     
     auto flow1 = flow(executor)
         .transform(ValidateAndDouble{})
@@ -46,15 +51,13 @@ int main() {
     auto result1 = handle1.get();
     int value1 = result1;
     printf("Result: %d (expected 84)\n", value1);
-    
+
     // Test with invalid input (uncomment to see assertion failure)
     // printf("\nTesting with invalid input (-5)...\n");
     // auto handle2 = finalized.submit(-5);
     // executor->launch_tasks();
     // auto result2 = handle2.get();  // Will fail assertion
-    
-    TestExecutor::free_on_device(executor);
-    
+
     return (value1 == 84) ? 0 : 1;
 
     #else 

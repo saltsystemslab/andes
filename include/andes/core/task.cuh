@@ -569,6 +569,25 @@ __device__ void free_consumed_device_futures(ArgPack<ArgTypes...>& args) {
     free_consumed_device_futures_impl(args, std::make_index_sequence<sizeof...(ArgTypes)>{});
 }
 
+// Allocate + zero-init + register a flow-managed DeviceFuture of a concrete
+// type. Centralizes the malloc/memset/register sequence that the SUBFLOW and
+// WHILE_BODY handlers (and any future result producer) would otherwise
+// hand-roll identically — the duplication that lets initialization drift.
+// Zero-inits rather than constructs because the embedded CudaTuple result may
+// have no default constructor. Returns nullptr iff the allocator is exhausted;
+// callers assert.
+template<typename FutureValueType>
+__device__ FutureValueType* allocate_flow_future() {
+    void* mem = andes::global_malloc(sizeof(FutureValueType));
+    if (mem == nullptr) return nullptr;
+    auto* f = reinterpret_cast<FutureValueType*>(mem);
+    memset(f, 0, sizeof(FutureValueType));
+    f->ready = false;
+    f->flow_managed = true;
+    f->fw_slot = andes::register_framework_alloc(mem);
+    return f;
+}
+
 /**
  * @brief Extract dimension count from DIMS type
  * 
@@ -927,15 +946,13 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
                     if constexpr (is_device_future_ptr<val_t>::value) {
                         // A SUBFLOW / DEVICE_SUBFLOW continuation delivers its
                         // result as a DeviceFuture<...>* argument rather than a
-                        // resolved value. Unwrap it before combining — mirrors
-                        // apply_flattened_impl's future unwrap on the non-fast
+                        // resolved value. Route through the shared unwrap_future
+                        // chokepoint (ready-check + result deref) — the same
+                        // helper apply_flattened_impl uses on the non-fast
                         // (member-operator) reduce path. The continuation only
-                        // runs once FlowTask::ready() observes the future ready,
-                        // so the read is safe.
-                        andes_assert(val != nullptr && val->is_ready(),
-                            "DeviceFuture not ready in typed_reduce_kernel standalone reduce; "
-                            "subflow result was consumed before it resolved\n");
-                        // resolve_arg returns the future's whole result pack
+                        // runs once FlowTask::ready() observes the future ready.
+                        //
+                        // unwrap_future returns the future's whole result pack
                         // (a CudaTuple<Ts...>). This fast path only runs for
                         // commit+combine reducers, which take exactly one
                         // value_type input — the chain flattens any multi-value
@@ -946,7 +963,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
                         // Multi-arg fan-in uses the legacy accumulate() reducer,
                         // which runs on the non-fast apply_flattened path.
                         local_accum = reducer_wrapper_type::combine(
-                            local_accum, resolve_arg(val).template get<0>());
+                            local_accum, unwrap_future(val).template get<0>());
                         // Eagerly reclaim the flow-managed future, matching
                         // free_consumed_device_futures() in the non-fast path.
                         free_consumed_device_future(val);
@@ -1172,7 +1189,40 @@ public:
     FlowTask(FlowTask&& other) = default;
     FlowTask& operator=(const FlowTask& other) = default;
     FlowTask& operator=(FlowTask&& other) = default;
-    
+
+    // Create + defer the "continuation that waits on `future`" task for the
+    // next fused group. This is the identical wiring every future producer
+    // (SUBFLOW, DEVICE_SUBFLOW) uses when a downstream group exists: pack the
+    // future as the continuation's input, thread the reducer/future/carry/
+    // parent-reducer/is_first state through createNextTask, propagate the
+    // deterministic-reduce/aggregate view bookkeeping, and defer. Centralizing
+    // it keeps the 6-arg createNextTask call + 5-field det-view copy in one
+    // place so a producer can't wire it subtly wrong. The caller still owns the
+    // else/end-of-chain path (chained_future + reducer accounting), which
+    // differs per operation. Returns the deferred continuation task.
+    template<typename Ctx, typename FuturePtr>
+    __device__ GpuTaskBase* defer_future_continuation(Ctx& ctx, FuturePtr future) {
+        auto continuation_args = make_arg_pack(future);
+        auto* continuation_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+            continuation_args,
+            ctx.current_task->reducer_ptr,
+            this->future_ptr,
+            ctx.current_task->carry_ptr,
+            ctx.current_task->parent_reducer_ptr,
+            ctx.is_first);
+        andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for future continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+        // Propagate deterministic_reduce/aggregate view + chain state so a
+        // downstream DET_REDUCE/DET_AGGREGATE can find its slot. At most one of
+        // det_view_array / det_aggregate_view is non-null in any given flow.
+        continuation_task->det_view_array     = ctx.current_task->det_view_array;
+        continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
+        continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+        continuation_task->det_subtask_count  = ctx.det_subtask_count;
+        continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
+        ctx.executor->defer(continuation_task);
+        return continuation_task;
+    }
+
     // Static method to construct FlowTask on device with proper vtable
     static FlowTask* copy_to_device(HolderChainType holder_chain, ArgPack<Args...> args, std::remove_reference_t<TaskPathType>* task_path_ptr = nullptr, DIMS<N_DIMS> dims = DIMS<N_DIMS>(1)) {
         FlowTask* d_task;
@@ -2251,14 +2301,8 @@ public:
                 // Allocate DeviceFuture for subflow result
                 using FutureType = typename TupleToDeviceFuture<subflow_result_type>::type;
                 using FutureValueType = typename std::remove_pointer<FutureType>::type;
-                void* future_mem = andes::global_malloc(sizeof(FutureValueType));
-                auto* subflow_future = reinterpret_cast<FutureValueType*>(future_mem);
-                // Zero out memory and set flow_managed flag
-                // Don't call constructor since CudaTuple may not have default constructor
-                memset(subflow_future, 0, sizeof(FutureValueType));
-                subflow_future->ready = false;
-                subflow_future->flow_managed = true;
-                subflow_future->fw_slot = andes::register_framework_alloc(future_mem);
+                auto* subflow_future = allocate_flow_future<FutureValueType>();
+                andes_assert(subflow_future != nullptr, "global_malloc returned nullptr for SUBFLOW DeviceFuture (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
                 // Create the first task with current args and the future.
                 // For monadic-subflow-present, unwrap the Maybe so the inner
@@ -2315,31 +2359,7 @@ public:
 
                 // Create continuation task - it will read from the future when it runs
                 if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
-                    // Pass the future as args - continuation will read from it
-                    auto continuation_args = make_arg_pack(subflow_future);
-                    auto* continuation_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        continuation_args,
-                        ctx.current_task->reducer_ptr,  // Pass reducer to continuation
-                        this->future_ptr,
-                        ctx.current_task->carry_ptr,  // Pass carry_ptr to continuation
-                        ctx.current_task->parent_reducer_ptr,  // Pass parent reducer
-                        ctx.is_first
-                    );
-
-                    andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for SUBFLOW continuation (parent TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
-
-                    // Propagate deterministic_reduce/aggregate view + chain
-                    // state so the downstream DET_REDUCE/DET_AGGREGATE can
-                    // find its slot. At most one of det_view_array /
-                    // det_aggregate_view is non-null in any given flow.
-                    continuation_task->det_view_array     = ctx.current_task->det_view_array;
-                    continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
-                    continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                    continuation_task->det_subtask_count  = ctx.det_subtask_count;
-                    continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
-
-                    ctx.executor->defer(continuation_task);
-
+                    defer_future_continuation(ctx, subflow_future);
                 } else {
                     // SUBFLOW is last in the outer chain. Chain subflow_future to the
                     // outer future so the inner subflow's final run() propagates the
@@ -2436,24 +2456,7 @@ public:
                 
                 // Continuation deferred until future is ready — mirrors SUBFLOW exactly
                 if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
-                    auto continuation_args = make_arg_pack(device_future);
-                    auto* continuation_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                        continuation_args,
-                        ctx.current_task->reducer_ptr,
-                        this->future_ptr,
-                        ctx.current_task->carry_ptr,
-                        ctx.current_task->parent_reducer_ptr,
-                        ctx.is_first
-                    );
-                    andes_assert(continuation_task != nullptr, "global_malloc returned nullptr for DEVICE_SUBFLOW continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
-                    // Propagate hyperreducer state for downstream DET_REDUCE
-                    // / DET_AGGREGATE.
-                    continuation_task->det_view_array     = ctx.current_task->det_view_array;
-                    continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
-                    continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
-                    continuation_task->det_subtask_count  = ctx.det_subtask_count;
-                    continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
-                    ctx.executor->defer(continuation_task);
+                    defer_future_continuation(ctx, device_future);
                 } else {
                     // Last task in flow — chain device_future to output future so
                     // when the device work completes, the result propagates up
@@ -2607,12 +2610,8 @@ public:
                 // Allocate DeviceFuture for subflow result
                 using FutureType = typename TupleToDeviceFuture<subflow_result_type>::type;
                 using FutureValueType = typename std::remove_pointer<FutureType>::type;
-                void* future_mem = andes::global_malloc(sizeof(FutureValueType));
-                auto* subflow_future = reinterpret_cast<FutureValueType*>(future_mem);
-                memset(subflow_future, 0, sizeof(FutureValueType));
-                subflow_future->ready = false;
-                subflow_future->flow_managed = true;
-                subflow_future->fw_slot = andes::register_framework_alloc(future_mem);
+                auto* subflow_future = allocate_flow_future<FutureValueType>();
+                andes_assert(subflow_future != nullptr, "global_malloc returned nullptr for WHILE_BODY DeviceFuture (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
 
                 // Create the subflow task
                 using ArgsTuple = typename std::decay_t<decltype(current_args)>::as_tuple_type;

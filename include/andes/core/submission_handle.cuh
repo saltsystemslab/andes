@@ -153,6 +153,21 @@ struct DeviceFuture {
     // it to claim the slot before freeing so the registry drain doesn't
     // double-free. ~0 means "not registered".
     unsigned long long fw_slot = ~0ULL;
+    // Atomic claim guaranteeing parent_reducer->pending_defers is decremented
+    // EXACTLY ONCE across a racing set()/set_skipped() pair. 0 = not yet
+    // decremented; whichever caller wins the atomicCAS does the single
+    // atomicSub. Without this, a set()/set_skipped() race could double-decrement
+    // and underflow pending_defers (early finalize / lost wakeup).
+    unsigned int defer_decremented = 0;
+
+    /// Decrement the parent reducer's pending-defer count at most once,
+    /// regardless of how many of set()/set_skipped() fire (or race).
+    __device__ void claim_parent_decrement() {
+        if (parent_reducer != nullptr &&
+            atomicCAS(&defer_decremented, 0u, 1u) == 0u) {
+            atomicSub(&parent_reducer->pending_defers, 1);
+        }
+    }
 
     /**
      * @brief Set the result value
@@ -161,9 +176,10 @@ struct DeviceFuture {
         result = res;
         was_skipped = false;  // real write clears any prior pre-seed/skip marker
         ready = true;
-        if (parent_reducer != nullptr) {
-            atomicSub(&parent_reducer->pending_defers, 1);
-        }
+        // A real result always wins the data (set() writes unconditionally;
+        // set_skipped() bails when ready). The decrement is claimed so it
+        // happens once even if a skip raced this write.
+        claim_parent_decrement();
         if (chained_future != nullptr) {
             auto* chained = reinterpret_cast<DeviceFuture<ResultTypes...>*>(chained_future);
             chained->set(res);
@@ -187,17 +203,13 @@ struct DeviceFuture {
      */
     __device__ void set_skipped() {
         // If a real set() already landed (e.g. some sibling path succeeded
-        // while another got filtered), don't touch the future — keep the
-        // real result and don't double-decrement parent_reducer. The check
-        // isn't atomic but reduces the visible race to the brief window
-        // where a concurrent set() is mid-write; the device store ordering
-        // (set writes result/was_skipped/ready in order) keeps the typical
-        // case clean.
+        // while another got filtered), don't touch the future — keep the real
+        // result. This biases the DATA toward real values; the decrement is
+        // made exactly-once by claim_parent_decrement() regardless of races,
+        // so a set()/set_skipped() overlap can no longer double-decrement.
         if (ready) return;
         was_skipped = true;
-        if (parent_reducer != nullptr) {
-            atomicSub(&parent_reducer->pending_defers, 1);
-        }
+        claim_parent_decrement();
         if (chained_future != nullptr) {
             auto* chained = reinterpret_cast<DeviceFuture<ResultTypes...>*>(chained_future);
             chained->set_skipped();

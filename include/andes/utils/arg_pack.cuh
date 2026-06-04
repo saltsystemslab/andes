@@ -79,13 +79,22 @@ __host__ __device__ decltype(auto) resolve_arg(Future<T>* fut) {
 template<typename... ResultTypes>
 struct DeviceFuture;
 
+/// Single chokepoint for turning a ready DeviceFuture<Ts...>* into its stored
+/// result pack. EVERY site that reads a future argument's value routes through
+/// here so a new code path (e.g. a future fast-path kernel) cannot forget the
+/// ready-check — the foot-gun behind the typed_reduce_kernel subflow→reduce
+/// bug. Returns a reference to the future's result tuple (no copy).
+template <typename... ResultTypes>
+__device__ decltype(auto) unwrap_future(DeviceFuture<ResultTypes...>* fut) {
+  andes_assert(fut != nullptr && fut->is_ready(),
+               "DeviceFuture not ready when unwrapped (resolved before its producer set it)\n");
+  return (fut->result);
+}
+
 /// Overload for DeviceFuture - returns the CudaTuple which will be flattened by apply
 template <typename... ResultTypes>
 __device__ decltype(auto) resolve_arg(DeviceFuture<ResultTypes...>* fut) {
-  //printf("resolve_arg: DeviceFuture %p, ready=%d\n", fut, fut->ready);
-  auto& result = fut->result;
-  //printf("resolve_arg: got result reference\n");
-  return result;
+  return unwrap_future(fut);
 }
 
 /**
@@ -260,9 +269,7 @@ private:
   // Recursive case: first arg IS a DeviceFuture pointer - unwrap it
   template <typename F, typename Context, typename... FutureArgs, typename... RemainingArgs>
   __device__ auto apply_flattened_impl(F&& func, Context& ctx, DeviceFuture<FutureArgs...>* future_ptr, RemainingArgs&&... remaining) const {
-    // Future must be ready when accessed
-    andes_assert(future_ptr->is_ready(), "DeviceFuture not ready when unwrapping in ArgPack\n");
-    auto result = future_ptr->result;
+    auto result = unwrap_future(future_ptr);
     // Unwrap the result tuple and continue
     return apply_flattened_impl(std::forward<F>(func), ctx, result, std::forward<RemainingArgs>(remaining)...);
   }
@@ -270,9 +277,7 @@ private:
   // Recursive case: first arg IS a DeviceFuture value (not pointer) - this shouldn't happen but handle it
   template <typename F, typename Context, typename... FutureArgs, typename... RemainingArgs>
   __device__ auto apply_flattened_impl(F&& func, Context& ctx, DeviceFuture<FutureArgs...>& future_ref, RemainingArgs&&... remaining) const {
-    // Future must be ready when accessed
-    andes_assert(future_ref.is_ready(), "DeviceFuture not ready when unwrapping in ArgPack\n");
-    auto result = future_ref.result;
+    auto result = unwrap_future(&future_ref);
     // Unwrap the result tuple and continue
     return apply_flattened_impl(std::forward<F>(func), ctx, result, std::forward<RemainingArgs>(remaining)...);
   }
@@ -403,9 +408,8 @@ private:
 
   template<typename... FutureArgs>
   __device__ auto unwrap_single(DeviceFuture<FutureArgs...>* future_ptr) const {
-    andes_assert(future_ptr->is_ready(), "DeviceFuture not ready when unwrapping\n");
     // Recursively unwrap the result in case it contains more futures
-    return unwrap_tuple_elements(future_ptr->result, std::index_sequence_for<FutureArgs...>{});
+    return unwrap_tuple_elements(unwrap_future(future_ptr), std::index_sequence_for<FutureArgs...>{});
   }
 
   // Helper to unwrap elements of a tuple

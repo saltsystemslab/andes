@@ -67,6 +67,7 @@ TEST_TARGETS=(
     "concurrent_vector_tests"
     "aggregate_tests"
     "subflow_tests"
+    "autotune_tests"
     "while_loop_tests"
     "wave_in_while_loop_tests"
     "reducer_tests"

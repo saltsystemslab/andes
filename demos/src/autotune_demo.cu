@@ -1,6 +1,6 @@
 /**
  * @file autotune_demo.cu
- * @brief Demo: autotuning a compute-heavy pipeline
+ * @brief Demo: autotuning a compute-heavy pipeline via .submit_autotune()
  *
  * Pipeline: spawn 10M tasks -> heavy transform -> lightweight filter -> reduce
  *
@@ -8,14 +8,8 @@
  * better occupancy/cache behavior). The reduce does atomic adds (smaller
  * blocks reduce contention). Autotuning finds the sweet spot.
  *
- * Run directly:
+ * Run:
  *   ./build/demos/autotune_demo
- *
- * Autotune:
- *   python3 scripts/autotune.py \
- *     --build-dir build \
- *     --target autotune_demo \
- *     --run "./build/demos/autotune_demo"
  */
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
@@ -93,20 +87,15 @@ int main() {
     {
         auto h = finalized.submit(0);
         executor->launch_tasks();
-#ifndef ANDES_TUNE_STOP_AFTER_STEP
         h.get();
-#endif
     }
 
     // Timed run
     auto handle = finalized.submit(0);
     executor->launch_tasks();
-
-#ifndef ANDES_TUNE_STOP_AFTER_STEP
     auto result = handle.get();
     int value = result;
     printf("Result: %d\n", value);
-#endif
 
     TestExecutor::free_on_device(executor);
     return 0;

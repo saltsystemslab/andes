@@ -142,4 +142,4 @@ Each test has three layers:
 - `include/andes/utils/tuple.cuh` — `CudaTuple<Ts...>` and `wrap(...)` used as the return type of all device functors
 - `include/andes/utils/andes_assert.cuh` — `ANDES_ASSERT(cond)` for device-side assertions (active under `ANDES_DEBUG`)
 - `include/andes/utils/andes_stats.cuh` — `ANDES_STATS_INC` macros; stats printed after `launch_tasks()` when `ANDES_STATS=ON`
-- `scripts/autotune.py` — sweeps block sizes and emits optimal `ANDES_TUNE_STEP_N_BLOCK` cmake defines
+- `include/andes/utils/submit_autotune.cuh` — JIT autotune driver behind `.submit_autotune()` / `.submit_autotune_full()` / `.submit_autotune_linear()`

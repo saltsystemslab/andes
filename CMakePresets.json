@@ -49,16 +49,6 @@
       }
     },
     {
-      "name": "autotune",
-      "displayName": "Autotune timing emission",
-      "description": "Release build with ANDES_AUTOTUNE so per-step timings are emitted on stdout. Required by scripts/autotune.py.",
-      "binaryDir": "${sourceDir}/build/autotune",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "ANDES_AUTOTUNE": "ON"
-      }
-    },
-    {
       "name": "stats",
       "displayName": "Release + per-round stats",
       "description": "Release build with ANDES_STATS so executors record per-round task counts, clock cycles, and allocator segment usage.",

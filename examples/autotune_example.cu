@@ -18,11 +18,8 @@
  *   cmake --build build --target autotune_example
  *   ./build/examples/autotune_example
  *
- * Autotune:
- *   python3 scripts/autotune.py \
- *     --build-dir build \
- *     --target autotune_example \
- *     --run "./build/examples/autotune_example"
+ * For runtime autotune, see the submit_autotune_* family of examples — call
+ * `.submit_autotune(args...)` on the finalized flow.
  */
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>

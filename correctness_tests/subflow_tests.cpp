@@ -76,6 +76,35 @@ TEST(SubflowTest, FilterDropsAllIntoAggregate) {
     EXPECT_EQ(test_subflow_filter_drops_all_into_aggregate(), TEST_SUCCESS);
 }
 
+// ── Regression: inner subflow transform at block_size > 1 ─────────────────
+// Pre-fix, FlowTask::run's end-of-chain decrement of the outer reducer's
+// pending_defers fired from every cooperating thread, dropping the count
+// by block_size× per logical task. The outer reducer then short-circuited
+// to its identity (0) and the user-visible result silently went to 0.
+// Fix is a `block_id == 0` gate on both atomicSub sites in task.cuh
+// (success branch and was_skipped branch).
+TEST(SubflowBlockRegression, SingleInnerBlock2) {
+    EXPECT_EQ(test_subflow_block_single_inner_block2(), TEST_SUCCESS);
+}
+TEST(SubflowBlockRegression, TwoInnerLastBlock2_NonFused) {
+    EXPECT_EQ(test_subflow_block_two_inner_last_block2(), TEST_SUCCESS);
+}
+TEST(SubflowBlockRegression, TwoInnerLastBlock4_NonFused) {
+    EXPECT_EQ(test_subflow_block_two_inner_last_block4(), TEST_SUCCESS);
+}
+TEST(SubflowBlockRegression, TwoInnerFirstBlock4_NonFused) {
+    EXPECT_EQ(test_subflow_block_two_inner_first_block4(), TEST_SUCCESS);
+}
+TEST(SubflowBlockRegression, FusedInnerBlock2) {
+    EXPECT_EQ(test_subflow_block_fused_inner_block2(), TEST_SUCCESS);
+}
+TEST(SubflowBlockRegression, FusedInnerBlock4) {
+    EXPECT_EQ(test_subflow_block_fused_inner_block4(), TEST_SUCCESS);
+}
+TEST(SubflowBlockRegression, FusedInnerBlock8) {
+    EXPECT_EQ(test_subflow_block_fused_inner_block8(), TEST_SUCCESS);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

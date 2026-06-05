@@ -18,6 +18,7 @@
 #include <andes/core/timed_flow.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/tuple.cuh>
+#include <andes/utils/submit_autotune.cuh>
 
 namespace andes {
 
@@ -1013,6 +1014,88 @@ public:
             "Finalized Flow Structure (With Result)",
             (size_t)task_path_type::task_count);
     }
+
+    // JIT autotune sweep — drop-in replacement for .submit() that, instead of
+    // running the AOT-compiled flow once, JIT-compiles one variant per power-
+    // of-2 block size within the tunable holder's declared `.block_range<>()`
+    // and returns the winner's result.
+    //
+    // User contract is just the flow declaration:
+    //   - add `.block_range<MIN, MAX>()` to whichever ops should be tuned
+    //   - call `auto r = f.submit_autotune(args...)` (return type follows
+    //     `.submit(args...).get()`)
+    //
+    // Build system must -D ANDES_AUTOTUNE_USER_SOURCE, ANDES_AUTOTUNE_INCLUDES,
+    // and ANDES_AUTOTUNE_ARCH on the AOT compile (Phase 4 will auto-inject
+    // these via the CMake INTERFACE target).
+    // Mode-dispatching entry. The opts overload lets the user pass
+    // `andes::AutotuneOpts{.warmup=2, .timed=5}` (or any subset) at call
+    // time; otherwise env vars / hardcoded defaults take over.
+    template<typename... Args>
+    auto submit_autotune(Args&&... args) {
+        return submit_autotune(andes::AutotuneOpts{}, std::forward<Args>(args)...);
+    }
+    template<typename... Args>
+    auto submit_autotune(andes::AutotuneOpts opts, Args&&... args) {
+        const char* mode = std::getenv("ANDES_AUTOTUNE_MODE");
+        if (mode && std::string(mode) == "linear") {
+            return submit_autotune_linear(opts, std::forward<Args>(args)...);
+        }
+        return submit_autotune_full(opts, std::forward<Args>(args)...);
+    }
+
+    template<typename... Args>
+    auto submit_autotune_full(Args&&... args) {
+        return submit_autotune_full(andes::AutotuneOpts{}, std::forward<Args>(args)...);
+    }
+    template<typename... Args>
+    auto submit_autotune_full(andes::AutotuneOpts opts, Args&&... args) {
+        using HandleT = decltype(std::declval<FinalizedFlowWithResult&>().submit(std::forward<Args>(args)...));
+        using ResultT = decltype(std::declval<HandleT&>().get());
+#ifdef ANDES_AUTOTUNE
+        std::tuple<std::decay_t<Args>...> pack{std::forward<Args>(args)...};
+        ResultT baseline = std::apply([this](auto&... a) {
+            auto h = this->submit(a...);
+            this->executor->launch_tasks();
+            return static_cast<ResultT>(h.get());
+        }, pack);
+        return andes::autotune_detail::run_sweep_auto<ResultT, std::decay_t<Args>...>(
+            flow, executor, opts, pack, &baseline);
+#else
+        (void)opts;
+        auto h = submit(std::forward<Args>(args)...);
+        return static_cast<ResultT>(h.get());
+#endif
+    }
+
+    // Coordinate-descent autotune: sweeps each lead independently in chain
+    // order, locking before moving to the next. Per-step probes truncate
+    // the flow right after the lead being measured (`.finalize()`), so the
+    // measurement reflects only the work up to that point. Final result is
+    // produced by ONE full-flow run with the winning combo.
+    template<typename... Args>
+    auto submit_autotune_linear(Args&&... args) {
+        return submit_autotune_linear(andes::AutotuneOpts{}, std::forward<Args>(args)...);
+    }
+    template<typename... Args>
+    auto submit_autotune_linear(andes::AutotuneOpts opts, Args&&... args) {
+        using HandleT = decltype(std::declval<FinalizedFlowWithResult&>().submit(std::forward<Args>(args)...));
+        using ResultT = decltype(std::declval<HandleT&>().get());
+#ifdef ANDES_AUTOTUNE
+        std::tuple<std::decay_t<Args>...> pack{std::forward<Args>(args)...};
+        ResultT baseline = std::apply([this](auto&... a) {
+            auto h = this->submit(a...);
+            this->executor->launch_tasks();
+            return static_cast<ResultT>(h.get());
+        }, pack);
+        return andes::autotune_detail::run_sweep_linear<ResultT, std::decay_t<Args>...>(
+            flow, executor, opts, pack, &baseline);
+#else
+        (void)opts;
+        auto h = submit(std::forward<Args>(args)...);
+        return static_cast<ResultT>(h.get());
+#endif
+    }
 };
 
 // Host-side wrapper that manages device TaskPath (no futures)
@@ -1048,6 +1131,24 @@ public:
             (DeviceFuture<>*)nullptr
         );
         cudaDeviceSynchronize();
+    }
+
+    // Fire-and-forget autotune sweep. Same UX as the FinalizedFlowWithResult
+    // version but without the baseline-result check (nothing to compare).
+    template<typename... Args>
+    void submit_autotune(Args&&... args) {
+        submit_autotune(andes::AutotuneOpts{}, std::forward<Args>(args)...);
+    }
+    template<typename... Args>
+    void submit_autotune(andes::AutotuneOpts opts, Args&&... args) {
+#ifdef ANDES_AUTOTUNE
+        std::tuple<std::decay_t<Args>...> pack{std::forward<Args>(args)...};
+        andes::autotune_detail::run_sweep_auto_void<FlowType, std::decay_t<Args>...>(
+            executor, opts, pack);
+#else
+        (void)opts;
+        submit(std::forward<Args>(args)...);
+#endif
     }
 
     /// Async submit — no sync, caller must ensure ordering

@@ -16,9 +16,13 @@ function(ConfigureExecutableAndes EXE_NAME EXE_SRC EXE_DEST)
     set_target_properties(${EXE_NAME} PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)  
 
     target_compile_options(${EXE_NAME} PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)    
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 
     ConfigureGPUErrStatus(${EXE_NAME})
 
+    # Auto-register for .submit_autotune() — andes_register_autotune is a no-op
+    # when ANDES_AUTOTUNE=OFF, so this is free for users who never call the
+    # autotune entry point.
+    andes_register_autotune(${EXE_NAME})
 
 endfunction(ConfigureExecutableAndes)

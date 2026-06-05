@@ -951,21 +951,8 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
                         // helper apply_flattened_impl uses on the non-fast
                         // (member-operator) reduce path. The continuation only
                         // runs once FlowTask::ready() observes the future ready.
-                        //
-                        // unwrap_future returns the future's whole result pack
-                        // (a CudaTuple<Ts...>). This fast path only runs for
-                        // commit+combine reducers, which take exactly one
-                        // value_type input — the chain flattens any multi-value
-                        // subflow result and the wrapper rejects multi-arg, so
-                        // a fast reducer's future always carries that single
-                        // value_type as a 1-element pack. get<0>() unwraps it
-                        // (combine() wants value_type, not a 1-tuple of it).
-                        // Multi-arg fan-in uses the legacy accumulate() reducer,
-                        // which runs on the non-fast apply_flattened path.
                         local_accum = reducer_wrapper_type::combine(
                             local_accum, unwrap_future(val).template get<0>());
-                        // Eagerly reclaim the flow-managed future, matching
-                        // free_consumed_device_futures() in the non-fast path.
                         free_consumed_device_future(val);
                     } else {
                         local_accum = reducer_wrapper_type::combine(local_accum, val);
@@ -1286,7 +1273,6 @@ public:
     }
     
     __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {
-        
         //printf("FlowTask::run() START: round=%u, tid=%llu, block_id=%u\n", round, tid, block_id);
         if constexpr (std::is_same_v<std::remove_reference_t<TaskPathType>, void>) {
             // No TaskPath - standalone test mode, just execute chain
@@ -1310,9 +1296,15 @@ public:
 
             // Submit next task if filter passed
             if (ctx.filter_passed) {
-                // If this is the last task and we have a future, write results to it
+                // If this is the last task and we have a future, write results to it.
+                // Gate on block_id == 0: with BlockSize > 1, all cooperating threads
+                // arrive here with identical `results`; the set() itself is set-once
+                // (safe under race) but the flow-managed-free path below would race
+                // between threads, freeing the future before another thread's set()
+                // has propagated through chained_future. Only thread 0 does the
+                // bookkeeping; the others bail out.
                 if constexpr (TaskIndex + 1 >= TaskPathType::task_count) {
-                    if (this->future_ptr != nullptr) {
+                    if (this->future_ptr != nullptr && block_id == 0) {
                         // Handle both ArgPack and CudaTuple results
                         if constexpr (is_arg_pack_v<decltype(results)>) {
                             // ArgPack case
@@ -1352,8 +1344,15 @@ public:
                     ctx.submit_next_task(make_arg_pack(results));
                 }
 
+                // Parent-reducer "I'm done" signal. With block_size > 1,
+                // multiple cooperating threads run this branch; only one
+                // of them must decrement, otherwise the parent reducer
+                // sees a "completed" count higher than the number of
+                // logical tasks and finalizes early with identity. The
+                // future-write block above is already gated on block_id;
+                // gate this decrement the same way for the same reason.
                 if constexpr (TaskIndex + 1 >= TaskPathType::task_count) {
-                    if (this->parent_reducer_ptr != nullptr) {
+                    if (this->parent_reducer_ptr != nullptr && block_id == 0) {
                         atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
                     }
                 }
@@ -1383,7 +1382,7 @@ public:
                             future->set_skipped();
                         }
                     }
-                    if (this->parent_reducer_ptr != nullptr) {
+                    if (this->parent_reducer_ptr != nullptr && block_id == 0) {
                         atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
                     }
                 }

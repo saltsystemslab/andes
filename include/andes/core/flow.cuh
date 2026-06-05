@@ -438,7 +438,6 @@
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/dims.cuh>
-#include <andes/utils/autotune.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/lambda_diagnostics.cuh>
 #include <andes/utils/monad_traits.cuh>
@@ -1241,7 +1240,12 @@ __host__ __device__ auto op(F func) {
 
 // Lambda holder that defers function pointer creation until argument types are known
 // Lambda holder that stores lambda instance for device compatibility
-template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0>
+//
+// `TiedToPrev` is a JIT-autotune annotation: when true, the autotuner picks
+// this holder's block_size to match the most recent preceding tunable holder
+// (its "lead"). Used via `.tune_fusion()` on the flow to keep adjacent fusable
+// ops sharing a block size — preserving fusion across the sweep.
+template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0, bool TiedToPrev = false>
 struct lambda_holder {
     static constexpr operator_type operation = op;
     static constexpr bool fusable = can_fuse;
@@ -1251,6 +1255,7 @@ struct lambda_holder {
     static constexpr uint32_t min_block = MinBlock;
     static constexpr uint32_t max_block = MaxBlock;
     static constexpr bool is_tunable = (MinBlock > 0 && MaxBlock > 0);
+    static constexpr bool is_tied    = TiedToPrev;
     
     using lambda_type = LambdaType;  // Expose lambda type for type checking
 
@@ -2153,9 +2158,8 @@ public:
             "block size exceeds ExecutorBlockSize — reduce the block size or increase the executor's block size");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
             "block_range max exceeds ExecutorBlockSize — reduce the max or increase the executor's block size");
-        constexpr uint32_t step_index = sizeof...(Holders);
         if constexpr (MinBlock > 0 && MaxBlock > 0) {
-            constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
+            constexpr uint32_t resolved = BlockSize;
             auto holder = lambda_holder<F, operator_type::TRANSFORM, true, (size_t)-1, resolved, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2280,9 +2284,8 @@ public:
             "block size exceeds ExecutorBlockSize");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
             "block_range max exceeds ExecutorBlockSize");
-        constexpr uint32_t step_index = sizeof...(Holders);
         if constexpr (MinBlock > 0 && MaxBlock > 0) {
-            constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
+            constexpr uint32_t resolved = BlockSize;
             auto holder = lambda_holder<F, operator_type::FILTER, true, (size_t)-1, resolved, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2490,9 +2493,8 @@ public:
             "block size exceeds ExecutorBlockSize — reduce the block size or increase the executor's block size");
         static_assert(MaxBlock == 0 || MaxBlock <= ExecutorType::ExecutorBlockSize,
             "block_range max exceeds ExecutorBlockSize — reduce the max or increase the executor's block size");
-        constexpr uint32_t step_index = sizeof...(Holders);
         if constexpr (MinBlock > 0 && MaxBlock > 0) {
-            constexpr uint32_t resolved = ResolveBlockSize<step_index, BlockSize, MinBlock, MaxBlock>::value;
+            constexpr uint32_t resolved = BlockSize;
             auto holder = lambda_holder<F, operator_type::REDUCE, false, ~0UL, resolved, MinBlock, MaxBlock>(builder.func);
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2919,63 +2921,31 @@ public:
     }
     
     /// Mark the last operation as tunable with a block size range [Min, Max].
-    /// Resolves block size via ANDES_TUNE_STEP_N_BLOCK macros at compile time.
+    /// The autotune driver in <andes/utils/submit_autotune.cuh> reads these
+    /// bounds at compile time via the holder's min_block / max_block members
+    /// and sweeps power-of-2 candidates inside the range.
     template<uint32_t Min, uint32_t Max>
     __host__ __device__ auto block_range() {
         static_assert(sizeof...(Holders) > 0, "Cannot set block_range on empty flow");
         static_assert(Min > 0 && Max >= Min, "block_range requires 0 < Min <= Max");
         static_assert(Max <= ExecutorType::ExecutorBlockSize,
             "block_range max exceeds ExecutorBlockSize — reduce the max or increase the executor's block size");
+        // The .tune_fusion()+.block_range() conflict check lives inside
+        // modify_holder_block_range below, where the iteration already
+        // identifies the last holder.
         return modify_last_holder_block_range<Min, Max>();
     }
-    
-#ifdef ANDES_AUTOTUNE
-    template<size_t... Is>
-    void emit_autotune_metadata(std::index_sequence<Is...>) {
-        printf("ANDES_AUTOTUNE_BEGIN\n");
-        printf("{\"steps\":[");
-        bool first = true;
-        ((emit_step_metadata<Is>(first)), ...);
-        printf("]}\n");
-        printf("ANDES_AUTOTUNE_END\n");
-    }
-    
-    template<size_t I>
-    void emit_step_metadata(bool& first) {
-        using H = typename std::tuple_element<I, std::tuple<Holders...>>::type;
-        if (!first) printf(",");
-        first = false;
-        printf("{\"index\":%lu,\"op\":\"%s\",\"block\":%u",
-               I, operator_type_to_string(H::operation), H::block_size);
-        if constexpr (requires { H::is_tunable; }) {
-            if constexpr (H::is_tunable) {
-                printf(",\"tunable\":true,\"min_block\":%u,\"max_block\":%u", H::min_block, H::max_block);
-            } else {
-                printf(",\"tunable\":false");
-            }
-        } else {
-            printf(",\"tunable\":false");
-        }
-        printf("}");
-    }
-#endif
 
-    // Truncate flow to first N holders
-    template<size_t... Is>
-    auto truncate_flow(std::index_sequence<Is...>) const {
-        return flow<ExecutorType, typename std::tuple_element<Is, std::tuple<Holders...>>::type...>(
-            executor, holders.template get<Is>()...);
-    }
-    
-    // Static finalize helpers for truncated flows
-    template<typename TruncatedFlow>
-    static auto finalize_impl(TruncatedFlow& f, ExecutorType* exec) {
-        return FinalizedFlow<TruncatedFlow, ExecutorType>(f, exec);
-    }
-    
-    template<typename TruncatedFlow>
-    static auto finalize_with_result_impl(TruncatedFlow& f, ExecutorType* exec) {
-        return FinalizedFlowWithResult<TruncatedFlow, ExecutorType>(f, exec);
+    /// Tie this op's block_size to the most recent preceding tunable holder's
+    /// chosen block during a `.submit_autotune()` sweep. Keeps adjacent fusable
+    /// ops (transform/filter) sharing a block size so fusion isn't broken by
+    /// independent sweeps. Equivalent to plain `.transform(...)` when autotune
+    /// is OFF or when no preceding `.block_range<>()` exists; the autotune
+    /// driver propagates the lead's block onto this holder during regen.
+    __host__ __device__ auto tune_fusion() {
+        static_assert(sizeof...(Holders) > 0, "Cannot tune_fusion on empty flow");
+        // Conflict check lives inside modify_holder_tied below.
+        return modify_last_holder_tied();
     }
 
 private:
@@ -3033,15 +3003,71 @@ private:
     template<uint32_t Min, uint32_t Max, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_block_range(H holder) {
         if constexpr (Idx == LastIdx) {
+            // (3) Conflict check: tying happens first, then block_range —
+            // reject the combo with a clean static_assert.
+            if constexpr (requires { H::is_tied; }) {
+                static_assert(!H::is_tied,
+                    "\n\n================================================================================\n"
+                    "ERROR: Cannot combine .tune_fusion() and .block_range<>() on the same op.\n"
+                    "--------------------------------------------------------------------------------\n"
+                    "Use ONE of:\n"
+                    "  .block_range<MIN, MAX>()  — independent tuning axis\n"
+                    "  .tune_fusion()            — pin block to the preceding lead\n"
+                    "================================================================================\n");
+            }
             if constexpr (H::operation == operator_type::FRONTIER) {
-                constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
+                constexpr uint32_t resolved = Min;
                 return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, resolved>(holder.lambda, holder.capacity_func);
             } else if constexpr (H::operation == operator_type::WAVE) {
-                constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
+                constexpr uint32_t resolved = Min;
                 return wave_holder<typename H::lambda_type, typename H::selector_type, resolved>(holder.lambda, holder.selector);
             } else if constexpr (requires { holder.lambda; }) {
-                constexpr uint32_t resolved = ResolveBlockSize<LastIdx, Min, Min, Max>::value;
+                constexpr uint32_t resolved = Min;
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, resolved, Min, Max>(holder.lambda);
+            } else {
+                return holder;
+            }
+        } else {
+            return holder;
+        }
+    }
+
+    // Helper to mark the last holder as tied-to-prev (for .tune_fusion()).
+    __host__ __device__ auto modify_last_holder_tied() {
+        return modify_last_impl_tied(std::index_sequence_for<Holders...>{});
+    }
+
+    template<size_t... Is>
+    __host__ __device__ auto modify_last_impl_tied(std::index_sequence<Is...>) {
+        constexpr size_t last_idx = sizeof...(Holders) - 1;
+        return flow<ExecutorType, decltype(modify_holder_tied<Is, last_idx>(holders.template get<Is>()))...>(
+            executor, modify_holder_tied<Is, last_idx>(holders.template get<Is>())...
+        );
+    }
+
+    template<size_t Idx, size_t LastIdx, typename H>
+    __host__ __device__ auto modify_holder_tied(H holder) {
+        if constexpr (Idx == LastIdx) {
+            // (3) Same op cannot be both .block_range and .tune_fusion.
+            if constexpr (requires { H::is_tunable; }) {
+                static_assert(!H::is_tunable,
+                    "\n\n================================================================================\n"
+                    "ERROR: Cannot combine .block_range<>() and .tune_fusion() on the same op.\n"
+                    "--------------------------------------------------------------------------------\n"
+                    "Use ONE of:\n"
+                    "  .block_range<MIN, MAX>()  — independent tuning axis\n"
+                    "  .tune_fusion()            — pin block to the preceding lead\n"
+                    "================================================================================\n");
+            }
+            if constexpr (requires { holder.lambda; } &&
+                          H::operation != operator_type::FRONTIER &&
+                          H::operation != operator_type::WAVE) {
+                // Only lambda_holder is annotated as tied. Frontier/wave
+                // have their own holders and don't fuse with neighbors.
+                return lambda_holder<
+                    decltype(holder.lambda), H::operation, H::fusable,
+                    H::metadata_slot, H::block_size, H::min_block, H::max_block,
+                    /*TiedToPrev=*/true>(holder.lambda);
             } else {
                 return holder;
             }
@@ -3187,20 +3213,9 @@ public:
             "Add at least one operator before .finalize() — e.g. .transform(...),\n"
             ".filter(...), .for_each(...), .reduce(...), .aggregate(...), etc.\n"
             "================================================================================\n");
-#ifdef ANDES_AUTOTUNE
-        emit_autotune_metadata(std::index_sequence_for<Holders...>{});
-#endif
-#ifdef ANDES_TUNE_STOP_AFTER_STEP
-        // Truncate flow to holders 0..STOP
-        auto truncated = truncate_flow(std::make_index_sequence<
-            (ANDES_TUNE_STOP_AFTER_STEP + 1 < sizeof...(Holders)) ? ANDES_TUNE_STOP_AFTER_STEP + 1 : sizeof...(Holders)
-        >{});
-        return decltype(truncated)::finalize_impl(truncated, executor);
-#else
         return FinalizedFlow<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
-#endif
     }
-    
+
     // Finalize flow with automatic future completion
     auto finalize_with_result() {
         static_assert(sizeof...(Holders) > 0,
@@ -3212,15 +3227,6 @@ public:
             ".filter(...), .for_each(...), .reduce(...), .aggregate(...), etc. To retrieve a\n"
             "result the flow must produce one (usually via .reduce or .aggregate).\n"
             "================================================================================\n");
-#ifdef ANDES_AUTOTUNE
-        emit_autotune_metadata(std::index_sequence_for<Holders...>{});
-#endif
-#ifdef ANDES_TUNE_STOP_AFTER_STEP
-        auto truncated = truncate_flow(std::make_index_sequence<
-            (ANDES_TUNE_STOP_AFTER_STEP + 1 < sizeof...(Holders)) ? ANDES_TUNE_STOP_AFTER_STEP + 1 : sizeof...(Holders)
-        >{});
-        return decltype(truncated)::finalize_with_result_impl(truncated, executor);
-#else
         // Check if last holder is a subflow
         if constexpr (sizeof...(Holders) > 0) {
             using LastHolder = typename std::tuple_element<sizeof...(Holders) - 1, std::tuple<Holders...>>::type;
@@ -3234,11 +3240,10 @@ public:
         } else {
             return FinalizedFlowWithResult<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
         }
-#endif
     }
-    
+
 private:
-    
+
 public:
 };
 

@@ -29,7 +29,7 @@ cmake --build . --target n_queens_wavefront
 |---|---|
 | `skynet.cu` | Recursive fan-out tree: each task spawns 10 children. Small but illustrates how `for_each` + reduce compose across many rounds. |
 | `skynet_full_fanout.cu` | Same shape, but a 10M-wide single fan-out. The hero example for "Andes scales to many tasks per launch." |
-| `autotune_demo.cu` | Spawn 10M tasks → heavy transform → light filter → reduce, with `.block_range<...>()` annotations so `scripts/autotune.py` can sweep block sizes. The canonical autotuner target. |
+| `autotune_demo.cu` | Spawn 10M tasks → heavy transform → light filter → reduce, with `.block_range<...>()` annotations so `.submit_autotune()` can sweep block sizes at runtime via JIT. |
 
 ### N-Queens (four strategies)
 

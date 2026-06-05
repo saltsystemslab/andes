@@ -786,3 +786,126 @@ int test_subflow_filter_drops_all_into_aggregate() {
     TestExecutor::free_on_device(executor);
     return (size == 0ULL && skipped) ? TEST_SUCCESS : TEST_FAILURE;
 }
+
+// ── Regression: subflow inner transform at block_size > 1 ──────────────────
+// Bug: FlowTask::run's end-of-chain parent_reducer pending_defers decrement
+// (task.cuh ~line 1356) wasn't gated on block_id == 0. With block_size > 1
+// on the last inner subflow task, every cooperating thread atomicSub'd the
+// outer reducer's pending count — once per cooperating thread instead of
+// once per logical task — driving the count down by block_size× too much.
+// The outer reducer then short-circuited to its identity, returning 0
+// instead of the real sum.
+//
+// All of these run on the FUSED reduce path with block_size > 1 on the
+// inner subflow's last transform. They were all silently producing the
+// reducer's identity before the gate landed.
+
+namespace subflow_block_regression {
+
+// Distinct functor types so these regression cases don't collide with the
+// file-scope AddOne / MultiplyByTwo / FastSum already in this TU. The
+// split-compile wrapper extracts each test function into its own .cu, so
+// it sees both sets at namespace scope — same-name types become ambiguous.
+struct BlockAddOne {
+    template<typename C>
+    __device__ andes::CudaTuple<int> operator()(C&, int x) const { return andes::wrap(x + 1); }
+};
+struct BlockMulTwo {
+    template<typename C>
+    __device__ andes::CudaTuple<int> operator()(C&, int x) const { return andes::wrap(x * 2); }
+};
+struct BlockFanTen {
+    template<typename C>
+    __device__ andes::DIMS<1> operator()(C&, int) const { return andes::DIMS<1>(10); }
+};
+struct BlockFastSum {
+    using value_type = int;
+    __host__ __device__ static int identity() { return 0; }
+    __device__ static int combine(int a, int b) { return a + b; }
+    __device__ static void commit(int* p, int v) { atomicAdd(p, v); }
+};
+
+// One run of the regression matrix. Shape:
+//   for_each(10) → subflow(transform BlockAddOne.block<A>
+//                          → transform BlockMulTwo.block<B>)
+//                → reduce(BlockFastSum)
+// Math: 10 × ((input + 1) × 2). For input=1: 10 × 4 = 40.
+template<uint32_t A, uint32_t B>
+static int run_once(const char* lbl) {
+    using namespace andes;
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor)
+        .transform(BlockAddOne{}).template block<A>()
+        .transform(BlockMulTwo{}).template block<B>();
+    auto main_flow = flow(executor)
+        .for_each(BlockFanTen{})
+        .subflow(inner)
+        .reduce(BlockFastSum{});
+
+    auto h = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    int value = h.get();
+    printf("subflow block-regression %s A=%u B=%u: value=%d expected=40\n",
+           lbl, A, B, value);
+    TestExecutor::free_on_device(executor);
+    return (value == 40) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+}  // namespace subflow_block_regression
+
+// Single inner transform at block<2>. Smallest possible failing shape
+// pre-fix — pre-fix this short-circuited to identity (0).
+//
+// Math: 10 × (input × 2). For input=1: 10 × 2 = 20.
+int test_subflow_block_single_inner_block2() {
+    using namespace andes;
+    namespace sbr = subflow_block_regression;
+    ensure_subflow_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(15, 10000, 100, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto inner = flow(executor).transform(sbr::BlockMulTwo{}).block<2>();
+    auto main_flow = flow(executor)
+        .for_each(sbr::BlockFanTen{})
+        .subflow(inner)
+        .reduce(sbr::BlockFastSum{});
+    auto h = main_flow.finalize_with_result().submit(1);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    int value = h.get();
+    printf("test_subflow_block_single_inner_block2: value=%d expected=20\n", value);
+    TestExecutor::free_on_device(executor);
+    return (value == 20) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Two inner transforms, A=1 B=2 — DIFFERENT block sizes ⇒ NOT fused ⇒
+// two inner tasks. The LAST inner task (MulTwo) runs at block<2>.
+int test_subflow_block_two_inner_last_block2() {
+    return subflow_block_regression::run_once<1, 2>("two-inner-last-block2");
+}
+
+// Two inner transforms, A=2 B=2 — SAME block sizes ⇒ FUSED into one task
+// at block<2>. Different code path than the non-fused case; both must
+// gate the parent-reducer decrement.
+int test_subflow_block_fused_inner_block2() {
+    return subflow_block_regression::run_once<2, 2>("fused-inner-block2");
+}
+
+// Higher block sizes — both fused (matching) and not (mismatched). These
+// exercise the same gate at progressively larger thread counts.
+int test_subflow_block_fused_inner_block4() {
+    return subflow_block_regression::run_once<4, 4>("fused-inner-block4");
+}
+int test_subflow_block_fused_inner_block8() {
+    return subflow_block_regression::run_once<8, 8>("fused-inner-block8");
+}
+int test_subflow_block_two_inner_last_block4() {
+    return subflow_block_regression::run_once<1, 4>("two-inner-last-block4");
+}
+int test_subflow_block_two_inner_first_block4() {
+    return subflow_block_regression::run_once<4, 1>("two-inner-first-block4");
+}

@@ -19,8 +19,30 @@ ConfigureExecutableAndes(while_loop_basic "${CMAKE_CURRENT_SOURCE_DIR}/while_loo
 ConfigureExecutableAndes(assertions_example "${CMAKE_CURRENT_SOURCE_DIR}/assertions_example.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(print_flow_with_subflow "${CMAKE_CURRENT_SOURCE_DIR}/print_flow_with_subflow.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 
-# Autotuning example
+# Autotuning examples
 ConfigureExecutableAndes(autotune_example "${CMAKE_CURRENT_SOURCE_DIR}/autotune_example.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_demo "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_demo.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_multiarg "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_multiarg.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_multitune "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_multitune.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_noresult "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_noresult.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_subflow "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_subflow.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_while "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_while.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_subflow_rich "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_subflow_rich.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_tune_fusion "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_tune_fusion.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_tune_fusion_chain "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_tune_fusion_chain.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_tune_fusion_no_lead "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_tune_fusion_no_lead.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_linear "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_linear.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_linear_nested "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_linear_nested.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(submit_autotune_fanout_reduce "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_fanout_reduce.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Compile-time-failure test for .block_range<>() + .tune_fusion() on the same
+# op. Gated so normal builds succeed; build this target manually to verify the
+# static_assert fires with the expected message.
+option(ANDES_BUILD_TUNE_FUSION_NEGATIVE
+       "Build the .block_range+.tune_fusion conflict test (must FAIL to compile)" OFF)
+if(ANDES_BUILD_TUNE_FUSION_NEGATIVE)
+    ConfigureExecutableAndes(submit_autotune_tune_fusion_both "${CMAKE_CURRENT_SOURCE_DIR}/submit_autotune_tune_fusion_both.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 
 # Showcase examples — non-trivial workloads that demonstrate Andes' power.
 ConfigureExecutableAndes(adaptive_mandelbrot "${CMAKE_CURRENT_SOURCE_DIR}/adaptive_mandelbrot.cu" "${CMAKE_CURRENT_BINARY_DIR}")

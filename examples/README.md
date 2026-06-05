@@ -48,7 +48,7 @@ cmake --build . --target simple_transform_chain
 | `assertions_example` | `ANDES_ASSERT(...)` for device-side invariant checks under `-DANDES_DEBUG=ON`. |
 | `print_flow_structure` | Inspecting the compile-time structure of a built flow for debugging. |
 | `print_flow_with_subflow` | The same, with a nested subflow — useful for verifying fusion boundaries. |
-| `autotune_example` | Annotating operations with `.block_range<Min, Max>()` so `scripts/autotune.py` can sweep block sizes. |
+| `autotune_example` | Annotating operations with `.block_range<Min, Max>()` so `.submit_autotune()` can sweep block sizes at runtime via JIT. |
 
 ### Showcase
 

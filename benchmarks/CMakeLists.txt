@@ -5,6 +5,14 @@ message("Adding andes benchmarks")
 # Benchmarks reuse test wrapper libraries from correctness_tests/, so this
 # directory must be added AFTER add_subdirectory(correctness_tests).
 
+# GTEST_GPU_ARCHS is set as a plain (non-cache) variable inside
+# correctness_tests/, so it does NOT propagate into this sibling scope. Fall
+# back to the global autodetected GPU_ARCHS so benchmark targets that key off
+# it still get a valid CUDA_ARCHITECTURES value.
+if(NOT DEFINED GTEST_GPU_ARCHS OR GTEST_GPU_ARCHS STREQUAL "")
+    set(GTEST_GPU_ARCHS ${GPU_ARCHS})
+endif()
+
 # ── dynamic_hash_table_benchmark ─────────────────────────────────────
 # Standalone insert benchmark (no GTest). Reuses the dynamic_hash_table_tests
 # culib so it tracks the same code path that the test suite validates.
@@ -25,3 +33,50 @@ target_include_directories(dynamic_hash_table_benchmark PRIVATE
 target_link_libraries(dynamic_hash_table_benchmark PRIVATE
     dynamic_hash_table_tests_culib
     cudadevrt)
+
+# ── h2d_transfer_benchmark ───────────────────────────────────────────
+# Standalone testbed: device-thread-driven (zero-copy mapped) host->device
+# transfer vs cudaMemcpyAsync. Self-contained — links only `andes`, no test
+# culibs — so it builds fast even though this dir is gated behind
+# ANDES_BENCHMARKS. Uses the autodetected GPU_ARCHS via ConfigureExecutableAndes.
+ConfigureExecutableAndes(h2d_transfer_benchmark
+    "${CMAKE_CURRENT_SOURCE_DIR}/h2d_transfer_benchmark.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── repeated_submit_repro ────────────────────────────────────────────
+# Minimal repro for repeated submit()+launch_tasks() re-execution behavior
+# (finalize-once-reuse vs re-finalize-each-iteration). Self-contained.
+ConfigureExecutableAndes(repeated_submit_repro
+    "${CMAKE_CURRENT_SOURCE_DIR}/repeated_submit_repro.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── cross_flow_future_repro ──────────────────────────────────────────
+# Proves cross-flow future dependency (the basis for load_object/load_buffer):
+# a load flow's result future gates a separate downstream flow, one launch.
+ConfigureExecutableAndes(cross_flow_future_repro
+    "${CMAKE_CURRENT_SOURCE_DIR}/cross_flow_future_repro.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── load_object_demo ─────────────────────────────────────────────────
+# Exercises andes::load_object / load_buffer (include/andes/operations/load.cuh).
+ConfigureExecutableAndes(load_object_demo
+    "${CMAKE_CURRENT_SOURCE_DIR}/load_object_demo.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── load_op_proto ────────────────────────────────────────────────────
+# Prototype of the mid-flow .load(fn) desugaring (device_subflow -> future).
+ConfigureExecutableAndes(load_op_proto
+    "${CMAKE_CURRENT_SOURCE_DIR}/load_op_proto.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── load_op_demo ─────────────────────────────────────────────────────
+# Exercises the mid-flow .load(fn) operator (flow.cuh + operations/load.cuh).
+ConfigureExecutableAndes(load_op_demo
+    "${CMAKE_CURRENT_SOURCE_DIR}/load_op_demo.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── load_tuning ──────────────────────────────────────────────────────
+# Sweep work-per-thread to pick .load()'s auto-scale chunk (drops BLK).
+ConfigureExecutableAndes(load_tuning
+    "${CMAKE_CURRENT_SOURCE_DIR}/load_tuning.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")

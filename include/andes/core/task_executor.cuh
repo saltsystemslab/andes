@@ -812,6 +812,18 @@ public:
 
     static constexpr uint32_t ExecutorBlockSize = executorBlockSize;
 
+    // ExecutorBlockSize is the CUDA blockDim of every process_*_kernel launch.
+    // Above 256 the recursive CDP kernels exceed the per-block resource budget
+    // (registers) on current archs (observed on sm_120): the fire-and-forget
+    // child launch is silently dropped — no work runs and cudaGetLastError
+    // reports success — so flows appear to "do nothing" with no diagnostic.
+    // Cap it here so the failure is a clear compile-time error instead. This
+    // also bounds .block<N>(), which requires N <= ExecutorBlockSize.
+    static_assert(executorBlockSize <= 256,
+        "ExecutorBlockSize must be <= 256: larger CUDA blocks silently fail to "
+        "launch the executor's CDP kernels (resource limits). For per-task "
+        "thread counts use .block<N>() with N <= 256.");
+
     static_assert(sizeof(Task) == 8, "Bad task size");
 
     andesMemPool<Task> * memory_pool;

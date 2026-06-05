@@ -2825,6 +2825,30 @@ public:
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
+
+    /**
+     * @brief Mid-flow device-thread load of host data the upstream selected.
+     *
+     * `func(ctx, args...)` returns an `andes::host_span<T>` describing what to
+     * fetch; `.load()` pulls it into a fresh device buffer with a `for_each`
+     * whose thread count auto-scales to the span size, and forwards an
+     * `andes::device_span<T>` downstream. Desugars to `device_subflow`: the
+     * copy runs as device-constructed work whose future gates the next op.
+     *
+     *     flow(exec).transform(pick_row)
+     *               .load([] __device__ (auto& c, int row) {
+     *                   return andes::host_span<float>{ base + row*W, W };
+     *               })                                   // -> device_span<float>
+     *               .reduce(sum);
+     *
+     * OWNERSHIP: the device_span's buffer is global_malloc'd and handed to the
+     * chain; reclaim it with andes::global_free(span.data) on-device when done.
+     * NOTE: the inner for_each spawns up to ~2M threads in one group, so the
+     * executor must support it (build with max_threads_per_task large, e.g.
+     * 1u << 31). Defined out-of-line in <andes/operations/load.cuh>.
+     */
+    template<typename Fn>
+    __host__ __device__ auto load(Fn func);
     
     /**
      * @brief Repeat a subflow while a condition is true

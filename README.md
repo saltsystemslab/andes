@@ -113,7 +113,7 @@ Examples build by default. The `examples/` directory is organised as a chain —
 8. [`aggregate_collect`](examples/aggregate_collect.cu) — `.aggregate()` collecting flow output into a device-side `ConcurrentVector`.
 9. [`subflow_basic`](examples/subflow_basic.cu) — nesting a pre-built `Flow` as a single stage.
 10. [`while_loop_basic`](examples/while_loop_basic.cu) — `.while_loop()` re-enqueueing on-device until a predicate flips.
-11. [`autotune_example`](examples/autotune_example.cu) — annotating operations with `.block_range<Min,Max>()` so `scripts/autotune.py` can sweep block sizes.
+11. [`autotune_example`](examples/autotune_example.cu) — annotating operations with `.block_range<Min,Max>()` so `.submit_autotune()` can sweep block sizes at runtime via JIT.
 
 Build one and run it:
 
@@ -157,7 +157,6 @@ The repo ships a `CMakePresets.json` with the configurations you actually want:
 | `dev-debug` | Debug build + `-G -g` + `ANDES_DEBUG` assertions |
 | `dev-sanitizer` | Debug + `ANDES_POISON` + `ANDES_TRACK_ALLOCS` for memory bug hunts |
 | `release-profile` | Release + `-lineinfo` + ptxas register reporting |
-| `autotune` | Release + `ANDES_AUTOTUNE` (for `scripts/autotune.py`) |
 
 ```bash
 cmake --preset dev-debug
@@ -178,17 +177,20 @@ Build output goes to `build/<preset-name>/` so multiple configurations coexist.
 
 ## Autotuning
 
-Andes includes an autotuner that searches for optimal block sizes per operation:
+Annotate operations with `.block_range<Min, Max>()`, then call
+`.submit_autotune(args...)` instead of `.submit(args...).get()`. The driver
+JIT-compiles one `.so` per candidate block size, runs each on a fresh
+executor, picks the winner, and returns its result.
 
 ```cpp
-auto pipeline = flow(executor)
+auto f = flow(sys.executor)
     .for_each(SpawnTasks{})
     .transform(HeavyCompute{}).block_range<1, 256>()
-    .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>());
-```
+    .reduce(ReducerWrapper<SumReducer>{}).block_range<1, 256>()
+    .finalize_with_result();
 
-```bash
-python3 scripts/autotune.py --source-dir . --target my_app --run ./my_app
+int result = f.submit_autotune(input);                 // full Cartesian
+int r2     = f.submit_autotune_linear(input);          // coordinate descent
 ```
 
 See [docs/autotuning.md](docs/autotuning.md) for the full guide.

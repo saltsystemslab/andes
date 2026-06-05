@@ -29,7 +29,7 @@ Andes ships a set of single-file examples in `examples/`. Each one builds to a b
 | [`assertions_example`](https://github.com/SaltSystemsLab/andes/blob/main/examples/assertions_example.cu) | `ANDES_ASSERT(...)` for device-side invariant checks under `-DANDES_DEBUG=ON`. |
 | [`print_flow_structure`](https://github.com/SaltSystemsLab/andes/blob/main/examples/print_flow_structure.cu) | Inspecting the compile-time structure of a built flow for debugging. |
 | [`print_flow_with_subflow`](https://github.com/SaltSystemsLab/andes/blob/main/examples/print_flow_with_subflow.cu) | The same, with a nested subflow — useful for verifying fusion boundaries. |
-| [`autotune_example`](https://github.com/SaltSystemsLab/andes/blob/main/examples/autotune_example.cu) | Annotating operations with `.block_range<Min, Max>()` so `scripts/autotune.py` can sweep block sizes. |
+| [`autotune_example`](https://github.com/SaltSystemsLab/andes/blob/main/examples/autotune_example.cu) | Annotating operations with `.block_range<Min, Max>()` so `.submit_autotune()` can sweep block sizes at runtime via JIT. |
 
 ## Building and running
 

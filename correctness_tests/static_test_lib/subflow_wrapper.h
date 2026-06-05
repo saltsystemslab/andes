@@ -25,4 +25,15 @@ int test_subflow_reduce_struct();
 int test_subflow_reduce_multiarg();
 int test_subflow_filter_drops_all_into_aggregate();
 
+// Regression — block_size > 1 on the last inner subflow holder must not
+// over-decrement the parent reducer's pending_defers count (one decrement
+// per LOGICAL task, not per cooperating thread). See task.cuh ~line 1356.
+int test_subflow_block_single_inner_block2();
+int test_subflow_block_two_inner_last_block2();
+int test_subflow_block_fused_inner_block2();
+int test_subflow_block_fused_inner_block4();
+int test_subflow_block_fused_inner_block8();
+int test_subflow_block_two_inner_last_block4();
+int test_subflow_block_two_inner_first_block4();
+
 #endif // SUBFLOW_WRAPPER_H

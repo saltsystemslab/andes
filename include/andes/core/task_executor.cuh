@@ -1252,11 +1252,6 @@ public:
     //for now, implicitly blocking
     //launching in 0 is always safe and fun.
     __host__ void launch_tasks(){
-
-#ifdef ANDES_AUTOTUNE
-        auto autotune_start = std::chrono::high_resolution_clock::now();
-#endif
-
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
 
         cudaDeviceSynchronize();
@@ -1273,12 +1268,6 @@ public:
 
         // Clear handles after tasks complete
         ActiveHandleManager::instance().clear();
-
-#ifdef ANDES_AUTOTUNE
-        auto autotune_end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(autotune_end - autotune_start).count();
-        printf("ANDES_AUTOTUNE_TIME_MS %.4f\n", ms);
-#endif
 
 #ifdef ANDES_STATS
         print_stats(this);

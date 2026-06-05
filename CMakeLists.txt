@@ -119,21 +119,55 @@ if(ANDES_STATS)
     target_compile_definitions(andes INTERFACE ANDES_STATS)
 endif()
 
-option(ANDES_AUTOTUNE "Enable autotune metadata emission" OFF)
+option(ANDES_AUTOTUNE "Enable .submit_autotune() JIT autotune sweeps" ON)
 if(ANDES_AUTOTUNE)
+    # Gate the .submit_autotune() body. When OFF, the method falls through
+    # to a plain submit().get() at the call site (zero overhead).
     target_compile_definitions(andes INTERFACE ANDES_AUTOTUNE)
-endif()
 
-# Autotune step block size overrides (set by scripts/autotune.py)
-foreach(i RANGE 0 15)
-    if(DEFINED ANDES_TUNE_STEP_${i}_BLOCK)
-        target_compile_definitions(andes INTERFACE ANDES_TUNE_STEP_${i}_BLOCK=${ANDES_TUNE_STEP_${i}_BLOCK})
+    # JIT driver needs to know:
+    #   1. The consuming target's include paths (so nvcc -I... matches the AOT).
+    #      `$<TARGET_PROPERTY:INCLUDE_DIRECTORIES>` evaluates against the
+    #      CONSUMING target at use time, not against andes itself — this is
+    #      what makes the driver see e.g. -I/path/to/gallatin even if andes
+    #      didn't declare that dir.
+    #   2. The CUDA arch to compile variants for. Pick the first arch from
+    #      CMAKE_CUDA_ARCHITECTURES and format it as `sm_NNN`.
+    # `|` separator avoids CMake's `;`-as-list-separator interpretation and
+    # also stays out of trouble with shell parsing. The cuh splits on `|`.
+    target_compile_definitions(andes INTERFACE
+        "ANDES_AUTOTUNE_INCLUDES=\"$<JOIN:$<TARGET_PROPERTY:INCLUDE_DIRECTORIES>,|>\""
+    )
+    if(CMAKE_CUDA_ARCHITECTURES)
+        list(GET CMAKE_CUDA_ARCHITECTURES 0 _andes_first_arch)
+        target_compile_definitions(andes INTERFACE
+            "ANDES_AUTOTUNE_ARCH=\"sm_${_andes_first_arch}\""
+        )
     endif()
-endforeach()
-
-if(DEFINED ANDES_TUNE_STOP_AFTER_STEP)
-    target_compile_definitions(andes INTERFACE ANDES_TUNE_STOP_AFTER_STEP=${ANDES_TUNE_STOP_AFTER_STEP})
 endif()
+
+# Per-target hook: inject ANDES_AUTOTUNE_USER_SOURCE = abs path of the target's
+# first .cu source. When ANDES_AUTOTUNE=OFF this is a no-op and .submit_autotune()
+# falls through to plain submit().get() at the call site.
+function(andes_register_autotune target)
+    if(NOT ANDES_AUTOTUNE)
+        return()
+    endif()
+    get_target_property(_srcs ${target} SOURCES)
+    if(NOT _srcs)
+        message(WARNING "andes_register_autotune(${target}): target has no SOURCES")
+        return()
+    endif()
+    foreach(_s ${_srcs})
+        if(_s MATCHES "\\.cu$")
+            get_filename_component(_abs "${_s}" ABSOLUTE)
+            target_compile_definitions(${target} PRIVATE
+                "ANDES_AUTOTUNE_USER_SOURCE=\"${_abs}\"")
+            return()
+        endif()
+    endforeach()
+    message(WARNING "andes_register_autotune(${target}): no .cu source found")
+endfunction()
 
 option(ANDES_USE_BUDDY_ALLOCATOR "Use toy buddy allocator instead of Gallatin (for benchmarking)" OFF)
 if(ANDES_USE_BUDDY_ALLOCATOR)

@@ -187,36 +187,56 @@ extern "C" void test_typed_kernel_interspersed_filter_reduce(int* result) {
     TestExecutor::free_on_device(executor);
 }
 
-// [T, T, CLOSE, T, REDUCE] — close-terminated fused group; the trailing
-// transform+reduce gives the executor a continuation to forward into.
-extern "C" void test_typed_kernel_transform_close_reduce(int* result) {
+// [T, T, CLOSE, T] — close-terminated fused group followed by a single
+// continuation task. The continuation transform passes the close-forwarded
+// value through; we use `.finalize_with_result()` on that continuation to
+// read it host-side. close picks ANY alive task via CloseMetadata::
+// try_finalize (atomicCAS race winner) — for this no-filter chain that's
+// any logical_tid in [0, N), so the forwarded value lands in [1, N].
+extern "C" void test_typed_kernel_transform_close(int* result) {
     ensure_allocator_typed_kernel();
     TestExecutor* executor = TestExecutor::generate_on_device(32, 1'000'000, 10'000, 1024);
 
     auto f = flow(executor)
         .for_each(SpawnN{})
-        .transform(InitId{})
-        .transform(PassThrough{})
+        .transform(InitId{})       // val = id + 1
+        .transform(PassThrough{})  // val unchanged
         .close()
-        .transform(PassThrough{})
-        .reduce(SumReducer{})
+        .transform(PassThrough{})  // continuation — passthrough so we observe val
         .finalize_with_result();
     auto h = f.submit(N);
     executor->launch_tasks();
     cudaDeviceSynchronize();
 
     uint64_t got = h.get();
-    // close picks "thread 0's" args after the fused [T, T] group. logical
-    // task 0 sees ctx.get_task_id()==0 → InitId returns 1 → PassThrough
-    // returns 1. Close forwards 1 to a single-task continuation that
-    // reduces over one element: sum == 1.
-    *result = (got == 1ULL) ? 1 : 0;
+    // Some alive task's val ∈ [1, N]. Race winner — any of these is valid.
+    *result = (got >= 1ULL && got <= N) ? 1 : 0;
     TestExecutor::free_on_device(executor);
 }
 
-// FILTER + CLOSE coverage lives in close_tests
-// (CloseTests.WithFilter50Percent / WithSingleThreadFilter). Those chains
-// route through FlowTask::run because has_close_ending excludes FILTER —
-// the typed_run_kernel close-forward currently writes from logical_tid==0
-// only, while the slow-path CloseMetadata::try_finalize lets any surviving
-// task win.
+// [T, F, T, CLOSE, T] — filter before close. With the typed_run_kernel
+// using CloseMetadata::try_finalize() to claim winners, FILTER + CLOSE
+// works on the fast path with first-surviving-task semantics matching the
+// slow path. Task 0 (v=1, odd) is filtered; some surviving task (v even,
+// in [2, N]) wins close-forward.
+extern "C" void test_typed_kernel_filter_close(int* result) {
+    ensure_allocator_typed_kernel();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1'000'000, 10'000, 1024);
+
+    auto f = flow(executor)
+        .for_each(SpawnN{})
+        .transform(InitId{})        // val = id + 1
+        .filter(KeepEven{})         // keep even v ∈ {2, 4, …, N}
+        .transform(PassThrough{})
+        .close()
+        .transform(PassThrough{})   // continuation
+        .finalize_with_result();
+    auto h = f.submit(N);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t got = h.get();
+    // A surviving (even) val wins close-forward — got must be positive and even.
+    *result = (got >= 2ULL && got <= N && (got & 1ULL) == 0ULL) ? 1 : 0;
+    TestExecutor::free_on_device(executor);
+}

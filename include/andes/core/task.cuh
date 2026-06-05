@@ -975,20 +975,30 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
                     kargs.holder_chain, ctx, local_args, alive);
                 if (alive) {
                     if constexpr (last_is_close) {
-                        if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
-                            // run_holder_chain_filtered's return type depends
-                            // on the last middle holder:
-                            //   TRANSFORM → CudaTuple (needs tuple_to_argpack)
-                            //   FILTER    → ArgPack of the unchanged upstream
-                            //               args (filter doesn't transform the
-                            //               type), already the close-dest shape
-                            using R = std::decay_t<decltype(result)>;
-                            if constexpr (is_arg_pack_v<R>) {
-                                *static_cast<R*>(close_dest) = result;
-                            } else {
-                                auto result_pack = tuple_to_argpack(result);
-                                using dest_type = decltype(result_pack);
-                                *static_cast<dest_type*>(close_dest) = result_pack;
+                        if (block_rank == 0 && close_dest != nullptr) {
+                            // Claim the close-forward slot via the same
+                            // atomicCAS-based CloseMetadata::try_finalize()
+                            // the slow path uses. The first ALIVE task across
+                            // any block wins and writes close_dest; filtered
+                            // tasks never reach this branch so they can't win.
+                            // Matches slow-path execute_chain CLOSE semantics
+                            // (first-surviving-task forwards args).
+                            using args_t   = std::decay_t<decltype(local_args)>;
+                            using close_output =
+                                typename CloseOutputType<0, run_count, HCT, args_t>::type;
+                            auto* meta = static_cast<CloseMetadata<close_output>*>(kargs.reducer_ptr);
+                            if (meta != nullptr && meta->try_finalize()) {
+                                // run_holder_chain_filtered's return type:
+                                //   TRANSFORM-last → CudaTuple (needs tuple_to_argpack)
+                                //   FILTER-last    → ArgPack of unchanged upstream args
+                                using R = std::decay_t<decltype(result)>;
+                                if constexpr (is_arg_pack_v<R>) {
+                                    *static_cast<R*>(close_dest) = result;
+                                } else {
+                                    auto result_pack = tuple_to_argpack(result);
+                                    using dest_type = decltype(result_pack);
+                                    *static_cast<dest_type*>(close_dest) = result_pack;
+                                }
                             }
                         }
                     }
@@ -1193,24 +1203,18 @@ struct FlowTask : public GpuTaskBase {
     }
 
     // Eligibility for the typed_run_kernel CLOSE-ending fast path. Last
-    // holder must be CLOSE; every middle holder must be a TRANSFORM.
-    //
-    // FILTER is intentionally NOT allowed here even though the typed kernel
-    // can call run_holder_chain_filtered: the slow-path CLOSE forwards args
-    // from the FIRST SURVIVING task, whereas the typed kernel currently
-    // writes close_dest from logical_tid==0 only. If thread 0 is filtered
-    // the close-forward silently disappears — a real correctness regression
-    // for users that combine FILTER and CLOSE (e.g. the existing close_tests
-    // suite). Closing this gap requires a global atomic-CAS to claim the
-    // close slot from any surviving thread; until that lands, FILTER + CLOSE
-    // routes through FlowTask::run / TaskPathContext.
+    // holder must be CLOSE; every middle holder must be TRANSFORM or
+    // FILTER. The kernel uses CloseMetadata::try_finalize()'s atomicCAS to
+    // claim a single winner across all alive threads — same mechanism as
+    // the slow path's CLOSE handler — so first-surviving-task semantics
+    // are preserved for FILTER + CLOSE chains.
     static constexpr bool has_close_ending = []() constexpr {
         if constexpr (HolderChainType::num_holders > 0) {
             if constexpr (HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation != operator_type::CLOSE)
                 return false;
             return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
-                return ((HolderChainType::template holder_at<Is>::operation
-                         == operator_type::TRANSFORM) && ...);
+                return ((is_typed_kernel_middle_op(
+                    HolderChainType::template holder_at<Is>::operation)) && ...);
             }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
         }
         return false;

@@ -35,17 +35,16 @@ TEST_F(TypedKernelChainTests, InterspersedFilterReduce) {
     EXPECT_EQ(result, 1) << "[T, F, T, T, REDUCE] chain produced wrong sum — filter interspersed";
 }
 
-TEST_F(TypedKernelChainTests, TransformCloseReduce) {
+TEST_F(TypedKernelChainTests, TransformClose) {
     int result = 0;
-    test_typed_kernel_transform_close_reduce(&result);
-    EXPECT_EQ(result, 1) << "[T, T, CLOSE, T, REDUCE] chain — close-forward should carry thread-0's value";
+    test_typed_kernel_transform_close(&result);
+    EXPECT_EQ(result, 1) << "[T, T, CLOSE, T] — close-forward should land any val in [1, N]";
 }
 
-// NOTE: a [T, F, T, CLOSE, T, REDUCE] test was originally part of this
-// suite but covers a slow-path interaction (FILTER + CLOSE chains route
-// through FlowTask::run because has_close_ending excludes FILTER) whose
-// winning-task semantics depend on the slow path's CloseMetadata
-// `guaranteed_first` configuration. Coverage for filter-around-close
-// lives in close_tests (CloseTests.WithFilter50Percent /
-// WithSingleThreadFilter). The typed-kernel surface only owns the
-// no-FILTER close case (TransformCloseReduce above).
+TEST_F(TypedKernelChainTests, FilterClose) {
+    int result = 0;
+    test_typed_kernel_filter_close(&result);
+    EXPECT_EQ(result, 1)
+        << "[T, F, T, CLOSE, T] — close-forward via CloseMetadata::try_finalize "
+           "should yield a positive even val (filtered tasks can't claim the slot)";
+}

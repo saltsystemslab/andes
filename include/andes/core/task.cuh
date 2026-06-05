@@ -671,18 +671,27 @@ struct GetInjectedChain<TaskPathType, std::enable_if_t<!std::is_void_v<TaskPathT
     using type = typename std::remove_reference_t<TaskPathType>::injected_chain_type;
 };
 
+/// True iff op is one of the ops the typed kernels (typed_reduce_kernel /
+/// typed_run_kernel) know how to execute as a middle-of-chain holder. The
+/// typed kernels rely on run_holder_chain_filtered<> which applies
+/// TRANSFORMs and honors FILTERs via the per-thread `alive` flag. Other ops
+/// (AGGREGATE, CARRY/READD, BUILD_METADATA, FOR_EACH, RECURSE, SUBFLOW, …)
+/// need the heavier TaskPathContext machinery and must take the slow path.
+__host__ __device__ constexpr bool is_typed_kernel_middle_op(operator_type op) {
+    return op == operator_type::TRANSFORM || op == operator_type::FILTER;
+}
+
 /// Detect whether a HolderChain is eligible for the typed_reduce_kernel fast
-/// path. The kernel walks holders [0, N-1) via run_holder_chain<>() applying
-/// each as a transform, then combines the last result into the reducer. So
-/// the chain is eligible if:
+/// path. The kernel walks holders [0, N-1) via run_holder_chain_filtered<>(),
+/// applying TRANSFORMs and honoring FILTERs, then commits the last result
+/// into the reducer (gated by the per-thread `alive` flag). The chain is
+/// eligible if:
 ///   - the last holder is REDUCE with a reducer that supports the fast path
 ///     (identity/combine/commit reducer interface), AND
-///   - every holder before the REDUCE is a TRANSFORM. Any other op
-///     (FILTER's kill_task semantics, AGGREGATE state, CARRY/READD, …) needs
-///     the full FlowTask::run / TaskPathContext machinery and must fall back.
+///   - every holder before the REDUCE is a TRANSFORM or FILTER.
 ///
-/// Any number of TRANSFORMs may appear before the terminal REDUCE:
-/// [REDUCE], [T, REDUCE], [T, T, REDUCE], [T, T, T, REDUCE], …
+/// Eligible shapes include [REDUCE], [T, REDUCE], [T, T, REDUCE],
+/// [T, F, T, REDUCE], … — any mix of TRANSFORMs and FILTERs, then REDUCE.
 template<typename HolderChainType>
 struct LastHolderIsFastReduce {
     static constexpr size_t N = HolderChainType::num_holders;
@@ -701,24 +710,23 @@ struct LastHolderIsFastReduce {
         struct has_supports_fast<H, std::void_t<decltype(H::lambda_type::supports_fast_reduce)>>
             : std::bool_constant<H::lambda_type::supports_fast_reduce> {};
 
-        // True iff every holder in [0, Num-1) is a TRANSFORM. Excludes
-        // FILTER, AGGREGATE, CARRY/READD, CLOSE, and the injected ops
-        // (BUILD_METADATA etc.). For Num==1 the index pack is empty, so
-        // the standalone-reduce chain trivially passes this check.
+        // True iff every holder in [0, Num-1) is TRANSFORM or FILTER.
+        // For Num==1 the index pack is empty, so the standalone-reduce
+        // chain trivially passes this check.
         template<typename Seq>
-        struct all_middle_transforms;
+        struct all_middle_typed_ops;
 
         template<size_t... Is>
-        struct all_middle_transforms<std::index_sequence<Is...>>
-            : std::bool_constant<(((HolderChainType::template holder_at<Is>::operation
-                                    == operator_type::TRANSFORM)) && ...)> {};
+        struct all_middle_typed_ops<std::index_sequence<Is...>>
+            : std::bool_constant<((is_typed_kernel_middle_op(
+                HolderChainType::template holder_at<Is>::operation)) && ...)> {};
 
         using middle_indices = std::make_index_sequence<(Num > 0) ? (Num - 1) : 0>;
 
         static constexpr bool value =
             (last_holder::operation == operator_type::REDUCE) &&
             has_supports_fast<last_holder>::value &&
-            all_middle_transforms<middle_indices>::value;
+            all_middle_typed_ops<middle_indices>::value;
     };
 
     static constexpr bool value = check<N>::value;
@@ -867,6 +875,63 @@ __device__ auto run_holder_chain(HolderChainType& holders, Ctx& ctx, ArgPackType
     }
 }
 
+/// Filter-aware variant of run_holder_chain. Walks holders [I..Stop) and
+/// honors FILTER holders by tracking a per-thread `alive` flag. Once `alive`
+/// flips false, subsequent TRANSFORMs are skipped — their result slots are
+/// default-constructed so the deduced return type stays consistent across
+/// the compile-time chain. Callers gate the final commit/forward on
+/// `alive` to mirror the slow-path execute_chain semantics where a
+/// filter-rejected task contributes nothing downstream.
+///
+/// Filter return-style: both `return bool` and `ctx.kill_task()` styles are
+/// honored — we set ctx.filter_passed=true before each filter and check
+/// it after; rejecting predicates either return false or flip the ctx flag.
+template<size_t I, size_t Stop, typename HolderChainType, typename Ctx, typename ArgPackType>
+__device__ auto run_holder_chain_filtered(HolderChainType& holders, Ctx& ctx, ArgPackType args, bool& alive) {
+    if constexpr (I >= Stop) {
+        return args;
+    } else {
+        auto& holder = holders.holders.template get<I>();
+        using holder_t = std::decay_t<decltype(holder)>;
+        constexpr auto op = holder_t::operation;
+        if constexpr (op == operator_type::FILTER) {
+            // Filter doesn't change args — pass through unchanged. Only apply
+            // the predicate while alive; once we're dead we stop calling user
+            // code entirely.
+            if (alive) {
+                ctx.filter_passed = true;
+                // Apply via the holder operator() so monad-aware filter dispatch
+                // (lambda_holder::apply for FILTER) sees the same code path as
+                // the slow execute_chain. Return is bool-castable.
+                bool passed = static_cast<bool>(args.apply_with_context(holder, ctx));
+                if (!passed || !ctx.filter_passed) alive = false;
+            }
+            return run_holder_chain_filtered<I + 1, Stop>(holders, ctx, args, alive);
+        } else {
+            // TRANSFORM. Compute the result type from a hypothetical apply so
+            // both the alive and dead branches return the same type. The dead
+            // branch returns a default-constructed value of that type — no
+            // user lambda is invoked, no memory is touched on the dead path.
+            using result_t = std::decay_t<decltype(args.apply_with_context(holder.lambda, ctx))>;
+            result_t result{};
+            if (alive) {
+                result = args.apply_with_context(holder.lambda, ctx);
+            }
+            if constexpr (I + 1 >= Stop) {
+                return result;
+            } else {
+                if constexpr (is_cuda_tuple<result_t>::value) {
+                    auto next_args = tuple_to_argpack(result);
+                    return run_holder_chain_filtered<I + 1, Stop>(holders, ctx, next_args, alive);
+                } else {
+                    auto next_args = make_arg_pack(result);
+                    return run_holder_chain_filtered<I + 1, Stop>(holders, ctx, next_args, alive);
+                }
+            }
+        }
+    }
+}
+
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
     constexpr uint32_t BS = KArgs::block_size;
@@ -896,13 +961,36 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
                     *static_cast<dest_type*>(close_dest) = local_args;
                 }
             } else {
-                auto result = run_holder_chain<0, run_count>(kargs.holder_chain, ctx, local_args);
-                if constexpr (last_is_close) {
-                    // First thread of first logical task writes result to pre-allocated next task args
-                    if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
-                        auto result_pack = tuple_to_argpack(result);
-                        using dest_type = decltype(result_pack);
-                        *static_cast<dest_type*>(close_dest) = result_pack;
+                // Walk holders [0, run_count). Filter-aware so [T, F, T, CLOSE]
+                // and [T, F, T, T] (transform-tail) shapes drop filtered tasks
+                // before the close-forward / future-write step.
+                //
+                // For close-ending chains the convention is "thread 0 of
+                // logical task 0 wins the forward". If that specific task
+                // filtered out, no forward fires — same observable behavior
+                // as the slow path which short-circuits filter-rejected
+                // chains before submit_next_task.
+                bool alive = true;
+                auto result = run_holder_chain_filtered<0, run_count>(
+                    kargs.holder_chain, ctx, local_args, alive);
+                if (alive) {
+                    if constexpr (last_is_close) {
+                        if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
+                            // run_holder_chain_filtered's return type depends
+                            // on the last middle holder:
+                            //   TRANSFORM → CudaTuple (needs tuple_to_argpack)
+                            //   FILTER    → ArgPack of the unchanged upstream
+                            //               args (filter doesn't transform the
+                            //               type), already the close-dest shape
+                            using R = std::decay_t<decltype(result)>;
+                            if constexpr (is_arg_pack_v<R>) {
+                                *static_cast<R*>(close_dest) = result;
+                            } else {
+                                auto result_pack = tuple_to_argpack(result);
+                                using dest_type = decltype(result_pack);
+                                *static_cast<dest_type*>(close_dest) = result_pack;
+                            }
+                        }
                     }
                 }
             }
@@ -981,16 +1069,25 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
                     }
                 }
             } else {
-                // Walk all holders [0, N-1) — every one is a TRANSFORM per the
-                // LastHolderIsFastReduce gate. run_holder_chain returns either
-                // the last transform's raw return (CudaTuple or scalar) when
-                // it actually applied at least one holder.
-                auto result = run_holder_chain<0, N_HOLDERS - 1>(kargs.holder_chain, ctx, local_args);
-                if (block_rank == 0) {
-                    // With auto-wrap on the transform return type, the last
-                    // transform may return either CudaTuple<T> (legacy) or a
-                    // raw scalar T (new).
-                    if constexpr (is_cuda_tuple<std::decay_t<decltype(result)>>::value) {
+                // Walk all holders [0, N-1). TRANSFORMs apply unconditionally;
+                // FILTERs flip `alive` to false on rejection. The combine at
+                // the end is gated on `alive` so filter-rejected tasks
+                // contribute nothing — matching slow-path execute_chain.
+                bool alive = true;
+                auto result = run_holder_chain_filtered<0, N_HOLDERS - 1>(
+                    kargs.holder_chain, ctx, local_args, alive);
+                if (alive && block_rank == 0) {
+                    // run_holder_chain_filtered's return type depends on what
+                    // the last middle holder was:
+                    //   TRANSFORM → CudaTuple<T> (legacy) or raw scalar T
+                    //               (new auto-wrap)
+                    //   FILTER    → ArgPack of the unchanged args (filter
+                    //               doesn't transform the type), so extract
+                    //               .get<0>() to pull the upstream value
+                    using R = std::decay_t<decltype(result)>;
+                    if constexpr (is_arg_pack_v<R>) {
+                        local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+                    } else if constexpr (is_cuda_tuple<R>::value) {
                         local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
                     } else {
                         local_accum = reducer_wrapper_type::combine(local_accum, result);
@@ -1095,13 +1192,25 @@ struct FlowTask : public GpuTaskBase {
         return static_cast<FlowTask*>(base)->run(allocator, round, tid, block_id);
     }
 
+    // Eligibility for the typed_run_kernel CLOSE-ending fast path. Last
+    // holder must be CLOSE; every middle holder must be a TRANSFORM.
+    //
+    // FILTER is intentionally NOT allowed here even though the typed kernel
+    // can call run_holder_chain_filtered: the slow-path CLOSE forwards args
+    // from the FIRST SURVIVING task, whereas the typed kernel currently
+    // writes close_dest from logical_tid==0 only. If thread 0 is filtered
+    // the close-forward silently disappears — a real correctness regression
+    // for users that combine FILTER and CLOSE (e.g. the existing close_tests
+    // suite). Closing this gap requires a global atomic-CAS to claim the
+    // close slot from any surviving thread; until that lands, FILTER + CLOSE
+    // routes through FlowTask::run / TaskPathContext.
     static constexpr bool has_close_ending = []() constexpr {
         if constexpr (HolderChainType::num_holders > 0) {
             if constexpr (HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation != operator_type::CLOSE)
                 return false;
-            // Disable typed kernel path if any holder before CLOSE is a FILTER
-            return ![]<size_t... Is>(std::index_sequence<Is...>) constexpr {
-                return ((HolderChainType::template holder_at<Is>::operation == operator_type::FILTER) || ...);
+            return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((HolderChainType::template holder_at<Is>::operation
+                         == operator_type::TRANSFORM) && ...);
             }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
         }
         return false;

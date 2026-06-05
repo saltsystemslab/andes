@@ -236,6 +236,12 @@ ConfigureTestExecutable(close_tests
     ${WRAPPER_DIR}/close_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(typed_kernel_chain_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/typed_kernel_chain_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/typed_kernel_chain_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(local_vector_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/local_vector_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"

@@ -146,6 +146,28 @@ ConfigureTestExecutable(subflow_tests
     ${WRAPPER_DIR}/subflow_wrapper.cu
     ${GALLATIN_SRC})
 
+# JIT autotune regression suite. Unit tests always run; the AutotuneE2E.*
+# case gates on the ANDES_AUTOTUNE_E2E=1 env var at runtime (spawns nvcc).
+# andes_register_autotune() is required so .submit_autotune() can find the
+# user source path for the JIT'd variant.
+ConfigureTestExecutable(autotune_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/autotune_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/autotune_wrapper.cu
+    ${GALLATIN_SRC})
+# Register the wrapper culib (not the exe) as the autotune user source: the
+# flow definition + functors live there, the .cpp is just gtest dispatch.
+# andes_register_autotune picks the target's first .cu source — putting it
+# on the exe (which has no .cu) would no-op.
+andes_register_autotune(autotune_tests_culib)
+# ANDES_AUTOTUNE reaches the wrapper culib via the andes INTERFACE target,
+# but the host-side .cpp links the wrapper culib PRIVATEly and doesn't
+# inherit it. Re-apply the define on the exe so the gtest's #ifdef gate
+# sees it.
+if(ANDES_AUTOTUNE)
+    target_compile_definitions(autotune_tests PRIVATE ANDES_AUTOTUNE)
+endif()
+
 ConfigureTestExecutable(while_loop_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/while_loop_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -388,6 +410,7 @@ gtest_discover_tests(concurrent_vector_tests)
 gtest_discover_tests(aggregate_tests)
 gtest_discover_tests(monad_flow_tests)
 gtest_discover_tests(subflow_tests)
+gtest_discover_tests(autotune_tests)
 gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(wave_in_while_loop_tests)
 gtest_discover_tests(reducer_tests)
@@ -429,6 +452,7 @@ add_dependencies(all_tests
     aggregate_tests
     monad_flow_tests
     subflow_tests
+    autotune_tests
     while_loop_tests
     wave_in_while_loop_tests
     reducer_tests

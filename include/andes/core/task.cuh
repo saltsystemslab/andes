@@ -672,10 +672,17 @@ struct GetInjectedChain<TaskPathType, std::enable_if_t<!std::is_void_v<TaskPathT
 };
 
 /// Detect whether a HolderChain is eligible for the typed_reduce_kernel fast
-/// path. typed_reduce_kernel only handles chains of length 1 ([REDUCE]) or 2
-/// ([TRANSFORM, REDUCE]) — longer chains (e.g. with a FILTER, AGGREGATE, or
-/// multiple TRANSFORMs preceding the REDUCE) must fall back to FlowTask::run
-/// with TaskPathContext, which walks the full execute_chain pipeline.
+/// path. The kernel walks holders [0, N-1) via run_holder_chain<>() applying
+/// each as a transform, then combines the last result into the reducer. So
+/// the chain is eligible if:
+///   - the last holder is REDUCE with a reducer that supports the fast path
+///     (identity/combine/commit reducer interface), AND
+///   - every holder before the REDUCE is a TRANSFORM. Any other op
+///     (FILTER's kill_task semantics, AGGREGATE state, CARRY/READD, …) needs
+///     the full FlowTask::run / TaskPathContext machinery and must fall back.
+///
+/// Any number of TRANSFORMs may appear before the terminal REDUCE:
+/// [REDUCE], [T, REDUCE], [T, T, REDUCE], [T, T, T, REDUCE], …
 template<typename HolderChainType>
 struct LastHolderIsFastReduce {
     static constexpr size_t N = HolderChainType::num_holders;
@@ -694,22 +701,24 @@ struct LastHolderIsFastReduce {
         struct has_supports_fast<H, std::void_t<decltype(H::lambda_type::supports_fast_reduce)>>
             : std::bool_constant<H::lambda_type::supports_fast_reduce> {};
 
-        // For chains of length 2, the first holder must be a TRANSFORM
-        // (no FILTER/AGGREGATE/etc) — typed_reduce_kernel runs holder[0]
-        // unconditionally as if it were a transform.
-        template<size_t M, typename = void>
-        struct first_is_transform_compatible : std::true_type {};
+        // True iff every holder in [0, Num-1) is a TRANSFORM. Excludes
+        // FILTER, AGGREGATE, CARRY/READD, CLOSE, and the injected ops
+        // (BUILD_METADATA etc.). For Num==1 the index pack is empty, so
+        // the standalone-reduce chain trivially passes this check.
+        template<typename Seq>
+        struct all_middle_transforms;
 
-        template<size_t M>
-        struct first_is_transform_compatible<M, std::enable_if_t<(M >= 2)>>
-            : std::bool_constant<
-                HolderChainType::template holder_at<0>::operation == operator_type::TRANSFORM> {};
+        template<size_t... Is>
+        struct all_middle_transforms<std::index_sequence<Is...>>
+            : std::bool_constant<(((HolderChainType::template holder_at<Is>::operation
+                                    == operator_type::TRANSFORM)) && ...)> {};
+
+        using middle_indices = std::make_index_sequence<(Num > 0) ? (Num - 1) : 0>;
 
         static constexpr bool value =
-            (Num <= 2) &&
             (last_holder::operation == operator_type::REDUCE) &&
             has_supports_fast<last_holder>::value &&
-            first_is_transform_compatible<Num>::value;
+            all_middle_transforms<middle_indices>::value;
     };
 
     static constexpr bool value = check<N>::value;
@@ -904,7 +913,8 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, uint32_t n_blocks_launched) {
     using HCT = typename KArgs::holder_chain_type_alias;
-    using reducer_wrapper_type = typename HCT::template holder_at<HCT::num_holders - 1>::lambda_type;
+    constexpr size_t N_HOLDERS = HCT::num_holders;
+    using reducer_wrapper_type = typename HCT::template holder_at<N_HOLDERS - 1>::lambda_type;
     using value_type = typename reducer_wrapper_type::value_type;
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, ExecutorType>;
@@ -913,8 +923,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     // reducer (no upstream transform fused in). This happens when an upstream
     // op (e.g. transform with mismatched block_size, or filter) creates a task
     // boundary, so the reduce kernel runs against per-task args directly.
-    constexpr bool first_is_reducer =
-        HCT::template holder_at<0>::operation == operator_type::REDUCE;
+    constexpr bool first_is_reducer = (N_HOLDERS == 1);
 
     extern __shared__ uint32_t smem[];
 #if ANDES_REDUCE_USE_TREE
@@ -972,12 +981,16 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
                     }
                 }
             } else {
-                auto& transform_lambda = kargs.holder_chain.holders.template get<0>().lambda;
-                auto result = local_args.apply_with_context(transform_lambda, ctx);
+                // Walk all holders [0, N-1) — every one is a TRANSFORM per the
+                // LastHolderIsFastReduce gate. run_holder_chain returns either
+                // the last transform's raw return (CudaTuple or scalar) when
+                // it actually applied at least one holder.
+                auto result = run_holder_chain<0, N_HOLDERS - 1>(kargs.holder_chain, ctx, local_args);
                 if (block_rank == 0) {
-                    // With auto-wrap on the transform return type, the lambda may
-                    // return either CudaTuple<T> (legacy) or a raw scalar T (new).
-                    if constexpr (is_cuda_tuple<decltype(result)>::value) {
+                    // With auto-wrap on the transform return type, the last
+                    // transform may return either CudaTuple<T> (legacy) or a
+                    // raw scalar T (new).
+                    if constexpr (is_cuda_tuple<std::decay_t<decltype(result)>>::value) {
                         local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
                     } else {
                         local_accum = reducer_wrapper_type::combine(local_accum, result);

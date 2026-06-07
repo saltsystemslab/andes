@@ -71,6 +71,7 @@ struct LoadJob {
     T*       dst;        // device destination buffer
     uint64_t n;          // element count
     uint32_t num_tasks;  // for_each grid width
+    using elem = T;      // recover the element type from a generic op
 };
 
 // for_each over the object size: spawn `num_tasks` copy tasks.
@@ -134,13 +135,49 @@ __host__ __device__ inline uint32_t auto_num_tasks(uint64_t n) {
     return static_cast<uint32_t>(t);
 }
 
-// Inner load flow ops for .load(fn): a for_each whose width is sized to the
-// span, each task grid-stride copies its slice and forwards the device_span;
-// close() barriers all tasks and forwards one thread's value.
-template <typename T>
-struct CopySpan {
-    template <typename Ctx>
-    __device__ CudaTuple<device_span<T>> operator()(Ctx& ctx, LoadJob<T> j) const {
+// --- Native .load(fn) ops, spliced directly into the caller's chain ---------
+// .load(fn) is NOT a nested device_subflow. It expands into the flat for_each
+// pull shape in the OUTER flow (one executor dispatch level):
+//
+//   transform(MakeJob<fn>)  -> for_each(SpawnBySize) -> transform(CopySpan)
+//                                                       -> close()
+//
+// MakeJob runs `fn` to learn the host_span, allocates the device buffer, and
+// computes the auto-scaled task count; the for_each does the block-parallel
+// copy; close() barriers all copies and forwards the device_span to whatever
+// op the caller chained after .load(). No inner device_finalize, no nested
+// dispatch, no DeviceFuture — close() is the join. The functors are generic
+// over the element type T (recovered from LoadJob<T>::elem) so the flow builder
+// needn't know T until the chain runs.
+//
+// OWNERSHIP: the device_span's buffer is global_malloc'd and handed to the
+// consumer; reclaim it with andes::global_free(span.data) on-device when done.
+
+// transform: upstream value -> LoadJob (runs fn, allocs dst, sizes the spawn).
+template <typename Fn>
+struct MakeJob {
+    Fn fn;
+    template <typename Ctx, typename... Args>
+    __device__ auto operator()(Ctx& ctx, Args... args) const {
+        auto s = fn(ctx, args...);                                  // host_span<T>
+        using T = typename decltype(s)::value_type;
+        T* dst = static_cast<T*>(andes::global_malloc(s.n * sizeof(T)));
+        return wrap(LoadJob<T>{s.data, dst, s.n, auto_num_tasks(s.n)});
+    }
+};
+
+// for_each: size the spawn to the job (generic over LoadJob<T>).
+struct SpawnJob {
+    template <typename Ctx, typename J>
+    __device__ DIMS<1> operator()(Ctx& ctx, J j) const { return DIMS<1>(j.num_tasks); }
+};
+
+// transform (block<kLoadBlock>): grid-stride copy this task's slice, emit the
+// device_span (generic over LoadJob<T>; T recovered from J::elem).
+struct CopyJobSpan {
+    template <typename Ctx, typename J>
+    __device__ auto operator()(Ctx& ctx, J j) const {
+        using T = typename J::elem;
         auto     team   = ctx.get_block_team();
         uint64_t gtid   = ctx.get_coords()[0] * kLoadBlock + team.thread_rank();
         uint64_t stride = static_cast<uint64_t>(j.num_tasks) * kLoadBlock;
@@ -149,60 +186,18 @@ struct CopySpan {
     }
 };
 
-template <typename T>
-struct IdSpan {
-    template <typename Ctx>
-    __device__ CudaTuple<device_span<T>> operator()(Ctx& ctx, device_span<T> s) const {
-        return wrap(s);
-    }
-};
-
-// The device_subflow functor that flow::load() generates. Runs `fn` to learn
-// the host_span to fetch, allocates a device buffer, and submits an inner
-// for_each-parallel copy flow (thread count auto-scaled to the span) whose
-// future the next op defers on. Returns DeviceFuture<device_span<T>>*.
-//
-// OWNERSHIP: the device buffer (device_span<T>::data) is global_malloc'd and
-// handed off to the downstream chain via the device_span. It is the consumer's
-// responsibility to reclaim it — call andes::global_free(span.data) on-device
-// once the loaded data is no longer needed (typically in the op that consumes
-// it). .load() deliberately does NOT auto-free: the buffer's lifetime is
-// downstream/device-side and data-dependent, and there is no host handle to
-// RAII it against.
-template <typename ExecT, typename Fn>
-struct LoadAdapter {
-    ExecT* exec;
-    Fn     fn;
-
-    template <typename Ctx, typename... Args>
-    __device__ auto operator()(Ctx& ctx, Args... args) const
-        -> DeviceFuture<device_span<typename decltype(fn(ctx, args...))::value_type>>* {
-        using T = typename decltype(fn(ctx, args...))::value_type;
-        host_span<T> s = fn(ctx, args...);
-        T* dst = static_cast<T*>(andes::global_malloc(s.n * sizeof(T)));
-        uint32_t num_tasks = auto_num_tasks(s.n);
-
-        auto f = flow(exec)
-                     .for_each(SpawnBySize<T>{})
-                     .transform(op(CopySpan<T>{}).template block<kLoadBlock>())
-                     .close()
-                     .transform(IdSpan<T>{});
-        auto  fin = f.device_finalize();
-        auto* fut = decltype(fin)::template make_future<device_span<T>>();
-        fin.submit_with_future(ctx.round, fut, LoadJob<T>{s.data, dst, s.n, num_tasks});
-        return fut;
-    }
-};
-
 }  // namespace load_detail
 
-// Out-of-line definition of flow<...>::load (declared in flow.cuh). Wraps `func`
-// in a LoadAdapter and delegates to the existing device_subflow append.
+// Out-of-line definition of flow<...>::load (declared in flow.cuh). Expands into
+// native outer-chain ops (for_each pull + close) — one dispatch level, no nested
+// device_subflow. close() forwards the device_span to the caller's next op.
 template <typename ExecutorType, typename... Holders>
 template <typename Fn>
 __host__ __device__ auto flow<ExecutorType, Holders...>::load(Fn func) {
-    return this->device_subflow(
-        load_detail::LoadAdapter<ExecutorType, Fn>{this->get_executor(), func});
+    return this->transform(load_detail::MakeJob<Fn>{func})
+        .for_each(load_detail::SpawnJob{})
+        .transform(op(load_detail::CopyJobSpan{}).template block<load_detail::kLoadBlock>())
+        .close().template block<load_detail::kLoadBlock>();
 }
 
 /// Owns a device buffer loaded by load_buffer and the future on its pointer.

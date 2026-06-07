@@ -2832,8 +2832,10 @@ public:
      * `func(ctx, args...)` returns an `andes::host_span<T>` describing what to
      * fetch; `.load()` pulls it into a fresh device buffer with a `for_each`
      * whose thread count auto-scales to the span size, and forwards an
-     * `andes::device_span<T>` downstream. Desugars to `device_subflow`: the
-     * copy runs as device-constructed work whose future gates the next op.
+     * `andes::device_span<T>` to the next op. It expands into native outer-chain
+     * ops (transform→for_each→transform→close) — ONE executor dispatch level, no
+     * nested device_subflow — so its latency tracks the flat for_each pull.
+     * close() barriers the copy and forwards the device_span downstream.
      *
      *     flow(exec).transform(pick_row)
      *               .load([] __device__ (auto& c, int row) {
@@ -2843,9 +2845,9 @@ public:
      *
      * OWNERSHIP: the device_span's buffer is global_malloc'd and handed to the
      * chain; reclaim it with andes::global_free(span.data) on-device when done.
-     * NOTE: the inner for_each spawns up to ~2M threads in one group, so the
-     * executor must support it (build with max_threads_per_task large, e.g.
-     * 1u << 31). Defined out-of-line in <andes/operations/load.cuh>.
+     * NOTE: the for_each spawns up to ~2M threads in one group, so the executor
+     * must support it (build with max_threads_per_task large, e.g. 1u << 31).
+     * Defined out-of-line in <andes/operations/load.cuh>.
      */
     template<typename Fn>
     __host__ __device__ auto load(Fn func);

@@ -211,7 +211,12 @@ struct ReducerWrapper {
 
     // --- Fast-path tree reduction support ---
 
-    static constexpr bool supports_fast_reduce = true;
+    // Only advertise the fast path when the wrapped reducer actually provides
+    // the tree-reduce interface (identity + combine + commit). Legacy
+    // accumulate()-only reducers (e.g. multi-field packed reducers) have no
+    // combine/commit, so instantiating typed_reduce_kernel against them is a
+    // hard compile error — gate them onto the slow accumulate() path instead.
+    static constexpr bool supports_fast_reduce = reducer_has_fast_path_v<UserReducer>;
     static constexpr uint32_t value_size = sizeof(value_type);
 
     /// Non-atomic combine for in-block tree reduction.

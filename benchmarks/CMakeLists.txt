@@ -80,3 +80,21 @@ ConfigureExecutableAndes(load_op_demo
 ConfigureExecutableAndes(load_tuning
     "${CMAKE_CURRENT_SOURCE_DIR}/load_tuning.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── load_scaling ─────────────────────────────────────────────────────
+# Strong/weak scaling of the device-thread load vs cudaMemcpyAsync.
+ConfigureExecutableAndes(load_scaling
+    "${CMAKE_CURRENT_SOURCE_DIR}/load_scaling.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── load_latency_lab ─────────────────────────────────────────────────
+# Isolate per-call latency contributors for the device-thread load at small sizes.
+ConfigureExecutableAndes(load_latency_lab
+    "${CMAKE_CURRENT_SOURCE_DIR}/load_latency_lab.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── inline_filter_test ───────────────────────────────────────────────
+# Verify the generalized inline Group-0 path cancels filters / defers correctly.
+ConfigureExecutableAndes(inline_filter_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/inline_filter_test.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")

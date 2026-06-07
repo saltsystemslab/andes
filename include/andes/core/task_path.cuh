@@ -131,11 +131,21 @@ public:
     //      the round-0 dispatch kernel entirely.
     static constexpr bool first_group_ends_with_for_each = [] {
         using Group0 = std::decay_t<decltype(std::declval<fused_groups_type>().template get<0>())>;
-        using FirstHolder = std::decay_t<decltype(std::declval<Group0>().template get<0>())>;
-        if constexpr (FirstHolder::block_size != 1) return false;
         constexpr size_t last_idx = Group0::size() - 1;
         using LastHolder = std::decay_t<decltype(std::declval<Group0>().template get<last_idx>())>;
         return LastHolder::operation == operator_type::FOR_EACH;
+    }();
+
+    // block_size the inline run must launch with — Group 0's first holder's
+    // block_size (== what createNextTask gives the group's FlowTask, so the
+    // inline run mirrors process_tasks_kernel's dispatch for one logical task).
+    // With metadata inheriting the segment block (metadata_segments.cuh), a
+    // leading BUILD_METADATA carries the group's block, so this is correct even
+    // for reduce-ending groups like .transform().block<256>().for_each().reduce().
+    static constexpr uint32_t first_group_block_size = [] {
+        using Group0 = std::decay_t<decltype(std::declval<fused_groups_type>().template get<0>())>;
+        using FirstHolder = std::decay_t<decltype(std::declval<Group0>().template get<0>())>;
+        return FirstHolder::block_size;
     }();
 
 private:
@@ -160,24 +170,41 @@ private:
     static constexpr bool holder_is_inline_safe() {
         using H = std::decay_t<Holder>;
         if constexpr (H::operation == operator_type::BUILD_METADATA) {
-            return H::block_size == 1;
+            return true;
         } else if constexpr (H::operation == operator_type::FOR_EACH) {
+            // may_smem_alloc still opts out (its lambda wants the executor's
+            // full-size smem region). block_size is no longer gated: the inline
+            // run launches first_group_block_size threads (see
+            // submit_with_future_kernel) so a block>1 for_each runs correctly.
             if constexpr (requires { H::may_smem_alloc; }) {
-                return H::block_size == 1 && !H::may_smem_alloc;
+                return !H::may_smem_alloc;
             } else {
-                return H::block_size == 1;
+                return true;
             }
         } else if constexpr (H::operation == operator_type::TRANSFORM ||
                              H::operation == operator_type::FILTER) {
-            // Single-threaded transforms/filters in the Group 0 prefix (e.g. the
-            // setup transform a .load() emits before its for_each) run inline at
-            // submit time. The inline path now boots a real executor-sized smem
-            // allocator (see submit_with_future_kernel), so a leading transform
-            // that calls ctx.allocate() is safe — no opt-out tag needed.
-            return H::block_size == 1;
+            // Transforms/filters in the Group 0 prefix run inline at submit. The
+            // inline path boots a real executor-sized smem allocator with the
+            // block-cooperative (syncing) ctor, so a block>1 setup op that calls
+            // ctx.allocate() is safe. block_size is constrained only by the
+            // group-uniform check in first_group_inline_safe below.
+            return true;
         } else {
             return false;
         }
+    }
+
+    // All Group 0 holders share the same block_size.  createNextTask launches
+    // the whole fused group at holder-0's block_size, so a group with mixed
+    // block sizes would run some holders at the wrong width — those must NOT be
+    // inlined (they fall back to the regular round).  This is also what keeps
+    // genuinely mixed-block groups (e.g. transform.block<4>().for_each at
+    // block 1) off the inline path.
+    template<typename Group, size_t... Is>
+    static constexpr bool group_block_uniform(std::index_sequence<Is...>) {
+        using First = std::decay_t<decltype(std::declval<Group>().template get<0>())>;
+        return ((std::decay_t<decltype(std::declval<Group>().template get<Is>())>::block_size
+                 == First::block_size) && ...);
     }
 
     template<typename Group, size_t... Is>
@@ -208,7 +235,9 @@ public:
         } else {
             using Group0 = std::decay_t<decltype(std::declval<fused_groups_type>().template get<0>())>;
             return group_holders_inline_safe<Group0>(
-                std::make_index_sequence<Group0::size()>{});
+                       std::make_index_sequence<Group0::size()>{})
+                && group_block_uniform<Group0>(
+                       std::make_index_sequence<Group0::size()>{});
         }
     }();
     
@@ -1228,7 +1257,12 @@ __device__ void flow<ExecutorType, Holders...>::submit(uint32_t round, Args... a
     auto* task = path->template getNextTask<0>(make_arg_pack(args...), DIMS<1>(1), true);
     if (task) {
         __threadfence();
-        if constexpr (TaskPathType::first_group_inline_safe) {
+        // Device-side inline only runs the group with the single calling thread,
+        // so it is restricted to block_size==1 groups. A block>1 Group 0 falls
+        // back to a normal round (it needs block_size cooperating threads, which
+        // only the host-launched submit_with_future_kernel can provide).
+        if constexpr (TaskPathType::first_group_inline_safe &&
+                      TaskPathType::first_group_block_size == 1) {
             // Group 0 is a 1-thread BUILD_METADATA + FOR_EACH chain — run it inline
             // here instead of going through a queue round when the task is ready
             // now.  The for_each handler will submit Group 1 directly with the

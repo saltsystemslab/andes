@@ -723,7 +723,15 @@ __global__ void submit_with_future_kernel(
     ArgPackType initial_args,
     FutureType* future
 ) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
+    // Extract initial args types as CudaTuple, unwrapping DeviceFuture pointers
+    using RawArgsTuple = typename ArgPackType::as_tuple_type;
+    using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
+
+    // Thread 0 builds the seed task; all block threads then cooperate to run
+    // Group 0 inline. This kernel is launched <<<1, N>>> where N ==
+    // first_group_block_size when the first group is inline-safe (else 1).
+    __shared__ GpuTaskBase* s_first_task;
+    if (threadIdx.x == 0) {
         task_path->set_executor(executor, 2);
 
         // The user future starts at (ready=false, was_skipped=false) from the
@@ -735,44 +743,41 @@ __global__ void submit_with_future_kernel(
         // handled by ActiveHandleManager::finalize_all() at the end of
         // Executor::launch_tasks: it sets was_skipped=true on any future the
         // kernel left at !ready, only after the kernel has had its chance.
-        //
-        // Extract initial args types as CudaTuple, unwrapping DeviceFuture pointers
-        using RawArgsTuple = typename ArgPackType::as_tuple_type;
-        using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
+        s_first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
+    }
+    __syncthreads();
 
-        auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
-        if (first_task != nullptr) {
-            if constexpr (TaskPathType::first_group_inline_safe) {
-                // Group 0 is a single-threaded prefix ending in for_each (setup
-                // transforms/filters + metadata + the for_each spawn) — run it
-                // inline here instead of paying a full executor round. The
-                // for_each handler submits Group 1 (the parallel work) directly.
-                //
-                // We boot a real, executor-sized smem allocator over a static
-                // __shared__ buffer using the single-thread no-sync ctor, so an
-                // inline transform/filter that calls ctx.allocate() works (no
-                // opt-out needed). This kernel runs 1 thread, so no __syncthreads.
-                //
-                // Mirror the non-inline branch's readiness gate: if any input arg
-                // is an unresolved DeviceFuture, running inline would dereference
-                // it — defer instead.
-                if (first_task->ready()) {
-                    constexpr uint32_t kInlineSmemBytes = 8192;  // matches EXECUTOR_SMEM_SIZE_DEFAULT
-                    __shared__ uint32_t inline_smem[kInlineSmemBytes / sizeof(uint32_t)];
-                    smem_allocator inline_alloc(inline_smem, kInlineSmemBytes,
-                                                smem_allocator_no_sync_t{});
-                    first_task->run(inline_alloc, 2, 0, 0);
-                    andes::global_free(first_task);
-                } else {
-                    executor->defer(first_task);
-                }
-            } else {
-                if (first_task->ready()) {
-                    executor->submit(first_task, 2);
-                } else {
-                    executor->defer(first_task);
-                }
-            }
+    GpuTaskBase* first_task = s_first_task;
+    if (first_task == nullptr) return;
+
+    if constexpr (TaskPathType::first_group_inline_safe) {
+        // Group 0 is a setup prefix ending in for_each (setup transforms/filters
+        // + metadata + the for_each spawn) — run it inline here instead of
+        // paying a full executor round. Run it across all block_size threads
+        // (block_id = threadIdx.x, one logical task), exactly as
+        // process_tasks_kernel dispatches a single task; the for_each handler
+        // then submits Group 1 (the parallel work) directly.
+        //
+        // Readiness gate: an unresolved DeviceFuture input would be
+        // dereferenced by an inline run, so defer instead. ready() reads shared
+        // future state, so it is uniform across the block.
+        if (first_task->ready()) {
+            constexpr uint32_t kInlineSmemBytes = 8192;  // matches EXECUTOR_SMEM_SIZE_DEFAULT
+            __shared__ uint32_t inline_smem[kInlineSmemBytes / sizeof(uint32_t)];
+            // Block-cooperative (syncing) ctor: all block_size threads init the
+            // bump allocator together, so a block>1 setup op's ctx.allocate works.
+            smem_allocator inline_alloc(inline_smem, kInlineSmemBytes);
+            first_task->run(inline_alloc, 2, /*logical_tid=*/0, /*block_id=*/threadIdx.x);
+            __syncthreads();
+            if (threadIdx.x == 0) andes::global_free(first_task);
+        } else if (threadIdx.x == 0) {
+            executor->defer(first_task);
+        }
+    } else if (threadIdx.x == 0) {
+        if (first_task->ready()) {
+            executor->submit(first_task, 2);
+        } else {
+            executor->defer(first_task);
         }
     }
 }
@@ -960,7 +965,13 @@ private:
         // Convert SubmissionHandles to DeviceFuture pointers for kernel
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
 
-        submit_with_future_kernel<<<1, 1>>>(
+        // Launch with the first group's block_size threads when it can run
+        // inline, so a block>1 Group 0 (e.g. .transform().block<256>()
+        // .for_each().block<256>()...) runs cooperatively; otherwise one thread.
+        constexpr uint32_t kInlineThreads =
+            FinalTaskPathType::first_group_inline_safe
+                ? FinalTaskPathType::first_group_block_size : 1u;
+        submit_with_future_kernel<<<1, kInlineThreads>>>(
             d_final_path,
             executor,
             initial_args,
@@ -1127,7 +1138,10 @@ public:
     void submit(Args... args) {
         (store_if_handle(args), ...);
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
-        submit_with_future_kernel<<<1, 1>>>(
+        constexpr uint32_t kInlineThreads =
+            TaskPathType::first_group_inline_safe
+                ? TaskPathType::first_group_block_size : 1u;
+        submit_with_future_kernel<<<1, kInlineThreads>>>(
             device_task_path.get(),
             executor,
             initial_args,
@@ -1170,10 +1184,12 @@ public:
     SubmissionHandle<ResultTypes...> submit_with_result(Args... args) {
         SubmissionHandle<ResultTypes...> handle;
         auto initial_args = make_arg_pack(args...);
-        
-        submit_with_future_kernel<<<1, 1>>>(
-            device_task_path.get(), 
-            executor, 
+        constexpr uint32_t kInlineThreads =
+            TaskPathType::first_group_inline_safe
+                ? TaskPathType::first_group_block_size : 1u;
+        submit_with_future_kernel<<<1, kInlineThreads>>>(
+            device_task_path.get(),
+            executor,
             initial_args,
             handle.get_device_future()
         );

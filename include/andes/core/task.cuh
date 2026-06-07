@@ -2475,7 +2475,11 @@ public:
                 // returns and possibly advances the bump pointer.  Do NOT remove that
                 // filter_passed=false without re-auditing this invariant.
                 using SubflowTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
-                if constexpr (SubflowTP::first_group_inline_safe) {
+                // Single-thread inline (block_id 0 only) — restricted to a
+                // block_size==1 first group. A block>1 group needs block_size
+                // cooperating threads we don't have here, so enqueue it normally.
+                if constexpr (SubflowTP::first_group_inline_safe &&
+                              SubflowTP::first_group_block_size == 1) {
                     subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
                     andes::global_free(subflow_task);
                 } else {
@@ -2764,7 +2768,10 @@ public:
                 // ensuring no parent holder allocates after the inline child runs.  Do
                 // NOT remove that filter_passed=false without re-auditing this invariant.
                 using WhileBodyTP = typename std::decay_t<decltype(holder)>::TaskPathType_t;
-                if constexpr (WhileBodyTP::first_group_inline_safe) {
+                // Single-thread inline (block_id 0 only) — restricted to a
+                // block_size==1 first group; a block>1 body enqueues normally.
+                if constexpr (WhileBodyTP::first_group_inline_safe &&
+                              WhileBodyTP::first_group_block_size == 1) {
                     subflow_task->run(ctx.shared_allocator, ctx.round, 0, 0);
                     andes::global_free(subflow_task);
                 } else {
@@ -3137,6 +3144,13 @@ public:
                         }
                     }
 
+                    // The chain runs on all block_size threads, but the for_each
+                    // spawn must happen exactly once per logical task. block_id 0
+                    // owns it (mirrors submit_next_task's `if (block_id != 0)
+                    // return` guard for transform continuations). dims was already
+                    // computed cooperatively above, so block>1 for_each lambdas
+                    // still see all their threads.
+                    if (ctx.block_id == 0) {
                     // Create next task with the dims (N_DIMS deduced from dims).
                     // If embedded_next_task_mem != nullptr, the Phase 3 spawn
                     // above carved its task out of the AggNode block — use
@@ -3185,11 +3199,12 @@ public:
 
                     // Submit the task to next round so it gets executed
                     ctx.executor->submit(next_task, ctx.round);
+                    }  // end if (ctx.block_id == 0): spawn once per logical task
 
                 }
 
                 // Always stop current chain - for_each is a terminal point
-                // whether it spawns work or not
+                // whether it spawns work or not (all block threads).
                 ctx.filter_passed = false;
 
                 return current_args;
@@ -3306,8 +3321,14 @@ public:
                 return execute_chain<Index + 1>(next_args, ctx);
             }
             else if constexpr (holder.operation == operator_type::BUILD_METADATA) {
-                // BUILD_METADATA: allocate reducer/vector for upcoming REDUCE/AGGREGATE operation
-
+                // BUILD_METADATA: allocate reducer/vector for upcoming REDUCE/AGGREGATE operation.
+                // Only block_id 0 allocates and sets reducer_ptr: with the metadata
+                // now inheriting the group's block_size (metadata_segments.cuh), the
+                // chain runs on all block threads, but the reducer must be allocated
+                // once per logical task. The downstream for_each spawn (also block_id 0)
+                // and child tasks read reducer_ptr from the same thread / post-spawn
+                // threadfence. (No-op at block_size==1, where block_id is always 0.)
+                if (ctx.block_id == 0) {
                 if constexpr (holder.meta_type == metadata_type::REDUCE) {
                     // Find the REDUCE holder in the FULL flow (before fusion)
                     // BUILD_METADATA and REDUCE may be in different fused groups
@@ -3454,6 +3475,8 @@ public:
                     abk_meta->guaranteed_first = holder.guaranteed_first;
                     ctx.current_task->reducer_ptr = abk_meta;
                 }
+                }  // end if (ctx.block_id == 0): allocate metadata once per logical task
+                __threadfence();  // publish reducer_ptr before the chain continues
                 // Pass through arguments unchanged
                 return execute_chain<Index + 1>(current_args, ctx);
             }

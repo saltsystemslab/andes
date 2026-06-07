@@ -379,7 +379,19 @@ struct AddMetadataToSegmentWithSlot<HolderChain<Holders...>, SlotIndex, SourceIn
 private:
     using SegmentInfo = SegmentNeedsMetadata<HolderChain<Holders...>>;
     static constexpr bool guaranteed_first = SegmentInfo::value && !SegmentHasThreadKillingOps<HolderChain<Holders...>>::value;
-    
+
+    // The injected BUILD_METADATA is prepended, becoming the segment's first
+    // holder — and createNextTask derives the fused group's block_size from
+    // holder 0. So the metadata builder must inherit the (former) first
+    // holder's block_size; otherwise a block>1 setup op (e.g.
+    // .transform().block<256>().for_each().reduce()) would be split from / run
+    // at a different width than its own metadata. Defaults to 1 for an empty
+    // segment (can't occur when SegmentInfo::value is true).
+    static constexpr uint32_t segment_block_size =
+        (sizeof...(Holders) > 0)
+            ? std::decay_t<std::tuple_element_t<0, std::tuple<Holders...>>>::block_size
+            : 1u;
+
     // Helper to update holders - returns type not instance
     template<typename Seq>
     struct UpdateHoldersHelper;
@@ -409,7 +421,7 @@ public:
                 SegmentInfo::meta_type == metadata_type::DETERMINISTIC_REDUCE,
             typename AppendToChain<
                 typename PrependToChain<
-                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type, 1, guaranteed_first>,
+                    metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, typename SegmentInfo::reducer_type, segment_block_size, guaranteed_first>,
                     UpdatedHolders
                 >::type,
                 extract_reducer_result_holder<typename SegmentInfo::reducer_type>
@@ -419,7 +431,7 @@ public:
                 SegmentInfo::meta_type == metadata_type::AGGREGATE,
                 typename AppendToChain<
                     typename PrependToChain<
-                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, guaranteed_first>,
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, segment_block_size, guaranteed_first>,
                         UpdatedHolders
                     >::type,
                     aggregate_passthrough_holder<>
@@ -431,7 +443,7 @@ public:
                 SegmentInfo::meta_type == metadata_type::DETERMINISTIC_AGGREGATE,
                 typename AppendToChain<
                     typename PrependToChain<
-                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, guaranteed_first>,
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, segment_block_size, guaranteed_first>,
                         UpdatedHolders
                     >::type,
                     extract_aggregate_result_holder<>
@@ -443,7 +455,7 @@ public:
                     // For CLOSE: prepend BUILD_METADATA and append close_passthrough
                     typename AppendToChain<
                         typename PrependToChain<
-                            metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, 1, guaranteed_first>,
+                            metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, segment_block_size, guaranteed_first>,
                             UpdatedHolders
                         >::type,
                         close_passthrough_holder<>

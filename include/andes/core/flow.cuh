@@ -2997,6 +2997,14 @@ private:
                 return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, NewBlockSize>(holder.lambda, holder.capacity_func);
             } else if constexpr (H::operation == operator_type::WAVE) {
                 return wave_holder<typename H::lambda_type, typename H::selector_type, NewBlockSize>(holder.lambda, holder.selector);
+            } else if constexpr (H::operation == operator_type::FOR_EACH) {
+                // Rebuild as for_each_holder (NOT lambda_holder) so .block<N>() on
+                // a for_each preserves its for_each-specific traits (may_be_empty,
+                // may_smem_alloc). Falling through to the generic lambda_holder
+                // branch below would drop those members and break the FOR_EACH
+                // handler (e.g. its `!holder.may_be_empty` check).
+                return for_each_holder<std::decay_t<decltype(holder.lambda)>, H::metadata_slot,
+                                       NewBlockSize, H::may_be_empty, H::may_smem_alloc>(holder.lambda);
             } else if constexpr (requires { holder.lambda; }) {
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, NewBlockSize, 0, 0>(holder.lambda);
             } else if constexpr (H::operation == operator_type::CLOSE) {
@@ -3479,7 +3487,11 @@ private:
     template<typename TaskType>
     __device__ void submit_or_defer_or_inline(TaskType* task, uint32_t round) {
         __threadfence();
-        if constexpr (TaskPathType::first_group_inline_safe) {
+        // Single calling thread → only a block_size==1 first group can run
+        // directly here; block>1 groups enqueue normally (they need block_size
+        // cooperating threads, which only the host submit kernel provides).
+        if constexpr (TaskPathType::first_group_inline_safe &&
+                      TaskPathType::first_group_block_size == 1) {
             // Group 0 is a 1-thread BUILD_METADATA + FOR_EACH chain.  Run it inline
             // and let its FOR_EACH handler enqueue Group 1 directly when the task
             // is ready now.  When inputs include unresolved DeviceFutures we still

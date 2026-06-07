@@ -70,6 +70,16 @@ TEST(AutotuneE2E, BasicSweep) {
 #endif
 }
 
+// ─── Always-run GPU touch ────────────────────────────────────────────────
+// The unit tests are pure host logic and AutotuneE2E.BasicSweep skips by
+// default, so without this the binary makes zero CUDA calls — under
+// compute-sanitizer that exits non-zero ("Target application terminated before
+// first instrumented API call") and run_tests.sh reads it as a failure. This
+// launches a no-op kernel so there's always one instrumented CUDA call.
+TEST(AutotuneSanitizer, Touch) {
+    EXPECT_EQ(test_autotune_sanitizer_touch(), TEST_SUCCESS);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

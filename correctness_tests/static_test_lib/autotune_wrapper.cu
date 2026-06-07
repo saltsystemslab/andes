@@ -29,6 +29,18 @@
 
 using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
 
+// ─── Sanitizer touch ──────────────────────────────────────────────────────
+// `static` (internal linkage) per the wrapper-split convention — safe to be
+// copied into every split TU. The launcher below is a header-declared
+// test_* section, so it lives in exactly one TU.
+static __global__ void autotune_noop_kernel() {}
+
+int test_autotune_sanitizer_touch() {
+    autotune_noop_kernel<<<1, 1>>>();
+    cudaDeviceSynchronize();
+    return TEST_SUCCESS;
+}
+
 // ─── Functors used by introspection + e2e tests ──────────────────────────
 // Must live at namespace scope so the JIT'd variant .so can name them via
 // typeid/demangle. Trivial bodies — these tests don't run the GPU kernels

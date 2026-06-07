@@ -41,4 +41,14 @@ int test_autotune_fingerprint_distinguishes_bounds();
 // the user opts in via ANDES_AUTOTUNE_E2E=1.
 int test_autotune_e2e_basic_sweep();
 
+// ── Sanitizer touch (always-run GPU test) ───────────────────────────────
+// Launches a trivial no-op kernel so a compute-sanitizer run of this binary
+// makes at least one instrumented CUDA API call. The 15 unit tests are pure
+// host logic and the E2E test GTEST_SKIPs by default, so without this the
+// process never touches CUDA and compute-sanitizer exits non-zero with
+// "Target application terminated before first instrumented API call" — which
+// run_tests.sh reads as a failure. `test_`-prefixed so the wrapper splitter
+// gives it its own section/TU (single definition, callable from the .cpp).
+int test_autotune_sanitizer_touch();
+
 #endif // AUTOTUNE_WRAPPER_H

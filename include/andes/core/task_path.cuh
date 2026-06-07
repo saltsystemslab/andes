@@ -167,6 +167,14 @@ private:
             } else {
                 return H::block_size == 1;
             }
+        } else if constexpr (H::operation == operator_type::TRANSFORM ||
+                             H::operation == operator_type::FILTER) {
+            // Single-threaded transforms/filters in the Group 0 prefix (e.g. the
+            // setup transform a .load() emits before its for_each) run inline at
+            // submit time. The inline path now boots a real executor-sized smem
+            // allocator (see submit_with_future_kernel), so a leading transform
+            // that calls ctx.allocate() is safe — no opt-out tag needed.
+            return H::block_size == 1;
         } else {
             return false;
         }

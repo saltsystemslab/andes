@@ -133,8 +133,11 @@ int test_inline_trait_for_each_first() {
 
 int test_inline_trait_transform_first() {
     // Flow: transform -> for_each -> reduce.
-    // Group 0 starts with TRANSFORM, last holder is not FOR_EACH (TRANSFORM
-    // comes first and FOR_EACH ends a later group), so inline path is off.
+    // FOR_EACH terminates the group it sits in, so Group 0 = [transform,
+    // for_each] — its last holder IS the FOR_EACH. A leading transform with
+    // default block_size==1 is now part of the single-threaded setup prefix
+    // that runs inline at submit (setup transforms + the for_each spawn happen
+    // before any executor round), so this flow IS inline-safe.
     TestExecutor* dummy = nullptr;
     auto f = flow(dummy)
         .transform(AddOne{})
@@ -142,8 +145,11 @@ int test_inline_trait_transform_first() {
         .reduce(SumReducer{});
     using FT = decltype(f);
     using TP = TaskPath<FT, TestExecutor>;
-    static_assert(!TP::first_group_inline_safe,
-                  "transform-first flow must NOT be inline-safe");
+    static_assert(TP::first_group_ends_with_for_each,
+                  "transform->for_each flow must end Group 0 with FOR_EACH");
+    static_assert(TP::first_group_inline_safe,
+                  "transform-first flow ending Group 0 with FOR_EACH is inline-safe "
+                  "(leading transforms run in the setup phase)");
     return TEST_SUCCESS;
 }
 

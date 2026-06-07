@@ -743,22 +743,25 @@ __global__ void submit_with_future_kernel(
         auto* first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
         if (first_task != nullptr) {
             if constexpr (TaskPathType::first_group_inline_safe) {
-                // Group 0 is a 1-thread for_each — run it inline here instead of going
-                // through a full kernel round.  The for_each handler will submit Group 1
-                // directly to queues[2] with the correct n_threads_in_task.
+                // Group 0 is a single-threaded prefix ending in for_each (setup
+                // transforms/filters + metadata + the for_each spawn) — run it
+                // inline here instead of paying a full executor round. The
+                // for_each handler submits Group 1 (the parallel work) directly.
                 //
-                // first_group_inline_safe guarantees no Group 0 holder calls
-                // ctx.allocate(), so we pass a null-sentinel smem_allocator — no
-                // __shared__ scratch, no header init, no __syncthreads.  Any unexpected
-                // ctx.allocate() trips smem_allocator's null assertion with a pointer
-                // to .may_smem_alloc() for the user.
+                // We boot a real, executor-sized smem allocator over a static
+                // __shared__ buffer using the single-thread no-sync ctor, so an
+                // inline transform/filter that calls ctx.allocate() works (no
+                // opt-out needed). This kernel runs 1 thread, so no __syncthreads.
                 //
-                // Mirror the non-inline branch's readiness gate: if any input arg is an
-                // unresolved DeviceFuture (e.g. caller chained a SubmissionHandle from a
-                // prior submission), running inline would dereference it.  Defer instead.
+                // Mirror the non-inline branch's readiness gate: if any input arg
+                // is an unresolved DeviceFuture, running inline would dereference
+                // it — defer instead.
                 if (first_task->ready()) {
-                    smem_allocator null_alloc(smem_allocator_null);
-                    first_task->run(null_alloc, 2, 0, 0);
+                    constexpr uint32_t kInlineSmemBytes = 8192;  // matches EXECUTOR_SMEM_SIZE_DEFAULT
+                    __shared__ uint32_t inline_smem[kInlineSmemBytes / sizeof(uint32_t)];
+                    smem_allocator inline_alloc(inline_smem, kInlineSmemBytes,
+                                                smem_allocator_no_sync_t{});
+                    first_task->run(inline_alloc, 2, 0, 0);
                     andes::global_free(first_task);
                 } else {
                     executor->defer(first_task);

@@ -98,3 +98,10 @@ ConfigureExecutableAndes(load_latency_lab
 ConfigureExecutableAndes(inline_filter_test
     "${CMAKE_CURRENT_SOURCE_DIR}/inline_filter_test.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── block_inline_test ────────────────────────────────────────────────
+# Verify the inline Group-0 optimization for block_size > 1 (metadata inherits
+# the group block; for_each spawn + metadata run once at block_id 0).
+ConfigureExecutableAndes(block_inline_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/block_inline_test.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")

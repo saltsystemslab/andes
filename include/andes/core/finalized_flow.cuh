@@ -1147,7 +1147,12 @@ public:
             initial_args,
             (DeviceFuture<>*)nullptr
         );
-        cudaDeviceSynchronize();
+        // No cudaDeviceSynchronize here: this kernel and launch_tasks'
+        // executor_main_kernel both run on the default stream, so the seed
+        // enqueue is ordered before the executor reads the queues, and
+        // launch_tasks() syncs at the end. The sync was a redundant host↔device
+        // round-trip (~15 us/call on small loads) that serialized the host on a
+        // trivial seed kernel for no correctness benefit.
     }
 
     // Fire-and-forget autotune sweep. Same UX as the FinalizedFlowWithResult

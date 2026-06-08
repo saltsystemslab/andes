@@ -162,29 +162,58 @@ int main(int argc, char** argv) {
           time_loop("load_op_reuse", [&]{ fin.submit(0); exec->launch_tasks(); }); }
     }
 
-    // === granularity sweep at 1 MiB: does "1 thread per 8/16 B" cut latency? ===
-    // Same reuse'd for_each pull, only num_tasks (=> bytes/thread) varies.
+    // === data-per-thread sweep: does fewer tasks (more bytes/thread) cut the
+    // executor floor? Sweep num_tasks (=> bytes/thread), incl. the fat-thread
+    // extreme (1-8 tasks), across a few small sizes. Same reuse'd for_each pull. ===
+    {
+        auto fin = flow(exec).for_each(PullSpawn{}).transform(op(PullCopy{}).block<kBlock>()).finalize();
+        for (uint64_t bytes : {256ull << 10, 1ull << 20, 4ull << 20}) {
+            uint64_t n = bytes / sizeof(float);
+            printf("\n=== %llu KiB: data-per-thread sweep (reuse'd for_each pull) ===\n",
+                   (unsigned long long)(bytes >> 10));
+            printf("  %10s %14s %12s %12s %10s\n", "num_tasks", "threads", "bytes/thr", "us", "GB/s");
+            for (uint32_t nt : {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u}) {
+                uint64_t threads = (uint64_t)nt * kBlock;
+                PullJob pj{d_src, d_dst, n, nt};
+                fin.submit(pj); exec->launch_tasks(); CUDA_CHECK(cudaDeviceSynchronize());  // warm
+                std::vector<double> v;
+                for (int it = 0; it < iters; ++it) {
+                    auto t0 = std::chrono::high_resolution_clock::now();
+                    fin.submit(pj); exec->launch_tasks(); CUDA_CHECK(cudaDeviceSynchronize());
+                    auto t1 = std::chrono::high_resolution_clock::now();
+                    v.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                }
+                double ms = median(v);
+                printf("  %10u %14llu %12llu %12.1f %10.2f\n", nt, (unsigned long long)threads,
+                       (unsigned long long)(bytes / threads), ms * 1e3, (bytes / (ms * 1e-3)) / 1e9);
+            }
+        }
+    }
+
+    // === attribute submit() host time vs launch_tasks()+sync (1 MiB) ===
+    // submit() launches submit_with_future_kernel (a host launch memcpy doesn't
+    // pay); this splits its host-return cost from the executor drain.
     {
         uint64_t bytes = 1ull << 20;
         uint64_t n = bytes / sizeof(float);
+        uint32_t nt = load_detail::auto_num_tasks(n);
         auto fin = flow(exec).for_each(PullSpawn{}).transform(op(PullCopy{}).block<kBlock>()).finalize();
-        printf("\n=== 1 MiB granularity sweep (reuse'd for_each pull) ===\n");
-        printf("  %10s %14s %12s %12s %10s\n", "num_tasks", "threads", "bytes/thr", "us", "GB/s");
-        for (uint32_t nt : {16u, 32u, 64u, 128u, 256u, 512u, 1024u, 4096u}) {
-            uint64_t threads = (uint64_t)nt * kBlock;
-            PullJob pj{d_src, d_dst, n, nt};
-            fin.submit(pj); exec->launch_tasks(); CUDA_CHECK(cudaDeviceSynchronize());  // warm
-            std::vector<double> v;
-            for (int it = 0; it < iters; ++it) {
-                auto t0 = std::chrono::high_resolution_clock::now();
-                fin.submit(pj); exec->launch_tasks(); CUDA_CHECK(cudaDeviceSynchronize());
-                auto t1 = std::chrono::high_resolution_clock::now();
-                v.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-            }
-            double ms = median(v);
-            printf("  %10u %14llu %12llu %12.1f %10.2f\n", nt, (unsigned long long)threads,
-                   (unsigned long long)(bytes / threads), ms * 1e3, (bytes / (ms * 1e-3)) / 1e9);
+        PullJob pj{d_src, d_dst, n, nt};
+        fin.submit(pj); exec->launch_tasks(); CUDA_CHECK(cudaDeviceSynchronize());  // warm
+        std::vector<double> vsub, vlaunch;
+        for (int it = 0; it < iters; ++it) {
+            auto t0 = std::chrono::high_resolution_clock::now();
+            fin.submit(pj);  // host-return (async kernel launch + bookkeeping)
+            auto t1 = std::chrono::high_resolution_clock::now();
+            exec->launch_tasks(); CUDA_CHECK(cudaDeviceSynchronize());
+            auto t2 = std::chrono::high_resolution_clock::now();
+            vsub.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            vlaunch.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
         }
+        printf("\n=== 1 MiB submit/launch attribution (tasks=%u) ===\n", nt);
+        printf("  submit() host        : %8.1f us\n", median(vsub) * 1e3);
+        printf("  launch_tasks()+sync  : %8.1f us\n", median(vlaunch) * 1e3);
+        printf("  total                : %8.1f us\n", (median(vsub) + median(vlaunch)) * 1e3);
     }
 
     CUDA_CHECK(cudaFree(d_dst)); CUDA_CHECK(cudaFreeHost(h_src));

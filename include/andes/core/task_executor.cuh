@@ -863,6 +863,30 @@ public:
 
     __device__ uint32_t max_blocks() const { return num_sms * 32; }
 
+    // Host-readable copy of n_queues. This object is device-resident (the
+    // pointer returned by generate_on_device / builder().build() lives in
+    // device memory), so the field is fetched with a small D2H copy. Lets
+    // host-side flow builders (e.g. load_buffer) validate a planned for_each
+    // spawn's thread count against the queue array before submit() indexes it
+    // out of bounds — the device-side bounds check in MultiQueue::enqueue is
+    // ANDES_DEBUG-only, so in Release an under-sized executor silently corrupts
+    // the heap. Intended for one-shot setup paths, not hot loops.
+    __host__ uint32_t host_n_queues() const {
+        uint32_t v = 0;
+        cudaMemcpy(&v, &this->n_queues, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        return v;
+    }
+
+    // Largest n_threads_in_task the queue array can index without overflow.
+    // The bucket is next_pow2_bit(n), which must stay < n_queues; since
+    // max_threads_per_task(N) builds n_queues = log2(N) + 1, the safe ceiling
+    // is 2^(n_queues - 1). A spawn whose threads/task exceeds this overflows
+    // queues[].
+    __host__ uint64_t host_max_threads_per_task() const {
+        uint32_t nq = host_n_queues();
+        return nq == 0 ? 0ull : (1ull << (nq - 1));
+    }
+
     /**
      * @brief Fluent builder for Executor — named-parameter alternative to generate_on_device().
      *

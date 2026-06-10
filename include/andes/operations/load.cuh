@@ -39,7 +39,11 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <type_traits>
+#include <utility>
 
 namespace andes {
 
@@ -157,8 +161,18 @@ __host__ __device__ inline uint32_t auto_num_tasks(uint64_t n) {
 template <typename Fn>
 struct MakeJob {
     Fn fn;
+    // EXPLICIT trailing return type (not `auto`): the finalize_with_result /
+    // reduce type tracer probes callability via decltype(functor(ctx, args)).
+    // With `auto`, that forces body instantiation, and a mismatched arg becomes
+    // a hard error instead of a clean SFINAE — collapsing the whole trace to
+    // void. The trailing type derives T from fn's host_span<T> return purely in
+    // the immediate context, so a bad arg degrades gracefully. This is what
+    // lets native .load() compose into a result tail (.transform().reduce()
+    // .finalize_with_result()), not just fire-and-forget .finalize().
     template <typename Ctx, typename... Args>
-    __device__ auto operator()(Ctx& ctx, Args... args) const {
+    __device__ auto operator()(Ctx& ctx, Args... args) const
+        -> CudaTuple<LoadJob<
+               typename std::decay_t<decltype(std::declval<const Fn&>()(ctx, args...))>::value_type>> {
         auto s = fn(ctx, args...);                                  // host_span<T>
         using T = typename decltype(s)::value_type;
         T* dst = static_cast<T*>(andes::global_malloc(s.n * sizeof(T)));
@@ -175,8 +189,13 @@ struct SpawnJob {
 // transform (block<kLoadBlock>): grid-stride copy this task's slice, emit the
 // device_span (generic over LoadJob<T>; T recovered from J::elem).
 struct CopyJobSpan {
+    // EXPLICIT trailing return type for the same reason as MakeJob: `typename
+    // J::elem` in the return type is in the immediate context, so the tracer's
+    // callability probe SFINAEs cleanly on a non-LoadJob arg instead of
+    // hard-erroring inside an `auto` body.
     template <typename Ctx, typename J>
-    __device__ auto operator()(Ctx& ctx, J j) const {
+    __device__ auto operator()(Ctx& ctx, J j) const
+        -> CudaTuple<device_span<typename J::elem>> {
         using T = typename J::elem;
         auto     team   = ctx.get_block_team();
         uint64_t gtid   = ctx.get_coords()[0] * kLoadBlock + team.thread_rank();
@@ -237,6 +256,25 @@ __host__ LoadedBuffer<T> load_buffer(ExecT* exec, const T* src, std::size_t n,
         if (want < 1) want = 1;
         if (want > 65535ull) want = 65535ull;  // keep the spawn (and its queue bucket) bounded
         num_tasks = static_cast<uint32_t>(want);
+    }
+
+    // The for_each spawns num_tasks * BLK threads in one task, whose queue
+    // bucket is next_pow2_bit(num_tasks * BLK). If that exceeds the executor's
+    // queue array, submit() indexes queues[] out of bounds — silent heap
+    // corruption in Release (the device bounds check is ANDES_DEBUG-only).
+    // Catch it here with a clear host-side error instead.
+    uint64_t spawn_threads = static_cast<uint64_t>(num_tasks) * BLK;
+    uint64_t cap = exec->host_max_threads_per_task();
+    if (spawn_threads > cap) {
+        fprintf(stderr,
+                "[andes] load_buffer: the for_each spawn needs %llu threads/task "
+                "(num_tasks=%u x BLK=%u) but this executor's max_threads_per_task "
+                "is %llu. Rebuild the executor with .max_threads_per_task(>= %llu) "
+                "(1u<<31 is always safe); submitting as-is would index the queue "
+                "array out of bounds.\n",
+                (unsigned long long)spawn_threads, num_tasks, (unsigned)BLK,
+                (unsigned long long)cap, (unsigned long long)spawn_threads);
+        std::abort();
     }
 
     load_detail::LoadJob<T> job{src, dst, static_cast<uint64_t>(n), num_tasks};

@@ -264,6 +264,14 @@ ConfigureTestExecutable(typed_kernel_chain_tests
     ${WRAPPER_DIR}/typed_kernel_chain_wrapper.cu
     ${GALLATIN_SRC})
 
+# Native .load() operator + load_object / load_buffer helpers, plus the
+# block>1 inline first-group fast path the close fusion relies on.
+ConfigureTestExecutable(load_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/load_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/load_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(local_vector_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/local_vector_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -429,6 +437,7 @@ gtest_discover_tests(deterministic_aggregate_perf_tests)
 gtest_discover_tests(agg_phase3_unit_tests)
 gtest_discover_tests(agg_tree_node_unit_tests)
 gtest_discover_tests(close_tests)
+gtest_discover_tests(load_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
 gtest_discover_tests(carry_readd_tests)
@@ -471,6 +480,7 @@ add_dependencies(all_tests
     agg_phase3_unit_tests
     agg_tree_node_unit_tests
     close_tests
+    load_tests
     local_vector_tests
     recurse_tests
     carry_readd_tests

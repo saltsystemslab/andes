@@ -968,6 +968,10 @@ private:
         // Launch with the first group's block_size threads when it can run
         // inline, so a block>1 Group 0 (e.g. .transform().block<256>()
         // .for_each().block<256>()...) runs cooperatively; otherwise one thread.
+        static_assert(!FinalTaskPathType::first_group_inline_safe ||
+                      FinalTaskPathType::first_group_block_uniform,
+            "inline launch runs every Group-0 holder at first_group_block_size; "
+            "an inline-safe first group must be block-uniform");
         constexpr uint32_t kInlineThreads =
             FinalTaskPathType::first_group_inline_safe
                 ? FinalTaskPathType::first_group_block_size : 1u;
@@ -1138,6 +1142,10 @@ public:
     void submit(Args... args) {
         (store_if_handle(args), ...);
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
+        static_assert(!TaskPathType::first_group_inline_safe ||
+                      TaskPathType::first_group_block_uniform,
+            "inline launch runs every Group-0 holder at first_group_block_size; "
+            "an inline-safe first group must be block-uniform");
         constexpr uint32_t kInlineThreads =
             TaskPathType::first_group_inline_safe
                 ? TaskPathType::first_group_block_size : 1u;
@@ -1189,6 +1197,10 @@ public:
     SubmissionHandle<ResultTypes...> submit_with_result(Args... args) {
         SubmissionHandle<ResultTypes...> handle;
         auto initial_args = make_arg_pack(args...);
+        static_assert(!TaskPathType::first_group_inline_safe ||
+                      TaskPathType::first_group_block_uniform,
+            "inline launch runs every Group-0 holder at first_group_block_size; "
+            "an inline-safe first group must be block-uniform");
         constexpr uint32_t kInlineThreads =
             TaskPathType::first_group_inline_safe
                 ? TaskPathType::first_group_block_size : 1u;

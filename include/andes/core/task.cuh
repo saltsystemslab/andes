@@ -3438,13 +3438,9 @@ public:
                 } else if constexpr (holder.meta_type == metadata_type::AGGREGATE_BY_KEY) {
                     // Read capacity from the TableCapacityMetadata set by set_table_size
                     auto* capacity_meta = reinterpret_cast<TableCapacityMetadata*>(ctx.current_task->reducer_ptr);
-                    
-                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity_meta=%p\n", ctx.get_task_id(), capacity_meta);
-                    
+
                     uint64_t capacity = capacity_meta->capacity;
-                    
-                    printf("AGGREGATE_BY_KEY BUILD_METADATA: tid=%llu capacity=%llu\n", ctx.get_task_id(), capacity);
-                    
+
                     // Free the capacity metadata
                     andes::global_free(capacity_meta);
                     

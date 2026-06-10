@@ -240,7 +240,24 @@ public:
                        std::make_index_sequence<Group0::size()>{});
         }
     }();
-    
+
+    // Public form of the Group-0 block-uniformity check, exposed so the inline
+    // launch sites (submit_with_future_kernel's <<<1, first_group_block_size>>>)
+    // can static_assert that an inline-safe group really is block-uniform —
+    // i.e. every Group-0 holder runs at first_group_block_size. first_group_-
+    // inline_safe already ANDs this in, so the assert can't fire today; it's a
+    // tripwire decoupling the launch-site contract from this definition, so any
+    // future drift between "inline-safe" and "uniform" is a compile error.
+    static constexpr bool first_group_block_uniform = [] {
+        if constexpr (!first_group_ends_with_for_each) {
+            return false;
+        } else {
+            using Group0 = std::decay_t<decltype(std::declval<fused_groups_type>().template get<0>())>;
+            return group_block_uniform<Group0>(
+                       std::make_index_sequence<Group0::size()>{});
+        }
+    }();
+
     // Store the original flow's holder chain type for type computation
     using original_holder_chain_type = typename FlowType::holder_chain_type;
     

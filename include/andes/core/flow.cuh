@@ -2062,6 +2062,32 @@ __host__ __device__ auto tuple_slice(const CudaTuple<Ts...>& t) {
     return tuple_slice_impl<Start, End>(t, std::make_index_sequence<End - Start>{});
 }
 
+// ── Parlay-style primitive adapters (docs/design/parlay-primitives.md) ──
+// pack/flatten are provided as composition sugar over the already-wired
+// filter + aggregate operators, so they touch none of the metadata/tracer
+// machinery. These small wrappers adapt the user's projection / expansion
+// functor to the aggregate functor shape.
+
+// Identity projection: aggregate the element unchanged. Returns CudaTuple<T>
+// (aggregate does not auto-wrap, unlike transform).
+struct pack_identity_proj {
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx&, T x) const -> CudaTuple<T> { return wrap(x); }
+};
+
+// Wrap a user projection `(Ctx&, T) -> U` into an aggregate functor returning
+// CudaTuple<U>. Used by pack(pred, proj).
+template<typename Proj>
+struct pack_proj_adapter {
+    Proj proj;
+    __host__ __device__ pack_proj_adapter(Proj p) : proj(p) {}
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx& ctx, T x) const
+        -> CudaTuple<decltype(proj(ctx, x))> {
+        return wrap(proj(ctx, x));
+    }
+};
+
 } // namespace andes
 
 // Host-side GraphViz DOT dump over the compile-time holder chain. Included
@@ -2613,6 +2639,54 @@ public:
             auto new_holders = tuple_cat(holders, make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
+    }
+
+    /**
+     * @brief Parlay-style `pack`: predicate compaction into a dense vector.
+     *
+     * Keeps elements where `pred(ctx, x)` is true and collects them (densely,
+     * in arrival order) into a `ConcurrentVector<T>*` forwarded downstream.
+     * Unlike `filter` — which thread-kills non-matching elements and lets the
+     * survivors continue individually — `pack` materializes the survivors into
+     * one addressable vector.
+     *
+     * Implemented as composition over the already-wired filter + aggregate
+     * operators (docs/design/parlay-primitives.md), so it adds no new operator
+     * machinery. `pred` is `(Ctx&, T) -> bool`.
+     */
+    template<typename Pred>
+    __host__ __device__ auto pack(Pred pred) {
+        return this->filter(pred).aggregate(pack_identity_proj{});
+    }
+
+    /**
+     * @brief `pack` with a projection: keep where `pred` holds, collecting
+     * `proj(ctx, x)` instead of `x`. `proj` is `(Ctx&, T) -> U` (explicit
+     * return type required, per the project rule).
+     */
+    template<typename Pred, typename Proj>
+    __host__ __device__ auto pack(Pred pred, Proj proj) {
+        return this->filter(pred).aggregate(pack_proj_adapter<Proj>{proj});
+    }
+
+    /**
+     * @brief Parlay-style `flatten`: concatenate per-element variable-length
+     * outputs into one dense `ConcurrentVector<U>*`.
+     *
+     * `expand` is an aggregate-shaped functor that returns a `LocalVector<U>`
+     * (or shared-vector pointer) of this element's 0..k outputs; the aggregate
+     * LocalVector path concatenates every element's outputs densely. This is
+     * the fan-in dual of `for_each` (which fans children out into the queue).
+     *
+     * Provided as sugar over the existing aggregate LocalVector path
+     * (docs/design/parlay-primitives.md) — no new operator machinery. See the
+     * aggregate docs / tests for how to build the per-element LocalVector
+     * (e.g. `ctx.template get_shared_vector<U>(cap)` then push, return the
+     * pointer).
+     */
+    template<typename Expand>
+    __host__ __device__ auto flatten(Expand expand) {
+        return this->aggregate(expand);
     }
 
     /**

@@ -299,3 +299,50 @@ analyzer counts the task width, not the push count — see the note below).
 - **Determinism.** v1 of all three uses arrival order (non-deterministic).
   Order-stable variants ride the existing `DETERMINISTIC_AGGREGATE` slot path;
   scope them as v2 to keep v1 small.
+
+---
+
+## Implementation status (feat/flow-usability)
+
+The full first-class-operator design above (new `operator_type` entries,
+metadata injection, type-tracer wiring) is a deep, cross-cutting change to the
+most fragile compile-time machinery. To deliver working, compile-plausible API
+surface now without destabilizing that machinery, the first cut ships
+`pack`/`flatten` as **composition sugar over the already-wired filter +
+aggregate operators**, and defers `partition`/`scan` (which need two outputs /
+a second pass and therefore genuinely need the new-operator plumbing).
+
+**Shipped (`flow::pack`, `flow::flatten` — `flow.cuh`):**
+
+- `pack(pred)`  ≡  `.filter(pred).aggregate(pack_identity_proj{})`
+  → dense `ConcurrentVector<T>*` of survivors. `filter` thread-kills
+  non-matching elements; `aggregate` collects survivors densely. This is
+  exactly predicate compaction, built from two fully-tested operators.
+- `pack(pred, proj)`  ≡  `.filter(pred).aggregate(pack_proj_adapter<Proj>{proj})`
+  — collects `proj(ctx, x)` instead of `x`.
+- `flatten(expand)`  ≡  `.aggregate(expand)` where `expand` returns a
+  `LocalVector<U>` / shared-vector pointer; the aggregate LocalVector path
+  (`task.cuh` AGGREGATE handler, the `is_local_vector_ptr` branch)
+  concatenates every element's outputs densely. `flatten` is a thin,
+  intention-revealing alias documenting the fan-in pattern.
+
+Both reuse aggregate's existing metadata, runtime handler, and type tracer
+unchanged, so there is no new operator-type surface to verify.
+
+**Deferred (precise TODOs):**
+
+- **`partition(pred, proj)`** — needs to emit *both* the kept and rejected
+  dense vectors as a `CudaTuple<CV<T>*, CV<T>*>`. Composition can't produce two
+  vectors from one pass; this needs the first-class `PARTITION` operator
+  (`PartitionMetadata` with two `ConcurrentVector`s) per the design above. The
+  one-pass device algorithm (push to `kept` or `rejected` on the predicate) is
+  the simplest of the first-class ops — implement it first when adding the new
+  operator plumbing.
+- **`scan` / `exclusive_scan`** — needs the two-pass prefix sum. The collect
+  pass can reuse aggregate, but the prefix pass requires either the
+  `EXTRACT_SCAN_RESULT` second-pass holder (preferred) or a serial-in-extract
+  v1 (correct but `O(n)` on one thread). Defer until the first-class
+  `PARTITION` plumbing validates the new-operator recipe end-to-end.
+
+When implementing the deferred ops, follow the "first-class operator" recipe
+at the top of this doc and the implementation-order list (PARTITION → scan).

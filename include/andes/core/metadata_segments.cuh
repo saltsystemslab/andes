@@ -497,7 +497,7 @@ public:
             >
             >
             >
-        >,
+        ,
         HolderChain<Holders...>
     >;
     static constexpr size_t next_slot = SlotIndex + (SegmentInfo::value ? 1 : 0);

@@ -68,7 +68,9 @@ struct SumVec {
     template<typename Ctx, typename Vec>
     __device__ CudaTuple<int> operator()(Ctx&, Vec* vec) const {
         long long total = 0;
-        for (uint64_t i = 0; i < vec->size(); ++i) total += (long long)(*vec)[i];
+        // pack is sugar over aggregate, which stores each survivor as the
+        // functor's CudaTuple<U> return verbatim; unwrap the single element.
+        for (uint64_t i = 0; i < vec->size(); ++i) total += (long long)(*vec)[i].template get<0>();
         *dest = total;
         return wrap((int)vec->size());
     }

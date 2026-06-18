@@ -2,7 +2,10 @@
  * @file intra_round_steal.cuh
  * @brief Phase 1 sketch: intra-round work stealing for the bulk-sync executor.
  *
- * SKELETON / SKETCH ONLY. Phase 1 of the work-stealing track (design doc:
+ * RoundStealCursor below is LIVE: process_tasks_kernel_steal in
+ * task_executor.cuh uses it, gated behind -DANDES_INTRA_ROUND_STEAL. The
+ * steal_task_loop sketch further down documents the original intended shape and
+ * is superseded by that kernel. Phase 1 of the work-stealing track (design doc:
  * docs/design/work-stealing-executor.md § "Phased plan"). The LOW-RISK first
  * step: keep the bulk-synchronous round model, reclamation, and termination
  * EXACTLY as today (task_executor.cuh) — only change how tasks within a single

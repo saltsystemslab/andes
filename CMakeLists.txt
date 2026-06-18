@@ -119,6 +119,14 @@ if(ANDES_STATS)
     target_compile_definitions(andes INTERFACE ANDES_STATS)
 endif()
 
+# Phase 1 work-stealing: replace the static per-round task->block mapping with a
+# bounded, self-scheduling grid (intra-round load balancing). Additive + opt-in;
+# the default build keeps the proven static process_tasks_kernel path.
+option(ANDES_INTRA_ROUND_STEAL "Enable Phase 1 intra-round work stealing in the executor" OFF)
+if(ANDES_INTRA_ROUND_STEAL)
+    target_compile_definitions(andes INTERFACE ANDES_INTRA_ROUND_STEAL)
+endif()
+
 option(ANDES_AUTOTUNE "Enable .submit_autotune() JIT autotune sweeps" ON)
 if(ANDES_AUTOTUNE)
     # Gate the .submit_autotune() body. When OFF, the method falls through

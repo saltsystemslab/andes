@@ -19,6 +19,7 @@
 #include <andes/utils/scoped_runtime.cuh>
 #include <andes/core/holder_queue.cuh>
 #include <andes/core/executor_backend.cuh>
+#include <andes/core/intra_round_steal.cuh>
 
 
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
@@ -120,14 +121,82 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
     //        tid, internal_tid, logical_tid, block_id);
 
     task->run(allocator, round, logical_tid, block_id);
-    
+
     // Don't free here - will be freed in cleanup phase
-    
+
     //ensure children are synchronized.
     //__threadfence();
     __threadfence();
 
 }
+
+#ifdef ANDES_INTRA_ROUND_STEAL
+// Phase 1 intra-round work-stealing variant of process_tasks_kernel.
+//
+// Same per-task work as process_tasks_kernel — identical block-collective
+// logical_tid/block_id split and task->run — but instead of a grid sized to
+// one-thread-per-work-item with a STATIC task_id = tid/threads_per_task, this
+// launches a BOUNDED grid and self-schedules: each block repeatedly claims a
+// batch of task indices from a shared RoundStealCursor until the queue drains.
+// Blocks that drew light/short tasks loop back and pull more, so a heavy task
+// no longer leaves its siblings' blocks idle (intra-level load balancing).
+//
+// Reclamation and termination are untouched (the controller still cleans the
+// round and tail-launches the next when any kernel launched). Output is
+// identical to the static mapping: child slot indices are structural
+// (logical_tid-derived), not execution-order dependent — see the determinism
+// audit in docs/design/work-stealing-executor.md. Only used for the
+// many-small-tasks path where queue_threads_per_task <= ExecutorBlockSize.
+template <typename Executor>
+__global__ void process_tasks_kernel_steal(Executor * executor, uint32_t round, uint32_t queue_id,
+                                           uint64_t queue_threads_per_task, uint64_t n_tasks,
+                                           uint32_t smem_bytes, RoundStealCursor * cursor){
+
+    extern __shared__ uint32_t smem[];
+    __shared__ unsigned long long s_base;   // batch base index, broadcast to the block
+
+    const uint32_t tpt = (uint32_t)queue_threads_per_task;
+    // How many whole tasks this block runs per claimed batch. tpt and
+    // ExecutorBlockSize are both powers of two and tpt <= ExecutorBlockSize
+    // (guaranteed by the dispatch gate), so this divides evenly and is >= 1.
+    const uint32_t tasks_per_iter = Executor::ExecutorBlockSize / tpt;
+
+    for (;;) {
+        // One leader claims the next contiguous batch; broadcast via smem.
+        if (threadIdx.x == 0) {
+            s_base = cursor->claim(tasks_per_iter);
+        }
+        __syncthreads();
+        const uint64_t base = s_base;
+        if (base >= n_tasks) break;   // uniform across the block -> safe to exit
+
+        // Fresh per-batch shared scratch, matching one process_tasks_kernel
+        // launch. init_allocator resets the bump pointer and __syncthreads()
+        // internally, so every thread must reach it (the break above is uniform).
+        auto allocator = executor->init_allocator(&smem[0], smem_bytes);
+        __threadfence();
+
+        const uint32_t local_task = threadIdx.x / tpt;     // which task in the batch
+        const uint64_t task_id    = base + local_task;
+        if (local_task < tasks_per_iter && task_id < n_tasks) {
+            auto task = executor->get_task(round, queue_id, task_id);
+            andes_assert(task != nullptr, "Round ", round, ": queue ", queue_id,
+                         " steal got bad task ", task_id, "/", n_tasks, "\n");
+
+            const uint32_t internal_tid = threadIdx.x % tpt;
+            const uint32_t bs = task->block_size;
+            const uint64_t total_threads_needed = (uint64_t)task->n_threads_in_task * bs;
+            if (internal_tid < total_threads_needed) {
+                const uint64_t logical_tid = (bs == 1) ? internal_tid : internal_tid / bs;
+                const uint64_t block_id    = (bs == 1) ? 0 : internal_tid % bs;
+                task->run(allocator, round, logical_tid, block_id);
+            }
+        }
+        // Make any submitted child tasks globally visible before the next batch.
+        __threadfence();
+    }
+}
+#endif  // ANDES_INTRA_ROUND_STEAL
 
 //clear tasks - memory needs to be wiped before next kernel reset.
 template <typename Executor>
@@ -637,6 +706,27 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             uint64_t n_blocks = (n_threads-1ULL)/Executor::ExecutorBlockSize+1;
 
+#ifdef ANDES_INTRA_ROUND_STEAL
+            // Phase 1: self-scheduling, bounded-grid path for the many-small-tasks
+            // case (queue_threads_per_task <= ExecutorBlockSize). Cap the grid so
+            // finished blocks loop and pull more work from the shared cursor,
+            // balancing intra-round skew. Falls through to the static kernel for
+            // wide (multi-block-per-task) buckets.
+            if (my_queue_threads_per_task <= Executor::ExecutorBlockSize
+                && queue_id < Executor::kStealMaxQueues) {
+                constexpr uint64_t kStealGridCap = 1024;  // ~persistent grid; loops when work exceeds it
+                uint64_t steal_blocks = n_blocks < kStealGridCap ? n_blocks : kStealGridCap;
+                RoundStealCursor * cursor = &executor->steal_cursors[round % 3][queue_id];
+                cursor->next_task = 0;
+                cursor->n_tasks   = n_tasks_in_round;
+                __threadfence();
+                process_tasks_kernel_steal<Executor><<<steal_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(
+                    executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes, cursor);
+                ANDES_STATS_INC(stats_cdp_launches);
+                live_kernel_launches = 1;
+            } else
+#endif
+            {
             process_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, executor->smem_bytes, cudaStreamFireAndForget>>>(executor, round, queue_id, my_queue_threads_per_task, n_tasks_in_round, executor->smem_bytes);
 #ifdef ANDES_DEBUG
             {
@@ -662,6 +752,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 #endif
             ANDES_STATS_INC(stats_cdp_launches);
             live_kernel_launches = 1;
+            }
 
         }
 
@@ -855,6 +946,17 @@ public:
     uint32_t smem_bytes;
 
     uint32_t num_sms;
+
+#ifdef ANDES_INTRA_ROUND_STEAL
+    // Phase 1 intra-round work-stealing: per-(rotation, queue) self-scheduling
+    // cursor. Indexed [round % 3][queue_id] to mirror the 3-queue rotation, so a
+    // slot is never reused while its previous generation's steal kernel is still
+    // in flight (same safety argument as the queue array itself). Added at the
+    // end of the live fields and gated, so the default struct layout — which
+    // ANDES_STATS reads via offsetof — is unchanged.
+    static constexpr uint32_t kStealMaxQueues = 16;
+    RoundStealCursor steal_cursors[3][kStealMaxQueues];
+#endif
 
 #ifdef ANDES_STATS
     unsigned long long stats_cdp_launches;

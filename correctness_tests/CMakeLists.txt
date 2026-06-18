@@ -121,6 +121,12 @@ ConfigureTestExecutable(block_tile_tests
     ${WRAPPER_DIR}/block_tile_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(flow_dump_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/flow_dump_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/flow_dump_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(concurrent_vector_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/concurrent_vector_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -420,6 +426,7 @@ gtest_discover_tests(holder_queue_tests)
 gtest_discover_tests(for_each_tests)
 gtest_discover_tests(metadata_injection_tests)
 gtest_discover_tests(block_tile_tests)
+gtest_discover_tests(flow_dump_tests)
 gtest_discover_tests(concurrent_vector_tests)
 gtest_discover_tests(aggregate_tests)
 gtest_discover_tests(monad_flow_tests)
@@ -463,6 +470,7 @@ add_dependencies(all_tests
     for_each_tests
     metadata_injection_tests
     block_tile_tests
+    flow_dump_tests
     concurrent_vector_tests
     aggregate_tests
     monad_flow_tests

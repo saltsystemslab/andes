@@ -64,6 +64,7 @@ TEST_TARGETS=(
     "metadata_injection_tests"
     "smem_allocator_tests"
     "block_tile_tests"
+    "flow_dump_tests"
     "concurrent_vector_tests"
     "aggregate_tests"
     "subflow_tests"

@@ -2057,6 +2057,15 @@ __host__ __device__ auto tuple_slice(const CudaTuple<Ts...>& t) {
     return tuple_slice_impl<Start, End>(t, std::make_index_sequence<End - Start>{});
 }
 
+} // namespace andes
+
+// Host-side GraphViz DOT dump over the compile-time holder chain. Included
+// here (after operator_type_to_string and the holder definitions, before the
+// flow class) so the flow::dump() members can name dump_detail::* directly.
+// Pure host C++; instantiated only when dump() is called.
+#include <andes/core/flow_dump.cuh>
+
+namespace andes {
 
 /**
  * @brief Main flow builder class for GPU-accelerated functional programming
@@ -3228,7 +3237,23 @@ public:
     __host__ __device__ auto to_chain() const {
         return holders;
     }
-    
+
+    // ── GraphViz DOT dump (host-only) ────────────────────────────────────
+    // Walk the compile-time holder chain and emit a DOT graph: one node per
+    // operator (op type + functor type name + block size + queue bucket),
+    // a linear edge chain, and dashed `cluster` subgraphs around runs of
+    // adjacent fusable ops. Pure host C++ over the type list — no device
+    // work. Pipe the output to `dot -Tsvg` to view the flow shape.
+    //
+    //   f.dump();                       // → std::cout
+    //   std::ofstream o("f.dot"); f.dump(o);
+    void dump(std::ostream& os, const char* title = "andes flow") const {
+        dump_detail::dump_from_tuple<holder_tuple_type>::run(os, title);
+    }
+    void dump(const char* title = "andes flow") const {
+        dump(std::cout, title);
+    }
+
     // Submit flow to executor with initial arguments
     template<typename... Args>
     __device__ void submit(uint32_t round, Args... args);

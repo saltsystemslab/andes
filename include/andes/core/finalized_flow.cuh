@@ -908,6 +908,15 @@ public:
         return TimedFinalizedFlow<FinalizedFlowWithResult>{*this, name};
     }
 
+    // GraphViz DOT dump of the (pre-injection) flow chain. Delegates to
+    // flow::dump(). Host-only; see flow_dump.cuh.
+    void dump(std::ostream& os, const char* title = "andes flow (finalized)") const {
+        flow.dump(os, title);
+    }
+    void dump(const char* title = "andes flow (finalized)") const {
+        flow.dump(title);
+    }
+
     // Create device TaskPath for this flow (Step 3)
     // Returns transformed TaskPath type (with subflows replaced by TaskPath pointers)
     __host__ auto create_device_taskpath() {

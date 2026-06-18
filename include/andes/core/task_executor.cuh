@@ -504,11 +504,18 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     __shared__ unsigned long long round_task_count;
     __shared__ long long round_start_clock;
 #endif
+#ifdef ANDES_WORKSPAN
+    __shared__ unsigned long long round_work;    // Σ_queues tasks×threads_per_task this round
+    __shared__ unsigned long long round_width;   // widest single-queue logical width this round
+#endif
 
     live_kernel_launches = 0;
 #ifdef ANDES_STATS
     round_task_count = 0;
     round_start_clock = clock64();
+#endif
+#ifdef ANDES_WORKSPAN
+    if (threadIdx.x == 0) { round_work = 0; round_width = 0; }
 #endif
 
 #ifdef ANDES_PHASE3_TIMING
@@ -558,6 +565,18 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 #ifdef ANDES_STATS
         if (n_tasks_in_round > 0) {
             atomicAdd(&round_task_count, (unsigned long long)n_tasks_in_round);
+        }
+#endif
+#ifdef ANDES_WORKSPAN
+        // Work for this queue = tasks × threads_per_task (the logical-thread
+        // area the queue contributes this round). Width = the same product
+        // (the per-queue logical width); the round's width is the max over
+        // queues. One atomic per (round × non-empty queue) on the controller.
+        if (n_tasks_in_round > 0) {
+            unsigned long long qwork =
+                (unsigned long long)n_tasks_in_round * (unsigned long long)my_queue_threads_per_task;
+            atomicAdd(&round_work, qwork);
+            atomicMax(&round_width, qwork);
         }
 #endif
 
@@ -716,6 +735,12 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         executor->stats_round_tasks[slot] = round_task_count;
         executor->stats_round_clock[slot] = (unsigned long long)(clock64() - round_start_clock);
         atomicAdd(&executor->stats_total_tasks, round_task_count);
+
+#ifdef ANDES_WORKSPAN
+        executor->ws_round_work[slot]  = round_work;
+        executor->ws_round_width[slot] = round_width;
+        atomicAdd(&executor->ws_total_work, round_work);
+#endif
         
         // Count gallatin segments in use, broken out by tree_id so we can
         // see fragmentation across the segregated buckets (the Billion
@@ -859,6 +884,16 @@ public:
     // default config has 9 trees (sizes 16-4096 B); cap at 16 for safety.
     static constexpr int STATS_MAX_TREES = 16;
     unsigned long long stats_round_segs_per_tree[ANDES_STATS_MAX_ROUNDS][STATS_MAX_TREES];
+#endif
+
+#ifdef ANDES_WORKSPAN
+    // Cilkscale-style work/span analyzer (docs/design/work-span-analyzer.md).
+    // span  = stats_rounds (round-count critical path; already tracked above)
+    // span* = Σ stats_round_clock (clock-weighted critical path; already above)
+    // work  = Σ_rounds Σ_queues (tasks × threads_per_task) over the whole run.
+    unsigned long long ws_total_work;                       // T_1 (thread-tasks)
+    unsigned long long ws_round_work[ANDES_STATS_MAX_ROUNDS];   // per-round work (area)
+    unsigned long long ws_round_width[ANDES_STATS_MAX_ROUNDS];  // per-round widest logical thread count
 #endif
 
     __device__ uint32_t max_blocks() const { return num_sms * 32; }
@@ -1159,6 +1194,71 @@ public:
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_alloc_segments), 0, sizeof(((my_type*)0)->stats_round_alloc_segments));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_deferred_frees), 0, sizeof(((my_type*)0)->stats_round_deferred_frees));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_segs_per_tree), 0, sizeof(((my_type*)0)->stats_round_segs_per_tree));
+#ifdef ANDES_WORKSPAN
+        cudaMemcpy((char*)device_executor + offsetof(my_type, ws_total_work), &zero, sizeof(zero), cudaMemcpyHostToDevice);
+        cudaMemset((char*)device_executor + offsetof(my_type, ws_round_work), 0, sizeof(((my_type*)0)->ws_round_work));
+        cudaMemset((char*)device_executor + offsetof(my_type, ws_round_width), 0, sizeof(((my_type*)0)->ws_round_width));
+#endif
+    }
+#endif
+
+#ifdef ANDES_WORKSPAN
+    // Cilkscale-style work/span report. See docs/design/work-span-analyzer.md.
+    //   span (T_inf)    = stats_rounds (round-count critical path)
+    //   span* (clock)   = Σ stats_round_clock (measured critical path, cycles)
+    //   work (T_1)      = ws_total_work (Σ tasks×threads_per_task)
+    //   parallelism     = work / span
+    __host__ static void report_workspan(my_type* device_executor) {
+        my_type h;
+        cudaMemcpy(&h, device_executor, sizeof(my_type), cudaMemcpyDeviceToHost);
+
+        unsigned long long span_rounds = h.stats_rounds;
+        unsigned long long work        = h.ws_total_work;
+
+        uint32_t n_rounds = (uint32_t)h.stats_rounds;
+        if (n_rounds > ANDES_STATS_MAX_ROUNDS) n_rounds = ANDES_STATS_MAX_ROUNDS;
+
+        unsigned long long span_clock = 0, max_width = 0;
+        for (uint32_t i = 0; i < n_rounds; ++i) {
+            span_clock += h.stats_round_clock[i];
+            if (h.ws_round_width[i] > max_width) max_width = h.ws_round_width[i];
+        }
+
+        double parallelism = span_rounds ? (double)work / (double)span_rounds : 0.0;
+        double avg_width   = span_rounds ? (double)work / (double)span_rounds : 0.0;
+
+        printf("\n=== Andes Work/Span Analysis ===\n");
+        printf("  span   (T_inf, rounds)     : %llu\n", span_rounds);
+        printf("  span   (T_inf, clock-sum)  : %llu cyc\n", span_clock);
+        printf("  work   (T_1, thread-tasks) : %llu\n", work);
+        printf("  parallelism (T_1 / T_inf)  : %.1f      (work / round-span)\n", parallelism);
+        printf("  avg round width            : %.1f\n", avg_width);
+        printf("  max round width            : %llu\n", max_width);
+
+        if (n_rounds > 0) {
+            printf("  --- per-round profile ---\n");
+            printf("  %-7s %12s %12s %14s  %s\n", "round", "width", "work", "clock(cyc)", "bar");
+            for (uint32_t i = 0; i < n_rounds; ++i) {
+                // log2-ish bar scaled to the widest round.
+                int bars = 0;
+                if (max_width > 0 && h.ws_round_width[i] > 0) {
+                    bars = (int)(40.0 * (double)h.ws_round_width[i] / (double)max_width);
+                    if (bars < 1) bars = 1;
+                }
+                printf("  %-7u %12llu %12llu %14llu  ", i,
+                       h.ws_round_width[i], h.ws_round_work[i], h.stats_round_clock[i]);
+                for (int b = 0; b < bars; ++b) printf("#");
+                printf("\n");
+            }
+        }
+        printf("  NOTE: rounds are serialized by tail-launch; the round count is a\n");
+        printf("        lower bound on latency. WAVE/FRONTIER self-relaunch within a\n");
+        printf("        single round and count as one round of span.\n");
+        if (h.stats_rounds > ANDES_STATS_MAX_ROUNDS) {
+            printf("  NOTE: run exceeded ANDES_STATS_MAX_ROUNDS (%d); per-round profile\n", ANDES_STATS_MAX_ROUNDS);
+            printf("        wrapped, but span (rounds) and work (T_1) totals are exact.\n");
+        }
+        printf("================================\n");
     }
 #endif
 
@@ -1307,6 +1407,9 @@ public:
 
 #ifdef ANDES_STATS
         print_stats(this);
+#ifdef ANDES_WORKSPAN
+        report_workspan(this);   // must precede reset_stats (which zeroes ws fields)
+#endif
         reset_stats(this);
 #endif
     }

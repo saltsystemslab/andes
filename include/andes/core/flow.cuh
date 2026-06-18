@@ -478,6 +478,11 @@ namespace andes {
 
     template<typename FlowType, typename ExecutorType>
     struct DeviceFinalizedFlow;
+
+    // Generated dispatch functor backing flow::branch(...). Defined after
+    // DeviceFinalizedFlow (which it uses to device_finalize + submit arms).
+    template<typename ResultTuple, typename Selector, typename ExecutorType, typename... Arms>
+    struct BranchDispatch;
 }
 
 namespace andes {
@@ -2836,6 +2841,44 @@ public:
     }
 
     /**
+     * @brief N-way conditional branch (docs/design/conditional-branching.md).
+     *
+     * `selector(ctx, args...)` returns an unsigned arm index in [0, N). The
+     * element continues through the chosen `arm` sub-flow; all arms must
+     * produce the same downstream result type pack `R...`, declared explicitly
+     * as the leading template arguments:
+     *
+     * ```cpp
+     * auto f = flow(exec)
+     *     .branch<int>(SizeClass{}, small_arm, large_arm)  // both arms → int
+     *     .reduce(Sum{});
+     * ```
+     *
+     * Lowers to a single device_subflow: BranchDispatch device-finalizes and
+     * submits the chosen arm with a DeviceFuture<R...>, which the device_subflow
+     * type tracer unwraps to R... for the continuation. R... must be given
+     * explicitly (the arms are not auto-traced) so the future type — and thus
+     * the merge point — is unambiguous and the explicit-return-type contract is
+     * honored.
+     *
+     * Out-of-range selector indices trip ANDES_ASSERT under ANDES_DEBUG and
+     * clamp to the last arm in release.
+     *
+     * @tparam R... downstream result type pack shared by every arm
+     * @param selector device functor → arm index
+     * @param arms     two or more arm flows
+     */
+    template<typename... R, typename Selector, typename... Arms>
+    __host__ __device__ auto branch(Selector selector, Arms... arms) {
+        static_assert(sizeof...(Arms) >= 2,
+            "branch requires at least two arms; use filter for keep/drop");
+        static_assert(sizeof...(R) >= 1,
+            "branch needs an explicit result type pack, e.g. .branch<int>(sel, a, b)");
+        using Dispatch = BranchDispatch<CudaTuple<R...>, Selector, ExecutorType, Arms...>;
+        return this->device_subflow(Dispatch{selector, executor, make_tuple(arms...)});
+    }
+
+    /**
      * @brief Mid-flow device-thread load of host data the upstream selected.
      *
      * `func(ctx, args...)` returns an `andes::host_span<T>` describing what to
@@ -3545,6 +3588,63 @@ private:
                 executor->defer(task);
             }
         }
+    }
+};
+
+// ── Conditional branching dispatch (docs/design/conditional-branching.md) ──
+//
+// BranchDispatch is the device functor that flow::branch(...) feeds to
+// device_subflow. Per element it evaluates the user selector to an arm index
+// k, device_finalizes arm k, submits it with a freshly allocated DeviceFuture
+// of the (user-declared) result type pack, and returns that future. The
+// host-side device_subflow type tracer then unwraps DeviceFuture<R...>* to
+// R... for the downstream chain.
+//
+// `ResultTuple` = CudaTuple<R...>; all arms must produce R... downstream.
+template<typename... Rs, typename Selector, typename ExecutorType, typename... Arms>
+struct BranchDispatch<CudaTuple<Rs...>, Selector, ExecutorType, Arms...> {
+    Selector  selector;
+    ExecutorType* exec;
+    CudaTuple<Arms...> arms;   // the N arm flows, stored by value (stateless)
+
+    static constexpr size_t num_arms = sizeof...(Arms);
+    static_assert(num_arms >= 2, "branch requires at least two arms");
+
+    // Arm 0's flow type only selects the make_future static below — any arm's
+    // DeviceFinalizedFlow specialization exposes the same static.
+    using Arm0 = std::tuple_element_t<0, std::tuple<Arms...>>;
+
+    __host__ __device__ BranchDispatch(Selector s, ExecutorType* e, CudaTuple<Arms...> a)
+        : selector(s), exec(e), arms(a) {}
+
+    // Explicit return type (project rule) so the device_subflow tracer never
+    // introspects the body.
+    template<typename Ctx, typename... Args>
+    __device__ auto operator()(Ctx& ctx, Args... args) const -> DeviceFuture<Rs...>* {
+        uint32_t k = selector(ctx, args...);
+        andes_assert(k < num_arms, "branch selector returned an out-of-range arm index\n");
+        if (k >= num_arms) k = (uint32_t)num_arms - 1;   // release clamp
+
+        auto* future =
+            DeviceFinalizedFlow<Arm0, ExecutorType>::template make_future<Rs...>();
+
+        submit_arm(std::make_index_sequence<num_arms>{}, k, ctx, future, args...);
+        return future;
+    }
+
+private:
+    template<size_t... Is, typename Ctx, typename... Args>
+    __device__ void submit_arm(std::index_sequence<Is...>, uint32_t k, Ctx& ctx,
+                               DeviceFuture<Rs...>* future, Args... args) const {
+        // Compile-time unrolled selection: exactly one arm matches k.
+        ( (k == Is ? (void)submit_one<Is>(ctx, future, args...) : (void)0), ... );
+    }
+
+    template<size_t I, typename Ctx, typename... Args>
+    __device__ void submit_one(Ctx& ctx, DeviceFuture<Rs...>* future, Args... args) const {
+        auto arm = arms.template get<I>();
+        auto finalized = arm.device_finalize();
+        finalized.submit_with_future(ctx.round, future, args...);
     }
 };
 

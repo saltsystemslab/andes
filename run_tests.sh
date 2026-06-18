@@ -83,6 +83,7 @@ TEST_TARGETS=(
     "with_timer_tests"
     "recurse_tests"
     "device_flow_tests"
+    "branch_tests"
     "frontier_tests"
     "dynamic_hash_table_tests"
     "singleton_multi_tu_tests"

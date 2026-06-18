@@ -478,6 +478,11 @@ namespace andes {
 
     template<typename FlowType, typename ExecutorType>
     struct DeviceFinalizedFlow;
+
+    // Generated dispatch functor backing flow::branch(...). Defined after
+    // DeviceFinalizedFlow (which it uses to device_finalize + submit arms).
+    template<typename ResultTuple, typename Selector, typename ExecutorType, typename... Arms>
+    struct BranchDispatch;
 }
 
 namespace andes {
@@ -516,7 +521,14 @@ enum class operator_type {
   FRONTIER,                      ///< Double-buffered frontier operation (bypasses executor rounds)
   UNWRAP_PRESENT,                ///< Exit a monadic chain: drops empties, hands through value_type
   UNWRAP_OR,                     ///< Exit a monadic chain: replaces empties with a stored default
-  WRAP_IN                        ///< Enter a monadic chain: wraps each value via M::pure()
+  WRAP_IN,                       ///< Enter a monadic chain: wraps each value via M::pure()
+  // New parlay-style collecting ops are appended at the END so existing
+  // operator_type integer values (relied on by submit_autotune.cuh's
+  // index-based classify_op) are not shifted.
+  SCAN,                          ///< Prefix-scan: collect, then emit the inclusive/exclusive prefixes
+  EXTRACT_SCAN_RESULT,           ///< Injected op that runs scan's second pass and forwards the prefixes vector
+  PARTITION,                     ///< Two-way predicate split into kept/rejected dense vectors
+  EXTRACT_PARTITION_RESULT       ///< Injected op that forwards partition's (kept, rejected) vectors from metadata
 };
 
 /**
@@ -565,6 +577,10 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::EXTRACT_AGGREGATE_RESULT: return "EXTRACT_AGGREGATE_RESULT";
         case operator_type::FOR_EACH: return "FOR_EACH";
         case operator_type::AGGREGATE: return "AGGREGATE";
+        case operator_type::SCAN: return "SCAN";
+        case operator_type::EXTRACT_SCAN_RESULT: return "EXTRACT_SCAN_RESULT";
+        case operator_type::PARTITION: return "PARTITION";
+        case operator_type::EXTRACT_PARTITION_RESULT: return "EXTRACT_PARTITION_RESULT";
         case operator_type::RECURSE: return "RECURSE";
         case operator_type::BUILD_METADATA: return "BUILD_METADATA";
         case operator_type::EXTRACT_REDUCER_RESULT: return "EXTRACT_REDUCER_RESULT";
@@ -601,6 +617,8 @@ enum class metadata_type {
   AGGREGATE,               ///< Metadata for aggregation operations
   DETERMINISTIC_AGGREGATE, ///< Metadata for deterministic (spawn-index ordered) aggregation
   AGGREGATE_BY_KEY,        ///< Metadata for aggregate by key operations
+  SCAN,                    ///< Metadata for prefix-scan (collect + prefix vectors)
+  PARTITION,               ///< Metadata for two-way predicate partition (kept + rejected)
   FOR_EACH,                ///< Metadata for parallel iteration
   CLOSE                    ///< Metadata for close operation
 };
@@ -787,6 +805,89 @@ struct extract_aggregate_result_holder {
     static constexpr uint32_t block_size = BlockSize;
 
     constexpr extract_aggregate_result_holder() = default;
+};
+
+// ── scan (prefix-sum) holders ───────────────────────────────────────────
+//
+// `scan` is modeled on aggregate (docs/design/parlay-primitives.md): the
+// SCAN round collects `proj(elem)` into a ConcurrentVector, and the injected
+// EXTRACT_SCAN_RESULT continuation runs the prefix pass in the next round
+// (when every push is visible) and forwards the dense prefixes vector.
+//
+// Unlike aggregate, scan needs *two* callables: the projection (maps each
+// element to the scanned value T) and an associative combine + identity,
+// supplied as a `LambdaReducer`-shaped Reducer (the same interface `reduce`
+// uses). The projection is stored as `lambda` so the existing type tracer
+// (ApplyArgsToHolderWithContext / result_type_with_args) recovers T exactly
+// as it does for aggregate; the Reducer rides along as a type parameter so
+// the SCAN metadata can reach its static combine()/identity() without
+// storing an instance.
+template<typename Proj, typename Reducer, bool Exclusive, uint32_t BlockSize = 1, size_t MetadataSlot = (size_t)-1>
+struct scan_holder {
+    static constexpr operator_type operation = operator_type::SCAN;
+    static constexpr bool fusable = false;  // collection barrier, like aggregate
+    static constexpr size_t metadata_slot = MetadataSlot;
+    static constexpr uint32_t block_size = BlockSize;
+    using context_tag = task_path_context_tag;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+    static constexpr bool exclusive = Exclusive;  // inclusive (false) vs exclusive (true)
+
+    using lambda_type = Proj;     // projection — same role as lambda_holder's lambda
+    using reducer_type = Reducer; // combine + identity provider
+
+    Proj lambda;                  // named `lambda` so injection/type machinery treats it like aggregate
+    Reducer reducer;
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+
+    // Element type collected/scanned: the projection's raw return type T
+    // (scan's projection returns the bare T — *not* CudaTuple<T> — because the
+    // reducer's combine/identity operate on T directly and the device handler
+    // stores raw T into the values/prefixes vectors).
+    template<typename Ctx, typename... Args>
+    using result_type_with_args =
+        ::andes::diagnostics::safe_invoke_result_t<Proj, Ctx, Args...>;
+
+    __host__ __device__ scan_holder(Proj p, Reducer r) : lambda(p), reducer(r) {}
+};
+
+// Injected continuation for scan: runs the second (prefix) pass via the
+// metadata's run_second_pass() virtual, frees the metadata block, and
+// forwards the dense prefixes vector pointer (already handed in as
+// current_args[0] by the SCAN handler). Mirrors extract_aggregate_result_holder.
+template<uint32_t BlockSize = 1>
+struct extract_scan_result_holder {
+    static constexpr operator_type operation = operator_type::EXTRACT_SCAN_RESULT;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+
+    constexpr extract_scan_result_holder() = default;
+};
+
+// Maps a PARTITION functor's return type to the partition element type.
+// The functor returns CudaTuple<bool, U> (predicate result, projected value);
+// the stored / forwarded element type is U.
+template<typename R>
+struct partition_value_of;  // primary left undefined: PARTITION functors must return CudaTuple<bool, U>
+
+template<typename B, typename U>
+struct partition_value_of<CudaTuple<B, U>> {
+    using type = U;
+};
+
+// Injected continuation for partition: frees the metadata block and forwards
+// the (kept, rejected) vector pointers (handed in as current_args[0..1] by
+// the PARTITION handler). Mirrors extract_aggregate_result_holder.
+template<uint32_t BlockSize = 1>
+struct extract_partition_result_holder {
+    static constexpr operator_type operation = operator_type::EXTRACT_PARTITION_RESULT;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+
+    constexpr extract_partition_result_holder() = default;
 };
 
 // Passthrough holder for aggregate continuation
@@ -2057,6 +2158,78 @@ __host__ __device__ auto tuple_slice(const CudaTuple<Ts...>& t) {
     return tuple_slice_impl<Start, End>(t, std::make_index_sequence<End - Start>{});
 }
 
+// ── Parlay-style primitive adapters (docs/design/parlay-primitives.md) ──
+// pack/flatten are provided as composition sugar over the already-wired
+// filter + aggregate operators, so they touch none of the metadata/tracer
+// machinery. These small wrappers adapt the user's projection / expansion
+// functor to the aggregate functor shape.
+
+// Identity projection: aggregate the element unchanged. Returns CudaTuple<T>
+// (aggregate does not auto-wrap, unlike transform).
+struct pack_identity_proj {
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx&, T x) const -> CudaTuple<T> { return wrap(x); }
+};
+
+// Wrap a user projection `(Ctx&, T) -> U` into an aggregate functor returning
+// CudaTuple<U>. Used by pack(pred, proj).
+template<typename Proj>
+struct pack_proj_adapter {
+    Proj proj;
+    __host__ __device__ pack_proj_adapter(Proj p) : proj(p) {}
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx& ctx, T x) const
+        -> CudaTuple<decltype(proj(ctx, x))> {
+        return wrap(proj(ctx, x));
+    }
+};
+
+// ── scan / partition adapters (first-class operators) ───────────────────
+// Unlike pack/flatten these back genuine new operators (SCAN / PARTITION);
+// the adapters below only normalise the user's projection/predicate shapes.
+
+// Identity projection for scan: the scanned element is the value unchanged.
+// Returns the *raw* T (not CudaTuple<T>) — the scan reducer's combine/identity
+// operate on T directly, and scan's device handler stores raw T, so unlike
+// aggregate there is no CudaTuple wrapper to unwrap.
+struct scan_identity_proj {
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx&, T x) const -> T { return x; }
+};
+
+// Identity projection for partition: keeps the value unchanged. The
+// partition_adapter wraps pred + proj into CudaTuple<bool, U>, so this proj
+// only needs to forward the raw value as U.
+struct parlay_identity_proj {
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx&, T x) const -> T { return x; }
+};
+
+// Wrap a partition `(pred, proj)` pair into a single PARTITION functor
+// returning CudaTuple<bool, U>: element 0 is the predicate result, element 1
+// is the projected value to land in kept / rejected. Explicit trailing
+// return type (project rule — the finalize tracer rejects auto + introspection).
+template<typename Pred, typename Proj>
+struct partition_adapter {
+    Pred pred;
+    Proj proj;
+    __host__ __device__ partition_adapter(Pred p, Proj pj) : pred(p), proj(pj) {}
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx& ctx, T x) const
+        -> CudaTuple<bool, decltype(proj(ctx, x))> {
+        return make_tuple(static_cast<bool>(pred(ctx, x)), proj(ctx, x));
+    }
+};
+
+} // namespace andes
+
+// Host-side GraphViz DOT dump over the compile-time holder chain. Included
+// here (after operator_type_to_string and the holder definitions, before the
+// flow class) so the flow::dump() members can name dump_detail::* directly.
+// Pure host C++; instantiated only when dump() is called.
+#include <andes/core/flow_dump.cuh>
+
+namespace andes {
 
 /**
  * @brief Main flow builder class for GPU-accelerated functional programming
@@ -2602,6 +2775,139 @@ public:
     }
 
     /**
+     * @brief Parlay-style `pack`: predicate compaction into a dense vector.
+     *
+     * Keeps elements where `pred(ctx, x)` is true and collects them (densely,
+     * in arrival order) into a `ConcurrentVector<T>*` forwarded downstream.
+     * Unlike `filter` — which thread-kills non-matching elements and lets the
+     * survivors continue individually — `pack` materializes the survivors into
+     * one addressable vector.
+     *
+     * Implemented as composition over the already-wired filter + aggregate
+     * operators (docs/design/parlay-primitives.md), so it adds no new operator
+     * machinery. `pred` is `(Ctx&, T) -> bool`.
+     */
+    template<typename Pred>
+    __host__ __device__ auto pack(Pred pred) {
+        return this->filter(pred).aggregate(pack_identity_proj{});
+    }
+
+    /**
+     * @brief `pack` with a projection: keep where `pred` holds, collecting
+     * `proj(ctx, x)` instead of `x`. `proj` is `(Ctx&, T) -> U` (explicit
+     * return type required, per the project rule).
+     */
+    template<typename Pred, typename Proj>
+    __host__ __device__ auto pack(Pred pred, Proj proj) {
+        return this->filter(pred).aggregate(pack_proj_adapter<Proj>{proj});
+    }
+
+    /**
+     * @brief Parlay-style `flatten`: concatenate per-element variable-length
+     * outputs into one dense `ConcurrentVector<U>*`.
+     *
+     * `expand` is an aggregate-shaped functor that returns a `LocalVector<U>`
+     * (or shared-vector pointer) of this element's 0..k outputs; the aggregate
+     * LocalVector path concatenates every element's outputs densely. This is
+     * the fan-in dual of `for_each` (which fans children out into the queue).
+     *
+     * Provided as sugar over the existing aggregate LocalVector path
+     * (docs/design/parlay-primitives.md) — no new operator machinery. See the
+     * aggregate docs / tests for how to build the per-element LocalVector
+     * (e.g. `ctx.template get_shared_vector<U>(cap)` then push, return the
+     * pointer).
+     */
+    template<typename Expand>
+    __host__ __device__ auto flatten(Expand expand) {
+        return this->aggregate(expand);
+    }
+
+    /**
+     * @brief Parlay-style `scan`: inclusive prefix-scan over the element stream.
+     *
+     * First-class collecting operator (docs/design/parlay-primitives.md).
+     * Collects each element's `proj(ctx, x)` into a vector during the SCAN
+     * round, then emits the inclusive prefixes — `out[i] = a[0] ⊕ a[1] ⊕ … ⊕
+     * a[i]` — as a dense `ConcurrentVector<T>*` forwarded downstream (same
+     * shape `aggregate` forwards).
+     *
+     * `reducer` is a `LambdaReducer`-shaped object (the same interface
+     * `reduce` takes — e.g. `andes::sum_reducer<int>()` or
+     * `andes::make_reducer(id, combine)`): it supplies the associative
+     * `combine` and the `identity`. `proj` maps each incoming element to the
+     * scanned value `T` (defaults to identity for already-`T` streams) and
+     * must use an explicit return type (project rule).
+     *
+     * @note Not fusable — scan is a collection barrier.
+     * @note **Ordering:** v1 scans in arrival (collection) order, not input
+     *       order — useful for running totals over a bag. An input-ordered
+     *       `deterministic_scan` on the DETERMINISTIC_AGGREGATE slot path is
+     *       the documented v2.
+     * @note v1's prefix pass is serial (O(n) on one thread); the parallel
+     *       work-efficient scan is the documented v2 optimization.
+     */
+    template<typename Reducer, typename Proj = scan_identity_proj>
+    __host__ __device__ auto scan(Reducer reducer, Proj proj = {}) {
+        auto holder = scan_holder<Proj, Reducer, /*Exclusive=*/false>(proj, reducer);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Parlay-style `exclusive_scan`: exclusive prefix-scan.
+     *
+     * Like `scan` but `out[0] = identity`, `out[i] = a[0] ⊕ … ⊕ a[i-1]`.
+     * The identity comes from `reducer.identity()`; same `reducer` / `proj`
+     * contract and the same forwarded `ConcurrentVector<T>*` as `scan`.
+     */
+    template<typename Reducer, typename Proj = scan_identity_proj>
+    __host__ __device__ auto exclusive_scan(Reducer reducer, Proj proj = {}) {
+        auto holder = scan_holder<Proj, Reducer, /*Exclusive=*/true>(proj, reducer);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Parlay-style `partition`: two-way predicate split into two dense
+     *        vectors (kept where `pred` is true, rejected where false).
+     *
+     * First-class collecting operator (docs/design/parlay-primitives.md).
+     * Analogous to `pack` but keeps *both* sides. Each element evaluates
+     * `pred(ctx, x)` and pushes `proj(ctx, x)` into the kept or rejected
+     * vector; `ConcurrentVector`'s lock-free `push_back` reserves a dense
+     * slot, so both outputs are compacted in one pass. Forwards
+     * `CudaTuple<ConcurrentVector<T>*, ConcurrentVector<T>*>` (kept, rejected)
+     * downstream.
+     *
+     * `pred` is `(Ctx&, T) -> bool`; `proj` is `(Ctx&, T) -> U` (defaults to
+     * identity). Both must use explicit return types (project rule).
+     *
+     * @note Not fusable — partition is a collection barrier.
+     * @note **Ordering:** dense positions follow `push_back` arrival order,
+     *       not input order (matches `pack`); the order-stable variant rides
+     *       the DETERMINISTIC_AGGREGATE slot path (v2).
+     */
+    template<typename Pred, typename Proj = parlay_identity_proj>
+    __host__ __device__ auto partition(Pred pred, Proj proj = {}) {
+        auto adapter = partition_adapter<Pred, Proj>(pred, proj);
+        auto holder = lambda_holder<decltype(adapter), operator_type::PARTITION, false>(adapter);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
      * @brief Spawn-index-ordered aggregation (deterministic aggregate).
      *
      * Like `.aggregate(F)` but the output `ConcurrentVector<T>*` is populated
@@ -2824,6 +3130,44 @@ public:
             auto new_holders = tuple_cat(holders, make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
+    }
+
+    /**
+     * @brief N-way conditional branch (docs/design/conditional-branching.md).
+     *
+     * `selector(ctx, args...)` returns an unsigned arm index in [0, N). The
+     * element continues through the chosen `arm` sub-flow; all arms must
+     * produce the same downstream result type pack `R...`, declared explicitly
+     * as the leading template arguments:
+     *
+     * ```cpp
+     * auto f = flow(exec)
+     *     .branch<int>(SizeClass{}, small_arm, large_arm)  // both arms → int
+     *     .reduce(Sum{});
+     * ```
+     *
+     * Lowers to a single device_subflow: BranchDispatch device-finalizes and
+     * submits the chosen arm with a DeviceFuture<R...>, which the device_subflow
+     * type tracer unwraps to R... for the continuation. R... must be given
+     * explicitly (the arms are not auto-traced) so the future type — and thus
+     * the merge point — is unambiguous and the explicit-return-type contract is
+     * honored.
+     *
+     * Out-of-range selector indices trip ANDES_ASSERT under ANDES_DEBUG and
+     * clamp to the last arm in release.
+     *
+     * @tparam R... downstream result type pack shared by every arm
+     * @param selector device functor → arm index
+     * @param arms     two or more arm flows
+     */
+    template<typename... R, typename Selector, typename... Arms>
+    __host__ __device__ auto branch(Selector selector, Arms... arms) {
+        static_assert(sizeof...(Arms) >= 2,
+            "branch requires at least two arms; use filter for keep/drop");
+        static_assert(sizeof...(R) >= 1,
+            "branch needs an explicit result type pack, e.g. .branch<int>(sel, a, b)");
+        using Dispatch = BranchDispatch<CudaTuple<R...>, Selector, ExecutorType, Arms...>;
+        return this->device_subflow(Dispatch{selector, executor, make_tuple(arms...)});
     }
 
     /**
@@ -3228,7 +3572,23 @@ public:
     __host__ __device__ auto to_chain() const {
         return holders;
     }
-    
+
+    // ── GraphViz DOT dump (host-only) ────────────────────────────────────
+    // Walk the compile-time holder chain and emit a DOT graph: one node per
+    // operator (op type + functor type name + block size + queue bucket),
+    // a linear edge chain, and dashed `cluster` subgraphs around runs of
+    // adjacent fusable ops. Pure host C++ over the type list — no device
+    // work. Pipe the output to `dot -Tsvg` to view the flow shape.
+    //
+    //   f.dump();                       // → std::cout
+    //   std::ofstream o("f.dot"); f.dump(o);
+    void dump(std::ostream& os, const char* title = "andes flow") const {
+        dump_detail::dump_from_tuple<holder_tuple_type>::run(os, title);
+    }
+    void dump(const char* title = "andes flow") const {
+        dump(std::cout, title);
+    }
+
     // Submit flow to executor with initial arguments
     template<typename... Args>
     __device__ void submit(uint32_t round, Args... args);
@@ -3520,6 +3880,63 @@ private:
                 executor->defer(task);
             }
         }
+    }
+};
+
+// ── Conditional branching dispatch (docs/design/conditional-branching.md) ──
+//
+// BranchDispatch is the device functor that flow::branch(...) feeds to
+// device_subflow. Per element it evaluates the user selector to an arm index
+// k, device_finalizes arm k, submits it with a freshly allocated DeviceFuture
+// of the (user-declared) result type pack, and returns that future. The
+// host-side device_subflow type tracer then unwraps DeviceFuture<R...>* to
+// R... for the downstream chain.
+//
+// `ResultTuple` = CudaTuple<R...>; all arms must produce R... downstream.
+template<typename... Rs, typename Selector, typename ExecutorType, typename... Arms>
+struct BranchDispatch<CudaTuple<Rs...>, Selector, ExecutorType, Arms...> {
+    Selector  selector;
+    ExecutorType* exec;
+    CudaTuple<Arms...> arms;   // the N arm flows, stored by value (stateless)
+
+    static constexpr size_t num_arms = sizeof...(Arms);
+    static_assert(num_arms >= 2, "branch requires at least two arms");
+
+    // Arm 0's flow type only selects the make_future static below — any arm's
+    // DeviceFinalizedFlow specialization exposes the same static.
+    using Arm0 = std::tuple_element_t<0, std::tuple<Arms...>>;
+
+    __host__ __device__ BranchDispatch(Selector s, ExecutorType* e, CudaTuple<Arms...> a)
+        : selector(s), exec(e), arms(a) {}
+
+    // Explicit return type (project rule) so the device_subflow tracer never
+    // introspects the body.
+    template<typename Ctx, typename... Args>
+    __device__ auto operator()(Ctx& ctx, Args... args) const -> DeviceFuture<Rs...>* {
+        uint32_t k = selector(ctx, args...);
+        andes_assert(k < num_arms, "branch selector returned an out-of-range arm index\n");
+        if (k >= num_arms) k = (uint32_t)num_arms - 1;   // release clamp
+
+        auto* future =
+            DeviceFinalizedFlow<Arm0, ExecutorType>::template make_future<Rs...>();
+
+        submit_arm(std::make_index_sequence<num_arms>{}, k, ctx, future, args...);
+        return future;
+    }
+
+private:
+    template<size_t... Is, typename Ctx, typename... Args>
+    __device__ void submit_arm(std::index_sequence<Is...>, uint32_t k, Ctx& ctx,
+                               DeviceFuture<Rs...>* future, Args... args) const {
+        // Compile-time unrolled selection: exactly one arm matches k.
+        ( (k == Is ? (void)this->template submit_one<Is>(ctx, future, args...) : (void)0), ... );
+    }
+
+    template<size_t I, typename Ctx, typename... Args>
+    __device__ void submit_one(Ctx& ctx, DeviceFuture<Rs...>* future, Args... args) const {
+        auto arm = arms.template get<I>();
+        auto finalized = arm.device_finalize();
+        finalized.submit_with_future(ctx.round, future, args...);
     }
 };
 

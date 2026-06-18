@@ -119,6 +119,13 @@ if(ANDES_STATS)
     target_compile_definitions(andes INTERFACE ANDES_STATS)
 endif()
 
+# Cilkscale-style work/span analyzer (docs/design/work-span-analyzer.md).
+# Implies ANDES_STATS (reuses its per-round ring buffer + round/clock counters).
+option(ANDES_WORKSPAN "Enable Cilkscale-style work/span analyzer" OFF)
+if(ANDES_WORKSPAN)
+    target_compile_definitions(andes INTERFACE ANDES_WORKSPAN ANDES_STATS)
+endif()
+
 option(ANDES_AUTOTUNE "Enable .submit_autotune() JIT autotune sweeps" ON)
 if(ANDES_AUTOTUNE)
     # Gate the .submit_autotune() body. When OFF, the method falls through

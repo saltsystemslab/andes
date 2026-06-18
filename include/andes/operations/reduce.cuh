@@ -28,6 +28,11 @@ struct ReducerMetadataBase {
     ReducerMetadataBase* chained_free_ptr = nullptr;  ///< Freed (after release_resources) when this metadata is done
     virtual __device__ bool try_finalize() { return true; }
     virtual __device__ void release_resources() {}  ///< Free any owned device resources before global_free
+    /// Hook for collective ops that need a second pass (prefix scan) once the
+    /// collection round has fully drained. Run by the EXTRACT_*_RESULT
+    /// continuation in the *next* executor round, so every contributing task's
+    /// push is guaranteed visible. Default no-op (single-pass ops never need it).
+    virtual __device__ void run_second_pass() {}
     virtual ~ReducerMetadataBase() = default;
 };
 
@@ -174,6 +179,92 @@ struct CloseMetadata : ReducerMetadataBase {
     
     __device__ T& get_stored_value() {
         return *reinterpret_cast<T*>(stored_value_buffer);
+    }
+};
+
+/**
+ * @brief Scan (prefix-sum) metadata storage.
+ *
+ * Two-phase, mirroring `aggregate` for the collection half (docs/design/
+ * parlay-primitives.md). During the SCAN round each element pushes its
+ * projected value into `values` (lock-free, arrival order). The scanned
+ * output lands in `prefixes`, filled by `run_second_pass()` which the
+ * injected EXTRACT_SCAN_RESULT continuation runs in the *next* executor
+ * round (so every push from the SCAN round is already visible).
+ *
+ * The combine/identity come from a `LambdaReducer`-shaped `Reducer` (same
+ * interface `reduce` uses): `Reducer::combine(a, b)` and `Reducer::identity()`
+ * are static, so we recover them by type without storing an instance.
+ *
+ * v1 runs the prefix pass *serially* on a single thread — correct but O(n).
+ * A parallel work-efficient scan (block scan + carry, via an internal
+ * sub-flow) is the documented v2 optimization; the type surface here does
+ * not change when it lands.
+ *
+ * @tparam T       Element / prefix type.
+ * @tparam Reducer Associative combine + identity provider.
+ */
+template<typename T, typename Reducer>
+struct ScanMetadata : ReducerMetadataBase {
+    ConcurrentVector<T>* values;    ///< raw projected values, collected during the SCAN round
+    ConcurrentVector<T>* prefixes;  ///< dense scanned output, filled by run_second_pass()
+    bool exclusive;                 ///< inclusive (false) vs exclusive (true) scan
+
+    __device__ ScanMetadata(ConcurrentVector<T>* vals, ConcurrentVector<T>* pre, bool excl)
+        : values(vals), prefixes(pre), exclusive(excl) {}
+
+    /// Serial prefix scan of `values` into `prefixes`. Runs in the
+    /// continuation round, so `values->size()` is final.
+    __device__ void run_second_pass() override {
+        uint64_t n = values->size();
+        T running = Reducer::identity();
+        for (uint64_t i = 0; i < n; ++i) {
+            if (exclusive) {
+                // out[i] = identity ⊕ a[0] ⊕ ... ⊕ a[i-1]
+                prefixes->push_back(running);
+                running = Reducer::combine(running, (*values)[i]);
+            } else {
+                // out[i] = a[0] ⊕ a[1] ⊕ ... ⊕ a[i]
+                running = Reducer::combine(running, (*values)[i]);
+                prefixes->push_back(running);
+            }
+        }
+    }
+
+    __device__ void release_resources() override {
+        if (values != nullptr) {
+            values->release();
+            andes::global_free(values);
+        }
+        // `prefixes` is forwarded downstream — the consumer owns it. Do NOT
+        // free it here (mirrors aggregate, whose vector outlives the metadata).
+    }
+};
+
+/**
+ * @brief Partition (two-way predicate split) metadata storage.
+ *
+ * One-pass, the closest of the parlay primitives to plain `aggregate`
+ * (docs/design/parlay-primitives.md): each element evaluates the predicate
+ * and pushes its projected value into `kept` (true) or `rejected` (false).
+ * `ConcurrentVector`'s lock-free `push_back` reserves a dense slot, so both
+ * sides come out compacted with no second pass. Both vectors are forwarded
+ * downstream as `CudaTuple<ConcurrentVector<T>*, ConcurrentVector<T>*>`.
+ *
+ * @tparam T Element type of both partitions.
+ */
+template<typename T>
+struct PartitionMetadata : ReducerMetadataBase {
+    ConcurrentVector<T>* kept;      ///< elements where pred is true (dense)
+    ConcurrentVector<T>* rejected;  ///< elements where pred is false (dense)
+
+    __device__ PartitionMetadata(ConcurrentVector<T>* k, ConcurrentVector<T>* r)
+        : kept(k), rejected(r) {}
+
+    __device__ void release_resources() override {
+        // Both vectors are forwarded downstream — the consumer owns them.
+        // Mirrors aggregate / scan: only the metadata block itself is freed
+        // by the EXTRACT_PARTITION_RESULT continuation.
     }
 };
 

@@ -3420,6 +3420,61 @@ public:
                     meta->guaranteed_first = holder.guaranteed_first;
                     meta->chained_free_ptr = ctx.current_task->reducer_ptr;
                     ctx.current_task->reducer_ptr = meta;
+                } else if constexpr (holder.meta_type == metadata_type::SCAN) {
+                    // Mirror of AGGREGATE's BUILD_METADATA path. Deduce the
+                    // projection's element type T and the Reducer type from the
+                    // original scan_holder, allocate the collection vector
+                    // (`values`) and the output vector (`prefixes`), and wrap
+                    // them in ScanMetadata<T, Reducer>. The prefix pass runs in
+                    // EXTRACT_SCAN_RESULT (next round) via run_second_pass().
+                    constexpr size_t scan_index = holder.source_index;
+
+                    using scan_input_args = typename GetInputTypesAt<flow_type_pairs, scan_index>::type;
+                    using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
+                    using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
+                    using scan_holder_type = typename original_flow_type::template holder_at<scan_index>;
+                    using result_type = typename ApplyArgsToHolderWithContext<scan_holder_type, DummyContext, scan_input_args>::type;
+                    using scan_reducer_type = typename scan_holder_type::reducer_type;
+
+                    void* vals_mem = andes::global_malloc(sizeof(ConcurrentVector<result_type>));
+                    auto* vals = new(vals_mem) ConcurrentVector<result_type>();
+                    vals->init();
+
+                    void* pre_mem = andes::global_malloc(sizeof(ConcurrentVector<result_type>));
+                    auto* pre = new(pre_mem) ConcurrentVector<result_type>();
+                    pre->init();
+
+                    void* meta_mem = andes::global_malloc(sizeof(ScanMetadata<result_type, scan_reducer_type>));
+                    auto* meta = new(meta_mem) ScanMetadata<result_type, scan_reducer_type>(
+                        vals, pre, /*exclusive=*/scan_holder_type::exclusive);
+                    meta->guaranteed_first = holder.guaranteed_first;
+                    ctx.current_task->reducer_ptr = meta;
+                } else if constexpr (holder.meta_type == metadata_type::PARTITION) {
+                    // Mirror of AGGREGATE's BUILD_METADATA path. The PARTITION
+                    // functor returns CudaTuple<bool, U>; the element type is U.
+                    // Allocate the `kept` and `rejected` vectors and wrap them
+                    // in PartitionMetadata<U>.
+                    constexpr size_t partition_index = holder.source_index;
+
+                    using partition_input_args = typename GetInputTypesAt<flow_type_pairs, partition_index>::type;
+                    using original_flow_tuple = typename std::remove_reference_t<TaskPathType>::flow_chain_type;
+                    using original_flow_type = typename ConvertTupleToHolderChain<original_flow_tuple>::type;
+                    using partition_holder_type = typename original_flow_type::template holder_at<partition_index>;
+                    using partition_pair_type = typename ApplyArgsToHolderWithContext<partition_holder_type, DummyContext, partition_input_args>::type;
+                    using result_type = typename partition_value_of<partition_pair_type>::type;
+
+                    void* kept_mem = andes::global_malloc(sizeof(ConcurrentVector<result_type>));
+                    auto* kept = new(kept_mem) ConcurrentVector<result_type>();
+                    kept->init();
+
+                    void* rej_mem = andes::global_malloc(sizeof(ConcurrentVector<result_type>));
+                    auto* rej = new(rej_mem) ConcurrentVector<result_type>();
+                    rej->init();
+
+                    void* meta_mem = andes::global_malloc(sizeof(PartitionMetadata<result_type>));
+                    auto* meta = new(meta_mem) PartitionMetadata<result_type>(kept, rej);
+                    meta->guaranteed_first = holder.guaranteed_first;
+                    ctx.current_task->reducer_ptr = meta;
                 } else if constexpr (holder.meta_type == metadata_type::CLOSE) {
                     // Use pre-computed type information from FlowTask
                     constexpr size_t close_index = holder.source_index;
@@ -4421,6 +4476,81 @@ public:
                     return make_arg_pack(vec);
                 }
             }
+            else if constexpr (holder.operation == operator_type::SCAN) {
+                // SCAN must be the last operation in its fused group (barrier).
+                static_assert(Index + 1 >= num_holders,
+                             "SCAN must be the last operation in a fused group");
+
+                // Collection half (mirror of AGGREGATE's scalar path): compute
+                // the projected value and push it into `values`. The prefix
+                // pass runs in EXTRACT_SCAN_RESULT next round.
+                auto result = current_args.apply_with_context(holder.lambda, ctx);
+                using result_type = std::decay_t<decltype(result)>;
+                using scan_reducer_type = typename std::decay_t<decltype(holder)>::reducer_type;
+
+                auto* meta = reinterpret_cast<ScanMetadata<result_type, scan_reducer_type>*>(ctx.current_task->reducer_ptr);
+                meta->values->push_back(result);
+
+                bool should_finalize = meta->guaranteed_first ? ctx.is_first : meta->values->try_finalize();
+                if (should_finalize) {
+                    // Hand the (still-empty) prefixes vector downstream; the
+                    // EXTRACT_SCAN_RESULT continuation fills it via
+                    // run_second_pass() once this round has fully drained.
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        make_arg_pack(meta->prefixes),
+                        this->reducer_ptr,
+                        this->future_ptr,
+                        this->carry_ptr,
+                        this->parent_reducer_ptr,
+                        ctx.is_first
+                    );
+                    andes_assert(next_task != nullptr, "global_malloc returned nullptr for SCAN continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+                    ctx.executor->defer(next_task);
+                }
+                ctx.filter_passed = false;
+
+                return make_arg_pack(meta->prefixes);
+            }
+            else if constexpr (holder.operation == operator_type::PARTITION) {
+                // PARTITION must be the last operation in its fused group (barrier).
+                static_assert(Index + 1 >= num_holders,
+                             "PARTITION must be the last operation in a fused group");
+
+                // One-pass split: the adapter returns CudaTuple<bool, U> —
+                // element 0 is the predicate result, element 1 the value to
+                // store. push_back atomically reserves a dense slot, so both
+                // sides come out compacted with no second pass.
+                auto result = current_args.apply_with_context(holder.lambda, ctx);
+                using element_type = std::decay_t<decltype(result.template get<1>())>;
+
+                auto* meta = reinterpret_cast<PartitionMetadata<element_type>*>(ctx.current_task->reducer_ptr);
+                if (result.template get<0>()) {
+                    meta->kept->push_back(result.template get<1>());
+                } else {
+                    meta->rejected->push_back(result.template get<1>());
+                }
+
+                // Every thread calls the same CAS gate (on `kept`) so exactly
+                // one wins; the round model guarantees all pushes from this
+                // round complete before the deferred continuation runs next
+                // round (same barrier discipline as AGGREGATE).
+                bool should_finalize = meta->guaranteed_first ? ctx.is_first : meta->kept->try_finalize();
+                if (should_finalize) {
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        make_arg_pack(meta->kept, meta->rejected),
+                        this->reducer_ptr,
+                        this->future_ptr,
+                        this->carry_ptr,
+                        this->parent_reducer_ptr,
+                        ctx.is_first
+                    );
+                    andes_assert(next_task != nullptr, "global_malloc returned nullptr for PARTITION continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+                    ctx.executor->defer(next_task);
+                }
+                ctx.filter_passed = false;
+
+                return make_arg_pack(meta->kept, meta->rejected);
+            }
             else if constexpr (holder.operation == operator_type::AGGREGATE_BY_KEY) {
                 // AGGREGATE_BY_KEY must be the last operation in its fused group
                 static_assert(Index + 1 >= num_holders,
@@ -4662,6 +4792,44 @@ public:
                 // `release_resources()` virtual handles the typed cleanup
                 // (the per-T DeterministicAggregateMetadata may override it
                 // later for Phase 2/3 when there's per-leaf state to free).
+                auto* meta_base = ctx.current_task->reducer_ptr;
+                if (meta_base != nullptr) {
+                    auto* chained = meta_base->chained_free_ptr;
+                    ctx.current_task->reducer_ptr = nullptr;
+                    meta_base->release_resources();
+                    andes::global_free(meta_base);
+                    if (chained != nullptr) {
+                        chained->release_resources();
+                        andes::global_free(chained);
+                    }
+                }
+                return execute_chain<Index + 1>(current_args, ctx);
+            }
+            else if constexpr (holder.operation == operator_type::EXTRACT_SCAN_RESULT) {
+                // Runs in the round *after* the SCAN collection round, so
+                // every element's push into `values` is visible. Trigger the
+                // serial prefix pass via the metadata's run_second_pass()
+                // virtual (which fills `prefixes` — the vector already handed
+                // in as current_args[0]), then release the metadata block and
+                // forward the prefixes vector pointer unchanged.
+                auto* meta_base = ctx.current_task->reducer_ptr;
+                if (meta_base != nullptr) {
+                    auto* chained = meta_base->chained_free_ptr;
+                    meta_base->run_second_pass();      // fill prefixes (serial v1)
+                    ctx.current_task->reducer_ptr = nullptr;
+                    meta_base->release_resources();    // frees `values` backing (prefixes is forwarded)
+                    andes::global_free(meta_base);
+                    if (chained != nullptr) {
+                        chained->release_resources();
+                        andes::global_free(chained);
+                    }
+                }
+                return execute_chain<Index + 1>(current_args, ctx);
+            }
+            else if constexpr (holder.operation == operator_type::EXTRACT_PARTITION_RESULT) {
+                // Single-pass: the (kept, rejected) vectors are already dense
+                // and were handed in as current_args[0..1]. Just release the
+                // metadata block and forward the pointers unchanged.
                 auto* meta_base = ctx.current_task->reducer_ptr;
                 if (meta_base != nullptr) {
                     auto* chained = meta_base->chained_free_ptr;

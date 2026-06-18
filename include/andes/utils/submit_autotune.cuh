@@ -381,6 +381,11 @@ inline OpInfo classify_op(int op_kind) {
         case 16: return {OpClass::NoFunctor,   "close"};
         case 17: return {OpClass::Injected,    nullptr};  // CLOSE_PASSTHROUGH
         case 18: return {OpClass::WithFunctor, "carry"};
+        // 19..28 (READD..WRAP_IN) fall through to Unknown — not autotuned.
+        case 29: return {OpClass::WithFunctor, "scan"};               // SCAN
+        case 30: return {OpClass::Injected,    nullptr};  // EXTRACT_SCAN_RESULT
+        case 31: return {OpClass::WithFunctor, "partition"};          // PARTITION
+        case 32: return {OpClass::Injected,    nullptr};  // EXTRACT_PARTITION_RESULT
         default: return {OpClass::Unknown,     nullptr};
     }
 }

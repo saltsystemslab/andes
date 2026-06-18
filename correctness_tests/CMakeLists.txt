@@ -121,6 +121,12 @@ ConfigureTestExecutable(block_tile_tests
     ${WRAPPER_DIR}/block_tile_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(flow_dump_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/flow_dump_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/flow_dump_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(concurrent_vector_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/concurrent_vector_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -131,6 +137,30 @@ ConfigureTestExecutable(aggregate_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/aggregate_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/aggregate_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(pack_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/pack_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/pack_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(scan_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/scan_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/scan_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(partition_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/partition_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/partition_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(flatten_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/flatten_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/flatten_wrapper.cu
     ${GALLATIN_SRC})
 
 ConfigureTestExecutable(monad_flow_tests
@@ -314,6 +344,12 @@ ConfigureTestExecutable(device_flow_tests
     ${WRAPPER_DIR}/device_flow_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(branch_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/branch_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/branch_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(frontier_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/frontier_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -420,8 +456,13 @@ gtest_discover_tests(holder_queue_tests)
 gtest_discover_tests(for_each_tests)
 gtest_discover_tests(metadata_injection_tests)
 gtest_discover_tests(block_tile_tests)
+gtest_discover_tests(flow_dump_tests)
 gtest_discover_tests(concurrent_vector_tests)
 gtest_discover_tests(aggregate_tests)
+gtest_discover_tests(pack_tests)
+gtest_discover_tests(scan_tests)
+gtest_discover_tests(partition_tests)
+gtest_discover_tests(flatten_tests)
 gtest_discover_tests(monad_flow_tests)
 gtest_discover_tests(subflow_tests)
 gtest_discover_tests(autotune_tests)
@@ -445,6 +486,7 @@ gtest_discover_tests(aggregate_by_key_tests)
 gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
+gtest_discover_tests(branch_tests)
 gtest_discover_tests(frontier_tests)
 gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
@@ -463,8 +505,13 @@ add_dependencies(all_tests
     for_each_tests
     metadata_injection_tests
     block_tile_tests
+    flow_dump_tests
     concurrent_vector_tests
     aggregate_tests
+    pack_tests
+    scan_tests
+    partition_tests
+    flatten_tests
     monad_flow_tests
     subflow_tests
     autotune_tests
@@ -488,6 +535,7 @@ add_dependencies(all_tests
     ctx_allocate_tests
     with_timer_tests
     device_flow_tests
+    branch_tests
     frontier_tests
     dynamic_hash_table_tests
     singleton_multi_tu_tests

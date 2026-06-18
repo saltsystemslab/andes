@@ -484,6 +484,24 @@ struct ComputeIntermediateResultImpl<Context, operator_type::AGGREGATE, Holder, 
     using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 
+// SCAN collects the projection's return (element_type, exactly like AGGREGATE)
+// and forwards the dense prefixes vector of the same element type.
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SCAN, Holder, Args...> {
+    static_assert(Holder::template is_callable_with_context<Context, Args...>,
+        "scan: projection not callable with the given signature. "
+        "Expected: (ctx, args...) -> CudaTuple<T> (use an explicit return type).");
+    using element_type = typename Holder::template result_type_with_args<Context, Args...>;
+    using type = CudaTuple<ConcurrentVector<element_type>*>;
+};
+
+// EXTRACT_SCAN_RESULT forwards its input args — the SCAN handler already
+// handed the prefixes vector pointer in as current_args[0].
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::EXTRACT_SCAN_RESULT, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::WHILE_CONDITION, Holder, Args...> {
     // WHILE_CONDITION normally passes args through. Monadic-aware: a single

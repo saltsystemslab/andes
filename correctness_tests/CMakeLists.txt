@@ -145,6 +145,12 @@ ConfigureTestExecutable(pack_tests
     ${WRAPPER_DIR}/pack_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(scan_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/scan_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/scan_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(monad_flow_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/monad_flow_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -442,6 +448,7 @@ gtest_discover_tests(flow_dump_tests)
 gtest_discover_tests(concurrent_vector_tests)
 gtest_discover_tests(aggregate_tests)
 gtest_discover_tests(pack_tests)
+gtest_discover_tests(scan_tests)
 gtest_discover_tests(monad_flow_tests)
 gtest_discover_tests(subflow_tests)
 gtest_discover_tests(autotune_tests)
@@ -488,6 +495,7 @@ add_dependencies(all_tests
     concurrent_vector_tests
     aggregate_tests
     pack_tests
+    scan_tests
     monad_flow_tests
     subflow_tests
     autotune_tests

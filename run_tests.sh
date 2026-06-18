@@ -68,6 +68,7 @@ TEST_TARGETS=(
     "concurrent_vector_tests"
     "aggregate_tests"
     "pack_tests"
+    "scan_tests"
     "subflow_tests"
     "autotune_tests"
     "while_loop_tests"

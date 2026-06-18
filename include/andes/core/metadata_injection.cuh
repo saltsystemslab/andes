@@ -25,6 +25,7 @@ constexpr bool needs_metadata() {
            Holder::operation == operator_type::DETERMINISTIC_REDUCE ||
            Holder::operation == operator_type::AGGREGATE ||
            Holder::operation == operator_type::DETERMINISTIC_AGGREGATE ||
+           Holder::operation == operator_type::SCAN ||
            Holder::operation == operator_type::CLOSE;
 }
 
@@ -44,6 +45,8 @@ constexpr metadata_type get_metadata_type() {
         return metadata_type::AGGREGATE;
     } else if constexpr (Holder::operation == operator_type::DETERMINISTIC_AGGREGATE) {
         return metadata_type::DETERMINISTIC_AGGREGATE;
+    } else if constexpr (Holder::operation == operator_type::SCAN) {
+        return metadata_type::SCAN;
     } else {
         return metadata_type::CLOSE;
     }

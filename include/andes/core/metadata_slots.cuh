@@ -53,9 +53,10 @@ private:
     using next_assigner = MetadataSlotAssigner<HolderChain<Rest...>, Index + 1>;
     
     /// Check if this holder needs metadata
-    static constexpr bool needs_metadata = 
+    static constexpr bool needs_metadata =
         holder_type::operation == operator_type::FOR_EACH ||
-        holder_type::operation == operator_type::AGGREGATE;
+        holder_type::operation == operator_type::AGGREGATE ||
+        holder_type::operation == operator_type::SCAN;
     
 public:
     static constexpr size_t current_slot = needs_metadata ? 1 : 0;

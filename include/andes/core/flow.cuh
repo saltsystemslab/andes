@@ -521,7 +521,12 @@ enum class operator_type {
   FRONTIER,                      ///< Double-buffered frontier operation (bypasses executor rounds)
   UNWRAP_PRESENT,                ///< Exit a monadic chain: drops empties, hands through value_type
   UNWRAP_OR,                     ///< Exit a monadic chain: replaces empties with a stored default
-  WRAP_IN                        ///< Enter a monadic chain: wraps each value via M::pure()
+  WRAP_IN,                       ///< Enter a monadic chain: wraps each value via M::pure()
+  // New parlay-style collecting ops are appended at the END so existing
+  // operator_type integer values (relied on by submit_autotune.cuh's
+  // index-based classify_op) are not shifted.
+  SCAN,                          ///< Prefix-scan: collect, then emit the inclusive/exclusive prefixes
+  EXTRACT_SCAN_RESULT            ///< Injected op that runs scan's second pass and forwards the prefixes vector
 };
 
 /**
@@ -570,6 +575,8 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::EXTRACT_AGGREGATE_RESULT: return "EXTRACT_AGGREGATE_RESULT";
         case operator_type::FOR_EACH: return "FOR_EACH";
         case operator_type::AGGREGATE: return "AGGREGATE";
+        case operator_type::SCAN: return "SCAN";
+        case operator_type::EXTRACT_SCAN_RESULT: return "EXTRACT_SCAN_RESULT";
         case operator_type::RECURSE: return "RECURSE";
         case operator_type::BUILD_METADATA: return "BUILD_METADATA";
         case operator_type::EXTRACT_REDUCER_RESULT: return "EXTRACT_REDUCER_RESULT";
@@ -606,6 +613,7 @@ enum class metadata_type {
   AGGREGATE,               ///< Metadata for aggregation operations
   DETERMINISTIC_AGGREGATE, ///< Metadata for deterministic (spawn-index ordered) aggregation
   AGGREGATE_BY_KEY,        ///< Metadata for aggregate by key operations
+  SCAN,                    ///< Metadata for prefix-scan (collect + prefix vectors)
   FOR_EACH,                ///< Metadata for parallel iteration
   CLOSE                    ///< Metadata for close operation
 };
@@ -792,6 +800,66 @@ struct extract_aggregate_result_holder {
     static constexpr uint32_t block_size = BlockSize;
 
     constexpr extract_aggregate_result_holder() = default;
+};
+
+// ── scan (prefix-sum) holders ───────────────────────────────────────────
+//
+// `scan` is modeled on aggregate (docs/design/parlay-primitives.md): the
+// SCAN round collects `proj(elem)` into a ConcurrentVector, and the injected
+// EXTRACT_SCAN_RESULT continuation runs the prefix pass in the next round
+// (when every push is visible) and forwards the dense prefixes vector.
+//
+// Unlike aggregate, scan needs *two* callables: the projection (maps each
+// element to the scanned value T) and an associative combine + identity,
+// supplied as a `LambdaReducer`-shaped Reducer (the same interface `reduce`
+// uses). The projection is stored as `lambda` so the existing type tracer
+// (ApplyArgsToHolderWithContext / result_type_with_args) recovers T exactly
+// as it does for aggregate; the Reducer rides along as a type parameter so
+// the SCAN metadata can reach its static combine()/identity() without
+// storing an instance.
+template<typename Proj, typename Reducer, bool Exclusive, uint32_t BlockSize = 1, size_t MetadataSlot = (size_t)-1>
+struct scan_holder {
+    static constexpr operator_type operation = operator_type::SCAN;
+    static constexpr bool fusable = false;  // collection barrier, like aggregate
+    static constexpr size_t metadata_slot = MetadataSlot;
+    static constexpr uint32_t block_size = BlockSize;
+    using context_tag = task_path_context_tag;
+    static constexpr uint32_t min_block = 0;
+    static constexpr uint32_t max_block = 0;
+    static constexpr bool is_tunable = false;
+    static constexpr bool exclusive = Exclusive;  // inclusive (false) vs exclusive (true)
+
+    using lambda_type = Proj;     // projection — same role as lambda_holder's lambda
+    using reducer_type = Reducer; // combine + identity provider
+
+    Proj lambda;                  // named `lambda` so injection/type machinery treats it like aggregate
+    Reducer reducer;
+
+    template<typename Ctx, typename... Args>
+    static constexpr bool is_callable_with_context = true;
+
+    // Element type collected/scanned: the projection's raw return type T
+    // (scan's projection returns the bare T — *not* CudaTuple<T> — because the
+    // reducer's combine/identity operate on T directly and the device handler
+    // stores raw T into the values/prefixes vectors).
+    template<typename Ctx, typename... Args>
+    using result_type_with_args =
+        ::andes::diagnostics::safe_invoke_result_t<Proj, Ctx, Args...>;
+
+    __host__ __device__ scan_holder(Proj p, Reducer r) : lambda(p), reducer(r) {}
+};
+
+// Injected continuation for scan: runs the second (prefix) pass via the
+// metadata's run_second_pass() virtual, frees the metadata block, and
+// forwards the dense prefixes vector pointer (already handed in as
+// current_args[0] by the SCAN handler). Mirrors extract_aggregate_result_holder.
+template<uint32_t BlockSize = 1>
+struct extract_scan_result_holder {
+    static constexpr operator_type operation = operator_type::EXTRACT_SCAN_RESULT;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+
+    constexpr extract_scan_result_holder() = default;
 };
 
 // Passthrough holder for aggregate continuation
@@ -2088,6 +2156,19 @@ struct pack_proj_adapter {
     }
 };
 
+// ── scan adapters (first-class operator) ────────────────────────────────
+// Unlike pack/flatten, scan backs a genuine new operator (SCAN); the adapter
+// below only normalises the user's projection functor shape.
+
+// Identity projection for scan: the scanned element is the value unchanged.
+// Returns the *raw* T (not CudaTuple<T>) — the scan reducer's combine/identity
+// operate on T directly, and scan's device handler stores raw T, so unlike
+// aggregate there is no CudaTuple wrapper to unwrap.
+struct scan_identity_proj {
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx&, T x) const -> T { return x; }
+};
+
 } // namespace andes
 
 // Host-side GraphViz DOT dump over the compile-time holder chain. Included
@@ -2687,6 +2768,59 @@ public:
     template<typename Expand>
     __host__ __device__ auto flatten(Expand expand) {
         return this->aggregate(expand);
+    }
+
+    /**
+     * @brief Parlay-style `scan`: inclusive prefix-scan over the element stream.
+     *
+     * First-class collecting operator (docs/design/parlay-primitives.md).
+     * Collects each element's `proj(ctx, x)` into a vector during the SCAN
+     * round, then emits the inclusive prefixes — `out[i] = a[0] ⊕ a[1] ⊕ … ⊕
+     * a[i]` — as a dense `ConcurrentVector<T>*` forwarded downstream (same
+     * shape `aggregate` forwards).
+     *
+     * `reducer` is a `LambdaReducer`-shaped object (the same interface
+     * `reduce` takes — e.g. `andes::sum_reducer<int>()` or
+     * `andes::make_reducer(id, combine)`): it supplies the associative
+     * `combine` and the `identity`. `proj` maps each incoming element to the
+     * scanned value `T` (defaults to identity for already-`T` streams) and
+     * must use an explicit return type (project rule).
+     *
+     * @note Not fusable — scan is a collection barrier.
+     * @note **Ordering:** v1 scans in arrival (collection) order, not input
+     *       order — useful for running totals over a bag. An input-ordered
+     *       `deterministic_scan` on the DETERMINISTIC_AGGREGATE slot path is
+     *       the documented v2.
+     * @note v1's prefix pass is serial (O(n) on one thread); the parallel
+     *       work-efficient scan is the documented v2 optimization.
+     */
+    template<typename Reducer, typename Proj = scan_identity_proj>
+    __host__ __device__ auto scan(Reducer reducer, Proj proj = {}) {
+        auto holder = scan_holder<Proj, Reducer, /*Exclusive=*/false>(proj, reducer);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Parlay-style `exclusive_scan`: exclusive prefix-scan.
+     *
+     * Like `scan` but `out[0] = identity`, `out[i] = a[0] ⊕ … ⊕ a[i-1]`.
+     * The identity comes from `reducer.identity()`; same `reducer` / `proj`
+     * contract and the same forwarded `ConcurrentVector<T>*` as `scan`.
+     */
+    template<typename Reducer, typename Proj = scan_identity_proj>
+    __host__ __device__ auto exclusive_scan(Reducer reducer, Proj proj = {}) {
+        auto holder = scan_holder<Proj, Reducer, /*Exclusive=*/true>(proj, reducer);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
     }
 
     /**

@@ -476,6 +476,25 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::AGGREGATE, IsAsy
     using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 
+// Specialization for SCAN (scan_holder): collects the projection's return type
+// and forwards a dense prefixes vector of that element type.
+template<typename Proj, typename Reducer, bool Exclusive, uint32_t BlockSize, size_t MetadataSlot, typename Context, typename... Args>
+struct ComputeHolderOutput<scan_holder<Proj, Reducer, Exclusive, BlockSize, MetadataSlot>, Context, Args...> {
+    using holder_type = scan_holder<Proj, Reducer, Exclusive, BlockSize, MetadataSlot>;
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    template<typename UnwrappedTuple>
+    struct ComputeElementType;
+
+    template<typename... UnwrappedArgs>
+    struct ComputeElementType<CudaTuple<UnwrappedArgs...>> {
+        using type = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+    };
+
+    using element_type = typename ComputeElementType<UnwrappedArgsTuple>::type;
+    using type = CudaTuple<ConcurrentVector<element_type>*>;
+};
+
 // Specialization for CARRY (lambda_holder): output is the passthrough tuple (second element)
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
@@ -560,6 +579,14 @@ struct ComputeHolderOutput<aggregate_passthrough_holder<BlockSize>, Context, Arg
 // just forwards them after freeing metadata.
 template<uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<extract_aggregate_result_holder<BlockSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for EXTRACT_SCAN_RESULT: passthrough. The SCAN handler already
+// projected to CudaTuple<prefixes_vec*>; this holder forwards after the prefix
+// pass + metadata free.
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<extract_scan_result_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 

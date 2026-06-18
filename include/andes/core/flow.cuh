@@ -3711,7 +3711,7 @@ private:
     __device__ void submit_arm(std::index_sequence<Is...>, uint32_t k, Ctx& ctx,
                                DeviceFuture<Rs...>* future, Args... args) const {
         // Compile-time unrolled selection: exactly one arm matches k.
-        ( (k == Is ? (void)submit_one<Is>(ctx, future, args...) : (void)0), ... );
+        ( (k == Is ? (void)this->template submit_one<Is>(ctx, future, args...) : (void)0), ... );
     }
 
     template<size_t I, typename Ctx, typename... Args>

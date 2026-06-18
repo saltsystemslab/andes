@@ -15,4 +15,8 @@ int test_pack_even(int n);
 // sum of the packed (doubled) values. Returns the sum, or -1 on failure.
 long long test_pack_proj_sum(int n);
 
+// Empty-collection edge case: always-false predicate, so nothing survives.
+// Exercises the aggregate barrier with zero elements. Returns 0 (no crash).
+int test_pack_none(int n);
+
 #endif // ANDES_PACK_WRAPPER_H

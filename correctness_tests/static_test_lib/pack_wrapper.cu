@@ -46,6 +46,13 @@ struct IsEven {
     __device__ bool operator()(Ctx&, int x) const { return (x % 2) == 0; }
 };
 
+// Rejects everything: exercises the empty-collection path (no survivor ever
+// reaches the aggregate barrier).
+struct AlwaysFalse {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx&, int) const { return false; }
+};
+
 struct Doubler {
     template<typename Ctx>
     __device__ int operator()(Ctx&, int x) const { return x * 2; }
@@ -136,6 +143,38 @@ long long test_pack_proj_sum(int n) {
     cudaMemcpy(&h, d_sum, sizeof(long long), cudaMemcpyDeviceToHost);
 
     cudaFree(d_sum);
+    TestExecutor::free_on_device(executor);
+    return h;
+}
+
+// Empty-collection edge case: pack with an always-false predicate so nothing
+// survives. Exercises the aggregate barrier / finalize path with zero elements.
+// Expected: a valid empty dense vector → count 0 (and no crash/hang).
+int test_pack_none(int n) {
+    ensure_pack_allocator_initialized();
+
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1000, 1000, 1024);
+    if (!executor) return -1;
+
+    int* d_count;
+    cudaMalloc(&d_count, sizeof(int));
+    cudaMemset(d_count, 0, sizeof(int));
+
+    auto f = flow(executor)
+        .for_each(SpawnN{n})
+        .transform(EmitIndex{})
+        .pack(AlwaysFalse{})         // nothing survives → empty dense vector
+        .transform(ReadSize{d_count});
+
+    auto finalized = f.finalize();
+    finalized.submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int h = -1;
+    cudaMemcpy(&h, d_count, sizeof(int), cudaMemcpyDeviceToHost);
+
+    cudaFree(d_count);
     TestExecutor::free_on_device(executor);
     return h;
 }

@@ -45,6 +45,28 @@ TEST_F(PartitionTest, EvenDoubledTen) {
     EXPECT_EQ(out[3], 50);   // 2*(1+3+5+7+9)
 }
 
+// Single element → index 0 is even, so the rejected side is EMPTY. Exercises
+// the partition finalize path with one empty output vector.
+TEST_F(PartitionTest, SingleEmptyRejected) {
+    long long out[4] = {-1, -1, -1, -1};
+    ASSERT_TRUE(test_partition_even(1, out));
+    EXPECT_EQ(out[0], 1);    // kept = {0}
+    EXPECT_EQ(out[1], 0);    // rejected = {} (empty)
+    EXPECT_EQ(out[2], 0);    // kept sum
+    EXPECT_EQ(out[3], 0);    // rejected sum
+}
+
+// Large N: many blocks / rounds; both sides large. evens 0..1998 (1000 vals,
+// sum 999000), odds 1..1999 (1000 vals, sum 1000^2 = 1000000).
+TEST_F(PartitionTest, EvenLarge) {
+    long long out[4] = {-1, -1, -1, -1};
+    ASSERT_TRUE(test_partition_even(2000, out));
+    EXPECT_EQ(out[0], 1000);
+    EXPECT_EQ(out[1], 1000);
+    EXPECT_EQ(out[2], 999000);
+    EXPECT_EQ(out[3], 1000000);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

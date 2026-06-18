@@ -767,6 +767,12 @@ private:
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();
             return InjHolder{orig_holder.default_value};
+        } else if constexpr (InjHolder::operation == operator_type::SCAN) {
+            // scan_holder carries both a projection (lambda) and a stateful
+            // reducer; the generic single-arg path would drop the reducer.
+            constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
+            auto& orig_holder = orig.template get<orig_idx>();
+            return InjHolder{orig_holder.lambda, orig_holder.reducer};
         } else {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& orig_holder = orig.template get<orig_idx>();

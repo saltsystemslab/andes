@@ -526,7 +526,9 @@ enum class operator_type {
   // operator_type integer values (relied on by submit_autotune.cuh's
   // index-based classify_op) are not shifted.
   SCAN,                          ///< Prefix-scan: collect, then emit the inclusive/exclusive prefixes
-  EXTRACT_SCAN_RESULT            ///< Injected op that runs scan's second pass and forwards the prefixes vector
+  EXTRACT_SCAN_RESULT,           ///< Injected op that runs scan's second pass and forwards the prefixes vector
+  PARTITION,                     ///< Two-way predicate split into kept/rejected dense vectors
+  EXTRACT_PARTITION_RESULT       ///< Injected op that forwards partition's (kept, rejected) vectors from metadata
 };
 
 /**
@@ -577,6 +579,8 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::AGGREGATE: return "AGGREGATE";
         case operator_type::SCAN: return "SCAN";
         case operator_type::EXTRACT_SCAN_RESULT: return "EXTRACT_SCAN_RESULT";
+        case operator_type::PARTITION: return "PARTITION";
+        case operator_type::EXTRACT_PARTITION_RESULT: return "EXTRACT_PARTITION_RESULT";
         case operator_type::RECURSE: return "RECURSE";
         case operator_type::BUILD_METADATA: return "BUILD_METADATA";
         case operator_type::EXTRACT_REDUCER_RESULT: return "EXTRACT_REDUCER_RESULT";
@@ -614,6 +618,7 @@ enum class metadata_type {
   DETERMINISTIC_AGGREGATE, ///< Metadata for deterministic (spawn-index ordered) aggregation
   AGGREGATE_BY_KEY,        ///< Metadata for aggregate by key operations
   SCAN,                    ///< Metadata for prefix-scan (collect + prefix vectors)
+  PARTITION,               ///< Metadata for two-way predicate partition (kept + rejected)
   FOR_EACH,                ///< Metadata for parallel iteration
   CLOSE                    ///< Metadata for close operation
 };
@@ -860,6 +865,29 @@ struct extract_scan_result_holder {
     static constexpr uint32_t block_size = BlockSize;
 
     constexpr extract_scan_result_holder() = default;
+};
+
+// Maps a PARTITION functor's return type to the partition element type.
+// The functor returns CudaTuple<bool, U> (predicate result, projected value);
+// the stored / forwarded element type is U.
+template<typename R>
+struct partition_value_of;  // primary left undefined: PARTITION functors must return CudaTuple<bool, U>
+
+template<typename B, typename U>
+struct partition_value_of<CudaTuple<B, U>> {
+    using type = U;
+};
+
+// Injected continuation for partition: frees the metadata block and forwards
+// the (kept, rejected) vector pointers (handed in as current_args[0..1] by
+// the PARTITION handler). Mirrors extract_aggregate_result_holder.
+template<uint32_t BlockSize = 1>
+struct extract_partition_result_holder {
+    static constexpr operator_type operation = operator_type::EXTRACT_PARTITION_RESULT;
+    static constexpr bool fusable = true;
+    static constexpr uint32_t block_size = BlockSize;
+
+    constexpr extract_partition_result_holder() = default;
 };
 
 // Passthrough holder for aggregate continuation
@@ -2156,9 +2184,9 @@ struct pack_proj_adapter {
     }
 };
 
-// ── scan adapters (first-class operator) ────────────────────────────────
-// Unlike pack/flatten, scan backs a genuine new operator (SCAN); the adapter
-// below only normalises the user's projection functor shape.
+// ── scan / partition adapters (first-class operators) ───────────────────
+// Unlike pack/flatten these back genuine new operators (SCAN / PARTITION);
+// the adapters below only normalise the user's projection/predicate shapes.
 
 // Identity projection for scan: the scanned element is the value unchanged.
 // Returns the *raw* T (not CudaTuple<T>) — the scan reducer's combine/identity
@@ -2167,6 +2195,30 @@ struct pack_proj_adapter {
 struct scan_identity_proj {
     template<typename Ctx, typename T>
     __host__ __device__ auto operator()(Ctx&, T x) const -> T { return x; }
+};
+
+// Identity projection for partition: keeps the value unchanged. The
+// partition_adapter wraps pred + proj into CudaTuple<bool, U>, so this proj
+// only needs to forward the raw value as U.
+struct parlay_identity_proj {
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx&, T x) const -> T { return x; }
+};
+
+// Wrap a partition `(pred, proj)` pair into a single PARTITION functor
+// returning CudaTuple<bool, U>: element 0 is the predicate result, element 1
+// is the projected value to land in kept / rejected. Explicit trailing
+// return type (project rule — the finalize tracer rejects auto + introspection).
+template<typename Pred, typename Proj>
+struct partition_adapter {
+    Pred pred;
+    Proj proj;
+    __host__ __device__ partition_adapter(Pred p, Proj pj) : pred(p), proj(pj) {}
+    template<typename Ctx, typename T>
+    __host__ __device__ auto operator()(Ctx& ctx, T x) const
+        -> CudaTuple<bool, decltype(proj(ctx, x))> {
+        return make_tuple(static_cast<bool>(pred(ctx, x)), proj(ctx, x));
+    }
 };
 
 } // namespace andes
@@ -2815,6 +2867,38 @@ public:
     template<typename Reducer, typename Proj = scan_identity_proj>
     __host__ __device__ auto exclusive_scan(Reducer reducer, Proj proj = {}) {
         auto holder = scan_holder<Proj, Reducer, /*Exclusive=*/true>(proj, reducer);
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+        }
+    }
+
+    /**
+     * @brief Parlay-style `partition`: two-way predicate split into two dense
+     *        vectors (kept where `pred` is true, rejected where false).
+     *
+     * First-class collecting operator (docs/design/parlay-primitives.md).
+     * Analogous to `pack` but keeps *both* sides. Each element evaluates
+     * `pred(ctx, x)` and pushes `proj(ctx, x)` into the kept or rejected
+     * vector; `ConcurrentVector`'s lock-free `push_back` reserves a dense
+     * slot, so both outputs are compacted in one pass. Forwards
+     * `CudaTuple<ConcurrentVector<T>*, ConcurrentVector<T>*>` (kept, rejected)
+     * downstream.
+     *
+     * `pred` is `(Ctx&, T) -> bool`; `proj` is `(Ctx&, T) -> U` (defaults to
+     * identity). Both must use explicit return types (project rule).
+     *
+     * @note Not fusable — partition is a collection barrier.
+     * @note **Ordering:** dense positions follow `push_back` arrival order,
+     *       not input order (matches `pack`); the order-stable variant rides
+     *       the DETERMINISTIC_AGGREGATE slot path (v2).
+     */
+    template<typename Pred, typename Proj = parlay_identity_proj>
+    __host__ __device__ auto partition(Pred pred, Proj proj = {}) {
+        auto adapter = partition_adapter<Pred, Proj>(pred, proj);
+        auto holder = lambda_holder<decltype(adapter), operator_type::PARTITION, false>(adapter);
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {

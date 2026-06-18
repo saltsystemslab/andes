@@ -241,6 +241,33 @@ struct ScanMetadata : ReducerMetadataBase {
     }
 };
 
+/**
+ * @brief Partition (two-way predicate split) metadata storage.
+ *
+ * One-pass, the closest of the parlay primitives to plain `aggregate`
+ * (docs/design/parlay-primitives.md): each element evaluates the predicate
+ * and pushes its projected value into `kept` (true) or `rejected` (false).
+ * `ConcurrentVector`'s lock-free `push_back` reserves a dense slot, so both
+ * sides come out compacted with no second pass. Both vectors are forwarded
+ * downstream as `CudaTuple<ConcurrentVector<T>*, ConcurrentVector<T>*>`.
+ *
+ * @tparam T Element type of both partitions.
+ */
+template<typename T>
+struct PartitionMetadata : ReducerMetadataBase {
+    ConcurrentVector<T>* kept;      ///< elements where pred is true (dense)
+    ConcurrentVector<T>* rejected;  ///< elements where pred is false (dense)
+
+    __device__ PartitionMetadata(ConcurrentVector<T>* k, ConcurrentVector<T>* r)
+        : kept(k), rejected(r) {}
+
+    __device__ void release_resources() override {
+        // Both vectors are forwarded downstream — the consumer owns them.
+        // Mirrors aggregate / scan: only the metadata block itself is freed
+        // by the EXTRACT_PARTITION_RESULT continuation.
+    }
+};
+
 /// Simple metadata to store table capacity
 struct TableCapacityMetadata : ReducerMetadataBase {
     uint64_t capacity;

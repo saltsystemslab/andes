@@ -70,6 +70,7 @@ private:
         H1::operation == operator_type::DETERMINISTIC_AGGREGATE ||
         H1::operation == operator_type::AGGREGATE_BY_KEY ||
         H1::operation == operator_type::SCAN ||
+        H1::operation == operator_type::PARTITION ||
         H1::operation == operator_type::CLOSE ||
         H1::operation == operator_type::SET_TABLE_SIZE;
     
@@ -246,12 +247,14 @@ public:
         LastHolder::operation != operator_type::EXTRACT_REDUCER_RESULT &&
         LastHolder::operation != operator_type::EXTRACT_AGGREGATE_RESULT &&
         LastHolder::operation != operator_type::EXTRACT_SCAN_RESULT &&
+        LastHolder::operation != operator_type::EXTRACT_PARTITION_RESULT &&
         (LastHolder::operation == operator_type::REDUCE ||
          LastHolder::operation == operator_type::DETERMINISTIC_REDUCE ||
          LastHolder::operation == operator_type::AGGREGATE ||
          LastHolder::operation == operator_type::DETERMINISTIC_AGGREGATE ||
          LastHolder::operation == operator_type::AGGREGATE_BY_KEY ||
          LastHolder::operation == operator_type::SCAN ||
+         LastHolder::operation == operator_type::PARTITION ||
          LastHolder::operation == operator_type::CLOSE);
 
     static constexpr metadata_type meta_type =
@@ -261,6 +264,7 @@ public:
         LastHolder::operation == operator_type::DETERMINISTIC_AGGREGATE ? metadata_type::DETERMINISTIC_AGGREGATE :
         LastHolder::operation == operator_type::AGGREGATE_BY_KEY ? metadata_type::AGGREGATE_BY_KEY :
         LastHolder::operation == operator_type::SCAN ? metadata_type::SCAN :
+        LastHolder::operation == operator_type::PARTITION ? metadata_type::PARTITION :
         metadata_type::CLOSE;
 
     // Extract the reducer/aggregator type from the last holder (only if it has lambda)
@@ -464,6 +468,17 @@ public:
                     >::type,
                     extract_scan_result_holder<>
                 >::type,
+            // For PARTITION: prepend BUILD_METADATA, append the extract holder
+            // that forwards the (kept, rejected) vectors. Untyped, same as SCAN.
+            std::conditional_t<
+                SegmentInfo::meta_type == metadata_type::PARTITION,
+                typename AppendToChain<
+                    typename PrependToChain<
+                        metadata_builder_holder<SegmentInfo::meta_type, SlotIndex, SourceIndex, void, segment_block_size, guaranteed_first>,
+                        UpdatedHolders
+                    >::type,
+                    extract_partition_result_holder<>
+                >::type,
                 // For AGGREGATE_BY_KEY: prepend BUILD_METADATA and init flow before the segment
                 std::conditional_t<
                     SegmentInfo::meta_type == metadata_type::AGGREGATE_BY_KEY,
@@ -477,6 +492,7 @@ public:
                         close_passthrough_holder<>
                     >::type
                 >
+            >
             >
             >
             >
@@ -712,6 +728,8 @@ private:
             return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::EXTRACT_SCAN_RESULT) {
             return InjHolder{};
+        } else if constexpr (InjHolder::operation == operator_type::EXTRACT_PARTITION_RESULT) {
+            return InjHolder{};
         } else if constexpr (InjHolder::operation == operator_type::WHILE_CONDITION) {
             constexpr size_t orig_idx = count_non_injected_before<InjIdx>();
             auto& holder_data = orig.template get<orig_idx>();
@@ -771,6 +789,7 @@ private:
         return (((TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_REDUCER_RESULT &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_AGGREGATE_RESULT &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_SCAN_RESULT &&
+                  TypeAt<Is, InjectedHolders...>::type::operation != operator_type::EXTRACT_PARTITION_RESULT &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::AGGREGATE_PASSTHROUGH &&
                   TypeAt<Is, InjectedHolders...>::type::operation != operator_type::CLOSE_PASSTHROUGH &&
                   !is_metadata_builder<typename TypeAt<Is, InjectedHolders...>::type>() &&

@@ -495,6 +495,26 @@ struct ComputeHolderOutput<scan_holder<Proj, Reducer, Exclusive, BlockSize, Meta
     using type = CudaTuple<ConcurrentVector<element_type>*>;
 };
 
+// Specialization for PARTITION (lambda_holder): functor returns CudaTuple<bool, U>;
+// output is the (kept, rejected) pair of dense vectors of element type U.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::PARTITION, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    using holder_type = lambda_holder<Lambda, operator_type::PARTITION, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>;
+    using UnwrappedArgsTuple = typename SimpleUnwrapTuple<CudaTuple<Args...>>::type;
+
+    template<typename UnwrappedTuple>
+    struct ComputeElementType;
+
+    template<typename... UnwrappedArgs>
+    struct ComputeElementType<CudaTuple<UnwrappedArgs...>> {
+        using pair_type = typename holder_type::template result_type_with_args<Context, UnwrappedArgs...>;
+        using type = typename partition_value_of<pair_type>::type;
+    };
+
+    using element_type = typename ComputeElementType<UnwrappedArgsTuple>::type;
+    using type = CudaTuple<ConcurrentVector<element_type>*, ConcurrentVector<element_type>*>;
+};
+
 // Specialization for CARRY (lambda_holder): output is the passthrough tuple (second element)
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::CARRY, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
@@ -587,6 +607,13 @@ struct ComputeHolderOutput<extract_aggregate_result_holder<BlockSize>, Context, 
 // pass + metadata free.
 template<uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<extract_scan_result_holder<BlockSize>, Context, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
+// Specialization for EXTRACT_PARTITION_RESULT: passthrough. The PARTITION
+// handler already projected to CudaTuple<kept_vec*, rejected_vec*>.
+template<uint32_t BlockSize, typename Context, typename... Args>
+struct ComputeHolderOutput<extract_partition_result_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 

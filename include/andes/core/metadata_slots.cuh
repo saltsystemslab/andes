@@ -56,7 +56,8 @@ private:
     static constexpr bool needs_metadata =
         holder_type::operation == operator_type::FOR_EACH ||
         holder_type::operation == operator_type::AGGREGATE ||
-        holder_type::operation == operator_type::SCAN;
+        holder_type::operation == operator_type::SCAN ||
+        holder_type::operation == operator_type::PARTITION;
     
 public:
     static constexpr size_t current_slot = needs_metadata ? 1 : 0;

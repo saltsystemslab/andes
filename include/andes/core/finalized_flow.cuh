@@ -502,6 +502,25 @@ struct ComputeIntermediateResultImpl<Context, operator_type::EXTRACT_SCAN_RESULT
     using type = CudaTuple<Args...>;
 };
 
+// PARTITION's functor returns CudaTuple<bool, U>; the forwarded result is the
+// (kept, rejected) pair of dense vectors of element type U.
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::PARTITION, Holder, Args...> {
+    static_assert(Holder::template is_callable_with_context<Context, Args...>,
+        "partition: predicate/projection not callable with the given signature. "
+        "Expected: pred (ctx, T) -> bool, proj (ctx, T) -> U (explicit return types).");
+    using pair_type = typename Holder::template result_type_with_args<Context, Args...>;
+    using element_type = typename partition_value_of<pair_type>::type;
+    using type = CudaTuple<ConcurrentVector<element_type>*, ConcurrentVector<element_type>*>;
+};
+
+// EXTRACT_PARTITION_RESULT forwards its input args — the PARTITION handler
+// already handed the (kept, rejected) pointers in as current_args[0..1].
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::EXTRACT_PARTITION_RESULT, Holder, Args...> {
+    using type = CudaTuple<Args...>;
+};
+
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::WHILE_CONDITION, Holder, Args...> {
     // WHILE_CONDITION normally passes args through. Monadic-aware: a single

@@ -69,6 +69,7 @@ TEST_TARGETS=(
     "aggregate_tests"
     "pack_tests"
     "scan_tests"
+    "partition_tests"
     "subflow_tests"
     "autotune_tests"
     "while_loop_tests"

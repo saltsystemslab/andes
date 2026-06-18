@@ -1,8 +1,8 @@
 # Design: Parlay-style Primitives — `scan`, `pack`/`partition`, `flatten`
 
 Status: **partially implemented** (`feat/flow-usability`) — `pack`/`flatten`
-ship as aggregate sugar; `scan`/`exclusive_scan` ship as first-class
-operators. See "Implementation status" at the bottom.
+ship as aggregate sugar; `scan`/`exclusive_scan`/`partition` ship as
+first-class operators. See "Implementation status" at the bottom.
 
 Andes already ships `reduce`, `deterministic_reduce`, `filter`, `aggregate`,
 and `aggregate_by_key`. This document specifies three missing data-parallel
@@ -307,32 +307,40 @@ analyzer counts the task width, not the push count — see the note below).
 ## Implementation status (feat/flow-usability)
 
 `pack` and `flatten` ship as composition sugar over the already-wired filter +
-aggregate operators (see below). `scan`/`exclusive_scan` now ship as
-**first-class operators** following the recipe at the top of this doc: new
-`operator_type` / `metadata_type` entries, dedicated metadata struct,
+aggregate operators (see below). `scan`/`exclusive_scan` and `partition` now
+ship as **first-class operators** following the recipe at the top of this doc:
+new `operator_type` / `metadata_type` entries, dedicated metadata structs,
 metadata-slot assignment, segment-boundary injection, type-tracer wiring, and
 device-side runtime handlers.
 
-**Shipped — first-class `flow::scan` / `flow::exclusive_scan`:**
+**Shipped — first-class `flow::scan` / `flow::exclusive_scan` / `flow::partition`:**
 
-- New `operator_type::{SCAN, EXTRACT_SCAN_RESULT}` and `metadata_type::SCAN`
+- New `operator_type::{SCAN, EXTRACT_SCAN_RESULT, PARTITION,
+  EXTRACT_PARTITION_RESULT}` and `metadata_type::{SCAN, PARTITION}`
   (`flow.cuh`). **Appended at the END of the `operator_type` enum** so the
   integer values that `submit_autotune.cuh`'s index-based `classify_op` relies
   on are not shifted.
-- Metadata: `ScanMetadata<T, Reducer>` (collects into `values`, fills
-  `prefixes` in a second pass), in `reduce.cuh`. A new `ReducerMetadataBase::
-  run_second_pass()` virtual (default no-op) lets scan's prefix pass run in the
-  EXTRACT continuation's round — after the collection round has fully drained,
-  so every push is visible.
-- Holder: `scan_holder<Proj, Reducer, Exclusive>` stores the projection as
-  `lambda` so the existing type tracer recovers T unchanged; the Reducer rides
-  as a type param. Injected `extract_scan_result_holder`.
+- Metadata (`reduce.cuh`): `ScanMetadata<T, Reducer>` (collects into `values`,
+  fills `prefixes` in a second pass) and `PartitionMetadata<T>` (one pass into
+  `kept` / `rejected`). A new `ReducerMetadataBase::run_second_pass()` virtual
+  (default no-op) lets scan's prefix pass run in the EXTRACT continuation's
+  round — after the collection round has fully drained, so every push is
+  visible.
+- Holders: `scan_holder<Proj, Reducer, Exclusive>` stores the projection as
+  `lambda` so the existing tracer recovers T unchanged; the Reducer rides as a
+  type param. `partition` reuses `lambda_holder<…, PARTITION, …>` with a
+  `partition_adapter` functor returning `CudaTuple<bool, U>`. Injected
+  `extract_scan_result_holder` / `extract_partition_result_holder`.
 - Injection (`metadata_segments.cuh`), slot assignment (`metadata_slots.cuh`),
   tracer (`finalized_flow.cuh` `ComputeIntermediateResultImpl` +
   `flow_types.cuh` `ComputeHolderOutput`), BUILD_METADATA + runtime handlers
   (`task.cuh`) all mirror the AGGREGATE / DETERMINISTIC_AGGREGATE pair.
-- `scan` forwards `ConcurrentVector<T>*` (the dense prefixes).
-- Tests: `correctness_tests/scan_tests.cpp` + the 3-layer wrappers.
+- `scan` forwards `ConcurrentVector<T>*` (the dense prefixes); `partition`
+  forwards `CudaTuple<ConcurrentVector<T>*, ConcurrentVector<T>*>`
+  (kept, rejected). The partition finalize gate races every thread on the
+  `kept` vector's CAS (exactly one winner), with the round model providing the
+  collect→emit barrier — same discipline as AGGREGATE.
+- Tests: `correctness_tests/{scan,partition}_tests.cpp` + 3-layer wrappers.
 
 **Still deferred / v2:**
 
@@ -341,9 +349,9 @@ device-side runtime handlers.
   v2 — a work-efficient block-scan + carry via an internal sub-flow submitted
   from the extract holder — is the optimization; the operator type surface does
   not change when it lands.
-- **Order stability.** `scan` v1 uses collection (arrival) order, not input
-  order. Input-ordered `deterministic_scan` rides the `DETERMINISTIC_AGGREGATE`
-  slot path (v2).
+- **Order stability.** `scan` and `partition` v1 use collection (arrival)
+  order, not input order. Input-ordered `deterministic_scan` /
+  `deterministic_partition` ride the `DETERMINISTIC_AGGREGATE` slot path (v2).
 - **`flatten` first-class.** Still composition sugar over aggregate's
   LocalVector path (below); not yet promoted to a first-class `FLATTEN`
   operator.
@@ -365,16 +373,10 @@ device-side runtime handlers.
 Both reuse aggregate's existing metadata, runtime handler, and type tracer
 unchanged, so there is no new operator-type surface to verify.
 
-**Formerly deferred — `scan` now shipped, `partition` still pending:**
+**Formerly deferred — now shipped as first-class operators:**
 
-`scan` / `exclusive_scan(reducer[, proj])` are implemented per the recipe at
-the top of this doc (see the "Shipped — first-class" subsection above for the
-full site list). `scan`'s prefix pass is serial in v1 (the parallel sub-flow
-scan and the order-stable `deterministic_scan` remain the documented v2 work).
-
-- **`partition(pred[, proj])`** — needs to emit *both* the kept and rejected
-  dense vectors as `CudaTuple<CV<T>*, CV<T>*>`. Implement next via the
-  first-class `PARTITION` operator (`PartitionMetadata` with two
-  `ConcurrentVector`s), following the same recipe `scan` just validated. The
-  one-pass device algorithm (push to `kept` or `rejected` on the predicate) is
-  the simplest of the first-class ops.
+`partition(pred[, proj])` and `scan` / `exclusive_scan(reducer[, proj])` are
+implemented per the recipe at the top of this doc. See the "Shipped —
+first-class" subsection above for the full site list. `scan`'s prefix pass is
+serial in v1 (the parallel sub-flow scan and the order-stable `deterministic_*`
+variants remain the documented v2 work).

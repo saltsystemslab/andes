@@ -18,6 +18,7 @@
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/scoped_runtime.cuh>
 #include <andes/core/holder_queue.cuh>
+#include <andes/core/executor_backend.cuh>
 
 
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
@@ -1334,8 +1335,29 @@ public:
     }
 
 
-    
+
 };
+
+// ---------------------------------------------------------------------------
+// Backend seam (Phase 0 — see docs/design/executor-backend-seam.md).
+//
+// `BulkSyncExecutor` is the descriptive name for today's bulk-synchronous,
+// level-synchronous, three-queue round-based executor. We add it as an ALIAS
+// rather than renaming the class: every test wrapper / example / doc spells it
+// `Executor<...>`, and a sweeping rename would ripple through TUs we cannot
+// compile-check here. New code (and the work-stealing backend's tests) can opt
+// into the descriptive name; existing code is untouched.
+template <typename Task = GpuTaskBase*, uint32_t executorBlockSize = 256>
+using BulkSyncExecutor = Executor<Task, executorBlockSize>;
+
+// Proof that the current executor satisfies the ExecutorBackend concept. This
+// pins the seam: any change that breaks the front-end's device-side surface
+// (submit / defer / defer_free / launch_tasks / TaskType) fails here at compile
+// time instead of at the first user TU.
+static_assert(ExecutorBackend<Executor<>>,
+    "Executor<> must satisfy the ExecutorBackend concept (the device-side "
+    "surface the Andes front-end depends on: TaskType, submit, defer, "
+    "defer_free, launch_tasks). See docs/design/executor-backend-seam.md.");
 
 } // namespace andes
 

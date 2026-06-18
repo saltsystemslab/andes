@@ -365,6 +365,16 @@ public:
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
 
+        // Backend-opaque scheduling token (Phase 0 seam — see
+        // docs/design/executor-backend-seam.md). Today this is the executor
+        // `round`; the work-stealing backend ignores its value. New operation
+        // code should read ctx.epoch_token() and pass it straight back into
+        // executor->submit(task, token) instead of touching ctx.round, so the
+        // call sites are backend-agnostic. ctx.round remains valid for existing
+        // code — this is purely a named, future-proof accessor, no behavior
+        // change. The token must NOT be interpreted as a queue index by callers.
+        __device__ uint32_t epoch_token() const { return round; }
+
         __device__ void* allocate(uint32_t n_bytes) {
             return shared_allocator.allocate(n_bytes);
         }

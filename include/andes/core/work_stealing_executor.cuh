@@ -37,6 +37,7 @@
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/scoped_runtime.cuh>
 #include <andes/utils/andes_assert.cuh>
+#include <andes/core/submission_handle.cuh>
 #include <gpu_error/transfer.cuh>
 #include <gpu_error/helpers.cuh>
 #include <cooperative_groups.h>
@@ -217,6 +218,14 @@ public:
         ".block<N>()).");
     static_assert(sizeof(Task) == 8, "Bad task size");
 
+    // Opt OUT of the CDP fast path (typed_reduce_kernel / typed_run_kernel via
+    // launch_custom_kernel). On a persistent megakernel a fire-and-forget child
+    // launch + a round-style deferred continuation don't compose (no join, the
+    // continuation can't observe the child's result). REDUCE/CLOSE-ending tasks
+    // therefore take the inline accumulate-into-reducer_ptr + finalize-to-future
+    // path in FlowTask::run() instead. Read by executor_supports_cdp_fast_path<>.
+    static constexpr bool supports_cdp_fast_path = false;
+
     // --- topology / scheduling state (see design doc § Topology) ---
     uint32_t            num_sms          = 0;   ///< probed at construction
     uint32_t            resident_blocks  = 0;   ///< R ~= 2 * num_sms (worker count)
@@ -271,6 +280,13 @@ public:
     __device__ WSRing<Task>* sm_q(uint32_t shard, uint32_t cls) {
         return &sm_queues[shard * WS_N_SIZE_CLASSES + cls];
     }
+
+    // Grid cap for operator CDP child launches (e.g. the fast-reduce path in
+    // task.cuh launches typed_reduce_kernel<<<min(n_blocks, max_blocks()),...>>>).
+    // Mirrors BulkSyncExecutor::max_blocks(). NOTE: such launches fire from inside
+    // a task body running on the persistent megakernel — fire-and-forget + bounded,
+    // but a heavy CDP-launching operator is a perf/occupancy watch item.
+    __device__ uint32_t max_blocks() const { return num_sms * 32; }
 
     // =====================================================================
     // Device-side front-end surface (the ExecutorBackend contract).
@@ -488,9 +504,8 @@ public:
     }
 
     /// Host entry: launch the persistent megakernel and block until all work
-    /// drains. Same signature as Executor::launch_tasks() (seam requirement).
-    /// INCREMENT 1: a single persistent launch; no per-round relaunch, no Flow
-    /// handle finalization (Flow integration is a later increment).
+    /// drains. Same signature + post-drain finalization as Executor::launch_tasks()
+    /// so the Flow front-end's result-handle path works unchanged.
     __host__ void launch_tasks() {
         // NOTE: `this` is a DEVICE pointer here (generate_on_device returns the
         // device copy), matching Executor::launch_tasks()'s convention.
@@ -501,6 +516,14 @@ public:
         if (err != cudaSuccess) {
             printf("WorkStealingExecutor launch error: %s\n", cudaGetErrorString(err));
         }
+
+        // Mirror Executor::launch_tasks's finalize tail: flip was_skipped=true on
+        // any tracked handle whose DeviceFuture the kernel never wrote (so host
+        // get()/try_get can distinguish "ran, no terminal reached" from "not yet
+        // run"), then clear the tracked set. Required for the Flow front-end's
+        // finalize_with_result().get() path.
+        ActiveHandleManager::instance().finalize_all();
+        ActiveHandleManager::instance().clear();
     }
 
     // launch_tasks() runs on `this` as a DEVICE pointer, so it cannot read
@@ -918,6 +941,16 @@ __global__ void ws_megakernel(Executor* ws) {
                 const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
                 for (uint32_t k = threadIdx.x; k < n; k += BLK) {
                     Task task = ring->read_claimed(base + k);
+                    // READINESS GATE: a deferred task whose future input isn't
+                    // resolved yet must NOT run — re-queue it and retry later
+                    // (mirrors the bulk-sync holder-queue drain). It's still
+                    // counted in outstanding (defer bumped it), so re-pushing
+                    // without a fresh bump keeps the count exactly-once across the
+                    // retry; we do NOT decrement here since the task didn't run.
+                    if (!task->ready()) {
+                        ws->sm_q(shard, 0)->push(task);
+                        continue;
+                    }
                     ws_run_bs1_task(task, &smem[threadIdx.x * tsw], tsb);
                     __threadfence();
                     task->destroy();

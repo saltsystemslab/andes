@@ -19,6 +19,9 @@ ConfigureExecutableAndes(ws_spawn_tree_test ws_spawn_tree_test.cu "${CMAKE_CURRE
 # Increment 2a: block_size>1 tasks on single-warp cooperative tiles (no CDP2, no
 # __syncthreads). Verifies the per-tile sync domain + concurrent mixed-width teams.
 ConfigureExecutableAndes(ws_team_test ws_team_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
+# Phase 4 staged demo: a real Flow front-end pipeline (transform/filter/reduce +
+# result handle) running on WorkStealingExecutor — the first front-end exercise.
+ConfigureExecutableAndes(ws_flow_demo ws_flow_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
 # memory_safety_demo uses the ANDES_TRACK_ALLOCS take_snapshot / diff_against
 # API to bracket allocations. Those symbols only exist when that mode is on,
 # so only configure the target when -DANDES_TRACK_ALLOCS=ON is set. The demo

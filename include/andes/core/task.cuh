@@ -69,6 +69,20 @@ template<typename T>
 struct has_valid_executor<T, std::void_t<typename std::remove_reference_t<T>::executor_type>>
     : std::bool_constant<!std::is_void_v<typename std::remove_reference_t<T>::executor_type>> {};
 
+/// Trait: does executor E support the CDP "fast path" (typed_reduce_kernel /
+/// typed_run_kernel launched via launch_custom_kernel)? Defaults TRUE when the
+/// member is absent, so BulkSyncExecutor and all existing executors keep the
+/// fast path unchanged. A backend that cannot host CDP child launches (e.g. the
+/// persistent-megakernel WorkStealingExecutor, where a fire-and-forget child on
+/// the resident grid + a round-style deferred continuation don't compose) sets
+/// `static constexpr bool supports_cdp_fast_path = false` to fall back to the
+/// inline accumulate-into-reducer_ptr + finalize-to-future reduce/close path.
+template<typename E, typename = void>
+struct executor_supports_cdp_fast_path : std::true_type {};
+template<typename E>
+struct executor_supports_cdp_fast_path<E, std::void_t<decltype(E::supports_cdp_fast_path)>>
+    : std::bool_constant<E::supports_cdp_fast_path> {};
+
 // Forward declaration from finalized_flow.cuh
 template<typename T> 
 struct ExtractCudaTupleTypes;
@@ -1206,9 +1220,17 @@ struct FlowTask : public GpuTaskBase {
         run_direct = &FlowTask::run_trampoline;
 
         // Enable typed kernel for tasks that end with REDUCE (fast path) or CLOSE
-        // but not for FOR_EACH or other spawning operations
+        // but not for FOR_EACH or other spawning operations — AND only when the
+        // executor supports CDP child launches. A persistent-megakernel backend
+        // (WorkStealingExecutor) opts out (supports_cdp_fast_path == false), so
+        // the task takes the inline accumulate-into-reducer_ptr + finalize-to-
+        // future path in run() instead of launch_custom_kernel's typed kernel.
         if constexpr (has_fast_reduce || has_close_ending) {
-            fast_reduce = true;
+            if constexpr (!has_valid_executor<TaskPathType>::value ||
+                          executor_supports_cdp_fast_path<
+                              typename std::remove_reference_t<TaskPathType>::executor_type>::value) {
+                fast_reduce = true;
+            }
         }
     }
 

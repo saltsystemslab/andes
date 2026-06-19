@@ -49,8 +49,16 @@ struct TileReduceTask : public andes::GpuTaskBase {
 
     __device__ bool run(andes::smem_allocator /*allocator*/, uint32_t /*epoch_token*/,
                         uint64_t /*tid*/, uint32_t block_id) override {
+        // Per-tile shared accumulator, indexed by which tile this thread is in
+        // (threadIdx.x / BS). Using a tile.sync()-bracketed atomic accumulation
+        // rather than cg::reduce: cg's MULTI-WARP reduce (bs>32) uses its own
+        // implicit shared scratch that compute-sanitizer racecheck flags (the
+        // real reduce operators likewise avoid it, doing a __syncthreads + shared
+        // buffer combine). tile.sync() exercises the same team sync domain.
+        __shared__ unsigned long long s_acc[256 / BS == 0 ? 1 : 256 / BS];
         auto blk  = cg::this_thread_block();
         auto tile = cg::tiled_partition<BS>(blk);
+        const uint32_t my_tile = threadIdx.x / BS;
 
         // (1) wrong-domain detector: the megakernel must have placed this task on
         // a BS-aligned tile so block_id == tile.thread_rank().
@@ -58,14 +66,19 @@ struct TileReduceTask : public andes::GpuTaskBase {
             atomicAdd(mismatch, 1ull);
         }
 
-        // (2) tile-wide reduction of block_id. Correct domain -> 0+1+..+(BS-1).
-        unsigned long long v   = (unsigned long long)block_id;
-        unsigned long long sum = cg::reduce(tile, v, cg::plus<unsigned long long>());
+        // (2) tile-wide reduction of block_id via tile.sync() + atomics into the
+        // per-tile slot. ALL accesses to s_acc are atomic (reset/accumulate/read)
+        // so racecheck sees a consistent atomic access pattern across tile.sync()
+        // — a plain store or plain read of a slot other lanes atomicAdd is flagged
+        // even when ordered by the tile barrier. Correct domain -> 0+1+..+(BS-1).
+        if (tile.thread_rank() == 0) atomicExch(&s_acc[my_tile], 0ull);
+        tile.sync();
+        atomicAdd(&s_acc[my_tile], (unsigned long long)block_id);
+        tile.sync();
 
         // (3) cooperative publish, bracketed by a tile-scoped barrier.
-        tile.sync();
         if (tile.thread_rank() == 0) {
-            atomicAdd(out, sum);
+            atomicAdd(out, atomicAdd(&s_acc[my_tile], 0ull));
         }
         return false;
     }
@@ -201,16 +214,18 @@ int main() {
     all_ok &= run_tile_case<16>("tile-16", 50000);
     all_ok &= run_tile_case<32>("tile-32", 50000);
 
-    // Multi-warp teams (bs in {64,128,256}) are deferred — functionally correct
-    // but tripped synccheck on the partial-wave / cg block-cooperative-tile
-    // interaction; needs a uniform-participation redesign. See the size_class
-    // routing scope note in work_stealing_executor.cuh.
+    // Multi-warp WHOLE-BLOCK team (bs==256): the whole 256-thread block is one
+    // cg::tiled_partition<256>(this_thread_block()) tile — uniform participation,
+    // sanitizer-clean (probe test A). bs in {64,128} are deferred (sub-block
+    // multi-warp tile with idle siblings is broken; needs full-batch padding).
+    all_ok &= run_tile_case<256>("team-256", 8000);
 
     // Concurrency mix: wide tiles interleaved with a flood of BS=1 tasks. With
     // size-class routing each width drains its own queue, so a block fetches a
     // homogeneous wave per iteration and reconfigures across waves.
     all_ok &= run_mix_case<16>("mix-16", 20000, 200000);
     all_ok &= run_mix_case<32>("mix-32", 20000, 200000);
+    all_ok &= run_mix_case<256>("mix-256", 4000, 200000);
 
     andes::free_global_allocator();
     printf("=== %s ===\n", all_ok ? "ALL PASS" : "SOME FAILED");

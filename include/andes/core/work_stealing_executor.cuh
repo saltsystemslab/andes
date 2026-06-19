@@ -307,19 +307,22 @@ public:
         // PHASE 3c: route by exact block_size to the spawning block's local SM
         // shard, size-class queue.
         //
-        // SCOPE: 3c covers single-warp teams (bs <= 32) — sub-warp cg tiles, the
-        // sanitizer-clean path. Multi-warp teams (bs in {64,128,256}) are FUNCTIONALLY
-        // correct here but tripped synccheck/racecheck on the partial-wave / cg
-        // block-cooperative-tile interaction (a team that draws no task in the last
-        // wave skips the body, but cg::tiled_partition<bs>(this_thread_block()) for
-        // bs>32 is a block-level barrier that expects uniform participation). The
-        // multi-warp path needs a uniform-participation redesign (or a custom
-        // bar.sync that isn't block-cooperative) — deferred to a dedicated increment.
+        // SCOPE (multi-warp): block_size is the cooperative-team width. A multi-
+        // warp cg::tiled_partition<bs>(this_thread_block()) (bs>32, what the body
+        // builds) is a BLOCK-LEVEL collective that is only well-formed when ALL
+        // block lanes participate (GPU probe ws_partial_tile_probe: idle sibling
+        // lanes trip synccheck). In the fixed 256-wide persistent block that holds
+        // ONLY for bs==256 (whole block == the team). bs in {64,128} would need a
+        // sub-block multi-warp tile with idle siblings (broken) — deferred until
+        // the full-batch-padding scheme (every tile active) lands. So we accept
+        // bs in {1..32} (sub-warp tiles) and bs==256 (whole-block team); reject
+        // {64,128}.
         const uint32_t bs = t->block_size;
-        andes_assert(bs <= 32u,
-                     "ws Phase 3c: task block_size=", bs,
-                     " (>32). Multi-warp teams {64,128,256} are deferred — see the "
-                     "size_class routing scope note\n");
+        andes_assert(bs <= 32u || bs == 256u,
+                     "ws: task block_size=", bs,
+                     " — supported widths are 1..32 (sub-warp) and 256 (whole-block "
+                     "team). 64/128 need the full-batch-padding multi-warp path "
+                     "(not yet landed); see the submit() scope note\n");
         const uint32_t cls = size_class(bs);
         // push() asserts-on-full; intake spill is wired in Phase 3d.
         sm_q(current_shard(), cls)->push(t);
@@ -852,16 +855,13 @@ __global__ void ws_megakernel(Executor* ws) {
                     global_free((void*)task);
                     atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
                 }
-            } else if (cls < N_CLS) {
-                // ---- Classes 1..8: teams of bs contiguous, bs-aligned threads ----
-                // Because the wave is width-homogeneous, every team runs the SAME
-                // number of outer iterations, so block-wide __syncthreads() at
-                // iteration boundaries is uniform and legal (it brackets the team
-                // ptr broadcast — NOT a task body's internal sync). Only the team
-                // LEADER (block_id 0) reads the slot via read_claimed (which resets
-                // the ready flag — must be done exactly once, else peers deadlock
-                // spinning on a flag a sibling already cleared) and broadcasts the
-                // pointer through s_team_ptr[my_team].
+            } else if (cls < N_CLS && Executor::width_of_class(cls) <= WS_WORKER_WIDTH) {
+                // ---- Sub-warp classes (bs in {2..32}): packed sub-warp tiles ----
+                // The body's get_block_team() lowers to __syncwarp(team_mask) —
+                // warp-scoped, independent per sub-warp group, immune to sibling
+                // non-participation. So a team that draws no slot in the last
+                // partial batch can safely skip the body (guarded by task != null);
+                // the wave __syncthreads() bracketing the broadcast is uniform.
                 const uint32_t bs            = Executor::width_of_class(cls);
                 const uint32_t teams         = BLK / bs;           // teams per block
                 const uint32_t my_team       = threadIdx.x / bs;   // 0..teams-1
@@ -871,11 +871,10 @@ __global__ void ws_megakernel(Executor* ws) {
                 uint32_t* const team_smem    = &smem[my_team * team_smem_w];
                 for (uint32_t kb = 0; kb < n; kb += teams) {
                     const uint32_t k = kb + my_team;              // this team's slot
-                    // Leader reads + broadcasts the task pointer for its team.
                     if (block_id == 0)
                         s_team_ptr[my_team] = (k < n)
                             ? (unsigned long long)ring->read_claimed(base + k) : 0ull;
-                    __syncthreads();                              // publish ptrs (uniform: same trip count)
+                    __syncthreads();                              // publish ptrs (uniform trip count)
                     Task task = (Task)s_team_ptr[my_team];
                     if (task != nullptr) {
                         ws_run_team_task(task, bs, block_id, team_smem, team_smem_b);
@@ -887,6 +886,43 @@ __global__ void ws_megakernel(Executor* ws) {
                         }
                     }
                     __syncthreads();                              // re-converge before next ptr write
+                }
+            } else if (cls < N_CLS) {
+                // ---- Multi-warp classes (bs in {64,128,256}): WHOLE-BLOCK team ----
+                // GPU probe (ws_partial_tile_probe) established: a multi-warp
+                // cg::tiled_partition<bs>(this_thread_block()) — which the body
+                // constructs — is well-formed ONLY when ALL block lanes participate
+                // (it is a BLOCK-LEVEL collective; idle sibling lanes trip synccheck).
+                // The clean, sanitizer-safe way to satisfy that in a fixed 256-wide
+                // persistent block is to run multi-warp tasks ONE AT A TIME with the
+                // WHOLE block as a single team of `bs` active lanes [0,bs) — and for
+                // bs<256 the lanes [bs,256) MUST NOT be left idle while [0,bs) build
+                // a tile, OR synccheck fires.
+                //
+                // Therefore this path is correct as written ONLY for bs==256 (the
+                // whole block IS the team — no idle lanes; probe test A clean). For
+                // bs in {64,128} a 256-wide block cannot form a valid sub-block
+                // multi-warp tile with idle siblings; submit() asserts bs!=64,128
+                // until the full-batch-padding scheme (run teams_per_block tasks
+                // with EVERY tile active) lands. See submit() scope note.
+                const uint32_t bs = Executor::width_of_class(cls);   // == 256 here
+                for (uint32_t k = 0; k < n; ++k) {                   // serial, block-uniform trip
+                    if (threadIdx.x == 0)
+                        s_team_ptr[0] = (unsigned long long)ring->read_claimed(base + k);
+                    __syncthreads();                                 // publish ptr (whole block)
+                    Task task = (Task)s_team_ptr[0];
+                    // Whole block is the team: block_id = threadIdx.x, all 256 (==bs)
+                    // lanes run the body -> tiled_partition<256>(this_thread_block())
+                    // spans the whole block, uniform participation.
+                    ws_run_team_task(task, bs, threadIdx.x, &smem[0], ws->smem_bytes);
+                    __syncthreads();                                 // all lanes done before retire
+                    if (threadIdx.x == 0) {
+                        __threadfence();
+                        task->destroy();
+                        global_free((void*)task);
+                        atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                    }
+                    __syncthreads();                                 // order retire before next read
                 }
             } else {
                 // ---- Intake sentinel: a single claimed task; derive bs from it.

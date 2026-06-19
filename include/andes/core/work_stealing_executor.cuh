@@ -629,16 +629,21 @@ __global__ void ws_megakernel(Executor* ws) {
                      " threads but a worker is only ", WIDTH,
                      " lanes wide (oversized-task handling is a later increment)\n");
 
-        // Fresh per-worker smem allocator. no_sync constructor: only the leader
-        // writes the header; __syncwarp publishes it to this worker's lanes
-        // (warp-scoped, independent of other workers). Cheaper + barrier-free
-        // vs the block-wide constructor.
+        // Fresh per-worker smem allocator. ONLY the leader writes the 16-byte
+        // header (bump pointer + capacity); __syncwarp publishes it to this
+        // worker's lanes (warp-scoped, independent of other workers). The lanes
+        // then ADOPT the already-initialized region without re-writing it: we
+        // build the handle via the null-sentinel ctor and set .memory directly,
+        // so no lane races the leader's header write. (The block-wide and
+        // no_sync ctors both have every thread write+read the header, which
+        // racecheck flags here since there is no block barrier to order them.)
         if (is_leader) {
             worker_smem[0] = 16;                 // bump pointer (after 16B header)
             worker_smem[1] = worker_smem_bytes;  // capacity
         }
-        __syncwarp(worker_mask);
-        smem_allocator allocator(worker_smem, worker_smem_bytes, smem_allocator_no_sync);
+        __syncwarp(worker_mask);                 // publish header to this worker's lanes
+        smem_allocator allocator(smem_allocator_null);  // handle only — no header touch
+        allocator.memory = worker_smem;          // adopt the leader-initialized region
 
         if (lane < total_threads_needed) {
             // bs == 1 (gated above) -> logical_tid == lane, block_id == 0.

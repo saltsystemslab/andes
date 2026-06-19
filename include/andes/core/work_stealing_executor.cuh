@@ -228,7 +228,15 @@ public:
     // is the single global overflow/seed ring (billion-scale path; checked before
     // peer-stealing). PHASE 3a routes every task to class 0 (bs==1); size-class
     // routing turns on in Phase 3c.
-    static constexpr uint32_t WS_N_SIZE_CLASSES = 4;
+    //
+    // PHASE 3c: one queue per EXACT power-of-two block_size (cooperative-team
+    // width), so a wave that drains queue `c` is strictly width-homogeneous
+    // (every task has block_size == 2^c). Homogeneity is what keeps the wave's
+    // block barriers legal — the whole block configures to ONE team width per
+    // wave. block_size is always a power of two (cg::tiled_partition requires
+    // it), capped at ExecutorBlockSize, so the classes are bs = 1,2,4,...,256:
+    //   class c  <->  block_size == (1u << c),  c in [0, 8] for ExecutorBlockSize=256.
+    static constexpr uint32_t WS_N_SIZE_CLASSES = 9;  // log2(256)+1
 
     WSRing<Task>*       sm_queues = nullptr;   ///< [num_sms * WS_N_SIZE_CLASSES]
     WSRing<Task>        intake;                 ///< global overflow / host seed
@@ -244,11 +252,19 @@ public:
     unsigned long long  global_epoch      = 0;
     unsigned long long* local_epoch        = nullptr;
 
-    // Map a task's block_size (cooperative-team width) to a size class. PHASE 3a
-    // routes everything to class 0; this mapping is used from Phase 3c on.
-    //   0: bs==1   1: bs in {2..32}   2: bs in {64,128}   3: bs==256
+    // Map a task's block_size (a power of two, cooperative-team width) to its
+    // size class = log2(block_size). Each class is an EXACT width, so a wave
+    // draining one class is width-homogeneous. (Rounds non-pow2 up to the next
+    // power of two defensively, but block_size is always a power of two.)
+    //   bs 1->0  2->1  4->2  8->3  16->4  32->5  64->6  128->7  256->8
     __host__ __device__ static uint32_t size_class(uint32_t bs) {
-        return (bs <= 1) ? 0u : (bs <= 32) ? 1u : (bs <= 128) ? 2u : 3u;
+        uint32_t c = 0, w = 1;
+        while (w < bs && c + 1 < WS_N_SIZE_CLASSES) { w <<= 1; ++c; }
+        return c;
+    }
+    // Inverse: the exact team width a wave from class `cls` must configure to.
+    __host__ __device__ static uint32_t width_of_class(uint32_t cls) {
+        return 1u << cls;
     }
 
     __device__ WSRing<Task>* sm_q(uint32_t shard, uint32_t cls) {
@@ -288,10 +304,25 @@ public:
     __device__ void submit(Task t, uint32_t /*epoch_token*/) {
         andes_assert(t != nullptr, "ws submit: null task\n");
         atomicAdd(&outstanding_tasks, 1ull);  // increment BEFORE publish
-        // PHASE 3a: class 0 only. (Phase 3c: cls = size_class(t->block_size).)
-        uint32_t shard = current_shard();
-        // push() asserts-on-full in 3a; intake spill is wired in Phase 3d.
-        sm_q(shard, 0)->push(t);
+        // PHASE 3c: route by exact block_size to the spawning block's local SM
+        // shard, size-class queue.
+        //
+        // SCOPE: 3c covers single-warp teams (bs <= 32) — sub-warp cg tiles, the
+        // sanitizer-clean path. Multi-warp teams (bs in {64,128,256}) are FUNCTIONALLY
+        // correct here but tripped synccheck/racecheck on the partial-wave / cg
+        // block-cooperative-tile interaction (a team that draws no task in the last
+        // wave skips the body, but cg::tiled_partition<bs>(this_thread_block()) for
+        // bs>32 is a block-level barrier that expects uniform participation). The
+        // multi-warp path needs a uniform-participation redesign (or a custom
+        // bar.sync that isn't block-cooperative) — deferred to a dedicated increment.
+        const uint32_t bs = t->block_size;
+        andes_assert(bs <= 32u,
+                     "ws Phase 3c: task block_size=", bs,
+                     " (>32). Multi-warp teams {64,128,256} are deferred — see the "
+                     "size_class routing scope note\n");
+        const uint32_t cls = size_class(bs);
+        // push() asserts-on-full; intake spill is wired in Phase 3d.
+        sm_q(current_shard(), cls)->push(t);
     }
 
     /// Task not ready (unresolved future input). Re-attempted later; counts as
@@ -310,7 +341,7 @@ public:
     __device__ void defer(Task t) {
         andes_assert(t != nullptr, "ws defer: null task\n");
         atomicAdd(&outstanding_tasks, 1ull);  // re-arm; megakernel will sub 1 for this run
-        sm_q(current_shard(), 0)->push(t);    // PHASE 3a: class 0 only
+        sm_q(current_shard(), size_class(t->block_size))->push(t);
     }
 
     /// Retire `p` for reclamation after `grace` epochs. Replaces the bulk-sync
@@ -515,31 +546,76 @@ public:
         return nullptr;
     }
 
-    /// PHASE 3b bulk fetch: claim a CONTIGUOUS RUN of up to `want` tasks in one
-    /// atomic, sized to fill the block. Same fetch priority as find_work (local
-    /// SM ring -> intake -> peer steal) but coalesced. On success returns the
-    /// WSRing the run was claimed from (so the caller materializes each slot via
-    /// ring->read_claimed(base+k)), writes the run base to *base and count to *n.
-    /// Returns nullptr with *n==0 when no source had work this attempt. Peer
-    /// steals use a smaller want (steal-half) so a thief doesn't drain a victim.
-    __device__ WSRing<Task>* find_work_bulk(uint32_t shard, uint32_t want,
-                                            unsigned long long* base, uint32_t* n) {
+    // Per-class bulk want: how many teams of width 2^cls fit in one block, i.e.
+    // how many tasks of that class a single wave can run concurrently.
+    __device__ uint32_t want_for_class(uint32_t cls) {
+        uint32_t w = ExecutorBlockSize / width_of_class(cls);
+        return (w == 0) ? 1u : w;
+    }
+
+    /// PHASE 3c bulk fetch: claim a CONTIGUOUS, WIDTH-HOMOGENEOUS run from ONE
+    /// size class so the wave configures the whole block to a single team width.
+    /// Writes the claimed class to *out_cls. Fetch priority (Q-A: prefer own
+    /// width, cross-steal last resort):
+    ///   1. local SM ring, HOME class            (locality + preferred width)
+    ///   2. local SM ring, OTHER classes         (drain own SM fully)
+    ///   3. global intake (1 task; class from the task itself)
+    ///   4. peer SM rings, HOME class (steal-half) (same width, cross-SM)
+    ///   5. peer SM rings, OTHER classes (steal)   (last resort — reconfigures)
+    /// Each claim's `want` is sized to the class (teams_per_block for that width).
+    /// Returns the WSRing claimed from (read each slot via read_claimed(base+k)),
+    /// or nullptr with *n==0 if no source had work this attempt.
+    __device__ WSRing<Task>* find_work_bulk(uint32_t shard, uint32_t home_class,
+                                            unsigned long long* base, uint32_t* n,
+                                            uint32_t* out_cls) {
         WSRing<Task>* r;
-        // 1. local SM ring (full want — drain own shard aggressively)
-        r = sm_q(shard, 0);
-        *base = r->bulk_claim(want, n);
-        if (*n > 0) return r;
-        // 2. global intake (full want)
-        r = &intake;
-        *base = r->bulk_claim(want, n);
-        if (*n > 0) return r;
-        // 3. steal from peers — steal-half want, rotated start.
-        uint32_t steal_want = (want > 1u) ? (want >> 1) : 1u;
+        // 1. local home class
+        r = sm_q(shard, home_class);
+        *base = r->bulk_claim(want_for_class(home_class), n);
+        if (*n > 0) { *out_cls = home_class; return r; }
+        // 2. local other classes
+        for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c) {
+            if (c == home_class) continue;
+            r = sm_q(shard, c);
+            *base = r->bulk_claim(want_for_class(c), n);
+            if (*n > 0) { *out_cls = c; return r; }
+        }
+        // 3. intake — claim ONE task; its block_size defines the wave's class.
+        //    (Intake holds mixed sizes; claiming 1 keeps the wave homogeneous.
+        //    3d will size-bucket the intake drain.)
+        {
+            unsigned long long ibase = intake.bulk_claim(1u, n);
+            if (*n > 0) {
+                // Peek the task to learn its class. read_claimed resets the ready
+                // flag and is the canonical materialize, so we read it here and
+                // the caller will re-read the same absolute index — instead,
+                // return the intake ring + base and let the run phase read it;
+                // the class is derived by the run phase from the task itself for
+                // the single-task intake path. Encode cls = WS_N_SIZE_CLASSES to
+                // signal "intake: read bs from the task".
+                *base = ibase;
+                *out_cls = WS_N_SIZE_CLASSES;  // sentinel: derive width from task
+                return &intake;
+            }
+        }
+        // 4. peer steal, HOME class (steal-half)
         for (uint32_t i = 1; i < num_sms; ++i) {
             uint32_t victim = (shard + i) % num_sms;
-            r = sm_q(victim, 0);
-            *base = r->bulk_steal(steal_want, n);
-            if (*n > 0) return r;
+            uint32_t w = want_for_class(home_class);
+            r = sm_q(victim, home_class);
+            *base = r->bulk_steal((w > 1u) ? (w >> 1) : 1u, n);
+            if (*n > 0) { *out_cls = home_class; return r; }
+        }
+        // 5. peer steal, OTHER classes (last resort — block reconfigures width)
+        for (uint32_t i = 1; i < num_sms; ++i) {
+            uint32_t victim = (shard + i) % num_sms;
+            for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c) {
+                if (c == home_class) continue;
+                uint32_t w = want_for_class(c);
+                r = sm_q(victim, c);
+                *base = r->bulk_steal((w > 1u) ? (w >> 1) : 1u, n);
+                if (*n > 0) { *out_cls = c; return r; }
+            }
         }
         *n = 0;
         return nullptr;
@@ -622,39 +698,98 @@ __device__ __forceinline__ void ws_run_bs1_task(Task task, uint32_t* thread_smem
 }
 
 // ---------------------------------------------------------------------------
-// Persistent work-stealing megakernel — PHASE 3b WAVE LOOP (class 0 / bs==1).
+// Run one block_size==BS task on a TEAM of BS contiguous, BS-aligned threads
+// (the wave-loop run unit for classes 1..8). All BS threads co-execute the body
+// with matching block_id (== threadIdx.x % BS == this team's tile.thread_rank()),
+// stepping logical_tid in lockstep. The body synchronizes via its own
+// cg::tiled_partition<BS>(this_thread_block()) — a self-contained sync domain
+// (sub-warp __syncwarp for BS<=32; an independent sub-block barrier for BS in
+// {64,128,256}, GPU-proven by ws_named_barrier_probe). The block-wide barriers
+// live only at WAVE boundaries, never here.
 //
-// Topology recap (Phases 1-3a): one persistent grid of `resident_blocks` blocks;
-// work lives in per-SM sharded WSRings + a global intake; outstanding_tasks is
-// the termination authority. PHASE 3b changes the *drain* from per-warp
-// one-task-at-a-time to a BLOCK-COALESCED WAVE:
+// smem: the team shares one disjoint slice; only block_id 0 writes the 16-byte
+// header, then a tile.sync() publishes it (warp/named-barrier scoped, NOT
+// __syncthreads). All BS threads independently read the SAME task pointer from
+// the ring slot (read_claimed spins on the ready flag + reads buf; BS redundant
+// reads of one value, atomicExch-to-0 by all is idempotent). Retire is done by
+// the caller (block_id 0 only).
+// ---------------------------------------------------------------------------
+template <typename Task>
+__device__ __forceinline__ void ws_run_team_task(Task task, uint32_t bs,
+                                                  uint32_t block_id,
+                                                  uint32_t* team_smem,
+                                                  uint32_t team_smem_bytes) {
+    // Per-team smem header: block_id 0 writes, then the body's first tile.sync()
+    // (inside run) orders it. To be safe against a body that allocates before
+    // its first sync, publish via a fence + the team's tile sync here. We don't
+    // have a generic BS-templated tile at this layer, so use __threadfence_block
+    // + a sub-group sync appropriate to bs: __syncwarp for bs<=32, else rely on
+    // the body's own tiled_partition<BS>().sync() (the body always syncs before
+    // using shared scratch). For the common case (no smem alloc, e.g. tile
+    // reduce) the header is never read. Initialize unconditionally; the handle
+    // adoption is per-thread and cheap.
+    if (block_id == 0) {
+        team_smem[0] = 16;
+        team_smem[1] = team_smem_bytes;
+    }
+    // Order the header write before any lane reads it. For bs<=32 the team is
+    // within one warp -> __syncwarp over the team's lane mask suffices. For
+    // bs>32 we fence at block scope; the body's own tiled_partition<BS>().sync()
+    // (which every multi-block_id body issues before touching shared scratch)
+    // provides the cross-warp ordering.
+    __threadfence_block();
+    if (bs <= 32) {
+        // team lanes are contiguous & bs-aligned within the warp
+        uint32_t lane0 = (threadIdx.x % warpSize) & ~(bs - 1);
+        uint32_t mask  = (bs == 32) ? 0xFFFFFFFFu : (((1u << bs) - 1u) << lane0);
+        __syncwarp(mask);
+    }
+    smem_allocator allocator(smem_allocator_null);
+    allocator.memory = team_smem;
+
+    const uint64_t n_logical = task->n_threads_in_task;
+    for (uint64_t logical_tid = 0; logical_tid < n_logical; ++logical_tid) {
+        task->run(allocator, /*epoch_token=*/0, logical_tid, block_id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent work-stealing megakernel — PHASE 3c SIZE-CLASS WAVE LOOP.
 //
-//   each wave:
-//     (1) leader bulk-claims a contiguous run of up to ExecutorBlockSize tasks
-//         from the queues in ONE atomic (find_work_bulk) — collapses up to 256
-//         head-CAS contentions into 1, the throughput win for the bs==1 flood.
-//     (2) __syncthreads() #1 publishes (ring, base, count, terminate) to the block.
-//     (3) every thread runs its grid-strided slice of the claimed run, one task
-//         per slot, retiring each (destroy/free/outstanding--).
-//     (4) __syncthreads() #2 re-converges before the next wave.
+// Topology (Phases 1-3b): one persistent grid; work lives in per-SM sharded
+// WSRings, ONE per exact power-of-two block_size (size class), plus a global
+// intake; outstanding_tasks is the termination authority. Each wave:
 //
-// WHY THE BLOCK BARRIER IS LEGAL HERE: it sits at WAVE BOUNDARIES, never inside
-// a task body. Within a wave every task is class 0 (bs==1, single-thread,
-// width-homogeneous), so no task body executes any block-wide sync — the no-
-// __syncthreads-inside-runs property (Increments 1/2a) is preserved. The wave
-// barrier only re-coordinates the block's next bulk claim. Heterogeneous-width
-// teams (2a tiles / 2b multi-warp) fold into the CONFIGURE phase per size class
-// in Phase 3c, where each wave still runs ONE class (homogeneous width).
+//   (1) leader bulk-claims a WIDTH-HOMOGENEOUS run from ONE size class (its home
+//       class first, then other local classes, intake, then peer steal) in one
+//       atomic — find_work_bulk reports the class (out_cls).
+//   (2) __syncthreads() #1 publishes (ring, base, count, class, state).
+//   (3) CONFIGURE + RUN: geometry is the class width bs = 2^cls:
+//         cls 0 (bs==1)     -> one task per physical thread (ws_run_bs1_task)
+//         cls 1..8 (bs>1)   -> teams of bs contiguous, bs-aligned threads; each
+//                              team grid-strides the run, runs the body on a
+//                              cg::tiled_partition<bs>(this_thread_block()) tile
+//                              (sub-warp __syncwarp for bs<=32; independent
+//                              sub-block barrier for bs in {64,128,256}, proven
+//                              by ws_named_barrier_probe). ws_run_team_task.
+//         intake sentinel   -> a single claimed task; derive bs from the task,
+//                              run it on the first bs threads as one team.
+//   (4) __syncthreads() #2 re-converges before the next wave.
 //
-// TODO(ws-3c): size-class routing — a wave fetches from one size class and the
-//   configure phase picks geometry: cls 0 -> this bs1 path; cls 1 -> sub-warp
-//   cg tiles (ws_run_bs1_task's sibling, the Increment-2a tile loop); cls 2/3 ->
-//   joined multi-warp teams + bar.sync (probe-validated). Reject bs>ExecutorBlockSize.
-// TODO(ws-3d): global intake spill on local-ring overflow (billion-scale).
+// WHY THE BLOCK BARRIERS ARE LEGAL: they sit at WAVE BOUNDARIES, never inside a
+// task body. Because a wave drains ONE size class, the whole block configures to
+// ONE team width — width-homogeneous — so task bodies sync only within their own
+// bs-team (warp- or named-barrier-scoped), never block-wide. The no-block-sync-
+// inside-runs property (Increments 1/2a) is preserved across all classes.
+//
+// TODO(ws-3d): global intake spill on local-ring overflow (billion-scale);
+//   size-bucket the intake drain so it too can bulk-claim homogeneously.
 // ---------------------------------------------------------------------------
 template <typename Executor>
 __global__ void ws_megakernel(Executor* ws) {
     using Task = typename Executor::TaskType;
+    constexpr uint32_t BLK = Executor::ExecutorBlockSize;
+    constexpr uint32_t N_CLS = Executor::WS_N_SIZE_CLASSES;
 
     extern __shared__ uint32_t smem[];
 
@@ -666,71 +801,122 @@ __global__ void ws_megakernel(Executor* ws) {
 #else
     const uint32_t shard = (uint32_t)(blockIdx.x % ws->num_sms);
 #endif
-
-    // Per-thread disjoint smem slice (bs==1 -> one task per thread, so the slice
-    // is per physical thread, not per warp-worker). Split the block's dynamic
-    // smem ExecutorBlockSize ways.
-    const uint32_t thread_smem_bytes = ws->smem_bytes / Executor::ExecutorBlockSize;
-    const uint32_t thread_smem_words = thread_smem_bytes / (uint32_t)sizeof(uint32_t);
-    uint32_t* const thread_smem = &smem[threadIdx.x * thread_smem_words];
+    // Home size class: round-robin by blockIdx.x so every SM has blocks covering
+    // every class (prefer-own-width fetch; cross-class steal is last resort).
+    const uint32_t home_class = blockIdx.x % N_CLS;
 
     // Wave-shared control: leader publishes the claim to the whole block.
     __shared__ unsigned long long s_base;
     __shared__ uint32_t           s_count;
+    __shared__ uint32_t           s_cls;
     __shared__ int                s_state;   // 0=empty, 1=have work, 2=terminate
     __shared__ WSRing<Task>*      s_ring;
+    // Per-team task pointer broadcast (cls>=1 waves): team leader reads the slot
+    // once, publishes here; the team reads it after __syncthreads(). Indexed by
+    // my_team; max teams in a block is BLK/2 (smallest multi-thread class bs=2).
+    __shared__ unsigned long long s_team_ptr[BLK / 2];
 
     for (;;) {
-        // ---- (1) FETCH PHASE (leader only): one bulk claim, sized to the block ----
+        // ---- (1) FETCH PHASE (leader only): one width-homogeneous bulk claim ----
         if (threadIdx.x == 0) {
-            unsigned long long base = 0; uint32_t n = 0;
-            WSRing<Task>* r = ws->find_work_bulk(shard, Executor::ExecutorBlockSize, &base, &n);
-            if (n > 0)                           { s_ring = r; s_base = base; s_count = n; s_state = 1; }
+            unsigned long long base = 0; uint32_t n = 0, cls = 0;
+            WSRing<Task>* r = ws->find_work_bulk(shard, home_class, &base, &n, &cls);
+            if (n > 0)                           { s_ring = r; s_base = base; s_count = n; s_cls = cls; s_state = 1; }
             else if (ws->termination_reached())  { s_state = 2; }
             else                                 { s_state = 0; }
         }
         // ---- (2) WAVE BARRIER #1: publish the claim/geometry to the block ----
-        // Orders the leader's control writes (s_*) BEFORE every thread's reads.
         __syncthreads();
 
         int state = s_state;
         if (state == 2) break;                 // all work drained — whole block exits (uniform)
 
-        // ---- (3) RUN PHASE (only when state==1): each thread runs its grid-
-        // strided slice. Class 0: bs==1, one task per claimed slot, one physical
-        // thread per task. On state==0 (empty this attempt) we skip the run but
-        // STILL fall through to WAVE BARRIER #2 — never `continue` past it, or
-        // the leader would race ahead and overwrite s_* while peers are mid-read.
         if (state == 1) {
             WSRing<Task>* ring = s_ring;
             const unsigned long long base = s_base;
             const uint32_t n = s_count;
-            for (uint32_t k = threadIdx.x; k < n; k += Executor::ExecutorBlockSize) {
-                Task task = ring->read_claimed(base + k);
+            const uint32_t cls = s_cls;
+
+            // Determine team width for this wave. For a real size class the width
+            // is fixed (2^cls). For the intake sentinel (cls == N_CLS) the run is
+            // a single task whose bs we read from the task itself.
+            if (cls == 0) {
+                // ---- Class 0: bs==1, one task per physical thread ----
+                const uint32_t tsb = ws->smem_bytes / BLK;
+                const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
+                for (uint32_t k = threadIdx.x; k < n; k += BLK) {
+                    Task task = ring->read_claimed(base + k);
+                    ws_run_bs1_task(task, &smem[threadIdx.x * tsw], tsb);
+                    __threadfence();
+                    task->destroy();
+                    global_free((void*)task);
+                    atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                }
+            } else if (cls < N_CLS) {
+                // ---- Classes 1..8: teams of bs contiguous, bs-aligned threads ----
+                // Because the wave is width-homogeneous, every team runs the SAME
+                // number of outer iterations, so block-wide __syncthreads() at
+                // iteration boundaries is uniform and legal (it brackets the team
+                // ptr broadcast — NOT a task body's internal sync). Only the team
+                // LEADER (block_id 0) reads the slot via read_claimed (which resets
+                // the ready flag — must be done exactly once, else peers deadlock
+                // spinning on a flag a sibling already cleared) and broadcasts the
+                // pointer through s_team_ptr[my_team].
+                const uint32_t bs            = Executor::width_of_class(cls);
+                const uint32_t teams         = BLK / bs;           // teams per block
+                const uint32_t my_team       = threadIdx.x / bs;   // 0..teams-1
+                const uint32_t block_id      = threadIdx.x % bs;   // tile.thread_rank()
+                const uint32_t team_smem_b   = ws->smem_bytes / teams;
+                const uint32_t team_smem_w   = team_smem_b / (uint32_t)sizeof(uint32_t);
+                uint32_t* const team_smem    = &smem[my_team * team_smem_w];
+                for (uint32_t kb = 0; kb < n; kb += teams) {
+                    const uint32_t k = kb + my_team;              // this team's slot
+                    // Leader reads + broadcasts the task pointer for its team.
+                    if (block_id == 0)
+                        s_team_ptr[my_team] = (k < n)
+                            ? (unsigned long long)ring->read_claimed(base + k) : 0ull;
+                    __syncthreads();                              // publish ptrs (uniform: same trip count)
+                    Task task = (Task)s_team_ptr[my_team];
+                    if (task != nullptr) {
+                        ws_run_team_task(task, bs, block_id, team_smem, team_smem_b);
+                        if (block_id == 0) {
+                            __threadfence();
+                            task->destroy();
+                            global_free((void*)task);
+                            atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                        }
+                    }
+                    __syncthreads();                              // re-converge before next ptr write
+                }
+            } else {
+                // ---- Intake sentinel: a single claimed task; derive bs from it.
+                // The first bs threads form one team; the rest idle this wave.
+                // Only thread 0 reads the slot (read_claimed resets ready once),
+                // broadcasts via s_team_ptr[0].
+                if (threadIdx.x == 0)
+                    s_team_ptr[0] = (unsigned long long)ring->read_claimed(base);
+                __syncthreads();
+                Task task = (Task)s_team_ptr[0];
                 const uint32_t bs = task->block_size;
-                // PHASE 3b is class 0 only; bs>1 routing is Phase 3c.
-                andes_assert(bs == 1,
-                             "ws Phase 3b: task block_size=", bs,
-                             " (>1) but size-class routing (Phase 3c) is not on yet — "
-                             "all tasks must be class 0 (bs==1) in 3b\n");
-                ws_run_bs1_task(task, thread_smem, thread_smem_bytes);
-                // Retire: fence so children this task published are globally visible
-                // BEFORE the outstanding decrement (makes outstanding==0 safe).
-                __threadfence();
-                task->destroy();
-                global_free((void*)task);
-                atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                if (threadIdx.x < bs) {
+                    ws_run_team_task(task, bs, threadIdx.x, &smem[0], ws->smem_bytes);
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    __threadfence();
+                    task->destroy();
+                    global_free((void*)task);
+                    atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                }
             }
         } else {
             // state == 0: empty this attempt. Back off, then fall through to the
-            // barrier (do NOT continue — barrier #2 must be reached by all paths
-            // so the leader's next-wave s_* writes are ordered after these reads).
+            // barrier (never `continue` past barrier #2, or the leader would race
+            // ahead and overwrite s_* while peers are mid-read).
             __nanosleep(64);
         }
 
-        // ---- (4) WAVE BARRIER #2: re-converge so the leader's NEXT-wave writes
-        // to s_* are ordered strictly after every thread's reads this wave.
-        // Reached by both state==1 and state==0 paths (only state==2 breaks).
+        // ---- (4) WAVE BARRIER #2: re-converge before the next fetch ----
         __syncthreads();
     }
 }

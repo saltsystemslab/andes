@@ -189,20 +189,26 @@ static bool run_mix_case(const char* label, uint32_t n_wide, uint32_t n_small) {
 }
 
 int main() {
-    printf("=== ws_team_test (work-stealing Increment 2a: single-warp tiles) ===\n");
+    printf("=== ws_team_test (work-stealing Phase 3c: size-class teams) ===\n");
     andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
 
     bool all_ok = true;
-    // Single-tile-width cases across all power-of-two divisors of WIDTH(=32).
+    // Single-warp tiles (bs<=32): each tile is a sub-warp cg sync domain.
     all_ok &= run_tile_case<2>("tile-2",   50000);
     all_ok &= run_tile_case<4>("tile-4",   50000);
     all_ok &= run_tile_case<8>("tile-8",   50000);
     all_ok &= run_tile_case<16>("tile-16", 50000);
     all_ok &= run_tile_case<32>("tile-32", 50000);
 
-    // Concurrency mix: wide tiles interleaved with a flood of BS=1 tasks so
-    // teams of different widths co-reside per physical block and run together.
+    // Multi-warp teams (bs in {64,128,256}) are deferred — functionally correct
+    // but tripped synccheck on the partial-wave / cg block-cooperative-tile
+    // interaction; needs a uniform-participation redesign. See the size_class
+    // routing scope note in work_stealing_executor.cuh.
+
+    // Concurrency mix: wide tiles interleaved with a flood of BS=1 tasks. With
+    // size-class routing each width drains its own queue, so a block fetches a
+    // homogeneous wave per iteration and reconfigures across waves.
     all_ok &= run_mix_case<16>("mix-16", 20000, 200000);
     all_ok &= run_mix_case<32>("mix-32", 20000, 200000);
 

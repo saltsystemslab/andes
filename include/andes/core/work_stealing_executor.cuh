@@ -537,16 +537,23 @@ static_assert(ExecutorBackend<WorkStealingExecutor<>>,
 //   - the smem allocator is sliced per worker and built with the no-__syncthreads
 //     constructor (each worker owns a disjoint smem region; intra-worker
 //     visibility is warp-scoped),
-//   - the only collective a TASK BODY may use is therefore warp-scoped
-//     (__syncwarp / __shfl_sync), which is independent per warp.
+//   - the only collective a TASK BODY may use is therefore warp-scoped, which is
+//     independent per warp.
 //
 // CO-TENANCY GATE: because there is no block-wide barrier, a task body must NOT
-// call __syncthreads(). Multi-block_id tasks (block_size > 1) are the only ones
-// that would; this increment asserts block_size == 1 (the entire small-task
-// population: for_each children, recurse subtasks, single-thread transforms).
-// Multi-block_id and oversized (tpt > WS_WORKER_WIDTH) tasks are a later
-// increment (they need the "gang several workers + use warp-only sync" reform
-// path, or a CDP2 spill).
+// synchronize across a domain wider than its WIDTH-lane worker.
+//   - INCREMENT 2a (this file): a worker hosts WIDTH/block_size cooperative tiles
+//     of `block_size` lanes each. Task bodies sync via
+//     cg::tiled_partition<block_size>(this_thread_block()) keyed off threadIdx.x,
+//     so each tile is a self-contained WITHIN-WARP sync domain (tile.sync() lowers
+//     to a sub-warp __syncwarp). This covers block_size ∈ {1,2,4,8,16,32}
+//     (power-of-two divisors of WIDTH) and any n_threads_in_task (grid-strided
+//     over logical_tid). The block_size==1 population (for_each children, recurse
+//     subtasks, single-thread transforms) is the common case; small-tile reduces
+//     /transforms get the multi-block_id path.
+//   - INCREMENT 2b (deferred, TODO at the loop tail): block_size > WIDTH
+//     (64/128/256) needs MULTIPLE adjacent workers joined into one bs-aligned team
+//     with a PTX named barrier; block_size > ExecutorBlockSize is rejected.
 // ---------------------------------------------------------------------------
 template <typename Executor>
 __global__ void ws_megakernel(Executor* ws) {
@@ -615,19 +622,29 @@ __global__ void ws_megakernel(Executor* ws) {
         }
 
         const uint32_t bs = task->block_size;
-        const uint64_t total_threads_needed = (uint64_t)task->n_threads_in_task * bs;
+        const uint64_t n_logical = task->n_threads_in_task;
+        const uint64_t total_threads_needed = n_logical * bs;
 
-        // CO-TENANCY GATE (see header): no block-wide barrier exists, so a task
-        // body must not __syncthreads(). block_size == 1 tasks never do. Larger
-        // / multi-block_id tasks are a later increment.
-        andes_assert(bs == 1,
-                     "ws Increment 1: task has block_size=", bs,
-                     " (>1). Multi-block_id tasks need __syncthreads(), which the "
-                     "sub-block worker model forbids; deferred to a later increment\n");
-        andes_assert(total_threads_needed <= WIDTH,
-                     "ws Increment 1: task needs ", total_threads_needed,
-                     " threads but a worker is only ", WIDTH,
-                     " lanes wide (oversized-task handling is a later increment)\n");
+        // INCREMENT 2a — single-warp teams. A worker (one warp of WIDTH lanes)
+        // hosts WIDTH/bs cooperative tiles of `bs` lanes each. The task body
+        // synchronizes via cg::tiled_partition<bs>(this_thread_block()) keyed off
+        // threadIdx.x, so each `bs`-lane tile is a self-contained sync domain
+        // entirely WITHIN this warp (tile.sync() lowers to __syncwarp on the
+        // tile's lanes) — no block-wide barrier, no __syncthreads(). We grid-
+        // stride over logical_tid so n_logical can exceed the tiles-per-warp.
+        //
+        // GATE: bs must be a power-of-two divisor of WIDTH (so the warp holds
+        // whole tiles and threadIdx.x is bs-aligned -> tile.thread_rank()==block_id).
+        // bs > WIDTH (multi-warp teams: 64/128/256) is Increment 2b (worker join
+        // + named barriers); asserted out here.
+        andes_assert(bs <= WIDTH && (WIDTH % bs) == 0,
+                     "ws Increment 2a: task block_size=", bs,
+                     " must be a power-of-two divisor of WS_WORKER_WIDTH=", WIDTH,
+                     " (multi-warp teams bs>WIDTH are Increment 2b)\n");
+
+        const uint32_t tiles_per_warp = WIDTH / bs;     // cooperative tiles in this warp
+        const uint32_t my_tile        = lane / bs;      // which tile this lane is in
+        const uint32_t my_block_id    = lane % bs;      // == tile.thread_rank() (bs-aligned)
 
         // Fresh per-worker smem allocator. ONLY the leader writes the 16-byte
         // header (bump pointer + capacity); __syncwarp publishes it to this
@@ -645,13 +662,17 @@ __global__ void ws_megakernel(Executor* ws) {
         smem_allocator allocator(smem_allocator_null);  // handle only — no header touch
         allocator.memory = worker_smem;          // adopt the leader-initialized region
 
-        if (lane < total_threads_needed) {
-            // bs == 1 (gated above) -> logical_tid == lane, block_id == 0.
-            const uint64_t logical_tid = lane;
-            const uint64_t block_id    = 0;
+        // Grid-stride over logical_tid in units of tiles_per_warp. CRUCIAL: the
+        // gate is per-TILE-uniform — every lane of a tile shares the same
+        // logical_tid (logical_tid = internal_tid / bs is constant within a
+        // tile), so a whole tile enters or skips together and the body's
+        // tile.sync() always sees all its lanes present. We do NOT gate by
+        // `lane < total_threads_needed` (that would split a tile mid-barrier).
+        for (uint64_t logical_tid = my_tile; logical_tid < n_logical;
+             logical_tid += tiles_per_warp) {
             // epoch_token = 0 (no rounds). The body may submit() children, each
             // of which bumps outstanding BEFORE publishing.
-            task->run(allocator, /*epoch_token=*/0, logical_tid, block_id);
+            task->run(allocator, /*epoch_token=*/0, logical_tid, (uint32_t)my_block_id);
         }
         // Re-converge this worker's lanes before the leader retires the task, so
         // every lane's submit() pushes have completed (warp-scoped only).
@@ -672,8 +693,14 @@ __global__ void ws_megakernel(Executor* ws) {
     }
 
     // TODO(ws-phase2): per-worker deque drain (route via worker_id), random-victim
-    //   stealing, epoch reclamation (try_reclaim), and the gang/reform path for
-    //   block_size>1 + oversized (tpt > WS_WORKER_WIDTH) tasks using warp-only sync.
+    //   stealing, epoch reclamation (try_reclaim).
+    // TODO(ws-2b): multi-warp teams for block_size > WS_WORKER_WIDTH (64/128/256):
+    //   join ceil(bs/WIDTH) bs-aligned adjacent workers into one team via a shared
+    //   per-block conscription table (atomic CAS, no __syncthreads), run the body
+    //   bracketed by a PTX named barrier `bar.sync id,bs` with a team-derived id
+    //   (independent of other teams' barriers), then break. Recirculate (raw
+    //   fallback_push, no outstanding change) when bs-aligned neighbors aren't all
+    //   free. Reject bs > ExecutorBlockSize. See the Increment 2 plan.
 }
 
 }  // namespace andes

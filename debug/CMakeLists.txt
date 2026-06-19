@@ -16,6 +16,9 @@ ConfigureExecutableAndes(ws_compile_check ws_compile_check.cu "${CMAKE_CURRENT_B
 # Increment 1 functional bring-up: drive WorkStealingExecutor directly (no Flow)
 # with a synthetic raw-task spawn tree; verifies the global ring + termination.
 ConfigureExecutableAndes(ws_spawn_tree_test ws_spawn_tree_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
+# Increment 2a: block_size>1 tasks on single-warp cooperative tiles (no CDP2, no
+# __syncthreads). Verifies the per-tile sync domain + concurrent mixed-width teams.
+ConfigureExecutableAndes(ws_team_test ws_team_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
 # memory_safety_demo uses the ANDES_TRACK_ALLOCS take_snapshot / diff_against
 # API to bracket allocations. Those symbols only exist when that mode is on,
 # so only configure the target when -DANDES_TRACK_ALLOCS=ON is set. The demo

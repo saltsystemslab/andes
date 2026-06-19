@@ -72,80 +72,88 @@ template <typename Executor>
 __global__ void ws_megakernel(Executor* ws);
 
 // ---------------------------------------------------------------------------
-// Chase-Lev work-stealing deque (one per worker).
+// WSRing — lock-free MPMC claim ring (the work store unit).
 //
-// Holds the SAME GpuTaskBase* pointers the bulk-sync queues hold. Owner pushes
-// /pops the bottom (LIFO); thieves steal from the top (FIFO). LEADER-ONLY: only
-// threadIdx.x == 0 of a worker block touches top/bottom/buf; the popped task is
-// broadcast to the rest of the block via shared memory by the megakernel loop.
+// Promoted from Increment 1's single global ring (the fallback_* fields). One
+// WSRing is instantiated per (SM shard, size class) plus one global intake ring
+// (Phase 3). Producers atomicAdd `tail` to claim a slot, write the Task*, then
+// release-fence + set the per-slot `ready` flag so a consumer that already
+// claimed the slot sees a fully-written pointer. Consumers atomicAdd/CAS `head`
+// to claim a slot only when head < tail.
 //
-// SKELETON: the bodies are non-functional placeholders. The real
-// implementation needs the classic Chase-Lev memory-ordering dance adapted to
-// the CUDA memory model (release on bottom store, acquire+CAS on top, the
-// single-element pop_bottom reread-top + CAS). See design doc § "Per-worker
-// Chase-Lev deque".
+// PHASE 3a uses only push() / pop() (one task at a time). bulk_claim() and
+// bulk_steal() (coalesced multi-slot claims for the wave loop) land in 3b — left
+// as TODO below so the struct is stable.
+//
+// Capacity must be a power of two (mask, not modulo). PHASE 3a assumes the ring
+// does not wrap past in-flight capacity within a shard; push() returns false on
+// a full ring so the caller can spill to intake (billion-scale path, 3d).
 // ---------------------------------------------------------------------------
 template <typename Task = GpuTaskBase*>
-struct ChaseLevDeque {
-    Task*               buf      = nullptr;  ///< circular backing store
-    uint64_t            capacity = 0;        ///< must be a power of two
-    unsigned long long  top      = 0;        ///< stolen-from end (thieves)
-    unsigned long long  bottom   = 0;        ///< owner end (push/pop)
+struct WSRing {
+    Task*               buf      = nullptr;  ///< [capacity]
+    int*                ready    = nullptr;  ///< [capacity] per-slot publish flag
+    uint64_t            capacity = 0;        ///< power of two
+    unsigned long long  head     = 0;        ///< consumer claim cursor
+    unsigned long long  tail     = 0;        ///< producer claim cursor
 
-    // Owner: push a freshly-spawned child task onto the bottom (LIFO).
-    // TODO(ws-phase2): release-store bottom after writing buf[bottom & mask].
-    //   On overflow (bottom - top == capacity) spill to the global fallback
-    //   queue rather than dropping the task (design doc § deque / fallback).
-    __device__ bool push_bottom(Task /*t*/) {
-        // TODO: implement. Returns false on overflow (caller spills).
-        return false;
+    __device__ uint64_t mask() const { return capacity - 1; }
+
+    // Producer: push a task. Returns false if the ring is full (claimed slot
+    // would lap an unconsumed head) — caller spills to intake. Publishes via a
+    // release fence + per-slot ready flag (acquire side spins on it in pop).
+    __device__ bool push(Task t) {
+        unsigned long long idx = atomicAdd(&tail, 1ull);
+        // Full check: our slot must not still hold unconsumed work, i.e. the
+        // claimed index must not be >= capacity ahead of the consumer cursor.
+        // Read head AFTER claiming tail; head can race AHEAD of idx (a consumer
+        // popped our predecessors), so only treat it as overflow when idx is
+        // genuinely >= head + capacity — guard the unsigned subtraction against
+        // underflow (idx < h => not full, consumer is ahead of us).
+        unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
+        if (idx >= h && (idx - h) >= capacity) {
+            // 3a sizes rings to the whole workload so this should never fire;
+            // intake spill is Phase 3d. Treat as fatal (caller ignores return).
+            andes_assert(false,
+                "WSRing overflow: slot ", idx, " >= head ", h, " + capacity ",
+                capacity, ". Size per-SM rings larger or enable intake spill "
+                "(Phase 3d).\n");
+            return false;
+        }
+        uint64_t slot = idx & mask();
+        buf[slot] = t;
+        __threadfence();                  // publish pointer before ready flag
+        atomicExch(&ready[slot], 1);
+        return true;
     }
 
-    // Owner: pop the most recent task from the bottom (LIFO).
-    // TODO(ws-phase2): decrement bottom, __threadfence(), reread top; on the
-    //   single-element case CAS top to resolve the owner-vs-thief race; restore
-    //   bottom if we lost. Returns nullptr when empty.
-    __device__ Task pop_bottom() {
-        // TODO: implement.
-        return nullptr;
+    // Consumer: pop one task, or nullptr if observably empty. CAS-claims a head
+    // index only when head < tail, then acquire-spins on the slot's ready flag.
+    __device__ Task pop() {
+        for (;;) {
+            unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
+            unsigned long long t = atomicAdd((unsigned long long*)&tail, 0ull);
+            if (h >= t) return nullptr;                  // observably empty
+            if (atomicCAS((unsigned long long*)&head, h, h + 1ull) != h) continue;  // lost race
+            uint64_t slot = h & mask();
+            while (atomicAdd(&ready[slot], 0) == 0) __threadfence();  // acquire
+            __threadfence();
+            Task v = buf[slot];
+            atomicExch(&ready[slot], 0);                 // reset for reuse
+            return v;
+        }
     }
 
-    // Thief: steal the oldest task from the top (FIFO).
-    // TODO(ws-phase2): acquire-load top, load bottom; if top >= bottom empty;
-    //   read buf[top & mask], CAS top -> top+1; on CAS failure return nullptr
-    //   (lost the race, treat as empty for this attempt).
-    __device__ Task steal_top() {
-        // TODO: implement.
-        return nullptr;
+    __device__ bool observed_empty() {
+        unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
+        unsigned long long t = atomicAdd((unsigned long long*)&tail, 0ull);
+        return h >= t;
     }
 
-    __device__ bool empty() const { return bottom <= top; }
-};
-
-// ---------------------------------------------------------------------------
-// Per-worker epoch-based-reclamation retire list (sharded; one per worker).
-//
-// Replaces the bulk-sync free_queue + 4-bit rounds_remaining counter. A
-// defer_free'd pointer is stamped with retire_epoch = global_epoch + grace and
-// pushed here; freed only once every ACTIVE worker's local_epoch has advanced
-// past retire_epoch. SKELETON: storage + ops are stubs.
-// ---------------------------------------------------------------------------
-struct EpochRetireList {
-    struct Retired { void* ptr; uint64_t retire_epoch; };
-    Retired*           buf      = nullptr;
-    uint64_t           capacity = 0;
-    unsigned long long head     = 0;
-
-    // TODO(ws-phase2): append (ptr, retire_epoch). On overflow, force a
-    //   reclamation pass (or spill). See design doc § "Memory reclamation".
-    __device__ void retire(void* /*ptr*/, uint64_t /*retire_epoch*/) {
-        // TODO: implement.
-    }
-
-    // TODO(ws-phase2): free every entry with retire_epoch < safe_epoch.
-    __device__ void reclaim(uint64_t /*safe_epoch*/) {
-        // TODO: implement.
-    }
+    // TODO(ws-3b): bulk_claim(want,&n) — one atomicAdd(&head,granted) for a
+    //   contiguous run (clamped to tail), and read_claimed(idx) to materialize
+    //   each. bulk_steal is the same against a peer ring. Coalesces the head
+    //   atomic across a whole block's worth of tasks (the wave-loop win).
 };
 
 // ---------------------------------------------------------------------------
@@ -174,96 +182,38 @@ public:
     uint32_t            resident_blocks  = 0;   ///< R ~= 2 * num_sms (worker count)
     uint32_t            smem_bytes       = EXECUTOR_SMEM_SIZE_DEFAULT;
 
-    ChaseLevDeque<Task>* deques          = nullptr;  ///< [resident_blocks]
-    EpochRetireList*     retire_lists    = nullptr;  ///< [resident_blocks]
+    // --- PHASE 3a: per-SM sharded, size-bucketed work store ---------------
+    // sm_queues is a [num_sms * WS_N_SIZE_CLASSES] array of WSRings. A block
+    // resident on SM shard `s` drains sm_queues[s*classes + cls] cheaply (local)
+    // and STEALS from a peer shard's ring only when its own shard is dry. `intake`
+    // is the single global overflow/seed ring (billion-scale path; checked before
+    // peer-stealing). PHASE 3a routes every task to class 0 (bs==1); size-class
+    // routing turns on in Phase 3c.
+    static constexpr uint32_t WS_N_SIZE_CLASSES = 4;
 
-    // Global fallback MPMC queue for deque overflow + the host seed task.
-    //
-    // INCREMENT 1: this single global MPMC ring is the ONLY work store — the
-    // per-worker Chase-Lev deques above are not used yet (their push/pop bodies
-    // are still stubs; stealing is deferred). Every submit() pushes here and
-    // every worker pops from here, so there is no stealing and no per-worker
-    // locality — just correct drain on a persistent grid. The deque/steal split
-    // lands in a later increment.
-    //
-    // Layout: `fallback_tail` is the producer claim counter (atomicAdd'd by
-    // push), `fallback_head` is the consumer claim counter (atomicAdd'd by pop).
-    // `fallback_ready[i]` is a per-slot publish flag: a producer writes the
-    // Task* into fallback_buf[i] FIRST, then a release fence, then sets
-    // fallback_ready[i] = 1 so a concurrent popper that already claimed slot i
-    // spins until the slot is fully written. Increment 1 assumes the ring never
-    // wraps past in-flight capacity (assert on overflow).
-    Task*               fallback_buf     = nullptr;
-    int*                fallback_ready   = nullptr;  ///< [fallback_capacity] publish flags
-    uint64_t            fallback_capacity = 0;
-    unsigned long long  fallback_head    = 0;        ///< consumer claim cursor
-    unsigned long long  fallback_tail    = 0;        ///< producer claim cursor
+    WSRing<Task>*       sm_queues = nullptr;   ///< [num_sms * WS_N_SIZE_CLASSES]
+    WSRing<Task>        intake;                 ///< global overflow / host seed
 
     // --- termination detection (see design doc § Termination) ---
     // increment-BEFORE-publish; decrement AFTER a task's children are published.
+    // outstanding_tasks is the SOLE authority and is topology-independent — the
+    // many queues do not change termination correctness, only the idle sweep.
     unsigned long long  outstanding_tasks = 0;
     int                 idle_workers       = 0;
 
-    // --- epoch-based reclamation (see design doc § Reclamation) ---
+    // --- epoch-based reclamation (deferred; nullptr for now) ---
     unsigned long long  global_epoch      = 0;
-    unsigned long long* local_epoch        = nullptr;  ///< [resident_blocks], WS_EPOCH_INACTIVE when idle
+    unsigned long long* local_epoch        = nullptr;
 
-    // =====================================================================
-    // Global MPMC ring — Increment 1's single work store (no deques/steal yet).
-    // =====================================================================
-
-    /// Producer: push a task pointer onto the global ring. Claims a slot index
-    /// (atomicAdd on the producer cursor), writes the pointer, then publishes
-    /// via a release fence + per-slot ready flag so a popper that already
-    /// claimed this index sees a fully-written slot. INCREMENT 1: assumes the
-    /// ring is large enough that the claimed index never laps an in-flight slot;
-    /// asserts on overflow (claim index >= capacity is the cheap check, since
-    /// the test sizes the ring to the whole tree's node count).
-    __device__ void fallback_push(Task t) {
-        unsigned long long idx = atomicAdd(&fallback_tail, 1ull);
-        andes_assert(idx < fallback_capacity,
-                     "ws fallback ring overflow: claimed slot ", idx,
-                     " >= capacity ", fallback_capacity,
-                     " (size the ring to the work's node count in Increment 1)\n");
-        uint64_t slot = idx % fallback_capacity;
-        fallback_buf[slot] = t;
-        // Publish: make the pointer store visible BEFORE the ready flag so a
-        // popper acquiring on ready then reading buf sees the written pointer.
-        __threadfence();
-        atomicExch(&fallback_ready[slot], 1);
+    // Map a task's block_size (cooperative-team width) to a size class. PHASE 3a
+    // routes everything to class 0; this mapping is used from Phase 3c on.
+    //   0: bs==1   1: bs in {2..32}   2: bs in {64,128}   3: bs==256
+    __host__ __device__ static uint32_t size_class(uint32_t bs) {
+        return (bs <= 1) ? 0u : (bs <= 32) ? 1u : (bs <= 128) ? 2u : 3u;
     }
 
-    /// Consumer: pop a task pointer from the global ring, or nullptr if empty.
-    /// Claims a head index only when work is available (head < tail), then
-    /// spins on the slot's ready flag (the producer may have claimed the tail
-    /// slot but not yet published it). Returns nullptr without consuming a slot
-    /// when the ring is observably empty.
-    __device__ Task fallback_pop() {
-        for (;;) {
-            unsigned long long head = atomicAdd((unsigned long long*)&fallback_head, 0ull);
-            unsigned long long tail = atomicAdd((unsigned long long*)&fallback_tail, 0ull);
-            if (head >= tail) {
-                // Observably empty — do not claim a slot.
-                return nullptr;
-            }
-            // Try to claim `head` only if it hasn't moved (another popper may
-            // have taken it). CAS keeps pops from double-claiming a slot.
-            if (atomicCAS((unsigned long long*)&fallback_head, head, head + 1ull) != head) {
-                // Lost the race for this index; retry.
-                continue;
-            }
-            uint64_t slot = head % fallback_capacity;
-            // Acquire: spin until the producer published this slot.
-            while (atomicAdd(&fallback_ready[slot], 0) == 0) {
-                __threadfence();
-            }
-            __threadfence();
-            Task t = fallback_buf[slot];
-            // Reset the ready flag so the slot can be reused if the ring wraps
-            // (Increment 1 assumes no wrap, but resetting is cheap + correct).
-            atomicExch(&fallback_ready[slot], 0);
-            return t;
-        }
+    __device__ WSRing<Task>* sm_q(uint32_t shard, uint32_t cls) {
+        return &sm_queues[shard * WS_N_SIZE_CLASSES + cls];
     }
 
     // =====================================================================
@@ -281,12 +231,28 @@ public:
     /// AFTER all its children are published (done by the megakernel loop, not
     /// here).
     ///
-    /// INCREMENT 1: pushes to the single global ring (no per-worker deque, no
-    /// stealing). worker_id / deque routing is a later increment.
+    /// PHASE 3a: routes to the SPAWNING block's local SM shard (locality — a
+    /// child lands near its parent and is preferentially run/stolen by a
+    /// co-resident block). Class 0 only in 3a (size_class routing on in 3c).
+    /// outstanding_tasks is bumped BEFORE the push (increment-before-publish).
+    __device__ uint32_t current_shard() {
+        // De-risked default: shard by blockIdx.x % num_sms (trivially stable).
+        // %smid sharding is a measured optimization behind WS_SHARD_BY_SMID.
+#ifdef WS_SHARD_BY_SMID
+        uint32_t smid; asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+        return smid % num_sms;
+#else
+        return (uint32_t)(blockIdx.x % num_sms);
+#endif
+    }
+
     __device__ void submit(Task t, uint32_t /*epoch_token*/) {
         andes_assert(t != nullptr, "ws submit: null task\n");
         atomicAdd(&outstanding_tasks, 1ull);  // increment BEFORE publish
-        fallback_push(t);                      // publish (release fence inside)
+        // PHASE 3a: class 0 only. (Phase 3c: cls = size_class(t->block_size).)
+        uint32_t shard = current_shard();
+        // push() asserts-on-full in 3a; intake spill is wired in Phase 3d.
+        sm_q(shard, 0)->push(t);
     }
 
     /// Task not ready (unresolved future input). Re-attempted later; counts as
@@ -305,7 +271,7 @@ public:
     __device__ void defer(Task t) {
         andes_assert(t != nullptr, "ws defer: null task\n");
         atomicAdd(&outstanding_tasks, 1ull);  // re-arm; megakernel will sub 1 for this run
-        fallback_push(t);                      // publish (release fence inside)
+        sm_q(current_shard(), 0)->push(t);    // PHASE 3a: class 0 only
     }
 
     /// Retire `p` for reclamation after `grace` epochs. Replaces the bulk-sync
@@ -337,36 +303,46 @@ public:
     // =====================================================================
 
     struct Builder {
-        uint32_t resident_blocks_  = 0;     ///< 0 => auto (2 * num_sms)
-        uint64_t deque_capacity_   = 4096;  ///< per-worker, power of two
-        uint64_t fallback_capacity_= 1u << 20;
+        uint32_t resident_blocks_  = 0;     ///< 0 => auto
+        uint64_t ring_capacity_    = 1u << 16;  ///< per-(SM,class) ring, power of two
+        uint64_t intake_capacity_  = 1u << 20;  ///< global intake, power of two
         uint32_t smem_bytes_       = EXECUTOR_SMEM_SIZE_DEFAULT;
 
         __host__ Builder& resident_blocks(uint32_t n) { resident_blocks_ = n; return *this; }
-        __host__ Builder& deque_capacity(uint64_t n)  { deque_capacity_ = n; return *this; }
-        __host__ Builder& fallback_capacity(uint64_t n){ fallback_capacity_ = n; return *this; }
+        __host__ Builder& ring_capacity(uint64_t n)   { ring_capacity_ = n; return *this; }
+        __host__ Builder& intake_capacity(uint64_t n) { intake_capacity_ = n; return *this; }
+        // Back-compat alias: older tests/call sites pass a single "fallback"
+        // capacity meaning "size the work store to the whole workload". Map it
+        // to BOTH the per-SM ring capacity and intake (3a has no spill yet, so a
+        // single skewed shard must be able to hold the whole workload).
+        __host__ Builder& fallback_capacity(uint64_t n){ ring_capacity_ = n; intake_capacity_ = n; return *this; }
         __host__ Builder& smem_bytes(uint32_t n)       { smem_bytes_ = n; return *this; }
 
         __host__ my_type* build() {
             return my_type::generate_on_device(
-                resident_blocks_, deque_capacity_, fallback_capacity_, smem_bytes_);
+                resident_blocks_, ring_capacity_, intake_capacity_, smem_bytes_);
         }
     };
 
     __host__ static Builder builder() { return Builder{}; }
 
-    // INCREMENT 1: allocate ONLY the global ring + counters. The per-worker
-    // Chase-Lev deques, retire lists, and local_epoch array are deferred (they
-    // stay nullptr; their ops are still stubs). Probe num_sms, default
-    // resident_blocks to min(2*num_sms, occupancy*num_sms), zero the ring,
-    // move the struct to device (mirrors Executor::generate_on_device's
-    // get_host_version / move_to_device pattern).
+    __host__ static uint64_t next_pow2_u64(uint64_t v) {
+        if (v < 2) return 1;
+        uint64_t p = 1; while (p < v) p <<= 1; return p;
+    }
+
+    // PHASE 3a host setup. generate_on_device's 2nd/3rd args are reinterpreted
+    // from Increment 1's (deque_capacity, fallback_capacity) to
+    // (per-SM ring capacity, intake capacity). The back-compat alias means a
+    // call site passing (0, X, X) gets per-SM rings AND intake each sized to X.
     //
-    // TODO(ws-phase2): also allocate deques/retire_lists/local_epoch and
-    //   register for atexit reclamation.
+    // Allocates the [num_sms * WS_N_SIZE_CLASSES] sm_queues array + each ring's
+    // buf/ready, plus the intake ring. Mirrors MultiQueue::generate_on_device's
+    // host-array-then-move_to_device pattern. Capacities are rounded up to a
+    // power of two (WSRing uses a mask).
     __host__ static my_type* generate_on_device(uint32_t resident_blocks,
-                                                 uint64_t /*deque_capacity*/,
-                                                 uint64_t fallback_capacity,
+                                                 uint64_t ring_capacity,
+                                                 uint64_t intake_capacity,
                                                  uint32_t smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT) {
 
         my_type* host_version = gpu_error::get_host_version();
@@ -379,9 +355,7 @@ public:
 
         // Default R = min(2*num_SMs, measured occupancy * num_SMs). The megakernel
         // is persistent, so we must NOT launch more blocks than can be co-resident
-        // (an over-subscribed grid would deadlock: a not-yet-resident worker block
-        // can hold a task another resident block is blocked waiting on). See design
-        // doc § Occupancy.
+        // (an over-subscribed grid would deadlock). See design doc § Occupancy.
         if (resident_blocks == 0) {
             int max_active_per_sm = 0;
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -394,35 +368,54 @@ public:
         }
         host_version->resident_blocks = resident_blocks;
         host_version->smem_bytes      = smem_bytes;
-
-        // Global ring + per-slot publish flags + counters (counters live in the
-        // struct itself, zeroed by get_host_version's cudaMemset).
-        host_version->fallback_capacity = fallback_capacity;
-        cudaMalloc(&host_version->fallback_buf,   sizeof(Task) * fallback_capacity);
-        cudaMalloc(&host_version->fallback_ready, sizeof(int)  * fallback_capacity);
-        cudaMemset(host_version->fallback_buf,   0, sizeof(Task) * fallback_capacity);
-        cudaMemset(host_version->fallback_ready, 0, sizeof(int)  * fallback_capacity);
-        host_version->fallback_head    = 0;
-        host_version->fallback_tail    = 0;
         host_version->outstanding_tasks = 0;
         host_version->idle_workers      = 0;
         host_version->global_epoch      = 0;
+        host_version->local_epoch       = nullptr;
 
-        // Deferred for Increment 1.
-        host_version->deques       = nullptr;
-        host_version->retire_lists = nullptr;
-        host_version->local_epoch  = nullptr;
+        const uint64_t rcap = next_pow2_u64(ring_capacity);
+        const uint64_t icap = next_pow2_u64(intake_capacity);
+        const uint32_t n_rings = host_version->num_sms * WS_N_SIZE_CLASSES;
+
+        // Build the [num_sms*classes] WSRing array on the host, allocating each
+        // ring's device buffers, then move the array to device.
+        WSRing<Task>* host_rings = gpu_error::get_host_version(n_rings);
+        for (uint32_t i = 0; i < n_rings; ++i) {
+            host_rings[i].capacity = rcap;
+            host_rings[i].head = 0;
+            host_rings[i].tail = 0;
+            cudaMalloc(&host_rings[i].buf,   sizeof(Task) * rcap);
+            cudaMalloc(&host_rings[i].ready, sizeof(int)  * rcap);
+            cudaMemset(host_rings[i].buf,   0, sizeof(Task) * rcap);
+            cudaMemset(host_rings[i].ready, 0, sizeof(int)  * rcap);
+        }
+        host_version->sm_queues = gpu_error::move_to_device(host_rings, n_rings);
+
+        // Intake ring (lives by value in the struct).
+        host_version->intake.capacity = icap;
+        host_version->intake.head = 0;
+        host_version->intake.tail = 0;
+        cudaMalloc(&host_version->intake.buf,   sizeof(Task) * icap);
+        cudaMalloc(&host_version->intake.ready, sizeof(int)  * icap);
+        cudaMemset(host_version->intake.buf,   0, sizeof(Task) * icap);
+        cudaMemset(host_version->intake.ready, 0, sizeof(int)  * icap);
 
         auto* device_version = gpu_error::move_to_device(host_version);
         return device_version;
     }
 
-    // INCREMENT 1: free the ring + counters; deques/retire_lists/local_epoch
-    // were never allocated. TODO(ws-phase2): free those too.
     __host__ static void free_on_device(my_type* device_version) {
         my_type* host_version = gpu_error::move_to_host(device_version);
-        cudaFree(host_version->fallback_buf);
-        cudaFree(host_version->fallback_ready);
+        const uint32_t n_rings = host_version->num_sms * WS_N_SIZE_CLASSES;
+        // Pull the ring array back to host to free each ring's device buffers.
+        WSRing<Task>* host_rings = gpu_error::move_to_host(host_version->sm_queues, n_rings);
+        for (uint32_t i = 0; i < n_rings; ++i) {
+            cudaFree(host_rings[i].buf);
+            cudaFree(host_rings[i].ready);
+        }
+        cudaFreeHost(host_rings);
+        cudaFree(host_version->intake.buf);
+        cudaFree(host_version->intake.ready);
         cudaFreeHost(host_version);
     }
 
@@ -459,11 +452,28 @@ public:
     // Internal device helpers used by the megakernel (stubs).
     // =====================================================================
 
-    /// Try to find work. INCREMENT 1: just pop from the single global ring (no
-    /// per-worker deque, no stealing). TODO(ws-phase2): own deque bottom first
-    /// (LIFO), then random-victim steal from the top (FIFO).
-    __device__ Task find_work(uint32_t /*worker_id*/) {
-        return fallback_pop();
+    /// Try to find work for a worker resident on SM shard `shard`. PHASE 3a
+    /// fetch priority (class 0 only):
+    ///   1. local SM ring             (locality — cheap, low contention)
+    ///   2. global intake             (drain the overflow/seed frontier)
+    ///   3. peer SM rings (steal)     (rotated sweep over all other shards)
+    /// Returns nullptr only when this attempt found nothing in ANY source; the
+    /// caller then consults termination_reached(). Bulk-claim coalescing is
+    /// Phase 3b; this still pops one task at a time.
+    __device__ Task find_work(uint32_t shard) {
+        // 1. local
+        Task t = sm_q(shard, 0)->pop();
+        if (t != nullptr) return t;
+        // 2. intake
+        t = intake.pop();
+        if (t != nullptr) return t;
+        // 3. steal from peers — rotated start to spread contention.
+        for (uint32_t i = 1; i < num_sms; ++i) {
+            uint32_t victim = (shard + i) % num_sms;
+            t = sm_q(victim, 0)->pop();
+            if (t != nullptr) return t;
+        }
+        return nullptr;
     }
 
     /// Has the whole flow terminated? See design doc § Termination. The
@@ -576,6 +586,15 @@ __global__ void ws_megakernel(Executor* ws) {
     const bool     is_leader = (lane == 0);
     // Stable, globally-unique worker id (for future per-worker deque routing).
     const uint32_t worker_id = blockIdx.x * workers_per_block + worker_in_block;
+    // SM shard this block drains/steals against (PHASE 3a: blockIdx.x % num_sms;
+    // %smid behind WS_SHARD_BY_SMID). All workers in a block share the shard.
+#ifdef WS_SHARD_BY_SMID
+    uint32_t smid_; asm volatile("mov.u32 %0, %%smid;" : "=r"(smid_));
+    const uint32_t shard = smid_ % ws->num_sms;
+#else
+    const uint32_t shard = (uint32_t)(blockIdx.x % ws->num_sms);
+#endif
+    (void)worker_id;
 
     // Warp mask covering exactly this worker's lanes. WIDTH==32 -> full warp;
     // narrower workers pack multiple per warp, so build the sub-mask.
@@ -596,7 +615,7 @@ __global__ void ws_megakernel(Executor* ws) {
         int      state = 0;
         Task     task  = nullptr;
         if (is_leader) {
-            Task t = ws->find_work(worker_id);
+            Task t = ws->find_work(shard);
             if (t != nullptr)               { task = t; state = 1; }
             else if (ws->termination_reached()) { state = 2; }
             else                            { state = 0; }

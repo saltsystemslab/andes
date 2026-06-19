@@ -101,13 +101,15 @@ static unsigned long long expected_nodes(uint32_t branch, uint32_t depth) {
 static bool run_case(const char* label, uint32_t branch, uint32_t depth) {
     unsigned long long expected = expected_nodes(branch, depth);
 
-    // Ring must hold every node (Increment 1 assumes no wrap). Pad generously.
-    uint64_t ring_capacity = expected * 2ull + 1024ull;
+    // Phase 3a has no intake spill yet, so a single skewed shard must be able to
+    // hold the whole workload — size BOTH per-SM ring and intake to the node
+    // count (generously padded). generate_on_device rounds up to a power of two.
+    uint64_t cap = expected * 2ull + 1024ull;
 
     // resident_blocks = 0 -> auto (min(2*num_sms, occupancy*num_sms)).
     WSExec* exec = WSExec::generate_on_device(/*resident_blocks=*/0,
-                                              /*deque_capacity=*/4096,
-                                              /*fallback_capacity=*/ring_capacity);
+                                              /*ring_capacity=*/cap,
+                                              /*intake_capacity=*/cap);
     cudaDeviceSynchronize();
 
     unsigned long long* d_counter = nullptr;

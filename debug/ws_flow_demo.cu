@@ -67,11 +67,13 @@ static bool case_sum(int n) {
     auto handle = f.finalize_with_result().submit(0);
     exec->launch_tasks();
     cudaDeviceSynchronize();
-    uint64_t got = (uint64_t)handle.get();
+    auto opt = handle.try_get();                 // non-throwing: device traces flush
     uint64_t expected = (uint64_t)n * (n + 1) / 2;
-    bool ok = (got == expected);
-    printf("  sum            N=%-8d -> %-14llu expected=%-14llu [%s]\n",
-           n, (unsigned long long)got, (unsigned long long)expected, ok ? "PASS" : "FAIL");
+    uint64_t got = opt.has_value() ? (uint64_t)*opt : 0ull;
+    bool ok = opt.has_value() && (got == expected);
+    printf("  sum            N=%-8d -> resolved=%d got=%-14llu expected=%-14llu [%s]\n",
+           n, (int)opt.has_value(), (unsigned long long)got,
+           (unsigned long long)expected, ok ? "PASS" : "FAIL");
     WSExec::free_on_device(exec);
     return ok;
 }
@@ -89,13 +91,15 @@ static bool case_filter_sum(int n) {
     auto handle = f.finalize_with_result().submit(0);
     exec->launch_tasks();
     cudaDeviceSynchronize();
-    uint64_t got = (uint64_t)handle.get();
+    auto opt = handle.try_get();
     // sum of evens in [1,N]: 2+4+...+2k where 2k<=N, k=floor(N/2) -> k*(k+1)
     uint64_t k = (uint64_t)n / 2;
     uint64_t expected = k * (k + 1);
-    bool ok = (got == expected);
-    printf("  filter+sum     N=%-8d -> %-14llu expected=%-14llu [%s]\n",
-           n, (unsigned long long)got, (unsigned long long)expected, ok ? "PASS" : "FAIL");
+    uint64_t got = opt.has_value() ? (uint64_t)*opt : 0ull;
+    bool ok = opt.has_value() && (got == expected);
+    printf("  filter+sum     N=%-8d -> resolved=%d got=%-14llu expected=%-14llu [%s]\n",
+           n, (int)opt.has_value(), (unsigned long long)got,
+           (unsigned long long)expected, ok ? "PASS" : "FAIL");
     WSExec::free_on_device(exec);
     return ok;
 }

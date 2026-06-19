@@ -251,6 +251,22 @@ public:
     WSRing<Task>*       sm_queues = nullptr;   ///< [num_sms * WS_N_SIZE_CLASSES]
     WSRing<Task>        intake;                 ///< global overflow / host seed
 
+    // --- PENDING (future-blocked) store — HolderQueue analogue (Phase 4) -----
+    // A task whose run() can't proceed yet (unresolved future input, or a reduce
+    // EXTRACT waiting on its contributor count) lives HERE, separate from the
+    // runnable sm_q rings, so it isn't busy-polled. Single global active/passive
+    // pair: defer() and the megakernel's readiness gate push to pending[active];
+    // a CAS-elected coordinator drains when the runnable frontier is empty by
+    // flipping `pending_active` then classifying the snapshot (ready->submit to
+    // sm_q, ready&&skipped->cancel, !ready->requeue). A full pass with zero
+    // progress fires the skip-cancel close pass (deadlock-breaker). Pending tasks
+    // stay counted in outstanding_tasks, so termination can't fire with blocked
+    // work resident. (See holder_queue.cuh / task_executor.cuh drain_holder_queue.)
+    WSRing<Task>        pending[2];
+    unsigned int        pending_active        = 0;   ///< active index (0/1)
+    unsigned int        drain_in_progress     = 0;   ///< CAS election: one coordinator at a time
+    unsigned int        pending_progress      = 0;   ///< set by any worker that submits/cancels a pass
+
     // --- termination detection (see design doc § Termination) ---
     // increment-BEFORE-publish; decrement AFTER a task's children are published.
     // outstanding_tasks is the SOLE authority and is topology-independent — the
@@ -320,6 +336,11 @@ public:
 
     __device__ void submit(Task t, uint32_t /*epoch_token*/) {
         andes_assert(t != nullptr, "ws submit: null task\n");
+#ifdef WS_TRACE
+        printf("[WS submit] task=%p bs=%u nthreads=%u outstanding->%llu\n",
+               (void*)t, t->block_size, t->n_threads_in_task,
+               (unsigned long long)(atomicAdd((unsigned long long*)&outstanding_tasks,0ull)+1));
+#endif
         atomicAdd(&outstanding_tasks, 1ull);  // increment BEFORE publish
         // PHASE 3c: route by exact block_size to the spawning block's local SM
         // shard, size-class queue.
@@ -343,19 +364,22 @@ public:
     /// outstanding until resolved or cancelled (deadlock-breaker: cancel the
     /// whole pending set if a full pass makes zero progress — design doc).
     ///
-    /// INCREMENT 1: the synthetic spawn-tree test has no future-blocked tasks,
-    /// so this is the minimal "re-enqueue, stay outstanding" path. The megakernel
-    /// loop decrements outstanding for EVERY task it runs (including this one)
-    /// once run() returns, so to keep a deferred task counted we re-bump
-    /// outstanding here BEFORE re-publishing — net effect: the deferred task
-    /// stays outstanding exactly once across the defer→rerun cycle, matching the
-    /// increment-before-publish invariant. The proper pending/re-try structure +
-    /// zero-progress deadlock-breaker is a later increment (design doc §
-    /// Termination, deferred tasks).
+    /// PHASE 4: a future-blocked task is routed to the PENDING store (active
+    /// ring), NOT the runnable sm_q rings — so it is examined only on a drain
+    /// pass (when the runnable frontier is empty), never busy-polled. It counts
+    /// toward outstanding_tasks (bump here) so termination can't fire while it's
+    /// blocked; the count is released exactly once when the drain either submits
+    /// it (the megakernel's post-run decrement fires when it finally runs) or
+    /// cancels it (the drain/close pass decrements). See drain_pending().
     __device__ void defer(Task t) {
         andes_assert(t != nullptr, "ws defer: null task\n");
-        atomicAdd(&outstanding_tasks, 1ull);  // re-arm; megakernel will sub 1 for this run
-        sm_q(current_shard(), size_class(t->block_size))->push(t);
+#ifdef WS_TRACE
+        printf("[WS defer] task=%p bs=%u ready=%d outstanding->%llu\n",
+               (void*)t, t->block_size, (int)t->ready(),
+               (unsigned long long)(atomicAdd((unsigned long long*)&outstanding_tasks,0ull)+1));
+#endif
+        atomicAdd(&outstanding_tasks, 1ull);  // pending work stays counted
+        pending[atomicAdd(&pending_active, 0u)].push(t);
     }
 
     /// Retire `p` for reclamation after `grace` epochs. Replaces the bulk-sync
@@ -484,6 +508,22 @@ public:
         cudaMemset(host_version->intake.buf,   0, sizeof(Task) * icap);
         cudaMemset(host_version->intake.ready, 0, sizeof(int)  * icap);
 
+        // Pending (future-blocked) active/passive ring pair. Sized to intake —
+        // pending volume is small (continuations) but a skewed flow could park
+        // many at once, so don't undersize. (Phase 4 HolderQueue analogue.)
+        host_version->pending_active    = 0;
+        host_version->drain_in_progress = 0;
+        host_version->pending_progress  = 0;
+        for (uint32_t i = 0; i < 2; ++i) {
+            host_version->pending[i].capacity = icap;
+            host_version->pending[i].head = 0;
+            host_version->pending[i].tail = 0;
+            cudaMalloc(&host_version->pending[i].buf,   sizeof(Task) * icap);
+            cudaMalloc(&host_version->pending[i].ready, sizeof(int)  * icap);
+            cudaMemset(host_version->pending[i].buf,   0, sizeof(Task) * icap);
+            cudaMemset(host_version->pending[i].ready, 0, sizeof(int)  * icap);
+        }
+
         auto* device_version = gpu_error::move_to_device(host_version);
         return device_version;
     }
@@ -500,6 +540,10 @@ public:
         cudaFreeHost(host_rings);
         cudaFree(host_version->intake.buf);
         cudaFree(host_version->intake.ready);
+        cudaFree(host_version->pending[0].buf);
+        cudaFree(host_version->pending[0].ready);
+        cudaFree(host_version->pending[1].buf);
+        cudaFree(host_version->pending[1].ready);
         cudaFreeHost(host_version);
     }
 
@@ -672,6 +716,93 @@ public:
         // Work still outstanding — back out of idle and keep spinning/stealing.
         atomicSub(&idle_workers, 1);
         return false;
+    }
+
+    // Observably-empty check across ALL runnable sources (per-SM size queues +
+    // intake). Used by the drain trigger: only drain pending when no runnable
+    // task could still be feeding a reducer (the persistent-megakernel analogue
+    // of bulk-sync's "drain holder queue only once live_kernel_launches==0").
+    __device__ bool runnable_empty() {
+        for (uint32_t s = 0; s < num_sms; ++s)
+            for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c)
+                if (!sm_q(s, c)->observed_empty()) return false;
+        return intake.observed_empty();
+    }
+
+    /// PENDING DRAIN (HolderQueue analogue) — called leader-only when a worker's
+    /// runnable fetch came up empty. CAS-elects a single coordinator; that block
+    /// swaps the active/passive pending pair then classifies the snapshot:
+    ///   ready && !skipped  -> push to runnable sm_q (no outstanding change; the
+    ///                         normal post-run decrement releases it when it runs)
+    ///   ready &&  skipped  -> cancel_chain + free + outstanding-- (never runs)
+    ///   !ready             -> requeue into the now-active pending ring
+    /// A full pass that submits/cancels NOTHING (every remaining task permanently
+    /// blocked) fires the skip-cancel CLOSE pass — the deadlock-breaker. Returns
+    /// true if it did any work (caller should re-loop rather than terminate).
+    __device__ bool drain_pending(uint32_t shard) {
+        // Only drain when runnable work is exhausted (so no task can still be
+        // accumulating into a reducer an EXTRACT is waiting on).
+        if (!runnable_empty()) return false;
+        // Single-coordinator election (lock-free; losers back off + retry).
+        if (atomicCAS(&drain_in_progress, 0u, 1u) != 0u) return false;
+
+        uint32_t active = atomicAdd(&pending_active, 0u);
+        WSRing<Task>* snap = &pending[active];
+        unsigned long long h = atomicAdd((unsigned long long*)&snap->head, 0ull);
+        unsigned long long t = atomicAdd((unsigned long long*)&snap->tail, 0ull);
+        if (h >= t) {                       // pending empty — nothing to do
+            atomicExch(&drain_in_progress, 0u);
+            return false;
+        }
+
+        // Swap FIRST: new defers (e.g. a contributor finishing mid-drain that
+        // spawns work) land in the fresh ring, not the snapshot we're draining.
+        uint32_t new_active = active ^ 1u;
+        atomicExch(&pending_active, new_active);
+        __threadfence();
+        WSRing<Task>* fresh = &pending[new_active];
+
+        bool made_progress = false;
+        // Drain the snapshot serially (pending volume is small).
+        for (;;) {
+            Task task = snap->pop();
+            if (task == nullptr) break;     // snapshot drained
+#ifdef WS_TRACE
+            printf("[WS drain] task=%p ready=%d skipped=%d\n",
+                   (void*)task, (int)task->ready(), (int)task->any_input_skipped());
+#endif
+            if (task->ready()) {
+                if (task->any_input_skipped()) {
+                    task->cancel_chain();
+                    if (!task->is_embedded) global_free((void*)task);
+                    atomicAdd(&outstanding_tasks, (unsigned long long)(-1));
+                } else {
+                    // Move to runnable. Already counted in outstanding (defer
+                    // bumped it) — push directly, do NOT go through submit()
+                    // (which would double-count).
+                    sm_q(shard, size_class(task->block_size))->push(task);
+                }
+                made_progress = true;
+            } else {
+                fresh->push(task);          // still blocked — requeue
+            }
+        }
+
+        if (!made_progress) {
+            // Zero-progress: every remaining pending task is permanently blocked.
+            // CLOSE pass — cancel each (propagates future skip) so the flow can
+            // terminate instead of hanging (= close_holder_queue).
+            for (;;) {
+                Task task = fresh->pop();
+                if (task == nullptr) break;
+                task->cancel_chain();
+                if (!task->is_embedded) global_free((void*)task);
+                atomicAdd(&outstanding_tasks, (unsigned long long)(-1));
+            }
+        }
+        __threadfence();
+        atomicExch(&drain_in_progress, 0u);
+        return made_progress;
     }
 
     /// Reclamation pass: compute safe_epoch = min over active workers of
@@ -916,9 +1047,17 @@ __global__ void ws_megakernel(Executor* ws) {
         if (threadIdx.x == 0) {
             unsigned long long base = 0; uint32_t n = 0, cls = 0;
             WSRing<Task>* r = ws->find_work_bulk(shard, home_class, &base, &n, &cls);
-            if (n > 0)                           { s_ring = r; s_base = base; s_count = n; s_cls = cls; s_state = 1; }
-            else if (ws->termination_reached())  { s_state = 2; }
-            else                                 { s_state = 0; }
+            if (n > 0) {
+                s_ring = r; s_base = base; s_count = n; s_cls = cls; s_state = 1;
+            } else {
+                // Runnable fetch empty: try to drain the PENDING store (moves any
+                // now-ready future-blocked task back to a runnable ring, or runs
+                // the skip-cancel close pass). Then decide termination — only done
+                // when outstanding==0 (the authority), which covers both runnable
+                // and pending work since both keep it > 0.
+                ws->drain_pending(shard);
+                s_state = ws->termination_reached() ? 2 : 0;
+            }
         }
         // ---- (2) WAVE BARRIER #1: publish the claim/geometry to the block ----
         __syncthreads();

@@ -39,6 +39,7 @@
 #include <andes/utils/andes_assert.cuh>
 #include <gpu_error/transfer.cuh>
 #include <gpu_error/helpers.cuh>
+#include <cooperative_groups.h>
 
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
 #define EXECUTOR_SMEM_SIZE_DEFAULT 8192
@@ -307,22 +308,16 @@ public:
         // PHASE 3c: route by exact block_size to the spawning block's local SM
         // shard, size-class queue.
         //
-        // SCOPE (multi-warp): block_size is the cooperative-team width. A multi-
-        // warp cg::tiled_partition<bs>(this_thread_block()) (bs>32, what the body
-        // builds) is a BLOCK-LEVEL collective that is only well-formed when ALL
-        // block lanes participate (GPU probe ws_partial_tile_probe: idle sibling
-        // lanes trip synccheck). In the fixed 256-wide persistent block that holds
-        // ONLY for bs==256 (whole block == the team). bs in {64,128} would need a
-        // sub-block multi-warp tile with idle siblings (broken) — deferred until
-        // the full-batch-padding scheme (every tile active) lands. So we accept
-        // bs in {1..32} (sub-warp tiles) and bs==256 (whole-block team); reject
-        // {64,128}.
+        // block_size is the cooperative-team width (a power of two <= 256). It
+        // routes to a size-class queue; the megakernel runs that class as sub-warp
+        // tiles (bs<=32) or full-batch multi-warp teams (bs in {64,128,256}, every
+        // tile constructing the block-collective cg::tiled_partition<bs> uniformly
+        // — the rule the GPU probes pinned down). bs > ExecutorBlockSize cannot
+        // form a tile in one block (no tiled_partition wider than the block).
         const uint32_t bs = t->block_size;
-        andes_assert(bs <= 32u || bs == 256u,
-                     "ws: task block_size=", bs,
-                     " — supported widths are 1..32 (sub-warp) and 256 (whole-block "
-                     "team). 64/128 need the full-batch-padding multi-warp path "
-                     "(not yet landed); see the submit() scope note\n");
+        andes_assert(bs <= ExecutorBlockSize,
+                     "ws: task block_size=", bs, " > ExecutorBlockSize=",
+                     ExecutorBlockSize, " cannot run inline on one block\n");
         const uint32_t cls = size_class(bs);
         // push() asserts-on-full; intake spill is wired in Phase 3d.
         sm_q(current_shard(), cls)->push(t);
@@ -757,6 +752,80 @@ __device__ __forceinline__ void ws_run_team_task(Task task, uint32_t bs,
 }
 
 // ---------------------------------------------------------------------------
+// Multi-warp full-batch run for class bs in {64,128,256}, templated on BS so the
+// cooperative tile is compile-time. PHASE 3c-multiwarp.
+//
+// GPU probes (ws_partial_tile_probe) established the rule: a multi-warp
+// cg::tiled_partition<BS>(this_thread_block()) is a BLOCK-LEVEL collective whose
+// CONSTRUCTION must be reached by every block thread; after construction each
+// BS-tile's .sync() is INDEPENDENT (counts may differ across tiles). So a batch
+// of teams = BLK/BS tasks is correct iff EVERY tile is "active" through the
+// construction — even an idle (padding) tile must construct the partition.
+//
+// This runner processes the claimed run `teams` tasks at a time. For a full
+// batch every tile runs a real task. For the FINAL partial batch (fewer than
+// `teams` real tasks), idle tiles construct the partition via a no-op sentinel
+// body (ws_mw_construct_pad<BS>) so the block-collective construction is uniform;
+// the real tiles then run their bodies and sync independently.
+//
+// Each thread: my_team = threadIdx.x / BS, block_id = threadIdx.x % BS. All BLK
+// threads loop the SAME number of outer iterations (ceil(n/teams)), so the wave
+// __syncthreads() are uniform. The team leader (block_id 0) reads + broadcasts
+// the task pointer via s_team_ptr[my_team]; retire is leader-only.
+// ---------------------------------------------------------------------------
+template <uint32_t BS>
+__device__ __forceinline__ void ws_mw_construct_pad() {
+    // Idle (padding) tile: satisfy the block-collective tile CONSTRUCTION that
+    // the real tiles' bodies perform, without running any task. No .sync() — the
+    // probe (v4) confirmed construct-without-sync on idle tiles is clean.
+    (void)cooperative_groups::tiled_partition<BS>(cooperative_groups::this_thread_block());
+}
+
+// Full-batch multi-warp runner for one wave of class width BS in {64,128,256}.
+// teams = BLK/BS tiles per block. Processes the claimed run [base, base+n) in
+// batches of `teams`, every tile active each batch (real task or construct-pad),
+// so the body's block-collective tiled_partition<BS> construction is uniform.
+template <uint32_t BS, typename Executor>
+__device__ __forceinline__ void ws_run_mw_class(Executor* ws, WSRing<typename Executor::TaskType>* ring,
+                                                 unsigned long long base, uint32_t n,
+                                                 unsigned long long* s_team_ptr,
+                                                 uint32_t* smem) {
+    using Task = typename Executor::TaskType;
+    constexpr uint32_t BLK   = Executor::ExecutorBlockSize;
+    constexpr uint32_t teams = BLK / BS;
+    const uint32_t my_team   = threadIdx.x / BS;     // 0..teams-1
+    const uint32_t block_id  = threadIdx.x % BS;     // tile.thread_rank()
+    const uint32_t tsb       = ws->smem_bytes / teams;
+    const uint32_t tsw       = tsb / (uint32_t)sizeof(uint32_t);
+    uint32_t* const team_smem = &smem[my_team * tsw];
+
+    for (uint32_t kb = 0; kb < n; kb += teams) {
+        const uint32_t k = kb + my_team;             // this team's slot this batch
+        if (block_id == 0)
+            s_team_ptr[my_team] = (k < n)
+                ? (unsigned long long)ring->read_claimed(base + k) : 0ull;
+        __syncthreads();                             // publish ptrs (uniform trip count)
+        Task task = (Task)s_team_ptr[my_team];
+        if (task != nullptr) {
+            // Real team: body constructs tiled_partition<BS> + syncs.
+            ws_run_team_task(task, BS, block_id, team_smem, tsb);
+        } else {
+            // Padding team (final partial batch): construct the partition so the
+            // block-collective construction is uniform across ALL tiles; no sync.
+            ws_mw_construct_pad<BS>();
+        }
+        __syncthreads();                             // all tiles done before retire
+        if (task != nullptr && block_id == 0) {
+            __threadfence();
+            task->destroy();
+            global_free((void*)task);
+            atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+        }
+        __syncthreads();                             // order retire before next ptr write
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Persistent work-stealing megakernel — PHASE 3c SIZE-CLASS WAVE LOOP.
 //
 // Topology (Phases 1-3b): one persistent grid; work lives in per-SM sharded
@@ -888,61 +957,51 @@ __global__ void ws_megakernel(Executor* ws) {
                     __syncthreads();                              // re-converge before next ptr write
                 }
             } else if (cls < N_CLS) {
-                // ---- Multi-warp classes (bs in {64,128,256}): WHOLE-BLOCK team ----
-                // GPU probe (ws_partial_tile_probe) established: a multi-warp
-                // cg::tiled_partition<bs>(this_thread_block()) — which the body
-                // constructs — is well-formed ONLY when ALL block lanes participate
-                // (it is a BLOCK-LEVEL collective; idle sibling lanes trip synccheck).
-                // The clean, sanitizer-safe way to satisfy that in a fixed 256-wide
-                // persistent block is to run multi-warp tasks ONE AT A TIME with the
-                // WHOLE block as a single team of `bs` active lanes [0,bs) — and for
-                // bs<256 the lanes [bs,256) MUST NOT be left idle while [0,bs) build
-                // a tile, OR synccheck fires.
-                //
-                // Therefore this path is correct as written ONLY for bs==256 (the
-                // whole block IS the team — no idle lanes; probe test A clean). For
-                // bs in {64,128} a 256-wide block cannot form a valid sub-block
-                // multi-warp tile with idle siblings; submit() asserts bs!=64,128
-                // until the full-batch-padding scheme (run teams_per_block tasks
-                // with EVERY tile active) lands. See submit() scope note.
-                const uint32_t bs = Executor::width_of_class(cls);   // == 256 here
-                for (uint32_t k = 0; k < n; ++k) {                   // serial, block-uniform trip
-                    if (threadIdx.x == 0)
-                        s_team_ptr[0] = (unsigned long long)ring->read_claimed(base + k);
-                    __syncthreads();                                 // publish ptr (whole block)
-                    Task task = (Task)s_team_ptr[0];
-                    // Whole block is the team: block_id = threadIdx.x, all 256 (==bs)
-                    // lanes run the body -> tiled_partition<256>(this_thread_block())
-                    // spans the whole block, uniform participation.
-                    ws_run_team_task(task, bs, threadIdx.x, &smem[0], ws->smem_bytes);
-                    __syncthreads();                                 // all lanes done before retire
+                // ---- Multi-warp classes (bs in {64,128,256}): FULL-BATCH teams ----
+                // teams = BLK/bs tiles run concurrently; every tile constructs the
+                // block-collective cg::tiled_partition<bs>(this_thread_block()) each
+                // batch (real task body, or a construct-pad for idle tiles in the
+                // final partial batch) so construction is uniform — the rule the
+                // GPU probes pinned down. Templated on bs for the compile-time tile.
+                const uint32_t bs = Executor::width_of_class(cls);
+                switch (bs) {
+                    case 64:  ws_run_mw_class<64> (ws, ring, base, n, s_team_ptr, smem); break;
+                    case 128: ws_run_mw_class<128>(ws, ring, base, n, s_team_ptr, smem); break;
+                    case 256: ws_run_mw_class<256>(ws, ring, base, n, s_team_ptr, smem); break;
+                    default:  andes_assert(false, "ws: unexpected multi-warp bs=", bs, "\n");
+                }
+            } else {
+                // ---- Intake sentinel: a single claimed task; derive bs from it.
+                // bs<=32 -> warp-scoped (first bs lanes only). bs in {64,128,256}
+                // is a multi-warp tile that needs whole-block construct uniformity
+                // -> route through the same templated full-batch runner with n==1
+                // (one real team + construct-pad on the rest). Thread 0 reads the
+                // single slot once and broadcasts via s_team_ptr[0].
+                if (threadIdx.x == 0)
+                    s_team_ptr[0] = (unsigned long long)ring->read_claimed(base);
+                __syncthreads();
+                Task task = (Task)s_team_ptr[0];
+                const uint32_t bs = task->block_size;
+                if (bs <= WS_WORKER_WIDTH) {
+                    if (threadIdx.x < bs)
+                        ws_run_team_task(task, bs, threadIdx.x, &smem[0], ws->smem_bytes);
+                    __syncthreads();
                     if (threadIdx.x == 0) {
                         __threadfence();
                         task->destroy();
                         global_free((void*)task);
                         atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
                     }
-                    __syncthreads();                                 // order retire before next read
-                }
-            } else {
-                // ---- Intake sentinel: a single claimed task; derive bs from it.
-                // The first bs threads form one team; the rest idle this wave.
-                // Only thread 0 reads the slot (read_claimed resets ready once),
-                // broadcasts via s_team_ptr[0].
-                if (threadIdx.x == 0)
-                    s_team_ptr[0] = (unsigned long long)ring->read_claimed(base);
-                __syncthreads();
-                Task task = (Task)s_team_ptr[0];
-                const uint32_t bs = task->block_size;
-                if (threadIdx.x < bs) {
-                    ws_run_team_task(task, bs, threadIdx.x, &smem[0], ws->smem_bytes);
-                }
-                __syncthreads();
-                if (threadIdx.x == 0) {
-                    __threadfence();
-                    task->destroy();
-                    global_free((void*)task);
-                    atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                } else {
+                    // Multi-warp single task: push it back as a 1-element run for
+                    // its class queue next wave, OR run inline via the full-batch
+                    // runner with n==1. We already have the ptr in s_team_ptr[0];
+                    // re-publish to the proper class queue and let a class wave run
+                    // it (keeps multi-warp construction uniform). outstanding stays
+                    // counted (no extra bump — it was counted at original submit).
+                    if (threadIdx.x == 0)
+                        ws->sm_q(shard, Executor::size_class(bs))->push(task);
+                    __syncthreads();
                 }
             }
         } else {

@@ -214,17 +214,20 @@ int main() {
     all_ok &= run_tile_case<16>("tile-16", 50000);
     all_ok &= run_tile_case<32>("tile-32", 50000);
 
-    // Multi-warp WHOLE-BLOCK team (bs==256): the whole 256-thread block is one
-    // cg::tiled_partition<256>(this_thread_block()) tile — uniform participation,
-    // sanitizer-clean (probe test A). bs in {64,128} are deferred (sub-block
-    // multi-warp tile with idle siblings is broken; needs full-batch padding).
-    all_ok &= run_tile_case<256>("team-256", 8000);
+    // Multi-warp teams (bs in {64,128,256}): full-batch teams where every tile
+    // constructs the block-collective cg::tiled_partition<bs> uniformly (real task
+    // or construct-pad). 64->4 tiles, 128->2 tiles, 256->1 tile per 256-block.
+    all_ok &= run_tile_case<64>("team-64",   16000);
+    all_ok &= run_tile_case<128>("team-128", 12000);
+    all_ok &= run_tile_case<256>("team-256",  8000);
 
     // Concurrency mix: wide tiles interleaved with a flood of BS=1 tasks. With
     // size-class routing each width drains its own queue, so a block fetches a
     // homogeneous wave per iteration and reconfigures across waves.
     all_ok &= run_mix_case<16>("mix-16", 20000, 200000);
     all_ok &= run_mix_case<32>("mix-32", 20000, 200000);
+    all_ok &= run_mix_case<64>("mix-64", 12000, 200000);
+    all_ok &= run_mix_case<128>("mix-128", 8000, 200000);
     all_ok &= run_mix_case<256>("mix-256", 4000, 200000);
 
     andes::free_global_allocator();

@@ -44,6 +44,19 @@
 #define EXECUTOR_SMEM_SIZE_DEFAULT 8192
 #endif
 
+// Width (in threads) of one logical work-stealing worker inside a physical
+// block. The persistent megakernel partitions each CUDA block of
+// ExecutorBlockSize threads into ExecutorBlockSize / WS_WORKER_WIDTH INDEPENDENT
+// workers, each of which pops + runs its own task. Default 32 (one warp): the
+// only intra-worker collective a task body can need is then warp-scoped
+// (__syncwarp / __shfl_sync), which is independent per warp — so the megakernel
+// uses NO __syncthreads() at all and workers in the same block run different
+// tasks concurrently and reform on their own schedule. Must be a power of two,
+// <= warpSize (32), and divide ExecutorBlockSize evenly.
+#ifndef WS_WORKER_WIDTH
+#define WS_WORKER_WIDTH 32
+#endif
+
 namespace andes {
 
 // Sentinel local-epoch value meaning "this worker is not inside any task"
@@ -464,10 +477,12 @@ public:
     /// its children are published, outstanding > 0 whenever any task is in
     /// flight OR queued. So this returns done ⇔ outstanding == 0.
     ///
-    /// INCREMENT 1 does not use the idle_workers gate (it is a cheap optimization
-    /// to avoid hammering the counter — correctness rests on outstanding alone);
-    /// leader spins on outstanding == 0 directly. We still announce idle / re-read
-    /// to document the protocol shape and keep idle_workers meaningful for stats.
+    /// Called PER LOGICAL WORKER (a sub-block lane group's leader), not per
+    /// block — workers exit independently. `idle_workers` is now counted in
+    /// units of logical workers; it is a cheap gate only (correctness rests on
+    /// outstanding alone), so each worker leader spinning on outstanding == 0
+    /// directly is sufficient. We still announce idle / re-read to document the
+    /// protocol shape and keep idle_workers meaningful for stats.
     __device__ bool termination_reached() {
         // Announce idle, THEN re-read outstanding (re-read after announce avoids
         // the symmetric declare-too-early race — design doc § double-check).
@@ -505,98 +520,155 @@ static_assert(ExecutorBackend<WorkStealingExecutor<>>,
     "docs/design/executor-backend-seam.md.");
 
 // ---------------------------------------------------------------------------
-// Persistent work-stealing megakernel (Phase 2 entry point) — SKELETON.
+// Persistent work-stealing megakernel (Phase 2 entry point).
 //
-// One CUDA block == one logical worker (block-collective task execution,
-// matching process_tasks_kernel's logical_tid/block_id mapping). The leader
-// (threadIdx.x == 0) drives the deque and broadcasts the popped task via smem;
-// the whole block then cooperates to run it. See design doc § Topology for the
-// pseudocode this expands.
+// SUB-BLOCK WORKERS, NO __syncthreads(). A physical CUDA block of
+// ExecutorBlockSize threads is partitioned into W = ExecutorBlockSize /
+// WS_WORKER_WIDTH INDEPENDENT logical workers, each WS_WORKER_WIDTH lanes wide
+// (default 32 = one warp). Each worker pops its OWN task from the global ring,
+// runs it across its lanes, frees it, and loops — entirely on its own schedule.
+// Workers in the same block run DIFFERENT tasks concurrently and reform without
+// ever waiting on each other.
+//
+// This is possible because the megakernel uses NO block-wide barrier:
+//   - the popped task pointer + control state are broadcast leader->lanes via
+//     __shfl_sync over the worker's own warp mask (no shared memory, no
+//     __syncthreads),
+//   - the smem allocator is sliced per worker and built with the no-__syncthreads
+//     constructor (each worker owns a disjoint smem region; intra-worker
+//     visibility is warp-scoped),
+//   - the only collective a TASK BODY may use is therefore warp-scoped
+//     (__syncwarp / __shfl_sync), which is independent per warp.
+//
+// CO-TENANCY GATE: because there is no block-wide barrier, a task body must NOT
+// call __syncthreads(). Multi-block_id tasks (block_size > 1) are the only ones
+// that would; this increment asserts block_size == 1 (the entire small-task
+// population: for_each children, recurse subtasks, single-thread transforms).
+// Multi-block_id and oversized (tpt > WS_WORKER_WIDTH) tasks are a later
+// increment (they need the "gang several workers + use warp-only sync" reform
+// path, or a CDP2 spill).
 // ---------------------------------------------------------------------------
 template <typename Executor>
 __global__ void ws_megakernel(Executor* ws) {
     using Task = typename Executor::TaskType;
 
+    constexpr uint32_t WIDTH = WS_WORKER_WIDTH;
+    static_assert(WIDTH > 0 && (WIDTH & (WIDTH - 1)) == 0,
+                  "WS_WORKER_WIDTH must be a power of two");
+    static_assert(WIDTH <= 32, "WS_WORKER_WIDTH must be <= warpSize (warp-scoped "
+                  "broadcast/sync only works within a warp)");
+    static_assert(Executor::ExecutorBlockSize % WIDTH == 0,
+                  "WS_WORKER_WIDTH must divide ExecutorBlockSize evenly");
+
     extern __shared__ uint32_t smem[];
-    __shared__ Task s_task;       ///< task popped by the leader, broadcast to block
-    __shared__ int  s_state;      ///< 0 = no work this attempt, 1 = have work, 2 = terminate
 
-    const uint32_t worker_id = blockIdx.x;
+    // Worker geometry inside this physical block.
+    const uint32_t workers_per_block = Executor::ExecutorBlockSize / WIDTH;
+    const uint32_t lane     = threadIdx.x & (WIDTH - 1);       // lane within worker
+    const uint32_t worker_in_block = threadIdx.x / WIDTH;      // which worker
+    const bool     is_leader = (lane == 0);
+    // Stable, globally-unique worker id (for future per-worker deque routing).
+    const uint32_t worker_id = blockIdx.x * workers_per_block + worker_in_block;
 
-    // One smem bump allocator per block, reset before each task run (matching
-    // process_tasks_kernel, which builds a fresh allocator per launch).
+    // Warp mask covering exactly this worker's lanes. WIDTH==32 -> full warp;
+    // narrower workers pack multiple per warp, so build the sub-mask.
+    const uint32_t base_lane = (threadIdx.x % warpSize) & ~(WIDTH - 1);
+    const uint32_t worker_mask = ((WIDTH == 32) ? 0xFFFFFFFFu
+                                                : (((1u << WIDTH) - 1u) << base_lane));
+
+    // Per-worker disjoint smem slice (so concurrent workers' bump allocators
+    // never collide). smem_bytes is the WHOLE block's dynamic smem; split it.
+    const uint32_t worker_smem_bytes = ws->smem_bytes / workers_per_block;
+    const uint32_t worker_smem_words = worker_smem_bytes / (uint32_t)sizeof(uint32_t);
+    uint32_t* const worker_smem = &smem[worker_in_block * worker_smem_words];
+
     for (;;) {
-        // ---- Leader finds work / detects termination ----
-        if (threadIdx.x == 0) {
+        // ---- Leader (lane 0) finds work / detects termination ----
+        // Result encoded in a single int so we can broadcast it with one shuffle:
+        //   2 = terminate, 1 = have work, 0 = empty-this-attempt (backoff+retry).
+        int      state = 0;
+        Task     task  = nullptr;
+        if (is_leader) {
             Task t = ws->find_work(worker_id);
-            if (t != nullptr) {
-                s_task  = t;
-                s_state = 1;
-            } else if (ws->termination_reached()) {
-                s_state = 2;
-            } else {
-                s_state = 0;  // empty this attempt but not done — spin/backoff
-            }
+            if (t != nullptr)               { task = t; state = 1; }
+            else if (ws->termination_reached()) { state = 2; }
+            else                            { state = 0; }
         }
-        __syncthreads();
-
-        int state = s_state;
-        if (state == 2) break;           // all work drained — exit together
+        // Broadcast control + pointer from the leader to this worker's lanes via
+        // warp shuffle (no shared memory, no block barrier). A 64-bit pointer
+        // needs two 32-bit shuffles.
+        state = __shfl_sync(worker_mask, state, base_lane, WIDTH);
+        if (state == 2) break;             // this worker is done (independent of peers)
         if (state == 0) {
-            // Backoff before retrying. __nanosleep keeps the SM from hammering
-            // the global counters while idle. (Bounded; no correctness role.)
-            __nanosleep(64);
-            __syncthreads();             // re-converge before next leader read
+            __nanosleep(64);               // backoff; no barrier, peers unaffected
             continue;
         }
 
-        // ---- state == 1: block-collective run of s_task ----
-        Task task = s_task;
+        // state == 1: broadcast the task pointer to all lanes of this worker.
+        {
+            unsigned long long pv = (unsigned long long)task;
+            uint32_t lo = (uint32_t)(pv & 0xFFFFFFFFull);
+            uint32_t hi = (uint32_t)(pv >> 32);
+            lo = __shfl_sync(worker_mask, lo, base_lane, WIDTH);
+            hi = __shfl_sync(worker_mask, hi, base_lane, WIDTH);
+            task = (Task)(((unsigned long long)hi << 32) | (unsigned long long)lo);
+        }
 
-        // INCREMENT 1: assume the task fits one block (its logical thread span
-        // <= ExecutorBlockSize). Oversized handling (grid-stride / CDP2 spill)
-        // is a later increment — assert here so we fail loud rather than silently
-        // under-run a big task.
         const uint32_t bs = task->block_size;
         const uint64_t total_threads_needed = (uint64_t)task->n_threads_in_task * bs;
-        andes_assert(total_threads_needed <= Executor::ExecutorBlockSize,
+
+        // CO-TENANCY GATE (see header): no block-wide barrier exists, so a task
+        // body must not __syncthreads(). block_size == 1 tasks never do. Larger
+        // / multi-block_id tasks are a later increment.
+        andes_assert(bs == 1,
+                     "ws Increment 1: task has block_size=", bs,
+                     " (>1). Multi-block_id tasks need __syncthreads(), which the "
+                     "sub-block worker model forbids; deferred to a later increment\n");
+        andes_assert(total_threads_needed <= WIDTH,
                      "ws Increment 1: task needs ", total_threads_needed,
-                     " threads but block has only ", (uint32_t)Executor::ExecutorBlockSize,
-                     " (oversized-task handling is a later increment)\n");
+                     " threads but a worker is only ", WIDTH,
+                     " lanes wide (oversized-task handling is a later increment)\n");
 
-        // Fresh smem allocator for this task (block-wide; constructor syncs).
-        auto allocator = ws->init_allocator(&smem[0], ws->smem_bytes);
+        // Fresh per-worker smem allocator. no_sync constructor: only the leader
+        // writes the header; __syncwarp publishes it to this worker's lanes
+        // (warp-scoped, independent of other workers). Cheaper + barrier-free
+        // vs the block-wide constructor.
+        if (is_leader) {
+            worker_smem[0] = 16;                 // bump pointer (after 16B header)
+            worker_smem[1] = worker_smem_bytes;  // capacity
+        }
+        __syncwarp(worker_mask);
+        smem_allocator allocator(worker_smem, worker_smem_bytes, smem_allocator_no_sync);
 
-        const uint64_t internal_tid = threadIdx.x;
-        if (internal_tid < total_threads_needed) {
-            const uint64_t logical_tid = (bs == 1) ? internal_tid : internal_tid / bs;
-            const uint64_t block_id    = (bs == 1) ? 0            : internal_tid % bs;
+        if (lane < total_threads_needed) {
+            // bs == 1 (gated above) -> logical_tid == lane, block_id == 0.
+            const uint64_t logical_tid = lane;
+            const uint64_t block_id    = 0;
             // epoch_token = 0 (no rounds). The body may submit() children, each
             // of which bumps outstanding BEFORE publishing.
             task->run(allocator, /*epoch_token=*/0, logical_tid, block_id);
         }
+        // Re-converge this worker's lanes before the leader retires the task, so
+        // every lane's submit() pushes have completed (warp-scoped only).
+        __syncwarp(worker_mask);
 
-        // All children this task spawned are now published (every participating
-        // thread returned from run(), so every submit() inside it completed its
-        // push). Fence so those publishes are visible to other workers before we
-        // decrement outstanding — this ordering is what makes outstanding==0 a
-        // safe termination authority.
-        __threadfence();
-        __syncthreads();
-
-        if (threadIdx.x == 0) {
-            // Decrement outstanding AFTER children are published (the protocol's
-            // core invariant). Then reclaim the task itself.
+        if (is_leader) {
+            // Fence so children this worker published are globally visible BEFORE
+            // we decrement outstanding — this ordering makes outstanding==0 a safe
+            // termination authority.
+            __threadfence();
             task->destroy();
             global_free((void*)task);
             // atomicSub has no 64-bit overload; subtract via two's-complement add.
             atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
         }
-        __syncthreads();
+        // No __syncwarp needed here: non-leader lanes loop back independently to
+        // the next find_work; correctness rests on the global ring + outstanding.
     }
 
-    // TODO(ws-phase2): per-worker deque drain, random-victim stealing, epoch
-    //   reclamation pass (try_reclaim), oversized-task grid-stride / CDP2 spill.
+    // TODO(ws-phase2): per-worker deque drain (route via worker_id), random-victim
+    //   stealing, epoch reclamation (try_reclaim), and the gang/reform path for
+    //   block_size>1 + oversized (tpt > WS_WORKER_WIDTH) tasks using warp-only sync.
 }
 
 }  // namespace andes

@@ -13,6 +13,9 @@ ConfigureExecutableAndes(local_vector_test local_vector_test.cu "${CMAKE_CURRENT
 ConfigureExecutableAndes(gallatin_2104_repro gallatin_2104_repro.cu "${CMAKE_CURRENT_BINARY_DIR}")
 # Compile-only check for the work-stealing Phase 0 seam + skeleton (not functional).
 ConfigureExecutableAndes(ws_compile_check ws_compile_check.cu "${CMAKE_CURRENT_BINARY_DIR}")
+# Increment 1 functional bring-up: drive WorkStealingExecutor directly (no Flow)
+# with a synthetic raw-task spawn tree; verifies the global ring + termination.
+ConfigureExecutableAndes(ws_spawn_tree_test ws_spawn_tree_test.cu "${CMAKE_CURRENT_BINARY_DIR}")
 # memory_safety_demo uses the ANDES_TRACK_ALLOCS take_snapshot / diff_against
 # API to bracket allocations. Those symbols only exist when that mode is on,
 # so only configure the target when -DANDES_TRACK_ALLOCS=ON is set. The demo

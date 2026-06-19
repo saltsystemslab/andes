@@ -51,6 +51,13 @@ namespace andes {
 // the min over ACTIVE workers only.
 static constexpr uint64_t WS_EPOCH_INACTIVE = ~0ull;
 
+// Forward declaration: WorkStealingExecutor::generate_on_device references
+// ws_megakernel<my_type> for the occupancy probe, but the kernel is defined
+// after the class (it needs the complete Executor type). Declare it here so the
+// member-template body finds the name.
+template <typename Executor>
+__global__ void ws_megakernel(Executor* ws);
+
 // ---------------------------------------------------------------------------
 // Chase-Lev work-stealing deque (one per worker).
 //
@@ -158,11 +165,26 @@ public:
     EpochRetireList*     retire_lists    = nullptr;  ///< [resident_blocks]
 
     // Global fallback MPMC queue for deque overflow + the host seed task.
-    // TODO(ws-phase2): a single lock-free MPMC ring (or reuse MultiQueue).
+    //
+    // INCREMENT 1: this single global MPMC ring is the ONLY work store — the
+    // per-worker Chase-Lev deques above are not used yet (their push/pop bodies
+    // are still stubs; stealing is deferred). Every submit() pushes here and
+    // every worker pops from here, so there is no stealing and no per-worker
+    // locality — just correct drain on a persistent grid. The deque/steal split
+    // lands in a later increment.
+    //
+    // Layout: `fallback_tail` is the producer claim counter (atomicAdd'd by
+    // push), `fallback_head` is the consumer claim counter (atomicAdd'd by pop).
+    // `fallback_ready[i]` is a per-slot publish flag: a producer writes the
+    // Task* into fallback_buf[i] FIRST, then a release fence, then sets
+    // fallback_ready[i] = 1 so a concurrent popper that already claimed slot i
+    // spins until the slot is fully written. Increment 1 assumes the ring never
+    // wraps past in-flight capacity (assert on overflow).
     Task*               fallback_buf     = nullptr;
+    int*                fallback_ready   = nullptr;  ///< [fallback_capacity] publish flags
     uint64_t            fallback_capacity = 0;
-    unsigned long long  fallback_head    = 0;
-    unsigned long long  fallback_tail    = 0;
+    unsigned long long  fallback_head    = 0;        ///< consumer claim cursor
+    unsigned long long  fallback_tail    = 0;        ///< producer claim cursor
 
     // --- termination detection (see design doc § Termination) ---
     // increment-BEFORE-publish; decrement AFTER a task's children are published.
@@ -174,27 +196,103 @@ public:
     unsigned long long* local_epoch        = nullptr;  ///< [resident_blocks], WS_EPOCH_INACTIVE when idle
 
     // =====================================================================
+    // Global MPMC ring — Increment 1's single work store (no deques/steal yet).
+    // =====================================================================
+
+    /// Producer: push a task pointer onto the global ring. Claims a slot index
+    /// (atomicAdd on the producer cursor), writes the pointer, then publishes
+    /// via a release fence + per-slot ready flag so a popper that already
+    /// claimed this index sees a fully-written slot. INCREMENT 1: assumes the
+    /// ring is large enough that the claimed index never laps an in-flight slot;
+    /// asserts on overflow (claim index >= capacity is the cheap check, since
+    /// the test sizes the ring to the whole tree's node count).
+    __device__ void fallback_push(Task t) {
+        unsigned long long idx = atomicAdd(&fallback_tail, 1ull);
+        andes_assert(idx < fallback_capacity,
+                     "ws fallback ring overflow: claimed slot ", idx,
+                     " >= capacity ", fallback_capacity,
+                     " (size the ring to the work's node count in Increment 1)\n");
+        uint64_t slot = idx % fallback_capacity;
+        fallback_buf[slot] = t;
+        // Publish: make the pointer store visible BEFORE the ready flag so a
+        // popper acquiring on ready then reading buf sees the written pointer.
+        __threadfence();
+        atomicExch(&fallback_ready[slot], 1);
+    }
+
+    /// Consumer: pop a task pointer from the global ring, or nullptr if empty.
+    /// Claims a head index only when work is available (head < tail), then
+    /// spins on the slot's ready flag (the producer may have claimed the tail
+    /// slot but not yet published it). Returns nullptr without consuming a slot
+    /// when the ring is observably empty.
+    __device__ Task fallback_pop() {
+        for (;;) {
+            unsigned long long head = atomicAdd((unsigned long long*)&fallback_head, 0ull);
+            unsigned long long tail = atomicAdd((unsigned long long*)&fallback_tail, 0ull);
+            if (head >= tail) {
+                // Observably empty — do not claim a slot.
+                return nullptr;
+            }
+            // Try to claim `head` only if it hasn't moved (another popper may
+            // have taken it). CAS keeps pops from double-claiming a slot.
+            if (atomicCAS((unsigned long long*)&fallback_head, head, head + 1ull) != head) {
+                // Lost the race for this index; retry.
+                continue;
+            }
+            uint64_t slot = head % fallback_capacity;
+            // Acquire: spin until the producer published this slot.
+            while (atomicAdd(&fallback_ready[slot], 0) == 0) {
+                __threadfence();
+            }
+            __threadfence();
+            Task t = fallback_buf[slot];
+            // Reset the ready flag so the slot can be reused if the ring wraps
+            // (Increment 1 assumes no wrap, but resetting is cheap + correct).
+            atomicExch(&fallback_ready[slot], 0);
+            return t;
+        }
+    }
+
+    // =====================================================================
     // Device-side front-end surface (the ExecutorBackend contract).
     // =====================================================================
 
     /// Make `t` runnable. `epoch_token` is ignored (no rounds) — accepted only
     /// to match the front-end's submit(task, round) call shape so operation
-    /// run() bodies need no edits. Pushes onto the calling worker's deque
-    /// bottom; spills to the fallback queue on overflow.
-    /// TODO(ws-phase2): increment outstanding_tasks BEFORE publishing (the
-    ///   parent does the +N atomicAdd before its pushes — see termination
-    ///   protocol). Identify the calling worker_id (blockIdx.x of the
-    ///   megakernel) and push to deques[worker_id].
-    __device__ void submit(Task /*t*/, uint32_t /*epoch_token*/) {
-        // TODO: deques[worker_id].push_bottom(t) or fallback enqueue.
+    /// run() bodies need no edits.
+    ///
+    /// TERMINATION (see design doc § Termination, increment-before-publish):
+    /// bumps outstanding_tasks BEFORE the task pointer becomes visible in the
+    /// ring, so a worker that observes an empty ring and re-reads outstanding
+    /// can never miss an in-flight task. The parent's own decrement happens
+    /// AFTER all its children are published (done by the megakernel loop, not
+    /// here).
+    ///
+    /// INCREMENT 1: pushes to the single global ring (no per-worker deque, no
+    /// stealing). worker_id / deque routing is a later increment.
+    __device__ void submit(Task t, uint32_t /*epoch_token*/) {
+        andes_assert(t != nullptr, "ws submit: null task\n");
+        atomicAdd(&outstanding_tasks, 1ull);  // increment BEFORE publish
+        fallback_push(t);                      // publish (release fence inside)
     }
 
     /// Task not ready (unresolved future input). Re-attempted later; counts as
     /// outstanding until resolved or cancelled (deadlock-breaker: cancel the
     /// whole pending set if a full pass makes zero progress — design doc).
-    /// TODO(ws-phase2): enqueue onto the global pending/re-try structure.
-    __device__ void defer(Task /*t*/) {
-        // TODO: implement.
+    ///
+    /// INCREMENT 1: the synthetic spawn-tree test has no future-blocked tasks,
+    /// so this is the minimal "re-enqueue, stay outstanding" path. The megakernel
+    /// loop decrements outstanding for EVERY task it runs (including this one)
+    /// once run() returns, so to keep a deferred task counted we re-bump
+    /// outstanding here BEFORE re-publishing — net effect: the deferred task
+    /// stays outstanding exactly once across the defer→rerun cycle, matching the
+    /// increment-before-publish invariant. The proper pending/re-try structure +
+    /// zero-progress deadlock-breaker is a later increment (design doc §
+    /// Termination, deferred tasks).
+    __device__ void defer(Task t) {
+        andes_assert(t != nullptr, "ws defer: null task\n");
+        atomicAdd(&outstanding_tasks, 1ull);  // re-arm; megakernel will sub 1 for this run
+        fallback_push(t);                      // publish (release fence inside)
     }
 
     /// Retire `p` for reclamation after `grace` epochs. Replaces the bulk-sync
@@ -203,8 +301,22 @@ public:
     /// TODO(ws-phase2): retire_lists[worker_id].retire(p, global_epoch + grace).
     ///   The 16-byte-alignment trick is dropped (epoch stored explicitly); keep
     ///   the alignment assert only as a cheap sanity check.
+    ///
+    /// INCREMENT 1: epoch-based reclamation is NOT implemented yet, so this
+    /// LEAKS by design (no-op). The synthetic spawn-tree test frees its task
+    /// nodes itself (the megakernel destroy()s + global_free()s each task after
+    /// it runs); defer_free is only exercised by the Flow operators, which are
+    /// not wired to this backend in Increment 1. Reclamation is a later
+    /// increment.
     __device__ void defer_free(void* /*p*/, uint32_t /*grace*/ = 0) {
-        // TODO: implement.
+        // TODO(ws-phase2): retire into per-worker EBR list. Increment 1 leaks.
+    }
+
+    /// Shared-memory allocator factory — mirrors Executor::init_allocator so the
+    /// megakernel constructs the same per-block bump allocator process_tasks_kernel
+    /// hands every task body.
+    __device__ smem_allocator init_allocator(uint32_t* smem, uint32_t n_bytes_smem) {
+        return smem_allocator(smem, n_bytes_smem);
     }
 
     // =====================================================================
@@ -230,51 +342,145 @@ public:
 
     __host__ static Builder builder() { return Builder{}; }
 
-    // TODO(ws-phase2): allocate deques/retire_lists/fallback/local_epoch on
-    //   device, probe num_sms, default resident_blocks to 2*num_sms capped by
-    //   the megakernel's measured occupancy, move_to_device, register for atexit.
-    __host__ static my_type* generate_on_device(uint32_t /*resident_blocks*/,
+    // INCREMENT 1: allocate ONLY the global ring + counters. The per-worker
+    // Chase-Lev deques, retire lists, and local_epoch array are deferred (they
+    // stay nullptr; their ops are still stubs). Probe num_sms, default
+    // resident_blocks to min(2*num_sms, occupancy*num_sms), zero the ring,
+    // move the struct to device (mirrors Executor::generate_on_device's
+    // get_host_version / move_to_device pattern).
+    //
+    // TODO(ws-phase2): also allocate deques/retire_lists/local_epoch and
+    //   register for atexit reclamation.
+    __host__ static my_type* generate_on_device(uint32_t resident_blocks,
                                                  uint64_t /*deque_capacity*/,
-                                                 uint64_t /*fallback_capacity*/,
-                                                 uint32_t /*smem_bytes*/ = EXECUTOR_SMEM_SIZE_DEFAULT) {
-        // TODO: implement. Skeleton returns nullptr.
-        return nullptr;
+                                                 uint64_t fallback_capacity,
+                                                 uint32_t smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT) {
+
+        my_type* host_version = gpu_error::get_host_version();
+
+        int device = 0;
+        cudaGetDevice(&device);
+        int sm_count = 0;
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
+        host_version->num_sms = (uint32_t)sm_count;
+
+        // Default R = min(2*num_SMs, measured occupancy * num_SMs). The megakernel
+        // is persistent, so we must NOT launch more blocks than can be co-resident
+        // (an over-subscribed grid would deadlock: a not-yet-resident worker block
+        // can hold a task another resident block is blocked waiting on). See design
+        // doc § Occupancy.
+        if (resident_blocks == 0) {
+            int max_active_per_sm = 0;
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &max_active_per_sm, ws_megakernel<my_type>,
+                (int)ExecutorBlockSize, (size_t)smem_bytes);
+            uint32_t occ_cap = (uint32_t)max_active_per_sm * host_version->num_sms;
+            uint32_t two_x   = 2u * host_version->num_sms;
+            resident_blocks  = (two_x < occ_cap) ? two_x : occ_cap;
+            if (resident_blocks == 0) resident_blocks = host_version->num_sms;  // floor
+        }
+        host_version->resident_blocks = resident_blocks;
+        host_version->smem_bytes      = smem_bytes;
+
+        // Global ring + per-slot publish flags + counters (counters live in the
+        // struct itself, zeroed by get_host_version's cudaMemset).
+        host_version->fallback_capacity = fallback_capacity;
+        cudaMalloc(&host_version->fallback_buf,   sizeof(Task) * fallback_capacity);
+        cudaMalloc(&host_version->fallback_ready, sizeof(int)  * fallback_capacity);
+        cudaMemset(host_version->fallback_buf,   0, sizeof(Task) * fallback_capacity);
+        cudaMemset(host_version->fallback_ready, 0, sizeof(int)  * fallback_capacity);
+        host_version->fallback_head    = 0;
+        host_version->fallback_tail    = 0;
+        host_version->outstanding_tasks = 0;
+        host_version->idle_workers      = 0;
+        host_version->global_epoch      = 0;
+
+        // Deferred for Increment 1.
+        host_version->deques       = nullptr;
+        host_version->retire_lists = nullptr;
+        host_version->local_epoch  = nullptr;
+
+        auto* device_version = gpu_error::move_to_device(host_version);
+        return device_version;
     }
 
-    // TODO(ws-phase2): free all device allocations.
-    __host__ static void free_on_device(my_type* /*device_version*/) {
-        // TODO: implement.
+    // INCREMENT 1: free the ring + counters; deques/retire_lists/local_epoch
+    // were never allocated. TODO(ws-phase2): free those too.
+    __host__ static void free_on_device(my_type* device_version) {
+        my_type* host_version = gpu_error::move_to_host(device_version);
+        cudaFree(host_version->fallback_buf);
+        cudaFree(host_version->fallback_ready);
+        cudaFreeHost(host_version);
     }
 
     /// Host entry: launch the persistent megakernel and block until all work
     /// drains. Same signature as Executor::launch_tasks() (seam requirement).
-    /// TODO(ws-phase2): launch ws_megakernel<<<resident_blocks, ExecutorBlockSize,
-    ///   smem_bytes>>>(this); cudaDeviceSynchronize(); finalize_all() handles.
+    /// INCREMENT 1: a single persistent launch; no per-round relaunch, no Flow
+    /// handle finalization (Flow integration is a later increment).
     __host__ void launch_tasks() {
-        // TODO: implement.
+        // NOTE: `this` is a DEVICE pointer here (generate_on_device returns the
+        // device copy), matching Executor::launch_tasks()'s convention.
+        ws_megakernel<my_type><<<resident_blocks_host(), ExecutorBlockSize, smem_bytes_host()>>>(this);
+
+        cudaDeviceSynchronize();
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            printf("WorkStealingExecutor launch error: %s\n", cudaGetErrorString(err));
+        }
+    }
+
+    // launch_tasks() runs on `this` as a DEVICE pointer, so it cannot read
+    // resident_blocks / smem_bytes directly. Read them back from device memory.
+    __host__ uint32_t resident_blocks_host() const {
+        uint32_t v = 0;
+        cudaMemcpy(&v, &this->resident_blocks, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        return v;
+    }
+    __host__ uint32_t smem_bytes_host() const {
+        uint32_t v = 0;
+        cudaMemcpy(&v, &this->smem_bytes, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        return v;
     }
 
     // =====================================================================
     // Internal device helpers used by the megakernel (stubs).
     // =====================================================================
 
-    /// Try to find work: own deque bottom first (LIFO), then steal from a
-    /// random victim's top (FIFO). Returns nullptr if none found this attempt.
-    /// TODO(ws-phase2): random victim selection + bounded steal sweep.
+    /// Try to find work. INCREMENT 1: just pop from the single global ring (no
+    /// per-worker deque, no stealing). TODO(ws-phase2): own deque bottom first
+    /// (LIFO), then random-victim steal from the top (FIFO).
     __device__ Task find_work(uint32_t /*worker_id*/) {
-        // TODO: implement.
-        return nullptr;
+        return fallback_pop();
     }
 
-    /// Has the whole flow terminated? See design doc § Termination — the
-    /// authority is outstanding_tasks == 0 (decremented strictly after children
-    /// are published), gated by idle_workers == resident_blocks. A worker
-    /// announcing idle must re-read outstanding AFTER the announce to avoid the
-    /// declare-too-early race.
-    /// TODO(ws-phase2): implement the increment-before-publish protocol.
+    /// Has the whole flow terminated? See design doc § Termination. The
+    /// AUTHORITY is outstanding_tasks == 0 (decremented strictly AFTER a task's
+    /// children are published). A worker that finds no work calls this; it
+    /// returns true only when no work can ever appear again.
+    ///
+    /// Race it closes (declare-too-early): a worker sees the ring empty, but a
+    /// peer is mid-run and about to publish children. Because submit() bumps
+    /// outstanding BEFORE publishing and the runner decrements only AFTER all
+    /// its children are published, outstanding > 0 whenever any task is in
+    /// flight OR queued. So this returns done ⇔ outstanding == 0.
+    ///
+    /// INCREMENT 1 does not use the idle_workers gate (it is a cheap optimization
+    /// to avoid hammering the counter — correctness rests on outstanding alone);
+    /// leader spins on outstanding == 0 directly. We still announce idle / re-read
+    /// to document the protocol shape and keep idle_workers meaningful for stats.
     __device__ bool termination_reached() {
-        // TODO: implement.
-        return true;  // skeleton: pretend done so a stray launch can't hang.
+        // Announce idle, THEN re-read outstanding (re-read after announce avoids
+        // the symmetric declare-too-early race — design doc § double-check).
+        atomicAdd(&idle_workers, 1);
+        __threadfence();
+        unsigned long long out = atomicAdd((unsigned long long*)&outstanding_tasks, 0ull);
+        if (out == 0ull) {
+            // Truly done: every task ran and decremented; nothing can republish.
+            return true;
+        }
+        // Work still outstanding — back out of idle and keep spinning/stealing.
+        atomicSub(&idle_workers, 1);
+        return false;
     }
 
     /// Reclamation pass: compute safe_epoch = min over active workers of
@@ -308,34 +514,89 @@ static_assert(ExecutorBackend<WorkStealingExecutor<>>,
 // pseudocode this expands.
 // ---------------------------------------------------------------------------
 template <typename Executor>
-__global__ void ws_megakernel(Executor* /*ws*/) {
-    // extern __shared__ uint32_t smem[];
-    // __shared__ typename Executor::TaskType s_task;
-    // __shared__ int s_have_work;
-    // uint32_t worker_id = blockIdx.x;
-    //
-    // for (;;) {
-    //   if (threadIdx.x == 0) {
-    //     auto t = ws->find_work(worker_id);
-    //     s_task = t; s_have_work = (t != nullptr);
-    //   }
-    //   __syncthreads();
-    //   if (s_have_work) {
-    //     // publish local_epoch = global_epoch (enter critical section)
-    //     // run block-collective: grid-stride over logical_tid if the task
-    //     //   needs more threads than this block has (oversized-task option 1);
-    //     //   spill huge tasks to a CDP2 child launch (option 2).
-    //     // s_task->run(allocator, /*epoch_token=*/0, logical_tid, block_id);
-    //     // decrement outstanding_tasks AFTER children published.
-    //     // local_epoch = WS_EPOCH_INACTIVE; ws->try_reclaim();
-    //   } else {
-    //     if (ws->termination_reached()) break;
-    //     // backoff(); then retry steal.
-    //   }
-    //   __syncthreads();
-    // }
-    //
-    // TODO(ws-phase2): implement the loop above.
+__global__ void ws_megakernel(Executor* ws) {
+    using Task = typename Executor::TaskType;
+
+    extern __shared__ uint32_t smem[];
+    __shared__ Task s_task;       ///< task popped by the leader, broadcast to block
+    __shared__ int  s_state;      ///< 0 = no work this attempt, 1 = have work, 2 = terminate
+
+    const uint32_t worker_id = blockIdx.x;
+
+    // One smem bump allocator per block, reset before each task run (matching
+    // process_tasks_kernel, which builds a fresh allocator per launch).
+    for (;;) {
+        // ---- Leader finds work / detects termination ----
+        if (threadIdx.x == 0) {
+            Task t = ws->find_work(worker_id);
+            if (t != nullptr) {
+                s_task  = t;
+                s_state = 1;
+            } else if (ws->termination_reached()) {
+                s_state = 2;
+            } else {
+                s_state = 0;  // empty this attempt but not done — spin/backoff
+            }
+        }
+        __syncthreads();
+
+        int state = s_state;
+        if (state == 2) break;           // all work drained — exit together
+        if (state == 0) {
+            // Backoff before retrying. __nanosleep keeps the SM from hammering
+            // the global counters while idle. (Bounded; no correctness role.)
+            __nanosleep(64);
+            __syncthreads();             // re-converge before next leader read
+            continue;
+        }
+
+        // ---- state == 1: block-collective run of s_task ----
+        Task task = s_task;
+
+        // INCREMENT 1: assume the task fits one block (its logical thread span
+        // <= ExecutorBlockSize). Oversized handling (grid-stride / CDP2 spill)
+        // is a later increment — assert here so we fail loud rather than silently
+        // under-run a big task.
+        const uint32_t bs = task->block_size;
+        const uint64_t total_threads_needed = (uint64_t)task->n_threads_in_task * bs;
+        andes_assert(total_threads_needed <= Executor::ExecutorBlockSize,
+                     "ws Increment 1: task needs ", total_threads_needed,
+                     " threads but block has only ", (uint32_t)Executor::ExecutorBlockSize,
+                     " (oversized-task handling is a later increment)\n");
+
+        // Fresh smem allocator for this task (block-wide; constructor syncs).
+        auto allocator = ws->init_allocator(&smem[0], ws->smem_bytes);
+
+        const uint64_t internal_tid = threadIdx.x;
+        if (internal_tid < total_threads_needed) {
+            const uint64_t logical_tid = (bs == 1) ? internal_tid : internal_tid / bs;
+            const uint64_t block_id    = (bs == 1) ? 0            : internal_tid % bs;
+            // epoch_token = 0 (no rounds). The body may submit() children, each
+            // of which bumps outstanding BEFORE publishing.
+            task->run(allocator, /*epoch_token=*/0, logical_tid, block_id);
+        }
+
+        // All children this task spawned are now published (every participating
+        // thread returned from run(), so every submit() inside it completed its
+        // push). Fence so those publishes are visible to other workers before we
+        // decrement outstanding — this ordering is what makes outstanding==0 a
+        // safe termination authority.
+        __threadfence();
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            // Decrement outstanding AFTER children are published (the protocol's
+            // core invariant). Then reclaim the task itself.
+            task->destroy();
+            global_free((void*)task);
+            // atomicSub has no 64-bit overload; subtract via two's-complement add.
+            atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+        }
+        __syncthreads();
+    }
+
+    // TODO(ws-phase2): per-worker deque drain, random-victim stealing, epoch
+    //   reclamation pass (try_reclaim), oversized-task grid-stride / CDP2 spill.
 }
 
 }  // namespace andes

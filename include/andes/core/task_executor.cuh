@@ -956,6 +956,10 @@ public:
     // ANDES_STATS reads via offsetof — is unchanged.
     static constexpr uint32_t kStealMaxQueues = 16;
     RoundStealCursor steal_cursors[3][kStealMaxQueues];
+    // Element-level cursor for the fused typed_reduce_kernel (single-wide-task
+    // fast path). Indexed [round % 3] to match the rotation; zeroed by
+    // launch_custom_kernel before each typed-reduce launch.
+    unsigned long long fast_reduce_cursor[3];
 #endif
 
 #ifdef ANDES_STATS

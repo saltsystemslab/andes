@@ -1009,7 +1009,7 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
 }
 
 template<typename KArgs, typename ExecutorType>
-__global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, uint32_t n_blocks_launched) {
+__global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, uint32_t n_blocks_launched, unsigned long long* steal_cursor) {
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t N_HOLDERS = HCT::num_holders;
     using reducer_wrapper_type = typename HCT::template holder_at<N_HOLDERS - 1>::lambda_type;
@@ -1038,7 +1038,28 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     uint32_t local_task_id = threadIdx.x / BS;
     uint32_t block_rank = threadIdx.x % BS;
 
+#ifdef ANDES_INTRA_ROUND_STEAL
+    // Element-level work stealing: blocks self-schedule by atomically claiming
+    // the next chunk of tasks_per_cuda_block logical tasks from a shared cursor,
+    // instead of a fixed grid-stride. Balances skewed per-element work (e.g.
+    // tricount's per-edge deg(u)+deg(v)), where a static stride can hand one
+    // block a cluster of heavy elements while others finish and idle. Block-
+    // uniform: thread 0 claims + broadcasts via smem. The reduction is one
+    // commit per block AFTER the loop and is order-independent, so the result
+    // is identical to the static mapping.
+    __shared__ unsigned long long s_steal_base;
+    auto claim_next = [&]() -> uint64_t {
+        if (threadIdx.x == 0)
+            s_steal_base = atomicAdd(steal_cursor, (unsigned long long)tasks_per_cuda_block);
+        __syncthreads();
+        uint64_t b = s_steal_base;
+        __syncthreads();   // guard s_steal_base against the next claim's overwrite
+        return b;
+    };
+    for (uint64_t base = claim_next(); base < n_logical_tasks; base = claim_next()) {
+#else
     for (uint64_t base = blockIdx.x * tasks_per_cuda_block; base < n_logical_tasks; base += gridDim.x * tasks_per_cuda_block) {
+#endif
         uint64_t logical_tid = base + local_task_id;
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
         if (valid) {
@@ -1244,8 +1265,17 @@ struct FlowTask : public GpuTaskBase {
 #else
             uint32_t total_smem = smem_bytes;
 #endif
+#ifdef ANDES_INTRA_ROUND_STEAL
+            // Element-level work stealing: zero this round-slot's cursor; the
+            // kernel's blocks self-schedule chunks off it instead of grid-stride.
+            unsigned long long* fr_cursor = &executor->fast_reduce_cursor[round % 3];
+            *fr_cursor = 0;
+            __threadfence();
+#else
+            unsigned long long* fr_cursor = nullptr;
+#endif
             typed_reduce_kernel<KArgs, executor_type><<<capped_blocks, block_sz, total_smem, cudaStreamFireAndForget>>>(
-                kargs, executor, n_logical_tasks, capped_blocks);
+                kargs, executor, n_logical_tasks, capped_blocks, fr_cursor);
             ANDES_STATS_INC(stats_cdp_launches);
 
             if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {

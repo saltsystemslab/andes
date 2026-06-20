@@ -3539,7 +3539,7 @@ public:
                 // REDUCE must be the last operation in its fused group
                 static_assert(Index + 1 >= num_holders,
                              "REDUCE must be the last operation in a fused group");
-                
+
                 // Get reducer from task
                 using reducer_type = std::decay_t<decltype(holder.lambda)>;
                 

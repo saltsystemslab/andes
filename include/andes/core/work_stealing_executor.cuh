@@ -274,6 +274,15 @@ public:
     unsigned long long  outstanding_tasks = 0;
     int                 idle_workers       = 0;
 
+    // In-flight RUNNABLE tasks: bumped when a worker CLAIMS a runnable task to
+    // run, decremented after the task's run() returns. Distinct from outstanding
+    // (which also counts queued + pending). The pending drain must wait for true
+    // QUIESCENCE of the runnable frontier — rings empty AND no task mid-run — so a
+    // reduce EXTRACT in the pending queue is popped only after every surviving
+    // contributor of the current wave has finished accumulating. (Rings going
+    // empty isn't enough: a just-popped contributor task is still running.)
+    unsigned long long  running_tasks      = 0;
+
     // --- epoch-based reclamation (deferred; nullptr for now) ---
     unsigned long long  global_epoch      = 0;
     unsigned long long* local_epoch        = nullptr;
@@ -551,6 +560,22 @@ public:
     /// drains. Same signature + post-drain finalization as Executor::launch_tasks()
     /// so the Flow front-end's result-handle path works unchanged.
     __host__ void launch_tasks() {
+        // The megakernel is a single persistent kernel whose per-thread frame is
+        // the UNION of the scheduler wave loop + every run path + the inlined
+        // task->run template recursion (execute_chain -> createNextTask -> gallatin
+        // malloc). That deep chain overflows the default device stack (memcheck:
+        // "Stack overflow" in gallatin malloc under createNextTask). The bulk-sync
+        // controller stays small because it's a tiny kernel; the megakernel needs a
+        // bigger per-thread stack. Raise it before the launch. (Idempotent; restored
+        // value persists for the process — fine for a flow-at-a-time driver.)
+        // TODO(ws-perf): the real fix is dispatching task->run via run_direct so the
+        //   heavy template body isn't inlined into the megakernel frame (design doc
+        //   § Occupancy) — this stack bump is the immediate unblock.
+        size_t cur = 0;
+        cudaDeviceGetLimit(&cur, cudaLimitStackSize);
+        const size_t want = 32 * 1024;  // 32 KB/thread
+        if (cur < want) cudaDeviceSetLimit(cudaLimitStackSize, want);
+
         // NOTE: `this` is a DEVICE pointer here (generate_on_device returns the
         // device copy), matching Executor::launch_tasks()'s convention.
         ws_megakernel<my_type><<<resident_blocks_host(), ExecutorBlockSize, smem_bytes_host()>>>(this);
@@ -633,17 +658,26 @@ public:
     __device__ WSRing<Task>* find_work_bulk(uint32_t shard, uint32_t home_class,
                                             unsigned long long* base, uint32_t* n,
                                             uint32_t* out_cls) {
+        // Mark a successful claim of `cnt` tasks as IN-FLIGHT before returning, so
+        // the pending drain's quiescence gate (running_tasks==0) can't fire while
+        // this block is about to run them. The claiming thread bumps running_tasks
+        // immediately after the ring head advanced (same thread, fenced) and before
+        // it can go idle; the run phase decrements one per task after run().
+        auto mark_running = [&](uint32_t cnt) {
+            atomicAdd((unsigned long long*)&running_tasks, (unsigned long long)cnt);
+            __threadfence();
+        };
         WSRing<Task>* r;
         // 1. local home class
         r = sm_q(shard, home_class);
         *base = r->bulk_claim(want_for_class(home_class), n);
-        if (*n > 0) { *out_cls = home_class; return r; }
+        if (*n > 0) { mark_running(*n); *out_cls = home_class; return r; }
         // 2. local other classes
         for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c) {
             if (c == home_class) continue;
             r = sm_q(shard, c);
             *base = r->bulk_claim(want_for_class(c), n);
-            if (*n > 0) { *out_cls = c; return r; }
+            if (*n > 0) { mark_running(*n); *out_cls = c; return r; }
         }
         // 3. intake — claim ONE task; its block_size defines the wave's class.
         //    (Intake holds mixed sizes; claiming 1 keeps the wave homogeneous.
@@ -658,6 +692,7 @@ public:
                 // the class is derived by the run phase from the task itself for
                 // the single-task intake path. Encode cls = WS_N_SIZE_CLASSES to
                 // signal "intake: read bs from the task".
+                mark_running(*n);
                 *base = ibase;
                 *out_cls = WS_N_SIZE_CLASSES;  // sentinel: derive width from task
                 return &intake;
@@ -669,7 +704,7 @@ public:
             uint32_t w = want_for_class(home_class);
             r = sm_q(victim, home_class);
             *base = r->bulk_steal((w > 1u) ? (w >> 1) : 1u, n);
-            if (*n > 0) { *out_cls = home_class; return r; }
+            if (*n > 0) { mark_running(*n); *out_cls = home_class; return r; }
         }
         // 5. peer steal, OTHER classes (last resort — block reconfigures width)
         for (uint32_t i = 1; i < num_sms; ++i) {
@@ -679,7 +714,7 @@ public:
                 uint32_t w = want_for_class(c);
                 r = sm_q(victim, c);
                 *base = r->bulk_steal((w > 1u) ? (w >> 1) : 1u, n);
-                if (*n > 0) { *out_cls = c; return r; }
+                if (*n > 0) { mark_running(*n); *out_cls = c; return r; }
             }
         }
         *n = 0;
@@ -740,11 +775,21 @@ public:
     /// blocked) fires the skip-cancel CLOSE pass — the deadlock-breaker. Returns
     /// true if it did any work (caller should re-loop rather than terminate).
     __device__ bool drain_pending(uint32_t shard) {
-        // Only drain when runnable work is exhausted (so no task can still be
-        // accumulating into a reducer an EXTRACT is waiting on).
+        // Only drain at true QUIESCENCE of the runnable frontier: rings empty AND
+        // no task mid-run. A just-popped contributor task is still accumulating
+        // into its reducer even though the rings look empty, so an EXTRACT popped
+        // now would read a partial result — gate on running_tasks==0 too.
         if (!runnable_empty()) return false;
+        if (atomicAdd((unsigned long long*)&running_tasks, 0ull) != 0ull) return false;
         // Single-coordinator election (lock-free; losers back off + retry).
         if (atomicCAS(&drain_in_progress, 0u, 1u) != 0u) return false;
+        // Re-check quiescence after winning the election — a task could have been
+        // claimed (running_tasks++) between our check and the CAS. If so, back out.
+        if (!runnable_empty() ||
+            atomicAdd((unsigned long long*)&running_tasks, 0ull) != 0ull) {
+            atomicExch(&drain_in_progress, 0u);
+            return false;
+        }
 
         uint32_t active = atomicAdd(&pending_active, 0u);
         WSRing<Task>* snap = &pending[active];
@@ -974,6 +1019,7 @@ __device__ __forceinline__ void ws_run_mw_class(Executor* ws, WSRing<typename Ex
             task->destroy();
             global_free((void*)task);
             atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+            atomicAdd(&ws->running_tasks,     (unsigned long long)(-1));
         }
         __syncthreads();                             // order retire before next ptr write
     }
@@ -1080,14 +1126,13 @@ __global__ void ws_megakernel(Executor* ws) {
                 const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
                 for (uint32_t k = threadIdx.x; k < n; k += BLK) {
                     Task task = ring->read_claimed(base + k);
-                    // READINESS GATE: a deferred task whose future input isn't
-                    // resolved yet must NOT run — re-queue it and retry later
-                    // (mirrors the bulk-sync holder-queue drain). It's still
-                    // counted in outstanding (defer bumped it), so re-pushing
-                    // without a fresh bump keeps the count exactly-once across the
-                    // retry; we do NOT decrement here since the task didn't run.
+                    // READINESS GATE: a future-blocked task must NOT run — move it
+                    // to the PENDING store (not re-pushed to the runnable ring, so
+                    // it isn't busy-polled). It stays counted in outstanding; we
+                    // release its in-flight count here since it won't run now.
                     if (!task->ready()) {
-                        ws->sm_q(shard, 0)->push(task);
+                        ws->pending[atomicAdd(&ws->pending_active, 0u)].push(task);
+                        atomicAdd(&ws->running_tasks, (unsigned long long)(-1));
                         continue;
                     }
                     ws_run_bs1_task(task, &smem[threadIdx.x * tsw], tsb);
@@ -1095,6 +1140,7 @@ __global__ void ws_megakernel(Executor* ws) {
                     task->destroy();
                     global_free((void*)task);
                     atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                    atomicAdd(&ws->running_tasks,    (unsigned long long)(-1));
                 }
             } else if (cls < N_CLS && Executor::width_of_class(cls) <= WS_WORKER_WIDTH) {
                 // ---- Sub-warp classes (bs in {2..32}): packed sub-warp tiles ----
@@ -1124,6 +1170,7 @@ __global__ void ws_megakernel(Executor* ws) {
                             task->destroy();
                             global_free((void*)task);
                             atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                            atomicAdd(&ws->running_tasks,     (unsigned long long)(-1));
                         }
                     }
                     __syncthreads();                              // re-converge before next ptr write
@@ -1163,6 +1210,7 @@ __global__ void ws_megakernel(Executor* ws) {
                         task->destroy();
                         global_free((void*)task);
                         atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                        atomicAdd(&ws->running_tasks,     (unsigned long long)(-1));
                     }
                 } else {
                     // Multi-warp single task: push it back as a 1-element run for
@@ -1170,9 +1218,12 @@ __global__ void ws_megakernel(Executor* ws) {
                     // runner with n==1. We already have the ptr in s_team_ptr[0];
                     // re-publish to the proper class queue and let a class wave run
                     // it (keeps multi-warp construction uniform). outstanding stays
-                    // counted (no extra bump — it was counted at original submit).
-                    if (threadIdx.x == 0)
+                    // counted (no extra bump — it was counted at original submit);
+                    // release the in-flight count (it'll be re-bumped on re-claim).
+                    if (threadIdx.x == 0) {
                         ws->sm_q(shard, Executor::size_class(bs))->push(task);
+                        atomicAdd(&ws->running_tasks, (unsigned long long)(-1));
+                    }
                     __syncthreads();
                 }
             }

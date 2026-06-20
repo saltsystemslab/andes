@@ -29,11 +29,13 @@ struct GenN {
     __device__ DIMS<1> operator()(Ctx&, int) const { return DIMS<1>(n); }
 };
 
-// transform: map child index -> its 1-based value (idx in [0,n)).
+// transform: map child index -> its 1-based value. The for_each iteration index
+// is the CONTEXT's task id (ctx.get_task_id()), NOT the lambda's value arg (the
+// seed) — matching how the real reducer tests' GetTid functor works.
 struct IndexPlus1 {
     template <typename Ctx>
-    __device__ CudaTuple<uint64_t> operator()(Ctx&, int idx) const {
-        return wrap((uint64_t)idx + 1);
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, int /*seed*/) const {
+        return wrap((uint64_t)ctx.get_task_id() + 1);
     }
 };
 

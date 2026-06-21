@@ -73,6 +73,12 @@ static constexpr uint64_t WS_EPOCH_INACTIVE = ~0ull;
 template <typename Executor>
 __global__ void ws_megakernel(Executor* ws);
 
+// Drains the executor's deferred-free queue: grid-strides [head, tail) and
+// global_free()s every pointer. Launched after the megakernel returns (the WS
+// region's end boundary), so all defer_free'd scratch is reclaimed in bulk.
+template <typename Executor>
+__global__ void ws_free_drain_kernel(Executor* ws);
+
 // ---------------------------------------------------------------------------
 // Wide-for_each PIECEMEAL DEQUEUE (peek-head model).
 //
@@ -335,6 +341,17 @@ public:
     WSRing<Task>*       sm_queues = nullptr;   ///< [num_sms * WS_N_SIZE_CLASSES]
     WSRing<Task>        intake;                 ///< global overflow / host seed
 
+    // --- deferred-free queue (WS region reclamation) --------------------------
+    // The bulk-sync executor's defer_free uses a round-keyed grace counter to
+    // reclaim per-task scratch at a round boundary. The WS executor has NO rounds
+    // — one persistent launch with a clear END boundary (launch_tasks returns
+    // after the grid drains). So defer_free just appends the pointer here and a
+    // single drain kernel global_free()s every entry at the end of the WS region.
+    // No epochs, no grace, no per-task hot-path reclamation: memory accumulates
+    // for the duration of one launch (bounded by peak live scratch) and is freed
+    // in bulk afterward. `grace` is accepted (ABI) but ignored.
+    WSRing<Task>        free_queue;            ///< deferred frees; drained post-megakernel
+
     // --- PENDING (future-blocked) store — HolderQueue analogue (Phase 4) -----
     // A task whose run() can't proceed yet (unresolved future input, or a reduce
     // EXTRACT waiting on its contributor count) lives HERE, separate from the
@@ -504,21 +521,18 @@ public:
         pending[atomicAdd(&pending_active, 0u)].push(t);
     }
 
-    /// Retire `p` for reclamation after `grace` epochs. Replaces the bulk-sync
-    /// round-keyed free queue. `grace` maps the old `rounds_remaining` directly
-    /// to an epoch delta ("free no earlier than `grace` epochs from now").
-    /// TODO(ws-phase2): retire_lists[worker_id].retire(p, global_epoch + grace).
-    ///   The 16-byte-alignment trick is dropped (epoch stored explicitly); keep
-    ///   the alignment assert only as a cheap sanity check.
-    ///
-    /// INCREMENT 1: epoch-based reclamation is NOT implemented yet, so this
-    /// LEAKS by design (no-op). The synthetic spawn-tree test frees its task
-    /// nodes itself (the megakernel destroy()s + global_free()s each task after
-    /// it runs); defer_free is only exercised by the Flow operators, which are
-    /// not wired to this backend in Increment 1. Reclamation is a later
-    /// increment.
-    __device__ void defer_free(void* /*p*/, uint32_t /*grace*/ = 0) {
-        // TODO(ws-phase2): retire into per-worker EBR list. Increment 1 leaks.
+    /// Retire `p` for reclamation. The WS executor has no rounds, so the bulk-
+    /// sync `grace`/rounds_remaining semantics collapse to "free at the end of the
+    /// WS region": append `p` to the free_queue; a single drain kernel
+    /// (ws_free_drain_kernel) global_free()s every entry after the megakernel
+    /// returns. `grace` is accepted for ABI compatibility with the front-end's
+    /// defer_free(p, rounds) call shape but is IGNORED (no per-task round timing
+    /// to honor). Safe because every defer_free'd pointer (aggregate phase scratch,
+    /// per-leaf vectors, etc.) only needs to outlive the flow, which the
+    /// end-of-region drain guarantees. nullptr is dropped.
+    __device__ void defer_free(void* p, uint32_t /*grace*/ = 0) {
+        if (p == nullptr) return;
+        free_queue.push(reinterpret_cast<Task>(p));
     }
 
     /// Shared-memory allocator factory — mirrors Executor::init_allocator so the
@@ -655,6 +669,17 @@ public:
         cudaMalloc(&host_version->wide_pool, sizeof(WideTaskDesc) * host_version->wide_pool_cap);
         cudaMemset(host_version->wide_pool, 0, sizeof(WideTaskDesc) * host_version->wide_pool_cap);
 
+        // Deferred-free queue: holds every defer_free'd pointer; drained (global_free
+        // each) by ws_free_drain_kernel after the megakernel returns. Sized to intake
+        // (defer_free volume is per-task scratch, bounded by live tasks).
+        host_version->free_queue.capacity = icap;
+        host_version->free_queue.head = 0;
+        host_version->free_queue.tail = 0;
+        cudaMalloc(&host_version->free_queue.buf,   sizeof(Task) * icap);
+        cudaMalloc(&host_version->free_queue.ready, sizeof(int)  * icap);
+        cudaMemset(host_version->free_queue.buf,   0, sizeof(Task) * icap);
+        cudaMemset(host_version->free_queue.ready, 0, sizeof(int)  * icap);
+
         auto* device_version = gpu_error::move_to_device(host_version);
         return device_version;
     }
@@ -676,6 +701,8 @@ public:
         cudaFree(host_version->pending[1].buf);
         cudaFree(host_version->pending[1].ready);
         cudaFree(host_version->wide_pool);
+        cudaFree(host_version->free_queue.buf);
+        cudaFree(host_version->free_queue.ready);
         cudaFreeHost(host_version);
     }
 
@@ -707,6 +734,17 @@ public:
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
             printf("WorkStealingExecutor launch error: %s\n", cudaGetErrorString(err));
+        }
+
+        // End of the WS region: reclaim all defer_free'd scratch in bulk. A small
+        // grid global_free()s every entry in the free_queue (no rounds/epochs to
+        // honor — the megakernel has fully drained, so everything deferred is now
+        // dead). Sized to the grid; one drain pass.
+        ws_free_drain_kernel<my_type><<<resident_blocks_host(), ExecutorBlockSize>>>(this);
+        cudaDeviceSynchronize();
+        cudaError_t ferr = cudaGetLastError();
+        if (ferr != cudaSuccess) {
+            printf("WorkStealingExecutor free-drain error: %s\n", cudaGetErrorString(ferr));
         }
 
         // Mirror Executor::launch_tasks's finalize tail: flip was_skipped=true on
@@ -1432,6 +1470,28 @@ __global__ void ws_megakernel(Executor* ws) {
 
         // ---- (4) WAVE BARRIER #2: re-converge before the next fetch ----
         __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deferred-free drain (end of the WS region). Grid-strides the executor's
+// free_queue [head, tail) and global_free()s every pointer. Launched after the
+// megakernel returns, so all deferred scratch is dead and freed in bulk — the
+// WS analogue of the bulk-sync drain_free_queue, minus rounds/grace.
+// ---------------------------------------------------------------------------
+template <typename Executor>
+__global__ void ws_free_drain_kernel(Executor* ws) {
+    using Task = typename Executor::TaskType;
+    WSRing<Task>& fq = ws->free_queue;
+    // Snapshot the count; the queue is quiescent here (megakernel returned), so
+    // tail is final. Each entry was push()'d with its ready flag set.
+    unsigned long long h = fq.head;
+    unsigned long long t = fq.tail;
+    unsigned long long n = (t > h) ? (t - h) : 0ull;
+    for (unsigned long long i = (unsigned long long)gpu_error::get_tid(); i < n;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        uint64_t slot = (h + i) & fq.mask();
+        global_free((void*)fq.buf[slot]);
     }
 }
 

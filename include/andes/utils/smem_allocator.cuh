@@ -132,6 +132,11 @@ namespace andes {
     __device__ smem_allocator(smem_allocator_null_t) : memory(nullptr) {}
 
 
+    // True for a null-sentinel allocator (no backing storage). Callers on the
+    // single-thread inline paths (ws_inline_wave / ws_inline_frontier) check this
+    // before reset() because an inline-safe group is handed a null allocator.
+    __device__ bool is_null() const { return memory == nullptr; }
+
     // Reset bump pointer without __syncthreads() — caller must sync externally.
     __device__ void reset(){
       memory[0] = 16;

@@ -421,6 +421,81 @@ __global__ void wave_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// INLINE wave driver for backends that cannot host CDP child kernels (the
+// persistent-megakernel WorkStealingExecutor). Instead of fire-and-forget
+// wave_kernel + cudaStreamTailLaunch relaunch, this runs ONE pass inline on the
+// calling task's thread (tid==0/block_id==0), evaluates the selector, and then
+// either RE-SUBMITS the wave as a fresh WS task (relaunch) or does the terminal
+// future-resolve / parent-reducer decrement — everything flows through
+// executor->submit(), no detached kernels, so the WS scheduler tracks it and the
+// terminal future actually resolves (fixing wave-in-while-loop).
+//
+// The whole wave (all passes for this invocation) runs inside ONE run() call:
+// loop body-pass -> selector until the selector returns 0, then do the terminal
+// continuation / future-resolve exactly once. This mirrors wave_static_kernel's
+// MAX_BATCH self-iteration rather than relaunching the FUSED GROUP — relaunching
+// via createNextTask<wave_group_index> would re-run the wave's fused
+// predecessors (e.g. a preceding .transform()), which is wrong. Looping inline
+// re-runs only the wave body, exactly like the CDP wave_kernel relaunch chain.
+//
+// PHASE A: each pass runs the functor over [0, n_threads) by LOOPING the
+// logical_tids on this single thread (correct for any n_threads; optimal only
+// for the small/pass_n==1 waves the failing tests use — wider waves get a
+// grid-wide pass in a later phase via the WideTaskDesc retire-once finisher).
+//
+// `ContinuationIndex` (== wave group index + 1) is the downstream stage spawned
+// on termination.
+template<size_t ContinuationIndex, typename InitialArgsTuple,
+         typename Lambda, typename Selector, uint32_t BlockSize,
+         typename TaskPathType, typename ExecutorType, typename... Args>
+__device__ void ws_inline_wave(
+    Lambda func, Selector selector,
+    TaskPathType* task_path,
+    ExecutorType* executor,
+    uint32_t n_threads,
+    ArgPack<Args...> args,
+    ReducerMetadataBase* reducer_ptr,
+    void* future_ptr,
+    void* carry_ptr,
+    ReducerMetadataBase* parent_reducer_ptr,
+    smem_allocator pass_alloc)
+{
+    using AP = ArgPack<Args...>;
+    auto& real_selector = unwrap_selector(selector);
+
+    WaveContext<BlockSize, AP> ctx{ pass_alloc, 0, 0, true };
+    uint32_t pass_n = n_threads;
+    while (pass_n > 0) {
+        // ---- run one pass body over [0, pass_n) (single-thread loop, Phase A) ----
+        for (uint32_t lt = 0; lt < pass_n; ++lt) {
+            ctx.my_tid = lt;
+            ctx.filter_passed = true;
+            args.apply_with_context(func, ctx);
+        }
+        if (!pass_alloc.is_null()) pass_alloc.reset();
+        __threadfence();   // functor global writes visible to a sync selector
+        // ---- selector: next pass width (mutates args in place) ----
+        pass_n = args.apply_mut(real_selector);
+    }
+
+    // TERMINAL: spawn the continuation, or resolve the inherited future.
+    if constexpr (ContinuationIndex < TaskPathType::task_count) {
+        auto* next = task_path->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+            args, reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, true);
+        if (next != nullptr) executor->submit(next, 0);
+    } else {
+        if (future_ptr != nullptr) {
+            using FutureT = typename ArgPackToDeviceFuture<AP>::type;
+            auto* future = reinterpret_cast<FutureT*>(future_ptr);
+            future->set(argpack_to_tuple(args));
+        }
+        if (parent_reducer_ptr != nullptr) {
+            atomicSub(&parent_reducer_ptr->pending_defers, 1);
+        }
+    }
+}
+
 template<size_t ContinuationIndex, typename InitialArgsTuple,
          typename Lambda, typename Selector, uint32_t BlockSize,
          typename TaskPathType, typename ExecutorType, typename... Args>

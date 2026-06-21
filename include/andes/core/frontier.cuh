@@ -320,6 +320,96 @@ __global__ void frontier_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// INLINE frontier driver for backends that cannot host CDP child kernels (the
+// persistent-megakernel WorkStealingExecutor). Runs the entire double-buffered
+// BFS inside the calling task's run() on a single thread (tid==0/block_id==0):
+// process current buffer entry-by-entry (functor may spawn into the next buffer
+// and surviving entries submit per-entry continuations through executor->submit),
+// swap buffers, repeat until the frontier drains, then decrement the parent
+// reducer. No detached kernels, so the WS scheduler tracks the spawned
+// continuations and the inherited future resolves.
+//
+// PHASE C: single-thread processing of each frontier level (correct for any
+// frontier width; a grid-wide level pass is a later optimization). BlockSize>1
+// cooperative tiles inside the functor are not used by the inline path.
+template<size_t ContinuationIndex, typename InitialArgsTuple,
+         typename Lambda, typename CapacityFunctor, uint32_t BlockSize,
+         typename TaskPathType, typename ExecutorType, typename... Args>
+__device__ void ws_inline_frontier(
+    Lambda func,
+    CapacityFunctor capacity_func,
+    TaskPathType* task_path,
+    ExecutorType* executor,
+    ArgPack<Args...> initial_args,
+    ReducerMetadataBase* reducer_ptr,
+    void* future_ptr,
+    void* carry_ptr,
+    ReducerMetadataBase* parent_reducer_ptr,
+    smem_allocator pass_alloc)
+{
+    using AP = ArgPack<Args...>;
+
+    uint32_t capacity = initial_args.apply(capacity_func);
+
+    AP* buffers[2];
+    buffers[0] = (AP*)andes::global_malloc(capacity * sizeof(AP));
+    buffers[1] = (AP*)andes::global_malloc(capacity * sizeof(AP));
+    // FrontierContext::spawn/reserve do atomicAdd on next_count — that requires a
+    // GLOBAL address (atom on a stack-local pointer traps in Release). Back the
+    // counter with a Gallatin uint32_t even though this driver is single-threaded.
+    uint32_t* next_count = (uint32_t*)andes::global_malloc(sizeof(uint32_t));
+
+    uint32_t active = 0;
+    uint32_t cur_count = 1;
+    buffers[0][0] = initial_args;
+
+    FrontierContext<BlockSize, AP> ctx{
+        pass_alloc, 0, 0, true,
+        nullptr, nullptr, capacity
+    };
+
+    while (cur_count > 0) {
+        AP* current = buffers[active];
+        uint32_t next_idx = active ^ 1;
+        AP* next = buffers[next_idx];
+        *next_count = 0;
+
+        ctx.next_buffer = next;
+        ctx.next_count = next_count;
+
+        for (uint32_t i = 0; i < cur_count; ++i) {
+            ctx.my_tid = i;
+            ctx.filter_passed = true;
+            auto result = current[i].apply_with_context(func, ctx);
+            if (!pass_alloc.is_null()) pass_alloc.reset();
+
+            if constexpr (ContinuationIndex < TaskPathType::task_count) {
+                if (ctx.filter_passed) {
+                    auto result_pack = make_arg_pack(result);
+                    auto* next_task = task_path->template createNextTask<
+                        ContinuationIndex, InitialArgsTuple>(
+                        result_pack, reducer_ptr, future_ptr, carry_ptr,
+                        parent_reducer_ptr, false);
+                    if (next_task != nullptr) executor->submit(next_task, 0);
+                }
+            }
+        }
+
+        active = next_idx;
+        cur_count = *next_count;
+    }
+
+    __threadfence();
+    andes::global_free(buffers[0]);
+    andes::global_free(buffers[1]);
+    andes::global_free(next_count);
+
+    if (parent_reducer_ptr != nullptr) {
+        atomicSub(&parent_reducer_ptr->pending_defers, 1);
+    }
+}
+
 /**
  * @brief Launch a frontier chain from device code (called from execute_chain).
  *

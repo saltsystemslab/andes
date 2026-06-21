@@ -2284,21 +2284,24 @@ public:
                             constexpr size_t continuation = TaskIndex + 1;
 
                             using HolderT_wave = std::decay_t<decltype(holder)>;
-                            launch_wave<continuation, InitialArgsTuple,
-                                        decltype(holder.lambda), decltype(holder.selector),
-                                        HolderT_wave::block_size,
-                                        TP, ET>(
-                                holder.lambda,
-                                holder.selector,
-                                task_path_ptr,
-                                ctx.executor,
-                                this->n_threads_in_task,
-                                unwrapped_pack,
-                                this->reducer_ptr,
-                                this->future_ptr,
-                                this->carry_ptr,
-                                this->parent_reducer_ptr,
-                                ctx.executor->smem_bytes);
+                            if constexpr (executor_supports_cdp_fast_path<ET>::value) {
+                                launch_wave<continuation, InitialArgsTuple,
+                                            decltype(holder.lambda), decltype(holder.selector),
+                                            HolderT_wave::block_size,
+                                            TP, ET>(
+                                    holder.lambda, holder.selector, task_path_ptr,
+                                    ctx.executor, this->n_threads_in_task, unwrapped_pack,
+                                    this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr, ctx.executor->smem_bytes);
+                            } else {
+                                ws_inline_wave<continuation, InitialArgsTuple,
+                                               decltype(holder.lambda), decltype(holder.selector),
+                                               HolderT_wave::block_size, TP, ET>(
+                                    holder.lambda, holder.selector, task_path_ptr,
+                                    ctx.executor, this->n_threads_in_task, unwrapped_pack,
+                                    this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr, ctx.shared_allocator);
+                            }
                         }
                     }
                     ctx.filter_passed = false;
@@ -2313,21 +2316,27 @@ public:
                         constexpr size_t continuation = TaskIndex + 1;
 
                         using HolderT_wave = std::decay_t<decltype(holder)>;
-                        launch_wave<continuation, InitialArgsTuple,
-                                    decltype(holder.lambda), decltype(holder.selector),
-                                    HolderT_wave::block_size,
-                                    TP, ET>(
-                            holder.lambda,
-                            holder.selector,
-                            task_path_ptr,
-                            ctx.executor,
-                            this->n_threads_in_task,
-                            current_args,
-                            this->reducer_ptr,
-                            this->future_ptr,
-                            this->carry_ptr,
-                            this->parent_reducer_ptr,
-                            ctx.executor->smem_bytes);
+                        if constexpr (executor_supports_cdp_fast_path<ET>::value) {
+                            // Bulk-sync: CDP child-kernel wave chain (unchanged).
+                            launch_wave<continuation, InitialArgsTuple,
+                                        decltype(holder.lambda), decltype(holder.selector),
+                                        HolderT_wave::block_size,
+                                        TP, ET>(
+                                holder.lambda, holder.selector, task_path_ptr,
+                                ctx.executor, this->n_threads_in_task, current_args,
+                                this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr, ctx.executor->smem_bytes);
+                        } else {
+                            // Persistent-megakernel backend (WS): run the pass +
+                            // selector inline and re-submit / resolve — no CDP.
+                            ws_inline_wave<continuation, InitialArgsTuple,
+                                           decltype(holder.lambda), decltype(holder.selector),
+                                           HolderT_wave::block_size, TP, ET>(
+                                holder.lambda, holder.selector, task_path_ptr,
+                                ctx.executor, this->n_threads_in_task, current_args,
+                                this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr, ctx.shared_allocator);
+                        }
                     }
                 }
 
@@ -2387,21 +2396,26 @@ public:
                             constexpr size_t continuation = TaskIndex + 1;
 
                             using HolderT_frontier = std::decay_t<decltype(holder)>;
-                            launch_frontier<continuation, InitialArgsTuple,
-                                            decltype(holder.lambda),
-                                            decltype(holder.capacity_func),
-                                            HolderT_frontier::block_size,
-                                            TP, ET>(
-                                holder.lambda,
-                                holder.capacity_func,
-                                task_path_ptr,
-                                ctx.executor,
-                                unwrapped_pack,
-                                this->reducer_ptr,
-                                this->future_ptr,
-                                this->carry_ptr,
-                                this->parent_reducer_ptr,
-                                ctx.executor->smem_bytes);
+                            if constexpr (executor_supports_cdp_fast_path<ET>::value) {
+                                launch_frontier<continuation, InitialArgsTuple,
+                                                decltype(holder.lambda),
+                                                decltype(holder.capacity_func),
+                                                HolderT_frontier::block_size,
+                                                TP, ET>(
+                                    holder.lambda, holder.capacity_func, task_path_ptr,
+                                    ctx.executor, unwrapped_pack, this->reducer_ptr,
+                                    this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr, ctx.executor->smem_bytes);
+                            } else {
+                                ws_inline_frontier<continuation, InitialArgsTuple,
+                                                   decltype(holder.lambda),
+                                                   decltype(holder.capacity_func),
+                                                   HolderT_frontier::block_size, TP, ET>(
+                                    holder.lambda, holder.capacity_func, task_path_ptr,
+                                    ctx.executor, unwrapped_pack, this->reducer_ptr,
+                                    this->future_ptr, this->carry_ptr,
+                                    this->parent_reducer_ptr, ctx.shared_allocator);
+                            }
                         }
                     }
                     ctx.filter_passed = false;
@@ -2415,21 +2429,26 @@ public:
                         constexpr size_t continuation = TaskIndex + 1;
 
                         using HolderT_frontier = std::decay_t<decltype(holder)>;
-                        launch_frontier<continuation, InitialArgsTuple,
-                                        decltype(holder.lambda),
-                                        decltype(holder.capacity_func),
-                                        HolderT_frontier::block_size,
-                                        TP, ET>(
-                            holder.lambda,
-                            holder.capacity_func,
-                            task_path_ptr,
-                            ctx.executor,
-                            current_args,
-                            this->reducer_ptr,
-                            this->future_ptr,
-                            this->carry_ptr,
-                            this->parent_reducer_ptr,
-                            ctx.executor->smem_bytes);
+                        if constexpr (executor_supports_cdp_fast_path<ET>::value) {
+                            launch_frontier<continuation, InitialArgsTuple,
+                                            decltype(holder.lambda),
+                                            decltype(holder.capacity_func),
+                                            HolderT_frontier::block_size,
+                                            TP, ET>(
+                                holder.lambda, holder.capacity_func, task_path_ptr,
+                                ctx.executor, current_args, this->reducer_ptr,
+                                this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr, ctx.executor->smem_bytes);
+                        } else {
+                            ws_inline_frontier<continuation, InitialArgsTuple,
+                                               decltype(holder.lambda),
+                                               decltype(holder.capacity_func),
+                                               HolderT_frontier::block_size, TP, ET>(
+                                holder.lambda, holder.capacity_func, task_path_ptr,
+                                ctx.executor, current_args, this->reducer_ptr,
+                                this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr, ctx.shared_allocator);
+                        }
                     }
                 }
 

@@ -710,6 +710,17 @@ public:
         const uint64_t kRingMax   = 1ull << 18;   // 256k per (SM,class) ring
         uint64_t intake = next_pow2_u64(work); if (intake > kIntakeMax) intake = kIntakeMax;
         uint64_t ring   = next_pow2_u64(work); if (ring   > kRingMax)   ring   = kRingMax;
+        // WS smem floor: the megakernel runs up to ExecutorBlockSize concurrent
+        // block_size==1 tasks, EACH on a DISJOINT per-thread slice of
+        // smem_bytes/ExecutorBlockSize. The bulk-sync executor instead gives a
+        // task the whole block's smem, so a body that ctx.allocate()s more than
+        // (smem_bytes/256 - 16) bytes works on bulk-sync but aliases/overflows on
+        // WS. Floor smem_bytes so each per-thread slice has a reasonable budget
+        // (>=112 usable bytes). Trades static smem / occupancy for parity with the
+        // bulk-sync per-task allocation budget. (Callers needing more pass it
+        // explicitly via the 5-arg form.)
+        const uint32_t ws_smem_floor = ExecutorBlockSize * 128u;  // 128 B/thread
+        if (smem_bytes < ws_smem_floor) smem_bytes = ws_smem_floor;
         return generate_native(/*resident_blocks=*/0, ring, intake, smem_bytes);
     }
 
@@ -804,6 +815,14 @@ public:
         cudaMemcpy(&v, &this->smem_bytes, sizeof(uint32_t), cudaMemcpyDeviceToHost);
         return v;
     }
+
+    // Max threads-per-task a .load() / for_each spawn may request. On the bulk-sync
+    // executor this is bounded by the per-size queue array (2^(n_queues-1)); the WS
+    // executor has NO such bound — a task of any n_threads_in_task is handled (wide
+    // -> ranged desc + chunked grid-wide drain; small -> within-block grid-stride).
+    // Return the "always safe" sentinel the load.cuh check itself documents. (The
+    // only hard cap is block_size <= ExecutorBlockSize, which is separate.)
+    __host__ uint64_t host_max_threads_per_task() const { return 1ull << 31; }
 
     // =====================================================================
     // Internal device helpers used by the megakernel (stubs).

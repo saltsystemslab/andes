@@ -106,18 +106,62 @@ static bool case_filter_sum(int n) {
     return ok;
 }
 
+// Large-N timed case: a single wide for_each(N) -> transform -> reduce. With the
+// peek-head wide path the for_each child is ONE ranged intake entry drained by the
+// whole grid in chunks, so the ring stays SMALL (one desc + EXTRACT), not N-sized.
+static bool case_sum_big(uint64_t n) {
+    // small rings — the wide task is a single ranged intake entry, not N tasks.
+    WSExec* exec = WSExec::generate_on_device(/*resident_blocks=*/0,
+                                              /*ring_capacity=*/4096,
+                                              /*intake_capacity=*/4096);
+    cudaDeviceSynchronize();
+    auto f = flow(exec)
+        .for_each(GenN{(int)n})
+        .transform(IndexPlus1{})
+        .reduce(andes::sum_reducer<uint64_t>());
+    auto handle = f.finalize_with_result().submit(0);
+
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventRecord(e0);
+    exec->launch_tasks();
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+
+    auto opt = handle.try_get();
+    uint64_t expected = n * (n + 1) / 2;
+    uint64_t got = opt.has_value() ? (uint64_t)*opt : 0ull;
+    bool ok = opt.has_value() && (got == expected);
+    printf("  sum-big        N=%-10llu -> %8.2f ms  got=%-16llu expected=%-16llu [%s]\n",
+           (unsigned long long)n, ms, (unsigned long long)got,
+           (unsigned long long)expected, ok ? "PASS" : "FAIL");
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    WSExec::free_on_device(exec);
+    return ok;
+}
+
 int main() {
     printf("=== ws_flow_demo: real Flow pipeline on WorkStealingExecutor ===\n");
     andes::init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
     cudaDeviceSynchronize();
 
     bool all_ok = true;
-    all_ok &= case_sum(10);
-    all_ok &= case_sum(1000);
-    all_ok &= case_sum(100000);
+    all_ok &= case_sum(10);          // below wide threshold (1024): plain path
+    all_ok &= case_sum(1000);        // below threshold
+    all_ok &= case_sum(100000);      // above threshold: wide ranged path
     all_ok &= case_filter_sum(10);
     all_ok &= case_filter_sum(1000);
     all_ok &= case_filter_sum(100000);
+    // Headline: grid-wide drain of a large for_each (was effectively-hung serial).
+#ifdef WS_DEMO_SAN
+    // Sanitizer build: 10M under memcheck/racecheck is too slow; cap at 200k +
+    // 1M so the wide chunk path + retire-once + peek-head race are still exercised.
+    all_ok &= case_sum_big(200000ull);
+    all_ok &= case_sum_big(1000000ull);
+#else
+    all_ok &= case_sum_big(1000000ull);
+    all_ok &= case_sum_big(10000000ull);
+#endif
 
     andes::free_global_allocator();
     printf("=== %s ===\n", all_ok ? "ALL PASS" : "SOME FAILED");

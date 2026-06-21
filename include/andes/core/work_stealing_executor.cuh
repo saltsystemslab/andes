@@ -74,6 +74,52 @@ template <typename Executor>
 __global__ void ws_megakernel(Executor* ws);
 
 // ---------------------------------------------------------------------------
+// Wide-for_each PIECEMEAL DEQUEUE (peek-head model).
+//
+// A wide for_each child (block_size==1, n_threads_in_task = N > WS_WIDE_THRESHOLD)
+// is ONE queue entry holding a logical range [0,N) with a shared chunk cursor.
+// Consumers PEEK the entry at the ring head (without advancing head), atomicAdd a
+// CHUNK off `next_chunk`, run that chunk grid-strided across the block's threads,
+// and LEAVE the entry. Head advances past it only when a claimer observes the
+// cursor exhausted. Retire-once = the unique finisher whose atomicAdd(&ran,g)
+// makes `ran == n`. Many blocks peek the same head -> grid-wide parallelism, and
+// nested for_each just enqueues one ranged entry per level (no compounding).
+//
+// The desc lives in a WS-side pool (never recycled within a launch — the pool is
+// re-zeroed per generate_on_device, i.e. per flow — so a late peeker that already
+// read the tagged pointer can always safely read desc->n / desc->next_chunk and
+// no-op on exhaustion, with NO use-after-free). The ring element stays 8 bytes:
+// the tagged DESC pointer ((uintptr_t)desc | WS_WIDE_TAG) is stored; consumers
+// test the low bit. Gallatin/cudaMalloc give >=16-byte alignment so the low 4
+// bits are free.
+// ---------------------------------------------------------------------------
+struct WideTaskDesc {
+    GpuTaskBase*        task       = nullptr;  ///< the real for_each child (bs==1)
+    unsigned long long  n          = 0;        ///< range size == task->n_threads_in_task
+    unsigned long long  next_chunk = 0;        ///< chunk claim cursor; atomicAdd(CHUNK)
+    unsigned long long  ran        = 0;        ///< logical_tids completed; finisher: ran==n
+};
+
+static constexpr uintptr_t WS_WIDE_TAG = 0x1;
+// Sentinel returned by peek_head when the head moved under the peeker (head-of-
+// line ranged entry was just consumed) — caller re-loops rather than dereferences.
+#define WS_RANGE_GONE ((GpuTaskBase*)0x1)
+
+__host__ __device__ inline bool ws_is_wide(GpuTaskBase* p) {
+    return ((uintptr_t)p & WS_WIDE_TAG) != 0;
+}
+__host__ __device__ inline WideTaskDesc* ws_untag(GpuTaskBase* p) {
+    return (WideTaskDesc*)((uintptr_t)p & ~(uintptr_t)0xF);
+}
+__host__ __device__ inline GpuTaskBase* ws_tag(WideTaskDesc* d) {
+    return (GpuTaskBase*)((uintptr_t)d | WS_WIDE_TAG);
+}
+
+#ifndef WS_WIDE_CHUNK
+#define WS_WIDE_CHUNK 1024u   ///< logical_tids claimed per chunk (4 grid-stride passes @ BLK=256)
+#endif
+
+// ---------------------------------------------------------------------------
 // WSRing — lock-free MPMC claim ring (the work store unit).
 //
 // Promoted from Increment 1's single global ring (the fallback_* fields). One
@@ -195,6 +241,44 @@ struct WSRing {
         atomicExch(&ready[slot], 0);                             // reset for reuse
         return v;
     }
+
+    // PEEK-HEAD (wide-for_each piecemeal dequeue): read the head entry WITHOUT
+    // advancing head and WITHOUT resetting its ready flag — the entry stays in the
+    // ring so other consumers can also peek it (a ranged entry is head-of-line and
+    // is drained chunk-by-chunk until exhausted, then advance_past consumes it).
+    // Returns:
+    //   nullptr        — observably empty
+    //   WS_RANGE_GONE  — head moved while we were acquiring (entry just consumed);
+    //                    caller should re-loop (don't dereference)
+    //   else           — the published head entry (may be a tagged ranged entry)
+    // *out_idx receives the absolute head index (for a later advance_past).
+    __device__ Task peek_head(unsigned long long* out_idx) {
+        unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
+        unsigned long long t = atomicAdd((unsigned long long*)&tail, 0ull);
+        if (h >= t) return nullptr;                              // observably empty
+        uint64_t slot = h & mask();
+        // Acquire the published pointer. If ready stays 0 AND head advanced, the
+        // entry we targeted was consumed by the exhaustion winner — bail with
+        // WS_RANGE_GONE instead of spinning forever on a reset flag.
+        while (atomicAdd(&ready[slot], 0) == 0) {
+            if (atomicAdd((unsigned long long*)&head, 0ull) != h) { *out_idx = h; return WS_RANGE_GONE; }
+            __threadfence();
+        }
+        __threadfence();
+        *out_idx = h;
+        return buf[slot];                                        // do NOT reset ready / advance head
+    }
+
+    // Advance head past the ranged slot at absolute index `h` (the cursor is
+    // exhausted). Exactly one caller's CAS wins; that caller resets the slot's
+    // ready flag (AFTER head advanced, so a late peeker re-reads head and bails
+    // with WS_RANGE_GONE rather than seeing a reset flag at the old index).
+    __device__ bool advance_past(unsigned long long h) {
+        if (atomicCAS((unsigned long long*)&head, h, h + 1ull) != h) return false;
+        uint64_t slot = h & mask();
+        atomicExch(&ready[slot], 0);                             // reset for ring reuse
+        return true;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -283,6 +367,15 @@ public:
     // empty isn't enough: a just-popped contributor task is still running.)
     unsigned long long  running_tasks      = 0;
 
+    // --- wide-for_each desc pool (peek-head piecemeal dequeue) ----------------
+    // Bump-allocated, NOT recycled within a launch (re-zeroed per
+    // generate_on_device == per flow), so a late peeker never dereferences a
+    // reused desc. Exhaustion -> submit falls back to the plain class-0 path
+    // (still grid-strided within one block — correct, just not grid-wide).
+    WideTaskDesc*       wide_pool      = nullptr;
+    unsigned long long  wide_pool_cap  = 0;
+    unsigned long long  wide_pool_next = 0;
+
     // --- epoch-based reclamation (deferred; nullptr for now) ---
     unsigned long long  global_epoch      = 0;
     unsigned long long* local_epoch        = nullptr;
@@ -364,6 +457,26 @@ public:
         andes_assert(bs <= ExecutorBlockSize,
                      "ws: task block_size=", bs, " > ExecutorBlockSize=",
                      ExecutorBlockSize, " cannot run inline on one block\n");
+
+        // WIDE for_each (bs==1, N > threshold): convert to a ranged desc and push
+        // ONE tagged entry to the GLOBAL intake ring (peek-first there) so EVERY
+        // block can peek the same head and drain chunks concurrently (grid-wide).
+        // outstanding_tasks was already bumped once above; the desc is one logical
+        // task, decremented once by the retire-once finisher.
+        if (bs == 1 && t->n_threads_in_task >= (uint64_t)WS_WIDE_CHUNK) {
+            unsigned long long idx = atomicAdd(&wide_pool_next, 1ull);
+            if (idx < wide_pool_cap) {
+                WideTaskDesc* d = &wide_pool[idx];
+                d->task = t; d->n = t->n_threads_in_task;
+                d->next_chunk = 0; d->ran = 0;
+                __threadfence();                       // publish desc fields before tagged ptr
+                intake.push(ws_tag(d));
+                return;
+            }
+            // pool exhausted -> fall through to the plain class-0 path (the wave
+            // loop grid-strides the whole range across one block — still correct).
+        }
+
         const uint32_t cls = size_class(bs);
         // push() asserts-on-full; intake spill is wired in Phase 3d.
         sm_q(current_shard(), cls)->push(t);
@@ -533,6 +646,15 @@ public:
             cudaMemset(host_version->pending[i].ready, 0, sizeof(int)  * icap);
         }
 
+        // Wide-for_each desc pool: bump-allocated, re-zeroed here (per flow), never
+        // recycled within a launch. Sized generously but tiny (one desc per wide
+        // for_each ever submitted in the launch). Exhaustion degrades to the plain
+        // class-0 path (still correct).
+        host_version->wide_pool_cap  = 8ull * resident_blocks + (icap >> 6);
+        host_version->wide_pool_next = 0;
+        cudaMalloc(&host_version->wide_pool, sizeof(WideTaskDesc) * host_version->wide_pool_cap);
+        cudaMemset(host_version->wide_pool, 0, sizeof(WideTaskDesc) * host_version->wide_pool_cap);
+
         auto* device_version = gpu_error::move_to_device(host_version);
         return device_version;
     }
@@ -553,6 +675,7 @@ public:
         cudaFree(host_version->pending[0].ready);
         cudaFree(host_version->pending[1].buf);
         cudaFree(host_version->pending[1].ready);
+        cudaFree(host_version->wide_pool);
         cudaFreeHost(host_version);
     }
 
@@ -681,8 +804,14 @@ public:
         }
         // 3. intake — claim ONE task; its block_size defines the wave's class.
         //    (Intake holds mixed sizes; claiming 1 keeps the wave homogeneous.
-        //    3d will size-bucket the intake drain.)
-        {
+        //    3d will size-bucket the intake drain.) SKIP if the head is a WIDE
+        //    ranged entry — those are head-of-line and consumed only by the
+        //    leader's peek path (state==3); bulk_claim'ing one as a normal task
+        //    would reinterpret a tagged desc pointer as a GpuTaskBase*.
+        unsigned long long phidx;
+        GpuTaskBase* ph = intake.peek_head(&phidx);
+        bool intake_wide_head = (ph != nullptr && ph != WS_RANGE_GONE && ws_is_wide(ph));
+        if (!intake_wide_head) {
             unsigned long long ibase = intake.bulk_claim(1u, n);
             if (*n > 0) {
                 // Peek the task to learn its class. read_claimed resets the ready
@@ -1081,28 +1210,58 @@ __global__ void ws_megakernel(Executor* ws) {
     __shared__ unsigned long long s_base;
     __shared__ uint32_t           s_count;
     __shared__ uint32_t           s_cls;
-    __shared__ int                s_state;   // 0=empty, 1=have work, 2=terminate
+    __shared__ int                s_state;   // 0=empty,1=have work,2=terminate,3=wide chunk
     __shared__ WSRing<Task>*      s_ring;
     // Per-team task pointer broadcast (cls>=1 waves): team leader reads the slot
     // once, publishes here; the team reads it after __syncthreads(). Indexed by
     // my_team; max teams in a block is BLK/2 (smallest multi-thread class bs=2).
     __shared__ unsigned long long s_team_ptr[BLK / 2];
+    // Wide-for_each chunk broadcast (state==3): the leader peeked a ranged intake
+    // head and claimed a chunk; the whole block grid-strides [s_wcb, s_wcb+s_wg).
+    __shared__ WideTaskDesc*      s_wdesc;
+    __shared__ unsigned long long s_wcb;   // chunk base
+    __shared__ uint32_t           s_wg;    // chunk length (<= WS_WIDE_CHUNK)
 
     for (;;) {
-        // ---- (1) FETCH PHASE (leader only): one width-homogeneous bulk claim ----
+        // ---- (1) FETCH PHASE (leader only) ----
         if (threadIdx.x == 0) {
-            unsigned long long base = 0; uint32_t n = 0, cls = 0;
-            WSRing<Task>* r = ws->find_work_bulk(shard, home_class, &base, &n, &cls);
-            if (n > 0) {
-                s_ring = r; s_base = base; s_count = n; s_cls = cls; s_state = 1;
-            } else {
-                // Runnable fetch empty: try to drain the PENDING store (moves any
-                // now-ready future-blocked task back to a runnable ring, or runs
-                // the skip-cancel close pass). Then decide termination — only done
-                // when outstanding==0 (the authority), which covers both runnable
-                // and pending work since both keep it > 0.
-                ws->drain_pending(shard);
-                s_state = ws->termination_reached() ? 2 : 0;
+            s_state = -1;
+            // (1a) PEEK the global intake head for a wide ranged entry FIRST. A
+            // ranged entry is head-of-line: peek it (don't advance head), claim a
+            // CHUNK off its cursor, and leave it for other blocks to peek too.
+            unsigned long long hidx;
+            GpuTaskBase* he = ws->intake.peek_head(&hidx);
+            if (he == WS_RANGE_GONE) {
+                s_state = 0;                            // head moved; re-loop
+            } else if (he != nullptr && ws_is_wide(he)) {
+                WideTaskDesc* d = ws_untag(he);
+                unsigned long long cb = atomicAdd(&d->next_chunk, (unsigned long long)WS_WIDE_CHUNK);
+                if (cb < d->n) {
+                    unsigned long long rem = d->n - cb;
+                    uint32_t g = (rem < (unsigned long long)WS_WIDE_CHUNK) ? (uint32_t)rem : WS_WIDE_CHUNK;
+                    // One in-flight token per chunk body (keeps the EXTRACT-drain
+                    // quiescence gate closed until the last chunk's run + ran++).
+                    atomicAdd((unsigned long long*)&ws->running_tasks, 1ull);
+                    __threadfence();
+                    s_wdesc = d; s_wcb = cb; s_wg = g; s_state = 3;
+                } else {
+                    // cursor exhausted: one CAS-winner consumes the head slot.
+                    ws->intake.advance_past(hidx);
+                    s_state = 0;
+                }
+            }
+            // (1b) No wide work: normal width-homogeneous bulk claim.
+            if (s_state == -1) {
+                unsigned long long base = 0; uint32_t n = 0, cls = 0;
+                WSRing<Task>* r = ws->find_work_bulk(shard, home_class, &base, &n, &cls);
+                if (n > 0) {
+                    s_ring = r; s_base = base; s_count = n; s_cls = cls; s_state = 1;
+                } else {
+                    // Runnable fetch empty: try to drain the PENDING store, then
+                    // decide termination (outstanding==0 is the authority).
+                    ws->drain_pending(shard);
+                    s_state = ws->termination_reached() ? 2 : 0;
+                }
             }
         }
         // ---- (2) WAVE BARRIER #1: publish the claim/geometry to the block ----
@@ -1227,6 +1386,43 @@ __global__ void ws_megakernel(Executor* ws) {
                     __syncthreads();
                 }
             }
+        } else if (state == 3) {
+            // ---- WIDE for_each chunk: grid-stride [s_wcb, s_wcb+s_wg) across the
+            // block's BLK threads (bs==1 -> block_id=0, per-thread disjoint smem).
+            // No __syncthreads inside the loop: each thread owns its smem slice and
+            // its own logical_tids, so trip-count divergence is safe.
+            WideTaskDesc* d = s_wdesc;
+            Task task = (Task)d->task;
+            const unsigned long long cb = s_wcb;
+            const uint32_t g = s_wg;
+            const uint32_t tsb = ws->smem_bytes / BLK;
+            const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
+            for (uint32_t off = threadIdx.x; off < g; off += BLK) {
+                uint32_t* ts = &smem[threadIdx.x * tsw];
+                ts[0] = 16; ts[1] = tsb;                 // per-thread smem header
+                smem_allocator alloc(smem_allocator_null);
+                alloc.memory = ts;
+                task->run(alloc, /*epoch_token=*/0, cb + off, /*block_id=*/0);
+            }
+            __threadfence();                             // chunk bodies + child pushes visible
+            __syncthreads();                             // all threads finished their slice
+            if (threadIdx.x == 0) {
+                unsigned long long prev = atomicAdd(&d->ran, (unsigned long long)g);
+                // Release this chunk's in-flight token (after ran++ — the EXTRACT
+                // drain gate stays closed until the LAST chunk's token is released).
+                atomicAdd((unsigned long long*)&ws->running_tasks, (unsigned long long)(-1));
+                if (prev + (unsigned long long)g == d->n) {
+                    // RETIRE-ONCE: unique finisher (ran reaches n exactly once).
+                    __threadfence();
+                    task->destroy();
+                    if (!task->is_embedded) global_free((void*)task);
+                    atomicAdd(&ws->outstanding_tasks, (unsigned long long)(-1));
+                    // desc is NOT freed/recycled within the launch (leak-into-pool):
+                    // a late peeker that already read the tagged ptr can still read
+                    // d->n / d->next_chunk safely and no-op on exhaustion.
+                }
+            }
+            __syncthreads();
         } else {
             // state == 0: empty this attempt. Back off, then fall through to the
             // barrier (never `continue` past barrier #2, or the leader would race

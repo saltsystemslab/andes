@@ -61,6 +61,17 @@ include(../cmake/ConfigureTestExecutable.cmake)
 # SplitCompileWrapper is included transitively by ConfigureTestExecutable —
 # auto-splitting is driven by the `// ANDES_SPLIT_OK` marker in each .cu.
 
+# ── Work-stealing backend swap (compare WS vs bulk-sync per test) ─────
+# -DANDES_TEST_WS_BACKEND=ON builds the targets named in ANDES_WS_SWAPPABLE_TESTS
+# against WorkStealingExecutor (via test_executor.h). The list grows ONE entry at
+# a time so each swapped test is correctness+perf compared to its bulk-sync
+# baseline before the next is added. Targets not listed stay bulk-sync.
+option(ANDES_TEST_WS_BACKEND "Build allow-listed Flow tests against WorkStealingExecutor" OFF)
+set(ANDES_WS_SWAPPABLE_TESTS
+    # Batch 0 (verified ops only — infra smoke): added one at a time below.
+    reducer_tests
+    CACHE STRING "Test targets to build on the WS backend when ANDES_TEST_WS_BACKEND=ON")
+
 # ── Per-test executables ─────────────────────────────────────────────
 # Each test gets only the .cu wrappers it needs + gallatin where required.
 

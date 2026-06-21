@@ -52,7 +52,7 @@ struct Ident {
 };
 
 static WSExec* make_ws(uint64_t cap) {
-    WSExec* e = WSExec::generate_on_device(/*resident_blocks=*/0,
+    WSExec* e = WSExec::generate_native(/*resident_blocks=*/0,
                                            /*ring_capacity=*/cap,
                                            /*intake_capacity=*/cap);
     cudaDeviceSynchronize();
@@ -111,7 +111,7 @@ static bool case_filter_sum(int n) {
 // whole grid in chunks, so the ring stays SMALL (one desc + EXTRACT), not N-sized.
 static bool case_sum_big(uint64_t n) {
     // small rings — the wide task is a single ranged intake entry, not N tasks.
-    WSExec* exec = WSExec::generate_on_device(/*resident_blocks=*/0,
+    WSExec* exec = WSExec::generate_native(/*resident_blocks=*/0,
                                               /*ring_capacity=*/4096,
                                               /*intake_capacity=*/4096);
     cudaDeviceSynchronize();

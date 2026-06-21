@@ -107,7 +107,7 @@ static bool run_case(const char* label, uint32_t branch, uint32_t depth) {
     uint64_t cap = expected * 2ull + 1024ull;
 
     // resident_blocks = 0 -> auto (min(2*num_sms, occupancy*num_sms)).
-    WSExec* exec = WSExec::generate_on_device(/*resident_blocks=*/0,
+    WSExec* exec = WSExec::generate_native(/*resident_blocks=*/0,
                                               /*ring_capacity=*/cap,
                                               /*intake_capacity=*/cap);
     cudaDeviceSynchronize();

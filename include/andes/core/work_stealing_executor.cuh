@@ -563,7 +563,7 @@ public:
         __host__ Builder& smem_bytes(uint32_t n)       { smem_bytes_ = n; return *this; }
 
         __host__ my_type* build() {
-            return my_type::generate_on_device(
+            return my_type::generate_native(
                 resident_blocks_, ring_capacity_, intake_capacity_, smem_bytes_);
         }
     };
@@ -575,19 +575,22 @@ public:
         uint64_t p = 1; while (p < v) p <<= 1; return p;
     }
 
-    // PHASE 3a host setup. generate_on_device's 2nd/3rd args are reinterpreted
-    // from Increment 1's (deque_capacity, fallback_capacity) to
-    // (per-SM ring capacity, intake capacity). The back-compat alias means a
-    // call site passing (0, X, X) gets per-SM rings AND intake each sized to X.
+    // ---- WS-NATIVE host setup -------------------------------------------------
+    // The canonical WS construction: (resident_blocks=0 => autodetect, per-SM ring
+    // capacity, intake capacity, smem). Named generate_native (not the overloaded
+    // generate_on_device) to avoid an overload-resolution AMBIGUITY with the
+    // bulk-sync-shaped compat generate_on_device below — a 4-int-literal call like
+    // (10,1000,100,64) is ambiguous between (uint32,uint64,uint64,uint32) and the
+    // compat (uint32,uint32,uint64,uint64,uint32). The debug tests + the Builder
+    // call generate_native directly; the correctness suite calls generate_on_device.
     //
     // Allocates the [num_sms * WS_N_SIZE_CLASSES] sm_queues array + each ring's
-    // buf/ready, plus the intake ring. Mirrors MultiQueue::generate_on_device's
-    // host-array-then-move_to_device pattern. Capacities are rounded up to a
-    // power of two (WSRing uses a mask).
-    __host__ static my_type* generate_on_device(uint32_t resident_blocks,
-                                                 uint64_t ring_capacity,
-                                                 uint64_t intake_capacity,
-                                                 uint32_t smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT) {
+    // buf/ready, plus the intake/pending/free/wide structures. Capacities are
+    // rounded up to a power of two (WSRing uses a mask).
+    __host__ static my_type* generate_native(uint32_t resident_blocks,
+                                             uint64_t ring_capacity,
+                                             uint64_t intake_capacity,
+                                             uint32_t smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT) {
 
         my_type* host_version = gpu_error::get_host_version();
 
@@ -684,6 +687,32 @@ public:
         return device_version;
     }
 
+    // ---- BULK-SYNC-SHAPED COMPAT OVERLOAD -------------------------------------
+    // Lets the existing correctness-suite wrappers (which call the bulk-sync
+    // Executor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool,
+    // slots_per_block [, smem])) construct a WorkStealingExecutor UNCHANGED at the
+    // call site (flip via test_executor.h + -DANDES_TEST_WS_BACKEND). The
+    // queue/pool-shape args are bulk-sync concepts with no WS meaning; we ignore
+    // n_queues and derive WS ring/intake capacities from the total-work proxy
+    // (blocks_in_pool * slots_per_block = the bulk-sync pool capacity = an upper
+    // bound on peak live tasks), with tasks_per_queue as a floor and caps so the
+    // huge (32, 10M, 10k, 1024) calls don't try to cudaMalloc tens of GB.
+    __host__ static my_type* generate_on_device(uint32_t /*n_queues*/,
+                                                uint32_t tasks_per_queue,
+                                                uint64_t blocks_in_pool,
+                                                uint64_t slots_per_block,
+                                                uint32_t smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT) {
+        uint64_t total = blocks_in_pool * slots_per_block;
+        uint64_t work  = (total > (uint64_t)tasks_per_queue) ? total : (uint64_t)tasks_per_queue;
+        // Wide for_each now uses ONE intake desc (not N entries), so intake need
+        // not hold N for an N-wide for_each. Cap generously.
+        const uint64_t kIntakeMax = 1ull << 22;   // 4M entries
+        const uint64_t kRingMax   = 1ull << 18;   // 256k per (SM,class) ring
+        uint64_t intake = next_pow2_u64(work); if (intake > kIntakeMax) intake = kIntakeMax;
+        uint64_t ring   = next_pow2_u64(work); if (ring   > kRingMax)   ring   = kRingMax;
+        return generate_native(/*resident_blocks=*/0, ring, intake, smem_bytes);
+    }
+
     __host__ static void free_on_device(my_type* device_version) {
         my_type* host_version = gpu_error::move_to_host(device_version);
         const uint32_t n_rings = host_version->num_sms * WS_N_SIZE_CLASSES;
@@ -739,12 +768,19 @@ public:
         // End of the WS region: reclaim all defer_free'd scratch in bulk. A small
         // grid global_free()s every entry in the free_queue (no rounds/epochs to
         // honor — the megakernel has fully drained, so everything deferred is now
-        // dead). Sized to the grid; one drain pass.
-        ws_free_drain_kernel<my_type><<<resident_blocks_host(), ExecutorBlockSize>>>(this);
-        cudaDeviceSynchronize();
-        cudaError_t ferr = cudaGetLastError();
-        if (ferr != cudaSuccess) {
-            printf("WorkStealingExecutor free-drain error: %s\n", cudaGetErrorString(ferr));
+        // dead). SKIP the whole kernel launch + sync when nothing was deferred —
+        // for launch-heavy tiny flows (e.g. a stress loop of small reduces) a
+        // second full kernel + cudaDeviceSynchronize per launch_tasks is pure
+        // overhead. head is always 0 within a launch, so tail>0 means non-empty.
+        unsigned long long fq_tail = 0;
+        cudaMemcpy(&fq_tail, &this->free_queue.tail, sizeof(fq_tail), cudaMemcpyDeviceToHost);
+        if (fq_tail != 0) {
+            ws_free_drain_kernel<my_type><<<resident_blocks_host(), ExecutorBlockSize>>>(this);
+            cudaDeviceSynchronize();
+            cudaError_t ferr = cudaGetLastError();
+            if (ferr != cudaSuccess) {
+                printf("WorkStealingExecutor free-drain error: %s\n", cudaGetErrorString(ferr));
+            }
         }
 
         // Mirror Executor::launch_tasks's finalize tail: flip was_skipped=true on

@@ -138,7 +138,7 @@ __global__ void seed_mix(WSExec* exec, unsigned long long* out_wide,
 
 static WSExec* make_exec(uint64_t cap) {
     // Phase 3a: size per-SM ring AND intake to the whole workload (no spill yet).
-    WSExec* exec = WSExec::generate_on_device(/*resident_blocks=*/0,
+    WSExec* exec = WSExec::generate_native(/*resident_blocks=*/0,
                                               /*ring_capacity=*/cap,
                                               /*intake_capacity=*/cap);
     cudaDeviceSynchronize();

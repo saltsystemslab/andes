@@ -75,6 +75,17 @@ function(ConfigureTestExecutable EXE_NAME EXE_SRC EXE_DEST)
     target_link_libraries(${LIB_NAME} PRIVATE andes)
     target_link_libraries(${LIB_NAME} PRIVATE cudadevrt cudart)
 
+    # Work-stealing backend swap: when -DANDES_TEST_WS_BACKEND=ON AND this target
+    # is on the allow-list (ANDES_WS_SWAPPABLE_TESTS), compile its wrapper(s) with
+    # ANDES_TEST_WS_BACKEND so test_executor.h selects WorkStealingExecutor. The
+    # allow-list grows one test at a time so we can compare WS vs bulk-sync per
+    # test. Targets not on the list (structure tests, bulk-sync-internals tests)
+    # stay bulk-sync even with the option ON.
+    if(ANDES_TEST_WS_BACKEND AND ("${EXE_NAME}" IN_LIST ANDES_WS_SWAPPABLE_TESTS))
+        target_compile_definitions(${LIB_NAME} PRIVATE ANDES_TEST_WS_BACKEND)
+        message(STATUS "  [WS backend] ${EXE_NAME} -> WorkStealingExecutor")
+    endif()
+
     set_target_properties(${LIB_NAME} PROPERTIES
         CUDA_ARCHITECTURES ${GTEST_GPU_ARCHS}
         CUDA_SEPARABLE_COMPILATION ON

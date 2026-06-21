@@ -18,7 +18,9 @@
 #include <tuple>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
+// Executor backend selected by test_executor.h (bulk-sync by default; WS under
+// -DANDES_TEST_WS_BACKEND). Replaces the former hardcoded Executor<GpuTaskBase*>.
+#include "test_executor.h"
 
 static void ensure_reducer_allocator_initialized() {
     static bool initialized = false;

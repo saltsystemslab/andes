@@ -37,7 +37,8 @@
 #include <cstdio>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
+// Executor backend via test_executor.h (bulk-sync default; WS under -DANDES_TEST_WS_BACKEND).
+#include "test_executor.h"
 
 namespace {
 

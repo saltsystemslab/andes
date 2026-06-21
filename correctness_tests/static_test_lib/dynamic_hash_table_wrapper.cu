@@ -22,7 +22,8 @@
 using namespace andes;
 
 using DHT          = DynamicHashTable<uint64_t, uint64_t>;
-using TestExecutor = Executor<GpuTaskBase*>;
+// Executor backend via test_executor.h (bulk-sync default; WS under -DANDES_TEST_WS_BACKEND).
+#include "test_executor.h"
 
 // ─── Global allocator ────────────────────────────────────────────────────────
 

@@ -194,7 +194,8 @@ int test_foreach_metadata_get_coords() {
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
+// Executor backend via test_executor.h (bulk-sync default; WS under -DANDES_TEST_WS_BACKEND).
+#include "test_executor.h"
 
 struct ForEachDims {
     template<typename Context>

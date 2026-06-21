@@ -4,7 +4,8 @@
 #include <cuda_runtime.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
+// Executor backend via test_executor.h (bulk-sync default; WS under -DANDES_TEST_WS_BACKEND).
+#include "test_executor.h"
 
 // Migrated from the previous AndesSystem<TestExecutor>{...} RAII wrapper
 // to the post-merge convention: the `gallatin_allocator_inst.cu` helper

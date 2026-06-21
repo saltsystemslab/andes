@@ -9,7 +9,8 @@
 #include <andes/utils/andes_assert.cuh>
 #include <andes/core/task_executor.cuh>
 
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
+// Executor backend via test_executor.h (bulk-sync default; WS under -DANDES_TEST_WS_BACKEND).
+#include "test_executor.h"
 
 // Sentinel reducer for fusion-grouping tests below: the fusion algorithm
 // only cares that a step is "REDUCE", never invokes its methods. Satisfies

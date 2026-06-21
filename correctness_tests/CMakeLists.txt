@@ -68,8 +68,24 @@ include(../cmake/ConfigureTestExecutable.cmake)
 # baseline before the next is added. Targets not listed stay bulk-sync.
 option(ANDES_TEST_WS_BACKEND "Build allow-listed Flow tests against WorkStealingExecutor" OFF)
 set(ANDES_WS_SWAPPABLE_TESTS
-    # Batch 0 (verified ops only — infra smoke): added one at a time below.
-    reducer_tests
+    # All Flow-backend tests whose wrapper now #includes test_executor.h. Excludes
+    # structure tests (multi_queue/holder_queue/task_queue/smem_allocator/
+    # concurrent_vector/agg_*_unit/metadata/memory_safety/traceflow), the bulk-sync-
+    # internals tests (task_executor_tests wrappers 1/4), and autotune.
+    # Verified ops (reduce/transform/filter/for_each) — expected PASS:
+    reducer_tests lambda_reducer_tests for_each_tests load_tests ctx_allocate_tests
+    lambda_diagnostics_tests with_timer_tests flow_chain_tests
+    # Unverified ops (aggregate/subflow/while/recurse/det_*/close/carry/wave/
+    # frontier/block_tile/device_subflow) — the gap probes:
+    aggregate_tests aggregate_by_key_tests subflow_tests device_flow_tests
+    while_loop_tests recurse_tests close_tests carry_readd_tests
+    deterministic_reduce_tests deterministic_aggregate_tests
+    deterministic_reduce_stability_tests deterministic_reduce_perf_tests
+    deterministic_aggregate_perf_tests block_tile_tests frontier_tests
+    wave_in_while_loop_tests typed_kernel_chain_tests inline_optimization_tests
+    dynamic_hash_table_tests local_vector_tests
+    # Kitchen sinks (every op) — last (monad_flow_tests covers both monad wrappers):
+    monad_flow_tests lambda_coverage_tests
     CACHE STRING "Test targets to build on the WS backend when ANDES_TEST_WS_BACKEND=ON")
 
 # ── Per-test executables ─────────────────────────────────────────────

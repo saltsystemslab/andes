@@ -44,6 +44,14 @@
 #define ANDES_REDUCE_USE_TREE 1
 #endif
 
+// Persistent-grid block budget for big single-task / fast-reduce kernels:
+// max_blocks() = num_sms * ANDES_REDUCE_BLOCKS_PER_SM. Raising this launches a
+// flatter grid (closer to one-block-per-element), which on bandwidth-rich GPUs
+// (wide-HBM Hopper) lets the HW scheduler rebalance a power-law tail better.
+#ifndef ANDES_REDUCE_BLOCKS_PER_SM
+#define ANDES_REDUCE_BLOCKS_PER_SM 32
+#endif
+
 #ifdef ANDES_STATS
 // stats fields are in the Executor class; ANDES_STATS_INC defined in andes_stats.cuh
 #endif
@@ -861,7 +869,7 @@ public:
     unsigned long long stats_round_segs_per_tree[ANDES_STATS_MAX_ROUNDS][STATS_MAX_TREES];
 #endif
 
-    __device__ uint32_t max_blocks() const { return num_sms * 32; }
+    __device__ uint32_t max_blocks() const { return num_sms * ANDES_REDUCE_BLOCKS_PER_SM; }
 
     // Host-readable copy of n_queues. This object is device-resident (the
     // pointer returned by generate_on_device / builder().build() lives in

@@ -1095,9 +1095,16 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     }
 
 #if ANDES_REDUCE_USE_TREE
-    reduce_buf[threadIdx.x] = (block_rank == 0) ? local_accum : reducer_wrapper_type::default_value();
-    __syncthreads();
-    value_type val = reduce_buf[threadIdx.x];
+    // Start each thread from its own register partial. NB: do NOT stage this through
+    // reduce_buf[threadIdx.x] + __syncthreads + readback — that readback (read of
+    // reduce_buf[0..255]) races with the per-warp partial writes below (write of
+    // reduce_buf[0..num_warps)) since there is no barrier between them: warp 0's
+    // lanes 1..7 read reduce_buf[1..7] while warps 1..7's leaders overwrite the same
+    // slots. Benign on most schedules; corrupts the sum on Blackwell at high occupancy
+    // (e.g. a flat ~1-edge/thread launch). Using the register value directly is
+    // equivalent (val == what each thread would have written) and removes the hazard
+    // plus one __syncthreads.
+    value_type val = (block_rank == 0) ? local_accum : reducer_wrapper_type::default_value();
 
     auto combine = [](value_type a, value_type b) { return reducer_wrapper_type::combine(a, b); };
     // BS in [2,31]: whole block fits in one sub-warp tile. BS==1 launches at

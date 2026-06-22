@@ -475,16 +475,48 @@ struct DeterministicJoinTask : GpuTaskBase {
             uint32_t prev = atomicSub(parent_pending, 1u);
             if (prev != 1u) return;  // not last writer on parent
 
-            // I'm last on parent. Continue cascade.
+            // I'm last on parent. Continue the cascade ITERATIVELY — do NOT
+            // recurse here. The cascade walks one level per tree depth, so a
+            // recursive fold<->drain call overflows the device stack on deep
+            // trees (default ~1KB/thread in Release builds), which faulted with
+            // an illegal memory access on deep recurse trees (see TreeTidSum).
             if (parent_chain != nullptr) {
-                // parent_pending pointed into a SubtreeChain — drain it
-                // inline, write into grandparent's subtree slot, and continue
-                // the cascade from the grandparent if we're its last writer.
-                drain_chain_then_cascade(parent_chain, meta, task_path_ptr, executor,
-                                          init_args, guaranteed_first, round,
-                                          reducer_ptr, future_ptr, carry_ptr,
-                                          parent_reducer_ptr, is_first);
-                return;
+                // parent_pending pointed into a SubtreeChain. Drain it inline
+                // (single-thread fold of its chunked slots in insertion order),
+                // write into the grandparent's subtree slot, free the chain, and
+                // continue the cascade from the grandparent iff we're its last
+                // writer. This is drain_chain_then_cascade's body inlined so the
+                // cascade costs O(1) stack; that helper remains for the JoinTask
+                // terminal path, where it then calls this (now iterative) fold once.
+                value_type acc = parent_chain->identity;
+                uint32_t total = parent_chain->count;
+                SubtreeChunk<value_type>* cur = parent_chain->head;
+                uint32_t ci = 0;
+                while (cur != nullptr && ci < total) {
+                    uint32_t in_chunk = total - ci;
+                    if (in_chunk > SubtreeChunk<value_type>::CAPACITY) {
+                        in_chunk = SubtreeChunk<value_type>::CAPACITY;
+                    }
+                    for (uint32_t k = 0; k < in_chunk; ++k) {
+                        acc = ReducerType::combine(acc, cur->slots[k]);
+                    }
+                    ci += in_chunk;
+                    auto* next_chunk = cur->next;
+                    andes::global_free(cur);
+                    cur = next_chunk;
+                }
+                DetView<value_type>* gp_view = parent_chain->parent_view;
+                uint64_t gp_subtree_idx      = parent_chain->subtree_slot_idx;
+                andes::global_free(parent_chain);
+
+                gp_view->slots()[gp_subtree_idx] =
+                    ReducerType::combine(gp_view->slots()[gp_subtree_idx], acc);
+                atomicOr(&gp_view->has_subtree, 1u);
+                __threadfence();
+                uint32_t gp_prev = atomicSub(&gp_view->pending, 1u);
+                if (gp_prev != 1u) return;   // not last writer on grandparent
+                view = gp_view;              // last writer — fold grandparent next iteration
+                continue;
             }
             // parent_pending pointed into a DetView — loop and fold it next.
             view = parent;

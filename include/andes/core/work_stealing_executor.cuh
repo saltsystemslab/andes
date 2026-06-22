@@ -156,23 +156,28 @@ struct WSRing {
     // Producer: push a task. Returns false if the ring is full (claimed slot
     // would lap an unconsumed head) — caller spills to intake. Publishes via a
     // release fence + per-slot ready flag (acquire side spins on it in pop).
+    //
+    // SPILL-SAFE FULL CHECK (Phase 3d): a naive atomicAdd(&tail,1)-then-test
+    // BURNS a slot index on overflow — the would-be producer advanced tail but
+    // never publishes ready[slot], so a consumer that later claims that index
+    // spins forever on the ready flag. To make the false return recoverable
+    // (caller spills to intake) we must NOT consume an index unless there is
+    // room. CAS-advance tail only when (tail - head) < capacity; on a full ring
+    // return false WITHOUT moving tail, leaving the ring consistent.
     __device__ bool push(Task t) {
-        unsigned long long idx = atomicAdd(&tail, 1ull);
-        // Full check: our slot must not still hold unconsumed work, i.e. the
-        // claimed index must not be >= capacity ahead of the consumer cursor.
-        // Read head AFTER claiming tail; head can race AHEAD of idx (a consumer
-        // popped our predecessors), so only treat it as overflow when idx is
-        // genuinely >= head + capacity — guard the unsigned subtraction against
-        // underflow (idx < h => not full, consumer is ahead of us).
-        unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
-        if (idx >= h && (idx - h) >= capacity) {
-            // 3a sizes rings to the whole workload so this should never fire;
-            // intake spill is Phase 3d. Treat as fatal (caller ignores return).
-            andes_assert(false,
-                "WSRing overflow: slot ", idx, " >= head ", h, " + capacity ",
-                capacity, ". Size per-SM rings larger or enable intake spill "
-                "(Phase 3d).\n");
-            return false;
+        unsigned long long idx;
+        for (;;) {
+            unsigned long long tl = atomicAdd((unsigned long long*)&tail, 0ull);
+            unsigned long long h  = atomicAdd((unsigned long long*)&head, 0ull);
+            // tl >= h always (tail leads head); occupancy == tl - h.
+            if ((tl - h) >= capacity) {
+                return false;             // full — caller spills, no slot burned
+            }
+            if (atomicCAS((unsigned long long*)&tail, tl, tl + 1ull) == tl) {
+                idx = tl;                 // we own slot `idx`
+                break;
+            }
+            // lost the CAS race; re-snapshot and retry
         }
         uint64_t slot = idx & mask();
         buf[slot] = t;
@@ -339,7 +344,17 @@ public:
     static constexpr uint32_t WS_N_SIZE_CLASSES = 9;  // log2(256)+1
 
     WSRing<Task>*       sm_queues = nullptr;   ///< [num_sms * WS_N_SIZE_CLASSES]
-    WSRing<Task>        intake;                 ///< global overflow / host seed
+    WSRing<Task>        intake;                 ///< global overflow / host seed (may hold WIDE descs)
+    // PHASE 3d OVERFLOW SPILL: a per-SM ring that fills (large-fan-out flow with
+    // more live tasks than the modest per-(SM,class) ring holds) spills the task
+    // here. KEPT SEPARATE from `intake` because intake also stores tagged WIDE
+    // for_each descs consumed by a peek-head protocol; mixing normal tasks and
+    // wide descs in one ring makes the peek/claim race reinterpret a tagged desc
+    // as a GpuTaskBase* (misaligned deref). `spill` only ever holds NORMAL tasks,
+    // so find_work_bulk drains it with a plain bulk_claim (no tag ambiguity).
+    // Sized to the workload (the spill target), so it carries the bulk of a
+    // large flow while the per-SM rings stay small + fast.
+    WSRing<Task>        spill;
 
     // --- deferred-free queue (WS region reclamation) --------------------------
     // The bulk-sync executor's defer_free uses a round-keyed grace counter to
@@ -487,7 +502,9 @@ public:
                 d->task = t; d->n = t->n_threads_in_task;
                 d->next_chunk = 0; d->ran = 0;
                 __threadfence();                       // publish desc fields before tagged ptr
-                intake.push(ws_tag(d));
+                bool ok = intake.push(ws_tag(d));
+                andes_assert(ok, "WS wide-desc push: intake full\n");
+                (void)ok;
                 return;
             }
             // pool exhausted -> fall through to the plain class-0 path (the wave
@@ -495,8 +512,21 @@ public:
         }
 
         const uint32_t cls = size_class(bs);
-        // push() asserts-on-full; intake spill is wired in Phase 3d.
-        sm_q(current_shard(), cls)->push(t);
+        // PHASE 3d: per-SM ring is sized to a fraction of the workload (256k/class
+        // by default), so a large-fan-out flow (1M-25M tasks live) overflows it.
+        // On a full local ring, SPILL the task to the global intake ring — it's
+        // consumed by find_work_bulk step 3 (one-at-a-time, deriving the wave's
+        // class from the task's own block_size) exactly like a normal task. This
+        // removes the ring-capacity ceiling: total live capacity becomes
+        // (per-SM rings) + intake, and intake is sized for the whole workload.
+        if (!sm_q(current_shard(), cls)->push(t)) {
+            bool ok = spill.push(t);
+            andes_assert(ok,
+                "WS: both local ring (class ", cls, ") and global spill ring are "
+                "full — raise intake_capacity (generate_native) for this "
+                "workload's peak live-task count.\n");
+            (void)ok;
+        }
     }
 
     /// Task not ready (unresolved future input). Re-attempted later; counts as
@@ -622,6 +652,13 @@ public:
 
         const uint64_t rcap = next_pow2_u64(ring_capacity);
         const uint64_t icap = next_pow2_u64(intake_capacity);
+        // Auxiliary rings (pending pair, free_queue) and the wide-desc pool do NOT
+        // scale with the runnable spill volume — pending holds only future-blocked
+        // continuations, free_queue holds per-task scratch pointers, both bounded
+        // by CONCURRENTLY-live tasks, not the total fanned-out workload. Decouple
+        // their size from a (possibly huge) intake so a 64M intake doesn't multiply
+        // into multi-GB of aux rings. Cap at 4M entries each.
+        const uint64_t pcap = (icap < (1ull << 22)) ? icap : (1ull << 22);
         const uint32_t n_rings = host_version->num_sms * WS_N_SIZE_CLASSES;
 
         // Build the [num_sms*classes] WSRing array on the host, allocating each
@@ -647,6 +684,16 @@ public:
         cudaMemset(host_version->intake.buf,   0, sizeof(Task) * icap);
         cudaMemset(host_version->intake.ready, 0, sizeof(int)  * icap);
 
+        // Spill ring (Phase 3d overflow target; normal tasks only). Sized to the
+        // intake capacity — it is THE overflow store for large-fan-out flows.
+        host_version->spill.capacity = icap;
+        host_version->spill.head = 0;
+        host_version->spill.tail = 0;
+        cudaMalloc(&host_version->spill.buf,   sizeof(Task) * icap);
+        cudaMalloc(&host_version->spill.ready, sizeof(int)  * icap);
+        cudaMemset(host_version->spill.buf,   0, sizeof(Task) * icap);
+        cudaMemset(host_version->spill.ready, 0, sizeof(int)  * icap);
+
         // Pending (future-blocked) active/passive ring pair. Sized to intake —
         // pending volume is small (continuations) but a skewed flow could park
         // many at once, so don't undersize. (Phase 4 HolderQueue analogue.)
@@ -654,20 +701,20 @@ public:
         host_version->drain_in_progress = 0;
         host_version->pending_progress  = 0;
         for (uint32_t i = 0; i < 2; ++i) {
-            host_version->pending[i].capacity = icap;
+            host_version->pending[i].capacity = pcap;
             host_version->pending[i].head = 0;
             host_version->pending[i].tail = 0;
-            cudaMalloc(&host_version->pending[i].buf,   sizeof(Task) * icap);
-            cudaMalloc(&host_version->pending[i].ready, sizeof(int)  * icap);
-            cudaMemset(host_version->pending[i].buf,   0, sizeof(Task) * icap);
-            cudaMemset(host_version->pending[i].ready, 0, sizeof(int)  * icap);
+            cudaMalloc(&host_version->pending[i].buf,   sizeof(Task) * pcap);
+            cudaMalloc(&host_version->pending[i].ready, sizeof(int)  * pcap);
+            cudaMemset(host_version->pending[i].buf,   0, sizeof(Task) * pcap);
+            cudaMemset(host_version->pending[i].ready, 0, sizeof(int)  * pcap);
         }
 
         // Wide-for_each desc pool: bump-allocated, re-zeroed here (per flow), never
         // recycled within a launch. Sized generously but tiny (one desc per wide
         // for_each ever submitted in the launch). Exhaustion degrades to the plain
         // class-0 path (still correct).
-        host_version->wide_pool_cap  = 8ull * resident_blocks + (icap >> 6);
+        host_version->wide_pool_cap  = 8ull * resident_blocks + (pcap >> 6);
         host_version->wide_pool_next = 0;
         cudaMalloc(&host_version->wide_pool, sizeof(WideTaskDesc) * host_version->wide_pool_cap);
         cudaMemset(host_version->wide_pool, 0, sizeof(WideTaskDesc) * host_version->wide_pool_cap);
@@ -675,13 +722,13 @@ public:
         // Deferred-free queue: holds every defer_free'd pointer; drained (global_free
         // each) by ws_free_drain_kernel after the megakernel returns. Sized to intake
         // (defer_free volume is per-task scratch, bounded by live tasks).
-        host_version->free_queue.capacity = icap;
+        host_version->free_queue.capacity = pcap;
         host_version->free_queue.head = 0;
         host_version->free_queue.tail = 0;
-        cudaMalloc(&host_version->free_queue.buf,   sizeof(Task) * icap);
-        cudaMalloc(&host_version->free_queue.ready, sizeof(int)  * icap);
-        cudaMemset(host_version->free_queue.buf,   0, sizeof(Task) * icap);
-        cudaMemset(host_version->free_queue.ready, 0, sizeof(int)  * icap);
+        cudaMalloc(&host_version->free_queue.buf,   sizeof(Task) * pcap);
+        cudaMalloc(&host_version->free_queue.ready, sizeof(int)  * pcap);
+        cudaMemset(host_version->free_queue.buf,   0, sizeof(Task) * pcap);
+        cudaMemset(host_version->free_queue.ready, 0, sizeof(int)  * pcap);
 
         auto* device_version = gpu_error::move_to_device(host_version);
         return device_version;
@@ -704,10 +751,23 @@ public:
                                                 uint32_t smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT) {
         uint64_t total = blocks_in_pool * slots_per_block;
         uint64_t work  = (total > (uint64_t)tasks_per_queue) ? total : (uint64_t)tasks_per_queue;
-        // Wide for_each now uses ONE intake desc (not N entries), so intake need
-        // not hold N for an N-wide for_each. Cap generously.
-        const uint64_t kIntakeMax = 1ull << 22;   // 4M entries
-        const uint64_t kRingMax   = 1ull << 18;   // 256k per (SM,class) ring
+        // The per-SM rings (kRingMax/class) hold the common case cheaply; the
+        // GLOBAL intake is the OVERFLOW SPILL target (Phase 3d: submit() spills a
+        // full local ring to intake). So intake must hold the workload's PEAK
+        // LIVE tasks, not just a small fallback. Size it to `work` (the bulk-sync
+        // pool-capacity proxy = an upper bound on live tasks) and cap at 64M
+        // entries (~768 MB: 8 B buf + 4 B ready) so the huge (32,1<<21,32768,
+        // 1024)=33.5M perf calls get real headroom while a pathological call
+        // can't try to cudaMalloc tens of GB. The per-SM ring stays small (the
+        // spill handles the excess).
+        // Per-SM rings are the FAST PATH (bulk class-homogeneous waves). The spill
+        // ring catches only TRUE overflow (single-task-per-wave drain — slow), so
+        // keep the per-SM ring big enough that the common large-fan-out flow rarely
+        // spills: 64k/class -> 132 SMs * 9 classes * 64k * 12 B ~= 853 MB. The
+        // spill+intake rings (sized to the workload, capped 64M ~768 MB EACH)
+        // absorb whatever exceeds the per-SM rings without an assert/drop.
+        const uint64_t kIntakeMax = 1ull << 26;   // 64M entries (~768 MB)
+        const uint64_t kRingMax   = 1ull << 16;   // 64k per (SM,class) ring
         uint64_t intake = next_pow2_u64(work); if (intake > kIntakeMax) intake = kIntakeMax;
         uint64_t ring   = next_pow2_u64(work); if (ring   > kRingMax)   ring   = kRingMax;
         // WS smem floor: the megakernel runs up to ExecutorBlockSize concurrent
@@ -736,6 +796,8 @@ public:
         cudaFreeHost(host_rings);
         cudaFree(host_version->intake.buf);
         cudaFree(host_version->intake.ready);
+        cudaFree(host_version->spill.buf);
+        cudaFree(host_version->spill.ready);
         cudaFree(host_version->pending[0].buf);
         cudaFree(host_version->pending[0].ready);
         cudaFree(host_version->pending[1].buf);
@@ -895,6 +957,20 @@ public:
             *base = r->bulk_claim(want_for_class(c), n);
             if (*n > 0) { mark_running(*n); *out_cls = c; return r; }
         }
+        // 2.5 spill — Phase 3d overflow ring (normal tasks only, no wide descs).
+        //     Claim ONE task; its block_size defines the wave's class (same single-
+        //     task sentinel path as intake). No wide-tag ambiguity here, so a plain
+        //     bulk_claim is safe. Drained before intake so overflowed runnable work
+        //     is preferred over the (rarer) intake seed/wide frontier.
+        {
+            unsigned long long sbase = spill.bulk_claim(1u, n);
+            if (*n > 0) {
+                mark_running(*n);
+                *base = sbase;
+                *out_cls = WS_N_SIZE_CLASSES;   // sentinel: derive width from task
+                return &spill;
+            }
+        }
         // 3. intake — claim ONE task; its block_size defines the wave's class.
         //    (Intake holds mixed sizes; claiming 1 keeps the wave homogeneous.
         //    3d will size-bucket the intake drain.) SKIP if the head is a WIDE
@@ -983,6 +1059,7 @@ public:
         for (uint32_t s = 0; s < num_sms; ++s)
             for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c)
                 if (!sm_q(s, c)->observed_empty()) return false;
+        if (!spill.observed_empty()) return false;
         return intake.observed_empty();
     }
 
@@ -1046,8 +1123,14 @@ public:
                 } else {
                     // Move to runnable. Already counted in outstanding (defer
                     // bumped it) — push directly, do NOT go through submit()
-                    // (which would double-count).
-                    sm_q(shard, size_class(task->block_size))->push(task);
+                    // (which would double-count). Spill to intake on a full ring
+                    // (Phase 3d) — dropping it would leak the outstanding count
+                    // and hang termination.
+                    if (!sm_q(shard, size_class(task->block_size))->push(task)) {
+                        bool ok = spill.push(task);
+                        andes_assert(ok, "WS drain: runnable ring + spill full\n");
+                        (void)ok;
+                    }
                 }
                 made_progress = true;
             } else {
@@ -1473,7 +1556,11 @@ __global__ void ws_megakernel(Executor* ws) {
                     // counted (no extra bump — it was counted at original submit);
                     // release the in-flight count (it'll be re-bumped on re-claim).
                     if (threadIdx.x == 0) {
-                        ws->sm_q(shard, Executor::size_class(bs))->push(task);
+                        if (!ws->sm_q(shard, Executor::size_class(bs))->push(task)) {
+                            bool ok = ws->spill.push(task);
+                            andes_assert(ok, "WS multiwarp re-publish: ring + spill full\n");
+                            (void)ok;
+                        }
                         atomicAdd(&ws->running_tasks, (unsigned long long)(-1));
                     }
                     __syncthreads();

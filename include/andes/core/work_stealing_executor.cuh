@@ -290,6 +290,47 @@ struct WSRing {
         atomicExch(&ready[slot], 0);                             // reset for ring reuse
         return true;
     }
+
+    // Consumer: claim the head entry ONLY if it is a NORMAL task, never a tagged
+    // WIDE ranged desc. Closes the peek-then-bulk_claim(1) TOCTOU on the mixed
+    // intake ring (seed/spilled normal tasks AND tagged WIDE descs share it): the
+    // wide-ness check and the head-advancing CAS are atomic w.r.t. `head`, so a
+    // WIDE desc can never be consumed as a normal task and later dereferenced as a
+    // GpuTaskBase* at an odd (tagged) address -> misaligned access. WIDE descs
+    // stay head-of-line for the peek_head/state==3 chunk-drain path (consumed by
+    // advance_past on cursor exhaustion).
+    //   *got_wide=true                 -> head is a WIDE desc; NOT claimed (ret 0).
+    //   *got_wide=false, *n_granted==1 -> claimed normal head; returns its absolute
+    //                                     index (caller materializes via read_claimed).
+    //   *got_wide=false, *n_granted==0 -> observably empty.
+    __device__ unsigned long long claim_one_nonwide(bool* got_wide, uint32_t* n_granted) {
+        *got_wide = false;
+        for (;;) {
+            unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
+            unsigned long long t = atomicAdd((unsigned long long*)&tail, 0ull);
+            if (h >= t) { *n_granted = 0; return 0; }            // observably empty
+            uint64_t slot = h & mask();
+            // Acquire the published head entry to inspect its tag. If head moves
+            // while we wait, the targeted entry was consumed — re-snapshot.
+            bool moved = false;
+            while (atomicAdd(&ready[slot], 0) == 0) {
+                if (atomicAdd((unsigned long long*)&head, 0ull) != h) { moved = true; break; }
+                __threadfence();
+            }
+            if (moved) continue;
+            __threadfence();
+            Task entry = buf[slot];
+            if (entry != WS_RANGE_GONE && ws_is_wide(entry)) {   // WIDE desc head-of-line
+                *got_wide = true; *n_granted = 0; return 0;       // leave for peek-head path
+            }
+            // Normal entry: CAS head h->h+1 so we consume EXACTLY the verified
+            // entry. buf[h] is stable from publish until slot reuse (which needs
+            // head past h AND tail to wrap +capacity — impossible in this window).
+            if (atomicCAS((unsigned long long*)&head, h, h + 1ull) != h) continue;  // lost; retry
+            *n_granted = 1;
+            return h;
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -902,9 +943,14 @@ public:
         // 1. local
         Task t = sm_q(shard, 0)->pop();
         if (t != nullptr) return t;
-        // 2. intake
-        t = intake.pop();
-        if (t != nullptr) return t;
+        // 2. intake — wide-safe: never pop a tagged WIDE desc as a normal task.
+        //    (This helper is superseded by find_work_bulk; kept wide-safe so a
+        //    future revival can't reintroduce the misaligned-deref TOCTOU.)
+        {
+            bool gw = false; uint32_t ng = 0;
+            unsigned long long ix = intake.claim_one_nonwide(&gw, &ng);
+            if (!gw && ng > 0) return intake.read_claimed(ix);
+        }
         // 3. steal from peers — rotated start to spread contention.
         for (uint32_t i = 1; i < num_sms; ++i) {
             uint32_t victim = (shard + i) % num_sms;
@@ -977,25 +1023,25 @@ public:
         //    ranged entry — those are head-of-line and consumed only by the
         //    leader's peek path (state==3); bulk_claim'ing one as a normal task
         //    would reinterpret a tagged desc pointer as a GpuTaskBase*.
-        unsigned long long phidx;
-        GpuTaskBase* ph = intake.peek_head(&phidx);
-        bool intake_wide_head = (ph != nullptr && ph != WS_RANGE_GONE && ws_is_wide(ph));
-        if (!intake_wide_head) {
-            unsigned long long ibase = intake.bulk_claim(1u, n);
-            if (*n > 0) {
-                // Peek the task to learn its class. read_claimed resets the ready
-                // flag and is the canonical materialize, so we read it here and
-                // the caller will re-read the same absolute index — instead,
-                // return the intake ring + base and let the run phase read it;
-                // the class is derived by the run phase from the task itself for
-                // the single-task intake path. Encode cls = WS_N_SIZE_CLASSES to
-                // signal "intake: read bs from the task".
-                mark_running(*n);
-                *base = ibase;
-                *out_cls = WS_N_SIZE_CLASSES;  // sentinel: derive width from task
-                return &intake;
-            }
+        // Atomic claim-if-not-wide closes the old peek_head()-then-bulk_claim(1)
+        // TOCTOU: between a separate peek (deciding non-wide) and the claim, another
+        // block could advance the head onto a tagged WIDE desc, which the sentinel
+        // run path would then deref as a GpuTaskBase* (task->block_size) at an odd
+        // address -> misaligned access. claim_one_nonwide checks the tag and
+        // advances head in one CAS, so the returned index is always a NORMAL task.
+        bool intake_got_wide = false;
+        unsigned long long ibase = intake.claim_one_nonwide(&intake_got_wide, n);
+        if (!intake_got_wide && *n > 0) {
+            // Claimed a NORMAL intake entry (seed/spilled). Its block_size defines
+            // the wave's class; the run phase reads it via read_claimed and derives
+            // the width (sentinel cls below). Guaranteed not a tagged WIDE desc.
+            mark_running(*n);
+            *base = ibase;
+            *out_cls = WS_N_SIZE_CLASSES;  // sentinel: derive width from task
+            return &intake;
         }
+        // intake_got_wide: a WIDE ranged desc is head-of-line — leave it for the
+        // leader's peek-head/state==3 chunk drain; fall through to peer-stealing.
         // 4. peer steal, HOME class (steal-half)
         for (uint32_t i = 1; i < num_sms; ++i) {
             uint32_t victim = (shard + i) % num_sms;

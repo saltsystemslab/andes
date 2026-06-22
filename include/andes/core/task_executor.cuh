@@ -45,11 +45,16 @@
 #endif
 
 // Persistent-grid block budget for big single-task / fast-reduce kernels:
-// max_blocks() = num_sms * ANDES_REDUCE_BLOCKS_PER_SM. Raising this launches a
-// flatter grid (closer to one-block-per-element), which on bandwidth-rich GPUs
-// (wide-HBM Hopper) lets the HW scheduler rebalance a power-law tail better.
+// max_blocks() = num_sms * ANDES_REDUCE_BLOCKS_PER_SM. capped_blocks =
+// min(total_blocks_needed, max_blocks()), so this only adds blocks for LARGE
+// workloads (better memory-latency hiding) and is a no-op for small ones
+// (already capped at total). 256 is the generic default: it gives ~33K blocks
+// on a 132-SM H200, enough to hide neighbor-list pointer-chasing latency while
+// grid-stride accumulation keeps the per-block reduction cheap. Tuned on orkut
+// triangle-count (H200 ~99->92ms, d4067 ~93->84ms); the previous default of 32
+// starved latency-bound reduces of resident warps.
 #ifndef ANDES_REDUCE_BLOCKS_PER_SM
-#define ANDES_REDUCE_BLOCKS_PER_SM 32
+#define ANDES_REDUCE_BLOCKS_PER_SM 256
 #endif
 
 #ifdef ANDES_STATS

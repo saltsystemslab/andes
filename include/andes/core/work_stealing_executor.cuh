@@ -543,13 +543,18 @@ public:
                 d->task = t; d->n = t->n_threads_in_task;
                 d->next_chunk = 0; d->ran = 0;
                 __threadfence();                       // publish desc fields before tagged ptr
-                bool ok = intake.push(ws_tag(d));
-                andes_assert(ok, "WS wide-desc push: intake full\n");
-                (void)ok;
-                return;
+                if (intake.push(ws_tag(d))) return;    // pushed as a grid-wide ranged entry
+                // intake full -> abandon this pool slot (the pool isn't recycled
+                // within a launch anyway) and fall through to the class-0 path.
+                // A FATAL assert here is doubly bad: under a near-full Gallatin
+                // pool (e.g. the 25M det-aggregate-nested workload) the assert
+                // faults while allocating its OWN error string inside Gallatin ->
+                // "unspecified launch failure" with no clean message. Degrade
+                // gracefully instead — see the pool-exhausted fallthrough below.
             }
-            // pool exhausted -> fall through to the plain class-0 path (the wave
-            // loop grid-strides the whole range across one block — still correct).
+            // wide_pool exhausted OR intake full -> plain class-0 path: a bs==1
+            // task runs its whole [0,N) range grid-strided on ONE block
+            // (ws_run_bs1_task loops all logical_tids — correct, just not grid-wide).
         }
 
         const uint32_t cls = size_class(bs);

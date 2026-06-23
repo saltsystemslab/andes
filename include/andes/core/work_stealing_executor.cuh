@@ -30,6 +30,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <cstdint>
+#include <cstdlib>   // getenv/atol — ANDES_WS_STACK_KB perf override in launch_tasks
 
 #include <andes/core/task_base.cuh>
 #include <andes/core/executor_backend.cuh>
@@ -871,7 +872,14 @@ public:
         //   § Occupancy) — this stack bump is the immediate unblock.
         size_t cur = 0;
         cudaDeviceGetLimit(&cur, cudaLimitStackSize);
-        const size_t want = 32 * 1024;  // 32 KB/thread
+        // 32 KB/thread default. Overridable via ANDES_WS_STACK_KB for perf
+        // experiments: a large per-thread stack forces the driver to reserve a
+        // device-occupancy-sized local-memory window and manage it on EVERY
+        // megakernel launch, a fixed per-launch latency (the dominant small-flow
+        // overhead — see ws_launch_overhead_bench). The run_direct dispatch is the
+        // real fix (shrinks the frame so the bump isn't needed).
+        size_t want = 32 * 1024;
+        if (const char* e = getenv("ANDES_WS_STACK_KB")) { long k = atol(e); if (k > 0) want = (size_t)k * 1024; }
         if (cur < want) cudaDeviceSetLimit(cudaLimitStackSize, want);
 
         // NOTE: `this` is a DEVICE pointer here (generate_on_device returns the

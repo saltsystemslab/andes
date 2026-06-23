@@ -22,6 +22,9 @@ ConfigureExecutableAndes(ws_team_test ws_team_test.cu "${CMAKE_CURRENT_BINARY_DI
 # Phase 4 staged demo: a real Flow front-end pipeline (transform/filter/reduce +
 # result handle) running on WorkStealingExecutor — the first front-end exercise.
 ConfigureExecutableAndes(ws_flow_demo ws_flow_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
+# Perf: break down WS launch_tasks() per-launch overhead vs bulk-sync, and its
+# scaling with resident_blocks (informs the elastic-grid idea for small flows).
+ConfigureExecutableAndes(ws_launch_overhead_bench ws_launch_overhead_bench.cu "${CMAKE_CURRENT_BINARY_DIR}")
 # memory_safety_demo uses the ANDES_TRACK_ALLOCS take_snapshot / diff_against
 # API to bracket allocations. Those symbols only exist when that mode is on,
 # so only configure the target when -DANDES_TRACK_ALLOCS=ON is set. The demo

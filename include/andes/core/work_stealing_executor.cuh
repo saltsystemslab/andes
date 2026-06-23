@@ -432,6 +432,15 @@ public:
     unsigned long long  outstanding_tasks = 0;
     int                 idle_workers       = 0;
 
+#ifdef ANDES_WS_PROFILE
+    // clock64 instrumentation (gated). Localizes the megakernel's per-launch spin:
+    // is it idle iterations spent WHILE work is still outstanding (finalize/drain-
+    // handshake-bound) or AFTER the flow drained (termination/steal-sweep-bound)?
+    unsigned long long  prof_idle_iters       = 0;  ///< empty-fetch idle iterations (leader-counted)
+    unsigned long long  prof_idle_iters_outst = 0;  ///< ...of those, observed with outstanding_tasks>0
+    unsigned long long  prof_max_block_cycles = 0;  ///< max over blocks of megakernel run cycles (per launch)
+#endif
+
     // In-flight RUNNABLE tasks: bumped when a worker CLAIMS a runnable task to
     // run, decremented after the task's run() returns. Distinct from outstanding
     // (which also counts queued + pending). The pending drain must wait for true
@@ -696,6 +705,11 @@ public:
         host_version->idle_workers      = 0;
         host_version->global_epoch      = 0;
         host_version->local_epoch       = nullptr;
+#ifdef ANDES_WS_PROFILE
+        host_version->prof_idle_iters       = 0;
+        host_version->prof_idle_iters_outst = 0;
+        host_version->prof_max_block_cycles = 0;
+#endif
 
         const uint64_t rcap = next_pow2_u64(ring_capacity);
         const uint64_t icap = next_pow2_u64(intake_capacity);
@@ -891,6 +905,21 @@ public:
         if (err != cudaSuccess) {
             printf("WorkStealingExecutor launch error: %s\n", cudaGetErrorString(err));
         }
+
+#ifdef ANDES_WS_PROFILE
+        {
+            unsigned long long ii = 0, io = 0, mc = 0;
+            cudaMemcpy(&ii, &this->prof_idle_iters,       sizeof(ii), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&io, &this->prof_idle_iters_outst, sizeof(io), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&mc, &this->prof_max_block_cycles, sizeof(mc), cudaMemcpyDeviceToHost);
+            printf("[WS_PROFILE] launch: idle_iters=%llu  idle_while_outstanding=%llu  max_block_cycles=%llu\n",
+                   ii, io, mc);
+            unsigned long long z = 0;
+            cudaMemcpy(&this->prof_idle_iters,       &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_idle_iters_outst, &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_max_block_cycles, &z, sizeof(z), cudaMemcpyHostToDevice);
+        }
+#endif
 
         // End of the WS region: reclaim all defer_free'd scratch in bulk. A small
         // grid global_free()s every entry in the free_queue (no rounds/epochs to
@@ -1441,6 +1470,10 @@ __global__ void ws_megakernel(Executor* ws) {
     // every class (prefer-own-width fetch; cross-class steal is last resort).
     const uint32_t home_class = blockIdx.x % N_CLS;
 
+#ifdef ANDES_WS_PROFILE
+    unsigned long long t_start = (threadIdx.x == 0) ? (unsigned long long)clock64() : 0ull;
+#endif
+
     // Wave-shared control: leader publishes the claim to the whole block.
     __shared__ unsigned long long s_base;
     __shared__ uint32_t           s_count;
@@ -1496,6 +1529,13 @@ __global__ void ws_megakernel(Executor* ws) {
                     // decide termination (outstanding==0 is the authority).
                     ws->drain_pending(shard);
                     s_state = ws->termination_reached() ? 2 : 0;
+#ifdef ANDES_WS_PROFILE
+                    if (s_state == 0) {  // idle (not terminating) — count + classify
+                        atomicAdd(&ws->prof_idle_iters, 1ull);
+                        if (atomicAdd((unsigned long long*)&ws->outstanding_tasks, 0ull) > 0ull)
+                            atomicAdd(&ws->prof_idle_iters_outst, 1ull);
+                    }
+#endif
                 }
             }
         }
@@ -1672,6 +1712,10 @@ __global__ void ws_megakernel(Executor* ws) {
         // ---- (4) WAVE BARRIER #2: re-converge before the next fetch ----
         __syncthreads();
     }
+#ifdef ANDES_WS_PROFILE
+    if (threadIdx.x == 0)
+        atomicMax(&ws->prof_max_block_cycles, (unsigned long long)clock64() - t_start);
+#endif
 }
 
 // ---------------------------------------------------------------------------

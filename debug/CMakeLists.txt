@@ -25,6 +25,8 @@ ConfigureExecutableAndes(ws_flow_demo ws_flow_demo.cu "${CMAKE_CURRENT_BINARY_DI
 # Perf: break down WS launch_tasks() per-launch overhead vs bulk-sync, and its
 # scaling with resident_blocks (informs the elastic-grid idea for small flows).
 ConfigureExecutableAndes(ws_launch_overhead_bench ws_launch_overhead_bench.cu "${CMAKE_CURRENT_BINARY_DIR}")
+# clock64 localization of the megakernel per-launch spin (build -DANDES_WS_PROFILE=ON).
+ConfigureExecutableAndes(ws_profile_probe ws_profile_probe.cu "${CMAKE_CURRENT_BINARY_DIR}")
 # memory_safety_demo uses the ANDES_TRACK_ALLOCS take_snapshot / diff_against
 # API to bracket allocations. Those symbols only exist when that mode is on,
 # so only configure the target when -DANDES_TRACK_ALLOCS=ON is set. The demo

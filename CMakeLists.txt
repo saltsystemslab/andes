@@ -127,6 +127,13 @@ if(ANDES_INTRA_ROUND_STEAL)
     target_compile_definitions(andes INTERFACE ANDES_INTRA_ROUND_STEAL)
 endif()
 
+# Gated clock64 instrumentation of the WorkStealingExecutor megakernel (per-launch
+# idle-iteration / spin / cycle counters printed from launch_tasks). Perf probe only.
+option(ANDES_WS_PROFILE "Enable WorkStealingExecutor megakernel clock64 profiling" OFF)
+if(ANDES_WS_PROFILE)
+    target_compile_definitions(andes INTERFACE ANDES_WS_PROFILE)
+endif()
+
 option(ANDES_AUTOTUNE "Enable .submit_autotune() JIT autotune sweeps" ON)
 if(ANDES_AUTOTUNE)
     # Gate the .submit_autotune() body. When OFF, the method falls through

@@ -283,4 +283,28 @@ which case it becomes an opt-in backend, not the default.
    epoch count.
 5. Fallback global queue contention when deques overflow — sizing
    `deque_capacity` so spill is rare.
+
+## Known limitations (WS backend, as of 2026-06-23)
+
+- **`deterministic_aggregate` nested at ~25M (`ForEach24MDetNested`) fails on the
+  WS backend** with a launch failure. ROOT CAUSE: the workload's peak concurrent
+  live entries overflow the intake/spill rings; the resulting `andes_assert`
+  ("ring full") then crashes *secondarily* because firing the assert allocates
+  its error string via `global_malloc` on the already-near-full 80 GB Gallatin
+  pool → generic "unspecified launch failure" with no message (use
+  compute-sanitizer memcheck to surface the real assert text). A 64M-entry intake
+  overflowing on a 25M-leaf workload points to a **non-recycling / accounting
+  issue** (wide-desc or spill entries not reclaimed as fast as produced), not a
+  true capacity need — needs its own audit of wide-desc `advance_past` /
+  spill-drain reclamation. `1aa944b` made the wide-desc intake-full path degrade
+  to class-0 instead of asserting, but the overflow then moves to the spill ring
+  (same fatal-assert-under-full-pool pattern), so this is **only partially
+  mitigated**. THIS IS WS-BACKEND-SPECIFIC: the same `ForEach24MDetNested`
+  workload passes on the bulk-sync (production) executor. Tracked as a WS bug, not
+  a general Andes/det-aggregate bug. Distinct from (and exposed by fixing) the
+  intake TOCTOU misaligned-address bug fixed in `d53492e`.
+- General hazard this surfaced: under a near-full Gallatin pool, ANY device
+  `andes_assert` can crash secondarily (its string-malloc faults), masking the
+  real message. Prefer non-fatal degradation / backpressure over `andes_assert`
+  on WS capacity-overflow paths.
 </content>

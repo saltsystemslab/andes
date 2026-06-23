@@ -439,6 +439,12 @@ public:
     unsigned long long  prof_idle_iters       = 0;  ///< empty-fetch idle iterations (leader-counted)
     unsigned long long  prof_idle_iters_outst = 0;  ///< ...of those, observed with outstanding_tasks>0
     unsigned long long  prof_max_block_cycles = 0;  ///< max over blocks of megakernel run cycles (per launch)
+    // Sub-call attribution of the per-launch spin (clock64 deltas, summed over the
+    // leader's fetch-phase calls across all blocks/iterations).
+    unsigned long long  prof_cyc_findwork     = 0;  ///< total cycles in find_work_bulk()
+    unsigned long long  prof_cyc_drain        = 0;  ///< total cycles in drain_pending() (where runnable_empty lives)
+    unsigned long long  prof_cyc_term         = 0;  ///< total cycles in termination_reached()
+    unsigned long long  prof_runnable_empty_calls = 0;  ///< # of ~1190-ring runnable_empty() scans
 #endif
 
     // In-flight RUNNABLE tasks: bumped when a worker CLAIMS a runnable task to
@@ -709,6 +715,10 @@ public:
         host_version->prof_idle_iters       = 0;
         host_version->prof_idle_iters_outst = 0;
         host_version->prof_max_block_cycles = 0;
+        host_version->prof_cyc_findwork     = 0;
+        host_version->prof_cyc_drain        = 0;
+        host_version->prof_cyc_term         = 0;
+        host_version->prof_runnable_empty_calls = 0;
 #endif
 
         const uint64_t rcap = next_pow2_u64(ring_capacity);
@@ -908,16 +918,25 @@ public:
 
 #ifdef ANDES_WS_PROFILE
         {
-            unsigned long long ii = 0, io = 0, mc = 0;
-            cudaMemcpy(&ii, &this->prof_idle_iters,       sizeof(ii), cudaMemcpyDeviceToHost);
-            cudaMemcpy(&io, &this->prof_idle_iters_outst, sizeof(io), cudaMemcpyDeviceToHost);
-            cudaMemcpy(&mc, &this->prof_max_block_cycles, sizeof(mc), cudaMemcpyDeviceToHost);
-            printf("[WS_PROFILE] launch: idle_iters=%llu  idle_while_outstanding=%llu  max_block_cycles=%llu\n",
-                   ii, io, mc);
+            unsigned long long ii = 0, io = 0, mc = 0, cf = 0, cd = 0, ct = 0, rec = 0;
+            cudaMemcpy(&ii, &this->prof_idle_iters,        sizeof(ii), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&io, &this->prof_idle_iters_outst,  sizeof(io), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&mc, &this->prof_max_block_cycles,  sizeof(mc), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&cf, &this->prof_cyc_findwork,      sizeof(cf), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&cd, &this->prof_cyc_drain,         sizeof(cd), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&ct, &this->prof_cyc_term,          sizeof(ct), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&rec,&this->prof_runnable_empty_calls, sizeof(rec), cudaMemcpyDeviceToHost);
+            printf("[WS_PROFILE] launch: idle_iters=%llu while_outstanding=%llu max_block_cyc=%llu | "
+                   "SUM cyc: findwork=%llu drain=%llu term=%llu | runnable_empty_calls=%llu\n",
+                   ii, io, mc, cf, cd, ct, rec);
             unsigned long long z = 0;
-            cudaMemcpy(&this->prof_idle_iters,       &z, sizeof(z), cudaMemcpyHostToDevice);
-            cudaMemcpy(&this->prof_idle_iters_outst, &z, sizeof(z), cudaMemcpyHostToDevice);
-            cudaMemcpy(&this->prof_max_block_cycles, &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_idle_iters,        &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_idle_iters_outst,  &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_max_block_cycles,  &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_cyc_findwork,      &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_cyc_drain,         &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_cyc_term,          &z, sizeof(z), cudaMemcpyHostToDevice);
+            cudaMemcpy(&this->prof_runnable_empty_calls, &z, sizeof(z), cudaMemcpyHostToDevice);
         }
 #endif
 
@@ -1144,6 +1163,9 @@ public:
     // task could still be feeding a reducer (the persistent-megakernel analogue
     // of bulk-sync's "drain holder queue only once live_kernel_launches==0").
     __device__ bool runnable_empty() {
+#ifdef ANDES_WS_PROFILE
+        if (threadIdx.x == 0) atomicAdd(&prof_runnable_empty_calls, 1ull);
+#endif
         for (uint32_t s = 0; s < num_sms; ++s)
             for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c)
                 if (!sm_q(s, c)->observed_empty()) return false;
@@ -1521,15 +1543,29 @@ __global__ void ws_megakernel(Executor* ws) {
             // (1b) No wide work: normal width-homogeneous bulk claim.
             if (s_state == -1) {
                 unsigned long long base = 0; uint32_t n = 0, cls = 0;
+#ifdef ANDES_WS_PROFILE
+                unsigned long long _c0 = (unsigned long long)clock64();
+#endif
                 WSRing<Task>* r = ws->find_work_bulk(shard, home_class, &base, &n, &cls);
+#ifdef ANDES_WS_PROFILE
+                atomicAdd(&ws->prof_cyc_findwork, (unsigned long long)clock64() - _c0);
+#endif
                 if (n > 0) {
                     s_ring = r; s_base = base; s_count = n; s_cls = cls; s_state = 1;
                 } else {
                     // Runnable fetch empty: try to drain the PENDING store, then
                     // decide termination (outstanding==0 is the authority).
+#ifdef ANDES_WS_PROFILE
+                    unsigned long long _c2 = (unsigned long long)clock64();
+#endif
                     ws->drain_pending(shard);
+#ifdef ANDES_WS_PROFILE
+                    unsigned long long _c3 = (unsigned long long)clock64();
+                    atomicAdd(&ws->prof_cyc_drain, _c3 - _c2);
+#endif
                     s_state = ws->termination_reached() ? 2 : 0;
 #ifdef ANDES_WS_PROFILE
+                    atomicAdd(&ws->prof_cyc_term, (unsigned long long)clock64() - _c3);
                     if (s_state == 0) {  // idle (not terminating) — count + classify
                         atomicAdd(&ws->prof_idle_iters, 1ull);
                         if (atomicAdd((unsigned long long*)&ws->outstanding_tasks, 0ull) > 0ull)

@@ -34,6 +34,18 @@ struct SpawnN {
     template<typename Ctx>
     __device__ DIMS<1> operator()(Ctx&, int) const { return DIMS<1>(n); }
 };
+// Transform that writes to a global array (terminal sink, NO reduce). Keeps the
+// transform from being elided and isolates the wide-run cost from the reduce's
+// per-element commit() atomic.
+struct AddOneWrite {
+    int* out;
+    int n;
+    template<typename Ctx>
+    __device__ CudaTuple<int> operator()(Ctx&, int x) const {
+        if (x >= 0 && x < n) out[x] = x + 1;
+        return wrap(x + 1);
+    }
+};
 
 // Time avg launch_tasks()+sync (ms) for a trivial transform->reduce flow (1 element).
 template<typename Exec>
@@ -75,6 +87,24 @@ static double avg_large_launch_ms(Exec* exec, int n, int iters, long long* out_s
         s = (long long)h.get();
     }
     *out_sum = s;
+    return total / iters;
+}
+
+// Time avg launch_tasks()+sync (ms) for a large for_each(N)->transform->WRITE flow
+// (no reduce). Isolates the wide-run path cost from the reduce's per-element atomic.
+template<typename Exec>
+static double avg_large_noreduce_ms(Exec* exec, int* out, int n, int iters) {
+    double total = 0.0;
+    for (int i = 0; i < iters; ++i) {
+        auto h = flow(exec).for_each(SpawnN{n}).transform(AddOneWrite{out, n})
+                     .finalize().submit(0);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        exec->launch_tasks();
+        cudaDeviceSynchronize();
+        auto t1 = std::chrono::high_resolution_clock::now();
+        total += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        (void)h;
+    }
     return total / iters;
 }
 
@@ -123,6 +153,24 @@ int main() {
         double wl = avg_large_launch_ms(ws, N, 10, &s);
         printf("  %-26s large(N=%d) launch_tasks = %8.4f ms (sum=%lld)\n", "work-stealing", N, wl, s);
         WS::free_on_device(ws);
+    }
+
+    // --- A/B isolation: SAME large flow but NO reduce (transform writes to array).
+    //     If WS drops to ~bulk-sync here, the reduce's per-element commit() atomic is
+    //     the large-flow bottleneck (not the wide-run path itself). ---
+    {
+        const int N = 1 << 20;
+        int* out = nullptr;
+        cudaMalloc(&out, (size_t)N * sizeof(int));
+        BS* bs = BS::generate_on_device(32, 4000000, 4000000, 1024);
+        double bnr = avg_large_noreduce_ms(bs, out, N, 10);
+        printf("  %-26s large-NOREDUCE(N=%d) launch_tasks = %8.4f ms\n", "bulk-sync", N, bnr);
+        BS::free_on_device(bs);
+        WS* ws = WS::builder().ring_capacity(1u << 18).intake_capacity(1u << 21).build();
+        double wnr = avg_large_noreduce_ms(ws, out, N, 10);
+        printf("  %-26s large-NOREDUCE(N=%d) launch_tasks = %8.4f ms\n", "work-stealing", N, wnr);
+        WS::free_on_device(ws);
+        cudaFree(out);
     }
 
     printf("=== DONE ===\n");

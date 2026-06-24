@@ -1880,14 +1880,26 @@ __global__ void ws_megakernel(Executor* ws) {
             Task task = (Task)d->task;
             const unsigned long long cb = s_wcb;
             const uint32_t g = s_wg;
-            const uint32_t tsb = ws->smem_bytes / BLK;
-            const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
-            for (uint32_t off = threadIdx.x; off < g; off += BLK) {
-                uint32_t* ts = &smem[threadIdx.x * tsw];
-                ts[0] = 16; ts[1] = tsb;                 // per-thread smem header
-                smem_allocator alloc(smem_allocator_null);
-                alloc.memory = ts;
-                task->run(alloc, /*epoch_token=*/0, cb + off, /*block_id=*/0);
+            // FAST PATH: a fused fast-path reduce ([T*,F*,REDUCE]) batches the
+            // whole chunk into ONE commit per block via a block tree-reduce,
+            // instead of a per-element commit() atomic (1M atomics onto one
+            // accumulator for a wide for_each→reduce). The call is block-
+            // collective and returns the SAME value on every thread (it keys off
+            // the task's compile-time type), so the branch is block-uniform — no
+            // __syncthreads divergence. Returns false for everything else
+            // (deterministic reduce, user-operator reducers, aggregate, multiple
+            // reducers, …) → the safe per-tid loop below.
+            bool batched = task->run_wide_reduce_batch((void*)ws, smem, ws->smem_bytes, BLK, cb, g);
+            if (!batched) {
+                const uint32_t tsb = ws->smem_bytes / BLK;
+                const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
+                for (uint32_t off = threadIdx.x; off < g; off += BLK) {
+                    uint32_t* ts = &smem[threadIdx.x * tsw];
+                    ts[0] = 16; ts[1] = tsb;             // per-thread smem header
+                    smem_allocator alloc(smem_allocator_null);
+                    alloc.memory = ts;
+                    task->run(alloc, /*epoch_token=*/0, cb + off, /*block_id=*/0);
+                }
             }
             __threadfence();                             // chunk bodies + child pushes visible
             __syncthreads();                             // all threads finished their slice

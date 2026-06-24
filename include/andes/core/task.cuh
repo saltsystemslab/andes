@@ -1578,10 +1578,138 @@ public:
         }
     }
     
+    // Block-cooperative BATCHED reduce over logical_tids [base, base+count).
+    // Mirrors typed_reduce_kernel's body (combine into a per-thread register,
+    // block tree-reduce, ONE commit) but driven over a single work-stealing
+    // wide-run chunk instead of a grid-stride over the whole task. Collapses the
+    // per-element commit() atomic (1M of them for a wide for_each→reduce) into
+    // one atomic per block per chunk. EXTRACT is spawned once via the same
+    // atomicCAS-gated try_finalize() the per-tid REDUCE branch uses.
+    //
+    // Only compiled for chains the fast-reduce gate accepts ([T*,F*,REDUCE] with
+    // a combine()+commit() reducer). Everything else returns false → the wide-run
+    // falls back to the per-tid run() loop (the safe path for deterministic
+    // reduce, user-operator reducers, aggregate, multiple reducers, etc.).
+    __device__ bool run_wide_reduce_batch(void* executor_ptr, uint32_t* smem_base,
+                                          uint32_t smem_bytes, uint32_t nthreads,
+                                          uint64_t base, uint32_t count) override {
+        if constexpr (has_fast_reduce
+                      && !std::is_void_v<std::remove_reference_t<TaskPathType>>
+                      && has_valid_executor<TaskPathType>::value) {
+            using executor_type = typename std::remove_reference_t<TaskPathType>::executor_type;
+            auto* executor = static_cast<executor_type*>(executor_ptr);
+            constexpr size_t N_HOLDERS = HolderChainType::num_holders;
+            using reducer_wrapper_type = typename HolderChainType::template holder_at<N_HOLDERS - 1>::lambda_type;
+            using value_type = typename reducer_wrapper_type::value_type;
+            using LCtx = LightCtx<BlockSize, executor_type>;
+            constexpr bool first_is_reducer = (N_HOLDERS == 1);
+
+            // smem layout: [ reduce_buf : nthreads * value_type ] [ per-thread
+            // allocator slices ]. Per-thread (not block-shared) slices keep
+            // smem-allocating transforms on disjoint scratch — each wide tid is
+            // an independent logical task (bs==1, block_rank==0 for all).
+            value_type* reduce_buf = reinterpret_cast<value_type*>(smem_base);
+            uint32_t reduce_smem = (uint32_t)(nthreads * sizeof(value_type));
+            reduce_smem = ((reduce_smem + 15u) / 16u) * 16u;
+            const uint32_t tsb = (smem_bytes > reduce_smem) ? (smem_bytes - reduce_smem) / nthreads : 0u;
+            const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
+            uint32_t* scratch_base = (uint32_t*)((char*)smem_base + reduce_smem);
+
+            value_type local_accum = reducer_wrapper_type::default_value();
+            for (uint32_t off = threadIdx.x; off < count; off += nthreads) {
+                uint64_t logical_tid = base + (uint64_t)off;
+                uint32_t* ts = &scratch_base[(size_t)threadIdx.x * tsw];
+                if (tsw >= 2) { ts[0] = 16; ts[1] = tsb; }
+                smem_allocator alloc(smem_allocator_null);
+                alloc.memory = ts;
+                LCtx ctx{alloc, executor, logical_tid, /*block_rank=*/0};
+                if constexpr (first_is_reducer) {
+                    auto val = this->args.template get<0>();
+                    using val_t = std::decay_t<decltype(val)>;
+                    if constexpr (is_device_future_ptr<val_t>::value) {
+                        local_accum = reducer_wrapper_type::combine(
+                            local_accum, unwrap_future(val).template get<0>());
+                        free_consumed_device_future(val);
+                    } else {
+                        local_accum = reducer_wrapper_type::combine(local_accum, val);
+                    }
+                } else {
+                    bool alive = true;
+                    auto result = run_holder_chain_filtered<0, N_HOLDERS - 1>(
+                        holder_chain, ctx, this->args, alive);
+                    if (alive) {
+                        using R = std::decay_t<decltype(result)>;
+                        if constexpr (is_arg_pack_v<R>) {
+                            local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+                        } else if constexpr (is_cuda_tuple<R>::value) {
+                            local_accum = reducer_wrapper_type::combine(local_accum, result.template get<0>());
+                        } else {
+                            local_accum = reducer_wrapper_type::combine(local_accum, result);
+                        }
+                    }
+                }
+            }
+
+            // Block tree-reduce (same shape as typed_reduce_kernel). bs==1 in the
+            // wide path → tile_width 32, multi-warp path.
+            auto combine = [](value_type a, value_type b) { return reducer_wrapper_type::combine(a, b); };
+            constexpr uint32_t tile_width = (BlockSize >= 2 && BlockSize < 32) ? BlockSize : 32u;
+            auto warp = cooperative_groups::tiled_partition<tile_width>(cooperative_groups::this_thread_block());
+            value_type val = cooperative_groups::reduce(warp, local_accum, combine);
+            if constexpr (tile_width < 32) {
+                if (warp.thread_rank() == 0) reduce_buf[0] = val;
+            } else {
+                uint32_t warp_id = threadIdx.x / 32;
+                if (warp.thread_rank() == 0) reduce_buf[warp_id] = val;
+                __syncthreads();
+                if (warp_id == 0) {
+                    val = (warp.thread_rank() < blockDim.x / 32) ? reduce_buf[warp.thread_rank()] : reducer_wrapper_type::default_value();
+                    val = cooperative_groups::reduce(warp, val, combine);
+                    if (warp.thread_rank() == 0) reduce_buf[0] = val;
+                }
+            }
+            __syncthreads();
+
+            // One commit per block per chunk, plus a single global EXTRACT spawn
+            // (atomicCAS in try_finalize() guarantees the unique winner across all
+            // blocks/chunks — matches the per-tid REDUCE branch, just batched).
+            if (threadIdx.x == 0) {
+                using reducer_type = std::decay_t<reducer_wrapper_type>;
+                auto* meta = static_cast<ReducerMetadata<reducer_type>*>(this->reducer_ptr);
+                reducer_wrapper_type::commit(&meta->reducer.accumulator, reduce_buf[0]);
+                // Spawn EXTRACT exactly once (atomicCAS in try_finalize() picks the
+                // unique global winner across all blocks/chunks). The continuation's
+                // input must carry the EXACT post-transform type the per-tid REDUCE
+                // branch passes (createNextTask is type-checked against the flow
+                // chain). execute_chain_compute_only<0> reproduces that type+value;
+                // the value is irrelevant (EXTRACT reads the accumulator). Only the
+                // single winner runs it, so any future-arg cleanup happens once.
+                if (meta->reducer.try_finalize()) {
+                    uint32_t* ts0 = scratch_base;
+                    if (tsw >= 2) { ts0[0] = 16; ts0[1] = tsb; }
+                    smem_allocator alloc0(smem_allocator_null);
+                    alloc0.memory = ts0;
+                    LCtx ctx0{alloc0, executor, base, /*block_rank=*/0};
+                    auto rep_args = execute_chain_compute_only<0>(this->args, ctx0);
+                    auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        rep_args, this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                        this->parent_reducer_ptr, meta->guaranteed_first);
+                    if (next_task != nullptr) executor->defer(next_task);
+                }
+            }
+            __syncthreads();
+            return true;
+        } else {
+            (void)executor_ptr; (void)smem_base; (void)smem_bytes;
+            (void)nthreads; (void)base; (void)count;
+            return false;
+        }
+    }
+
     __device__ void destroy() override {
         // Cleanup if needed
     }
-    
+
     __device__ bool ready() const override {
         // If this task has a reducer, check if all deferred children have completed
         if (this->reducer_ptr != nullptr) {

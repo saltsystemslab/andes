@@ -96,6 +96,27 @@ struct GpuTaskBase {
   virtual __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) = 0;
   
   /**
+   * @brief Block-cooperative BATCHED reduce over logical_tids [base, base+count).
+   *
+   * The work-stealing wide-run path would otherwise call run() once per
+   * logical_tid, and a fast-path reduce commits a global atomic PER element —
+   * 1M atomics onto one accumulator for a wide for_each→reduce. This collapses
+   * that: each thread accumulates its strided tids via combine() into a register,
+   * the block tree-reduces in `smem_base`, and ONE thread commits ONCE. EXTRACT
+   * is spawned once (atomicCAS-gated try_finalize), exactly as the per-tid path.
+   *
+   * @return true if it handled the batch (chain is a single fast-path reduce).
+   *         Default false → caller falls back to the per-tid run() loop. The
+   *         fallback is the SAFE path for everything the fast-reduce gate
+   *         excludes: deterministic reduce, user-operator (legacy accumulate)
+   *         reducers, multiple/non-terminal reducers, aggregate, etc. — so
+   *         multiple reducers can still accumulate correctly side by side.
+   */
+  virtual __device__ bool run_wide_reduce_batch(void* /*executor*/, uint32_t* /*smem_base*/,
+                                                uint32_t /*smem_bytes*/, uint32_t /*nthreads*/,
+                                                uint64_t /*base*/, uint32_t /*count*/) { return false; }
+
+  /**
    * @brief Launch a custom typed kernel via CDP. Override in FlowTask for fast-reduce.
    */
   virtual __device__ void launch_custom_kernel(void* executor, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) {}

@@ -1308,12 +1308,22 @@ public:
         }
         // Single-coordinator election (lock-free; losers back off + retry).
         if (atomicCAS(&drain_in_progress, 0u, 1u) != 0u) return false;
-        // Re-check quiescence after winning the election — a task could have been
-        // claimed (running_tasks++) between our check and the CAS. If so, back out.
-        if (!runnable_empty() ||
-            atomicAdd((unsigned long long*)&running_tasks, 0ull) != 0ull) {
-            atomicExch(&drain_in_progress, 0u);
-            return false;
+        // AUTHORITATIVE quiescence recheck (coordinator only — no contention, so
+        // EXACT atomic reads here, unlike the relaxed pre-filter). outstanding ==
+        // #pending is conservative-safe: outstanding is incremented in submit()
+        // BEFORE a task is claimable and decremented only AFTER it runs, so it
+        // counts runnable + running + in-transit + pending; equality with #pending
+        // means all of {runnable, running, in-transit} are zero — i.e. no
+        // contributor can still feed a reducer. This subsumes the old
+        // runnable_empty()+running_tasks==0 with NO O(num_rings) scan. A task
+        // claimed between the pre-filter and the CAS bumps outstanding>pending here
+        // -> we back out (same protection the old recheck gave).
+        {
+            unsigned long long out = atomicAdd((unsigned long long*)&outstanding_tasks, 0ull);
+            uint32_t pa2 = atomicAdd(&pending_active, 0u);
+            unsigned long long ph2 = atomicAdd((unsigned long long*)&pending[pa2].head, 0ull);
+            unsigned long long pt2 = atomicAdd((unsigned long long*)&pending[pa2].tail, 0ull);
+            if (out != (pt2 - ph2)) { atomicExch(&drain_in_progress, 0u); return false; }
         }
 
         uint32_t active = atomicAdd(&pending_active, 0u);

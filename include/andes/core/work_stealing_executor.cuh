@@ -1285,8 +1285,22 @@ public:
         // no task mid-run. A just-popped contributor task is still accumulating
         // into its reducer even though the rings look empty, so an EXTRACT popped
         // now would read a partial result — gate on running_tasks==0 too.
-        if (!runnable_empty()) return false;
-        if (atomicAdd((unsigned long long*)&running_tasks, 0ull) != 0ull) return false;
+        // CHEAP quiescence PRE-FILTER (O(1) vs runnable_empty's O(num_rings) scan
+        // that dominated the per-launch spin — every idle block ran it every
+        // iteration). Every outstanding task is in exactly one of {runnable ring,
+        // running, pending}, so outstanding == #pending  <=>  runnable==0 &&
+        // running==0; and outstanding >= #pending always, so a strict inequality
+        // means runnable/running work remains -> bail without scanning. This is
+        // ONLY a filter: the elected coordinator below still does the authoritative
+        // runnable_empty()+running_tasks==0 recheck before actually draining, so a
+        // transient mis-read here can never cause an early/incorrect drain.
+        {
+            unsigned long long out = atomicAdd((unsigned long long*)&outstanding_tasks, 0ull);
+            uint32_t pa = atomicAdd(&pending_active, 0u);
+            unsigned long long ph = atomicAdd((unsigned long long*)&pending[pa].head, 0ull);
+            unsigned long long pt = atomicAdd((unsigned long long*)&pending[pa].tail, 0ull);
+            if (out != (pt - ph)) return false;   // runnable/running nonempty — cheap bail
+        }
         // Single-coordinator election (lock-free; losers back off + retry).
         if (atomicCAS(&drain_in_progress, 0u, 1u) != 0u) return false;
         // Re-check quiescence after winning the election — a task could have been

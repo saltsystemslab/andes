@@ -448,8 +448,11 @@ public:
     uint32_t            nonempty_nwords   = 0;        ///< 0 => bitmap disabled (fall back to scan)
 
     __device__ unsigned long long ne_summary_load() const {
+        // RELAXED volatile load, NOT atomicAdd(,0): read by every block every idle
+        // iteration; an RMW on the single summary word serializes all blocks. A
+        // stale read is safe — this is a find-work hint, never a correctness gate.
         return (nonempty_words != nullptr)
-                   ? atomicAdd((unsigned long long*)&nonempty_words[nonempty_nwords], 0ull)
+                   ? *(volatile unsigned long long*)&nonempty_words[nonempty_nwords]
                    : 1ull;  // disabled => "maybe non-empty" => always take the full scan
     }
 
@@ -1199,24 +1202,51 @@ public:
         // the worst case is a one-iteration delay finding STEALABLE work — never
         // lost work, never a wrong result. (runnable_empty / the drain quiescence
         // gate is deliberately NOT gated on the bitmap — see its real scan.)
-        if (ne_summary_load() == 0ull) { *n = 0; return nullptr; }
-        // 4. peer steal, HOME class (steal-half)
-        for (uint32_t i = 1; i < num_sms; ++i) {
-            uint32_t victim = (shard + i) % num_sms;
-            uint32_t w = want_for_class(home_class);
-            r = sm_q(victim, home_class);
-            *base = r->bulk_steal((w > 1u) ? (w >> 1) : 1u, n);
-            if (*n > 0) { mark_running(*n); *out_cls = home_class; return r; }
+        const unsigned long long summ = ne_summary_load();
+        if (summ == 0ull) { *n = 0; return nullptr; }
+
+        // 4. BITMAP-GUIDED peer steal (successor search over the non-empty bitmap,
+        // wrapping, from a per-block rotated start). Replaces the O(num_sms*classes)
+        // linear sweep that re-scanned all ~1180 rings on EVERY block to find one
+        // task (the rb>1 'findwork=400M' cost): when summary!=0 (typically a single
+        // queued task, e.g. a freshly-drained reduce EXTRACT), walk only the SET
+        // bits to land on the non-empty ring directly. The per-block rotated start
+        // spreads blocks across distinct victims instead of all converging on
+        // shard+1 (your 'weird grouping'). Hint-only: a stale/missed bit just means
+        // this block doesn't steal this iteration (owner runs it; outstanding>0
+        // blocks termination) — never lost work / wrong result.
+        const uint32_t nw = nonempty_nwords;
+        if (nw == 0) {
+            // bitmap disabled (>4096 rings) — fall back to the linear sweep.
+            for (uint32_t i = 1; i < num_sms; ++i) {
+                uint32_t victim = (shard + i) % num_sms;
+                for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c) {
+                    uint32_t w = want_for_class(c);
+                    r = sm_q(victim, c);
+                    *base = r->bulk_steal((w > 1u) ? (w >> 1) : 1u, n);
+                    if (*n > 0) { mark_running(*n); *out_cls = c; return r; }
+                }
+            }
+            *n = 0; return nullptr;
         }
-        // 5. peer steal, OTHER classes (last resort — block reconfigures width)
-        for (uint32_t i = 1; i < num_sms; ++i) {
-            uint32_t victim = (shard + i) % num_sms;
-            for (uint32_t c = 0; c < WS_N_SIZE_CLASSES; ++c) {
-                if (c == home_class) continue;
-                uint32_t w = want_for_class(c);
-                r = sm_q(victim, c);
-                *base = r->bulk_steal((w > 1u) ? (w >> 1) : 1u, n);
-                if (*n > 0) { mark_running(*n); *out_cls = c; return r; }
+        const unsigned long long n_rings = (unsigned long long)num_sms * WS_N_SIZE_CLASSES;
+        const uint32_t w0 = (uint32_t)(blockIdx.x % nw);            // per-block rotated word start (spreads victims)
+        for (uint32_t wi = 0; wi < nw; ++wi) {
+            uint32_t w = w0 + wi; if (w >= nw) w -= nw;
+            if (((summ >> w) & 1ull) == 0ull) continue;             // word empty (summary hint)
+            unsigned long long word = *(volatile unsigned long long*)&nonempty_words[w];
+            while (word != 0ull) {
+                int b = __ffsll((long long)word) - 1;               // lowest set bit (0..63)
+                word &= (word - 1ull);                              // clear it (iterate set bits)
+                unsigned long long ri = (unsigned long long)w * 64ull + (unsigned)b;
+                if (ri >= n_rings) continue;                        // spill/intake handled earlier
+                uint32_t c = (uint32_t)(ri % WS_N_SIZE_CLASSES);
+                uint32_t wnt = want_for_class(c);
+                WSRing<Task>* rr = &sm_queues[ri];
+                *base = rr->bulk_steal((wnt > 1u) ? (wnt >> 1) : 1u, n);
+                if (*n > 0) { mark_running(*n); *out_cls = c; return rr; }
+                // stale-set bit (ring actually empty): bulk_steal's empty path
+                // already cleared it via ne_clear_if_empty; keep scanning.
             }
         }
         *n = 0;

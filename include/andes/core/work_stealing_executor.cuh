@@ -1230,7 +1230,14 @@ public:
             *n = 0; return nullptr;
         }
         const unsigned long long n_rings = (unsigned long long)num_sms * WS_N_SIZE_CLASSES;
-        const uint32_t w0 = (uint32_t)(blockIdx.x % nw);            // per-block rotated word start (spreads victims)
+        // Randomize the search start PER ATTEMPT (clock64) mixed with a hashed
+        // blockIdx. blockIdx-only aliased (blocks ≡ mod nw all started on the same
+        // word -> grouping); clock64 alone aliases co-resident blocks (shared per-SM
+        // clock). Mixing both decorrelates siblings AND varies per search, so
+        // stealers spread across victims instead of converging. Still scans all nw
+        // words (wrapping) -> coverage unchanged, only the start order differs.
+        const uint32_t w0 = (uint32_t)(((unsigned long long)clock64()
+                                        + (unsigned long long)blockIdx.x * 2654435761ull) % nw);
         for (uint32_t wi = 0; wi < nw; ++wi) {
             uint32_t w = w0 + wi; if (w >= nw) w -= nw;
             if (((summ >> w) & 1ull) == 0ull) continue;             // word empty (summary hint)

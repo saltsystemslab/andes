@@ -1295,10 +1295,15 @@ public:
         // runnable_empty()+running_tasks==0 recheck before actually draining, so a
         // transient mis-read here can never cause an early/incorrect drain.
         {
-            unsigned long long out = atomicAdd((unsigned long long*)&outstanding_tasks, 0ull);
-            uint32_t pa = atomicAdd(&pending_active, 0u);
-            unsigned long long ph = atomicAdd((unsigned long long*)&pending[pa].head, 0ull);
-            unsigned long long pt = atomicAdd((unsigned long long*)&pending[pa].tail, 0ull);
+            // RELAXED volatile loads, NOT atomicAdd(,0): a filter doesn't need RMW,
+            // and atomic-RMW reads of the single hot outstanding_tasks counter by
+            // every idle block SERIALIZE (the regression we measured). Plain loads
+            // broadcast from L2. A slightly-stale read is fine — the coordinator's
+            // authoritative recheck below is what actually gates the drain.
+            unsigned long long out = *(volatile unsigned long long*)&outstanding_tasks;
+            uint32_t pa = *(volatile uint32_t*)&pending_active;
+            unsigned long long ph = *(volatile unsigned long long*)&pending[pa].head;
+            unsigned long long pt = *(volatile unsigned long long*)&pending[pa].tail;
             if (out != (pt - ph)) return false;   // runnable/running nonempty — cheap bail
         }
         // Single-coordinator election (lock-free; losers back off + retry).

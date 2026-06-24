@@ -1638,6 +1638,12 @@ __global__ void ws_megakernel(Executor* ws) {
     __shared__ unsigned long long s_wcb;   // chunk base
     __shared__ uint32_t           s_wg;    // chunk length (<= WS_WIDE_CHUNK)
 
+    // Idle backoff (ns): grows on consecutive empty iterations, resets when work
+    // is found. The fixed 64ns barely throttled the now-O(1) idle loop, so all
+    // resident blocks spun tightly and CONTENDED on the shared drain-coordination
+    // atomics during the finalize handshake (the rb>1 regression). Bounded so the
+    // post-drain EXTRACT pickup latency stays small.
+    uint32_t idle_backoff = 64u;
     for (;;) {
         // ---- (1) FETCH PHASE (leader only) ----
         if (threadIdx.x == 0) {
@@ -1706,6 +1712,7 @@ __global__ void ws_megakernel(Executor* ws) {
 
         int state = s_state;
         if (state == 2) break;                 // all work drained — whole block exits (uniform)
+        if (state != 0) idle_backoff = 64u;    // found work -> reset backoff
 
         if (state == 1) {
             WSRing<Task>* ring = s_ring;
@@ -1865,10 +1872,12 @@ __global__ void ws_megakernel(Executor* ws) {
             }
             __syncthreads();
         } else {
-            // state == 0: empty this attempt. Back off, then fall through to the
-            // barrier (never `continue` past barrier #2, or the leader would race
-            // ahead and overwrite s_* while peers are mid-read).
-            __nanosleep(64);
+            // state == 0: empty this attempt. Exponential backoff (capped) to keep
+            // idle blocks from hammering the shared drain-coordination atomics;
+            // fall through to the barrier (never `continue` past barrier #2, or the
+            // leader would race ahead and overwrite s_* while peers are mid-read).
+            __nanosleep(idle_backoff);
+            idle_backoff = (idle_backoff < 4096u) ? (idle_backoff << 1) : 4096u;
         }
 
         // ---- (4) WAVE BARRIER #2: re-converge before the next fetch ----

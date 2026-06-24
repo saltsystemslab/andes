@@ -154,6 +154,41 @@ struct WSRing {
 
     __device__ uint64_t mask() const { return capacity - 1; }
 
+    // --- non-empty bitmap hook (perf: O(log) "any work?" vs O(num_rings) scan) ---
+    // Each ring owns one bit in a global 2-level bitmap (words[] + a summary word,
+    // bit w of summary set iff words[w]!=0). INVARIANT (the safety crux): a push
+    // SETs the bit AFTER publishing; the bit is CLEARED only by a consumer that
+    // observed the ring empty (with recheck). So a non-empty ring ALWAYS has its
+    // bit set (push wins; clear only on observed-empty) => summary==0 reliably
+    // means "every ring empty". Stale-SET (bit set, ring since drained) is
+    // harmless and self-corrected by the next consumer that probes-and-finds-empty.
+    unsigned long long* ne_word    = nullptr;  ///< bitmap word holding this ring's bit (nullptr => disabled)
+    unsigned long long  ne_mask    = 0;        ///< 1<<(bit within ne_word)
+    unsigned long long* ne_summary = nullptr;  ///< summary word (1 bit per bitmap word)
+    unsigned long long  ne_summask = 0;        ///< 1<<(this ring's word index)
+
+    __device__ void ne_set_nonempty() {
+        if (ne_word == nullptr) return;
+        atomicOr(ne_word, ne_mask);
+        atomicOr(ne_summary, ne_summask);      // conservative: unconditionally set summary
+    }
+    // Consumer observed head>=tail. Clear the bit, then RE-CHECK occupancy; if a
+    // concurrent push refilled, re-set (never leave a non-empty ring bit clear).
+    __device__ void ne_clear_if_empty() {
+        if (ne_word == nullptr) return;
+        atomicAnd(ne_word, ~ne_mask);
+        __threadfence();
+        if (atomicAdd((unsigned long long*)&tail, 0ull) >
+            atomicAdd((unsigned long long*)&head, 0ull)) { ne_set_nonempty(); return; }  // refilled
+        // Clear the summary bit only when this whole word is zero; recheck after to
+        // catch a concurrent push into a sibling ring of the same word.
+        if (atomicAdd(ne_word, 0ull) == 0ull) {
+            atomicAnd(ne_summary, ~ne_summask);
+            __threadfence();
+            if (atomicAdd(ne_word, 0ull) != 0ull) atomicOr(ne_summary, ne_summask);
+        }
+    }
+
     // Producer: push a task. Returns false if the ring is full (claimed slot
     // would lap an unconsumed head) — caller spills to intake. Publishes via a
     // release fence + per-slot ready flag (acquire side spins on it in pop).
@@ -184,6 +219,7 @@ struct WSRing {
         buf[slot] = t;
         __threadfence();                  // publish pointer before ready flag
         atomicExch(&ready[slot], 1);
+        ne_set_nonempty();                // mark this ring non-empty AFTER publish
         return true;
     }
 
@@ -193,7 +229,7 @@ struct WSRing {
         for (;;) {
             unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
             unsigned long long t = atomicAdd((unsigned long long*)&tail, 0ull);
-            if (h >= t) return nullptr;                  // observably empty
+            if (h >= t) { ne_clear_if_empty(); return nullptr; }   // observably empty
             if (atomicCAS((unsigned long long*)&head, h, h + 1ull) != h) continue;  // lost race
             uint64_t slot = h & mask();
             while (atomicAdd(&ready[slot], 0) == 0) __threadfence();  // acquire
@@ -225,7 +261,7 @@ struct WSRing {
         for (;;) {
             unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
             unsigned long long t = atomicAdd((unsigned long long*)&tail, 0ull);
-            if (h >= t) { *n_granted = 0; return 0; }            // observably empty
+            if (h >= t) { ne_clear_if_empty(); *n_granted = 0; return 0; }  // observably empty
             unsigned long long avail = t - h;
             uint32_t grant = (avail < (unsigned long long)want) ? (uint32_t)avail : want;
             if (atomicCAS((unsigned long long*)&head, h, h + grant) != h) continue;  // lost race, retry
@@ -309,7 +345,7 @@ struct WSRing {
         for (;;) {
             unsigned long long h = atomicAdd((unsigned long long*)&head, 0ull);
             unsigned long long t = atomicAdd((unsigned long long*)&tail, 0ull);
-            if (h >= t) { *n_granted = 0; return 0; }            // observably empty
+            if (h >= t) { ne_clear_if_empty(); *n_granted = 0; return 0; }  // observably empty
             uint64_t slot = h & mask();
             // Acquire the published head entry to inspect its tag. If head moves
             // while we wait, the targeted entry was consumed — re-snapshot.
@@ -397,6 +433,25 @@ public:
     // Sized to the workload (the spill target), so it carries the bulk of a
     // large flow while the per-SM rings stay small + fast.
     WSRing<Task>        spill;
+
+    // --- non-empty bitmap (perf: O(log) "any work?" instead of an O(num_rings)
+    // scan of all sm_queues+spill+intake). One bit per ring set on push / cleared
+    // on observed-empty (see WSRing::ne_*). Layout: a single cudaMalloc of
+    // (nonempty_nwords + 1) words — [0..nwords-1] = the per-ring bits, [nwords] =
+    // the summary word (bit w set iff word w != 0). find_work_bulk's peer-steal
+    // sweep and runnable_empty() short-circuit when the summary is 0 (every ring
+    // empty — the common quiescent case where the old 1180-ring scan burned ~2.5ms
+    // of contended atomics). Ring bit index = shard*classes+class; spill = N_rings,
+    // intake = N_rings+1. Disabled (words==nullptr) if rings exceed one summary
+    // word (64 words => 4096 rings); then the scans fall back to the full loop.
+    unsigned long long* nonempty_words   = nullptr;  ///< [nonempty_nwords + 1] (bits + summary)
+    uint32_t            nonempty_nwords   = 0;        ///< 0 => bitmap disabled (fall back to scan)
+
+    __device__ unsigned long long ne_summary_load() const {
+        return (nonempty_words != nullptr)
+                   ? atomicAdd((unsigned long long*)&nonempty_words[nonempty_nwords], 0ull)
+                   : 1ull;  // disabled => "maybe non-empty" => always take the full scan
+    }
 
     // --- deferred-free queue (WS region reclamation) --------------------------
     // The bulk-sync executor's defer_free uses a round-keyed grace counter to
@@ -732,6 +787,33 @@ public:
         const uint64_t pcap = (icap < (1ull << 22)) ? icap : (1ull << 22);
         const uint32_t n_rings = host_version->num_sms * WS_N_SIZE_CLASSES;
 
+        // Non-empty bitmap: 1 bit per ring (sm_queues[0..n_rings-1], spill=n_rings,
+        // intake=n_rings+1) + a summary word. Allocate it FIRST (its device address
+        // must be wired into each ring's ne_* before the rings move to device). One
+        // alloc of (nwords+1): [0..nwords-1] bits, [nwords] summary. Disabled if
+        // nwords>64 (one summary word covers <=64 words => 4096 rings).
+        const uint32_t total_bits = n_rings + 2;
+        const uint32_t nwords     = (total_bits + 63u) / 64u;
+        unsigned long long* ne_arr = nullptr;
+        if (nwords <= 64) {
+            cudaMalloc(&ne_arr, sizeof(unsigned long long) * (nwords + 1));
+            cudaMemset(ne_arr, 0, sizeof(unsigned long long) * (nwords + 1));
+            host_version->nonempty_words  = ne_arr;
+            host_version->nonempty_nwords = nwords;
+        } else {
+            host_version->nonempty_words  = nullptr;   // disabled => scans fall back
+            host_version->nonempty_nwords = 0;
+        }
+        // Wire one ring's ne_* fields to global bit index `bi` (no-op if disabled).
+        auto wire_ne = [&](WSRing<Task>& r, uint32_t bi) {
+            if (ne_arr == nullptr) return;
+            uint32_t w = bi >> 6;
+            r.ne_word    = &ne_arr[w];
+            r.ne_mask    = 1ull << (bi & 63u);
+            r.ne_summary = &ne_arr[nwords];
+            r.ne_summask = 1ull << w;
+        };
+
         // Build the [num_sms*classes] WSRing array on the host, allocating each
         // ring's device buffers, then move the array to device.
         WSRing<Task>* host_rings = gpu_error::get_host_version(n_rings);
@@ -743,6 +825,7 @@ public:
             cudaMalloc(&host_rings[i].ready, sizeof(int)  * rcap);
             cudaMemset(host_rings[i].buf,   0, sizeof(Task) * rcap);
             cudaMemset(host_rings[i].ready, 0, sizeof(int)  * rcap);
+            wire_ne(host_rings[i], i);
         }
         host_version->sm_queues = gpu_error::move_to_device(host_rings, n_rings);
 
@@ -754,6 +837,7 @@ public:
         cudaMalloc(&host_version->intake.ready, sizeof(int)  * icap);
         cudaMemset(host_version->intake.buf,   0, sizeof(Task) * icap);
         cudaMemset(host_version->intake.ready, 0, sizeof(int)  * icap);
+        wire_ne(host_version->intake, n_rings + 1);
 
         // Spill ring (Phase 3d overflow target; normal tasks only). Sized to the
         // intake capacity — it is THE overflow store for large-fan-out flows.
@@ -764,6 +848,7 @@ public:
         cudaMalloc(&host_version->spill.ready, sizeof(int)  * icap);
         cudaMemset(host_version->spill.buf,   0, sizeof(Task) * icap);
         cudaMemset(host_version->spill.ready, 0, sizeof(int)  * icap);
+        wire_ne(host_version->spill, n_rings);
 
         // Pending (future-blocked) active/passive ring pair. Sized to intake —
         // pending volume is small (continuations) but a skewed flow could park
@@ -869,6 +954,7 @@ public:
         cudaFree(host_version->intake.ready);
         cudaFree(host_version->spill.buf);
         cudaFree(host_version->spill.ready);
+        if (host_version->nonempty_words) cudaFree(host_version->nonempty_words);
         cudaFree(host_version->pending[0].buf);
         cudaFree(host_version->pending[0].ready);
         cudaFree(host_version->pending[1].buf);
@@ -1103,6 +1189,17 @@ public:
         }
         // intake_got_wide: a WIDE ranged desc is head-of-line — leave it for the
         // leader's peek-head/state==3 chunk drain; fall through to peer-stealing.
+        //
+        // NON-EMPTY BITMAP SHORT-CIRCUIT (perf): if the summary word is 0, EVERY
+        // ring is empty — skip the O(num_sms*classes) peer-steal sweep below (the
+        // ~1180 contended head/tail probes the profiler fingered as the dominant
+        // ~2.5ms/launch cost). SAFE as a hint, NOT a correctness gate: a task in
+        // the brief publish->set-bit window is still run by its OWN block (local
+        // fetch above is ungated) and outstanding_tasks>0 prevents termination, so
+        // the worst case is a one-iteration delay finding STEALABLE work — never
+        // lost work, never a wrong result. (runnable_empty / the drain quiescence
+        // gate is deliberately NOT gated on the bitmap — see its real scan.)
+        if (ne_summary_load() == 0ull) { *n = 0; return nullptr; }
         // 4. peer steal, HOME class (steal-half)
         for (uint32_t i = 1; i < num_sms; ++i) {
             uint32_t victim = (shard + i) % num_sms;

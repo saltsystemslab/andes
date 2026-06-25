@@ -307,4 +307,47 @@ which case it becomes an opt-in backend, not the default.
   `andes_assert` can crash secondarily (its string-malloc faults), masking the
   real message. Prefer non-fatal degradation / backpressure over `andes_assert`
   on WS capacity-overflow paths.
+
+## Performance characterization & decision (2026-06-25)
+
+**Status: WS is correct and tuned for latency, but NOT competitive on throughput.
+It stays an opt-in/experimental backend on this branch; the bulk-sync `Executor`
+remains the default. Do not promote WS to the default/"final" version as-is.**
+
+What WS *wins* on (verified, H200):
+- Per-launch overhead: empty/trivial flow 2.57 ms → **0.12 ms**, now *below*
+  bulk-sync's 0.16 ms (bitmap non-empty tree + O(1) drain gate + clock64
+  successor-search).
+- Large fused reduce: `for_each(1M)→transform→reduce` **0.156 ms vs bulk-sync
+  0.174 ms** — WS wins, after the block-batched wide-run reduce (one commit/block
+  instead of a per-element atomic).
+- Correctness: the entire WS-swappable suite is green (28 targets / 329 tests),
+  billion-scale `for_each`/aggregate/close correct, racecheck/memcheck clean.
+
+What WS *loses* on — throughput-bound workloads (the structural wall):
+- A/B on real benchmarks (`andes_bench_ws` clone = this branch's andes + a
+  `-DBENCH_WS` executor switch in `tests/src/`): `fib(30)` WS 57 ms vs bulk-sync
+  12 ms (**4.8×**); `n_queens N=15` WS 73 ms vs bulk-sync 7.3 ms (**~10×**);
+  test-suite `ForEachNestedBillion` **2.9×**, `AggregateBillion` **2.0×**. No
+  tested workload ran faster on WS.
+
+ROOT CAUSE (ground-truth, `cuobjdump --dump-resource-usage`): the persistent
+`ws_megakernel` uses **180 registers** (`STACK:UNKNOWN` — forced by the indirect
+`task->run` dispatch), so `cudaOccupancyMaxActiveBlocksPerMultiprocessor` caps it
+at **1 block/SM (~12.5% occupancy)** on H200. Bulk-sync's lean per-round kernels
+reach far higher occupancy and hide memory latency the megakernel cannot. This is
+the entire throughput gap, and it is structural — proven to resist every cheap
+lever: `-maxrregcount`/`__launch_bounds__` deadlock or spill the 1e9-call hot
+path; `__noinline__` on the run helpers / `find_work_bulk` / `drain_pending`
+leaves `numRegs` unchanged at 180. `FlowTask::run()` is already lean (~50 regs,
+all det-reduce/det-aggregate/embedded machinery is `if constexpr`-guarded out for
+plain `for_each`), so reducing it would help bulk-sync's per-call cost but would
+NOT move the WS occupancy floor (run() is a separate ABI callee, not inlined).
+
+The only remaining lever is a **major megakernel rewrite** (split the wave-loop
+state machine; constrain/devirtualize the dispatch enough to drop the conservative
+180-reg allocation below 128 → 2 blocks/SM co-resident for real). High effort,
+high risk, uncertain it reaches the threshold. Deferred unless billion-flat /
+recursion throughput on WS becomes a hard requirement. Until then WS is the
+latency / (future) irregular-load backend, kept on this branch, not merged.
 </content>

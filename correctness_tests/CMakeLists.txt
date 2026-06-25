@@ -63,20 +63,26 @@ include(../cmake/ConfigureTestExecutable.cmake)
 
 # ── Work-stealing backend swap (compare WS vs bulk-sync per test) ─────
 # -DANDES_TEST_WS_BACKEND=ON builds the targets named in ANDES_WS_SWAPPABLE_TESTS
-# against WorkStealingExecutor (via test_executor.h). The list grows ONE entry at
-# a time so each swapped test is correctness+perf compared to its bulk-sync
-# baseline before the next is added. Targets not listed stay bulk-sync.
+# against WorkStealingExecutor (via test_executor.h). Targets not listed stay
+# bulk-sync.
+#
+# STATUS (2026-06-24, H200, sbatch/ws_full_suite_h200.sbatch): the ENTIRE list
+# below is GREEN on WS — 28 targets / 329 tests, 0 failures, covering every
+# operator (reduce/transform/filter/for_each/aggregate/aggregate_by_key/subflow/
+# device_subflow/while/recurse/close/carry/deterministic reduce+aggregate/
+# block_tile/frontier/wave/typed_kernel_chain/inline/dynamic_hash_table/
+# local_vector/monads). Excluded only: the heavy billion / Bug11 / 24M-det-nested
+# scaling cases (documented known WS limitation — see
+# docs/design/work-stealing-executor.md § Known limitations).
 option(ANDES_TEST_WS_BACKEND "Build allow-listed Flow tests against WorkStealingExecutor" OFF)
 set(ANDES_WS_SWAPPABLE_TESTS
-    # All Flow-backend tests whose wrapper now #includes test_executor.h. Excludes
+    # All Flow-backend tests whose wrapper #includes test_executor.h. Excludes
     # structure tests (multi_queue/holder_queue/task_queue/smem_allocator/
     # concurrent_vector/agg_*_unit/metadata/memory_safety/traceflow), the bulk-sync-
     # internals tests (task_executor_tests wrappers 1/4), and autotune.
-    # Verified ops (reduce/transform/filter/for_each) — expected PASS:
+    # All entries below are WS-verified (see STATUS above).
     reducer_tests lambda_reducer_tests for_each_tests load_tests ctx_allocate_tests
     lambda_diagnostics_tests with_timer_tests flow_chain_tests
-    # Unverified ops (aggregate/subflow/while/recurse/det_*/close/carry/wave/
-    # frontier/block_tile/device_subflow) — the gap probes:
     aggregate_tests aggregate_by_key_tests subflow_tests device_flow_tests
     while_loop_tests recurse_tests close_tests carry_readd_tests
     deterministic_reduce_tests deterministic_aggregate_tests
@@ -84,7 +90,7 @@ set(ANDES_WS_SWAPPABLE_TESTS
     deterministic_aggregate_perf_tests block_tile_tests frontier_tests
     wave_in_while_loop_tests typed_kernel_chain_tests inline_optimization_tests
     dynamic_hash_table_tests local_vector_tests
-    # Kitchen sinks (every op) — last (monad_flow_tests covers both monad wrappers):
+    # Kitchen sinks (every op) — monad_flow_tests covers both monad wrappers:
     monad_flow_tests lambda_coverage_tests
     CACHE STRING "Test targets to build on the WS backend when ANDES_TEST_WS_BACKEND=ON")
 

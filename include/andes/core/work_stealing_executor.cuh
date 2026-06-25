@@ -1877,9 +1877,21 @@ __global__ void ws_megakernel(Executor* ws) {
             // No __syncthreads inside the loop: each thread owns its smem slice and
             // its own logical_tids, so trip-count divergence is safe.
             WideTaskDesc* d = s_wdesc;
+            andes_assert(d != nullptr, "WS wide-run: s_wdesc is null in state==3\n");
             Task task = (Task)d->task;
             const unsigned long long cb = s_wcb;
             const uint32_t g = s_wg;
+            // Invariants (debug-only): the desc must hold a real task, the chunk
+            // must be non-empty and within the wide-chunk bound, and it must not
+            // run past the desc's logical extent (a chunk that overruns d->n would
+            // execute logical_tids that were never part of this for_each).
+            andes_assert(task != nullptr, "WS wide-run: WideTaskDesc.task is null\n");
+            andes_assert(g > 0u && g <= WS_WIDE_CHUNK,
+                "WS wide-run: chunk length g=", g, " out of (0, WS_WIDE_CHUNK=",
+                (uint32_t)WS_WIDE_CHUNK, "]\n");
+            andes_assert(cb + (unsigned long long)g <= d->n,
+                "WS wide-run: chunk [", cb, ",", cb + (unsigned long long)g,
+                ") overruns desc extent n=", d->n, "\n");
             // FAST PATH: a fused fast-path reduce ([T*,F*,REDUCE]) batches the
             // whole chunk into ONE commit per block via a block tree-reduce,
             // instead of a per-element commit() atomic (1M atomics onto one

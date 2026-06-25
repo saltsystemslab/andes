@@ -1604,6 +1604,17 @@ public:
             using LCtx = LightCtx<BlockSize, executor_type>;
             constexpr bool first_is_reducer = (N_HOLDERS == 1);
 
+            // INVARIANTS (debug-only; vanish in Release): a fast-reduce task must
+            // carry its reducer metadata, the caller must pass the real block
+            // width, and the chunk must fit the wide-run contract.
+            andes_assert(this->reducer_ptr != nullptr,
+                "run_wide_reduce_batch: reducer_ptr is null on a fast-reduce task (TaskIndex=",
+                (uint64_t)TaskIndex, ")\n");
+            andes_assert(nthreads == blockDim.x,
+                "run_wide_reduce_batch: nthreads=", nthreads, " != blockDim.x=", blockDim.x,
+                " (block-tree reduce spans the whole block)\n");
+            andes_assert(smem_base != nullptr, "run_wide_reduce_batch: smem_base is null\n");
+
             // smem layout: [ reduce_buf : nthreads * value_type ] [ per-thread
             // allocator slices ]. Per-thread (not block-shared) slices keep
             // smem-allocating transforms on disjoint scratch — each wide tid is
@@ -1611,6 +1622,13 @@ public:
             value_type* reduce_buf = reinterpret_cast<value_type*>(smem_base);
             uint32_t reduce_smem = (uint32_t)(nthreads * sizeof(value_type));
             reduce_smem = ((reduce_smem + 15u) / 16u) * 16u;
+            // reduce_buf + at least a 16B header per thread must fit smem_bytes —
+            // otherwise the per-thread scratch slices alias reduce_buf (silent
+            // corruption of both the reduction and any smem-allocating transform).
+            andes_assert(smem_bytes > reduce_smem + nthreads * 16u,
+                "run_wide_reduce_batch: smem_bytes=", smem_bytes,
+                " too small for reduce_buf(", reduce_smem, ") + ", nthreads,
+                " per-thread headers — raise the WS smem floor\n");
             const uint32_t tsb = (smem_bytes > reduce_smem) ? (smem_bytes - reduce_smem) / nthreads : 0u;
             const uint32_t tsw = tsb / (uint32_t)sizeof(uint32_t);
             uint32_t* scratch_base = (uint32_t*)((char*)smem_base + reduce_smem);
@@ -1694,6 +1712,13 @@ public:
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         rep_args, this->reducer_ptr, this->future_ptr, this->carry_ptr,
                         this->parent_reducer_ptr, meta->guaranteed_first);
+                    // Matches the per-tid REDUCE branch's assert: a null here means
+                    // the allocator is exhausted, and silently dropping EXTRACT would
+                    // hang the future forever (drain waits on a result that never
+                    // comes) — far worse than a clean trap.
+                    andes_assert(next_task != nullptr,
+                        "run_wide_reduce_batch: global_malloc returned null for the EXTRACT "
+                        "continuation (TaskIndex=", (uint64_t)TaskIndex, ") — allocator exhausted\n");
                     if (next_task != nullptr) executor->defer(next_task);
                 }
             }

@@ -776,6 +776,28 @@ public:
             }
         }
 
+        // Opt-in lightweight whole-block team (see andes::LightBlockTeam and
+        // LightCtx::get_full_block_team). sync()/shfl()/thread_rank() lower to
+        // __syncthreads() + threadIdx rather than the cooperative_groups tile
+        // path, which for BS>32 is materially faster on sync/atomic-heavy
+        // block<BS> kernels. Spans the whole block, so ExpectBS must equal the
+        // group's block_size (compile error otherwise). Mirrored here so a
+        // functor using it compiles under both the heavy FlowTask::run
+        // (TaskPathContext) path and the typed-kernel (LightCtx) path.
+        template<uint32_t ExpectBS>
+        __device__ auto get_full_block_team() const {
+            if constexpr (std::is_void_v<FlowTaskType>) {
+                return cooperative_groups::this_thread();
+            } else {
+                static_assert(ExpectBS == block_size,
+                    "get_full_block_team<N>(): N must equal the flow's active "
+                    "block_size (the .block<N>() applied to this op). This team "
+                    "syncs the whole CUDA block via __syncthreads(), so its width "
+                    "is fixed to the group's true block_size.");
+                return LightBlockTeam<block_size>{};
+            }
+        }
+
         template <typename T>
         __device__ LocalVector<T> * get_shared_vector(uint32_t default_capacity){
 

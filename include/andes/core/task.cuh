@@ -733,6 +733,33 @@ struct LastHolderIsFastReduce {
 };
 
 
+// Lightweight whole-block team, returned only on explicit request via
+// get_full_block_team<BS>(). sync()/shfl()/thread_rank() lower to
+// __syncthreads() + threadIdx + a shared-memory broadcast rather than the
+// cooperative_groups::tiled_partition<BS> path. For BS>32 the cg tile's
+// .sync() emits a heavier multi-warp tile barrier and its .shfl() routes
+// through shared memory implicitly; on sync/atomic-heavy block<BS> kernels
+// (e.g. a segmented sieve) that measured ~2x slower on H200 (sieve at N=1e10:
+// 114ms -> 59ms). It models ONLY the full block, so it is correct only when
+// blockDim.x == BS (one logical task per CUDA block, which the typed-kernel
+// launch guarantees for BS>1) and cannot be sub-partitioned into warp tiles —
+// hence it is opt-in via a distinct accessor, not the default team.
+template<uint32_t BS>
+struct LightBlockTeam {
+    __device__ uint32_t thread_rank() const { return threadIdx.x % BS; }
+    __device__ uint32_t size() const { return BS; }
+    __device__ void sync() const { __syncthreads(); }
+    template<typename T>
+    __device__ T shfl(T val, uint32_t src) const {
+        __shared__ T _shfl_tmp;
+        if (threadIdx.x % BS == src) _shfl_tmp = val;
+        __syncthreads();
+        T result = _shfl_tmp;
+        __syncthreads();
+        return result;
+    }
+};
+
 // Lightweight context for typed kernels — minimal register footprint.
 // Templated on the executor type so we can expose defer_free without a vtable
 // indirection: typed kernels already carry the executor pointer as a kernel
@@ -759,11 +786,29 @@ struct LightCtx {
     // TaskPathContext::get_coords() variant unpacks the per-task DIMS<N>.
     __device__ auto get_coords() const { return DIMS<1>{tid}; }
 
+    // Default block-wide cooperative team: a cooperative_groups tile spanning
+    // the whole block. General-purpose — sub-partitionable into warp tiles and
+    // supporting the full cg collective API (sync/shfl/reduce/scan).
     __device__ auto get_block_team() const {
-        // CUDA 12: tiled_partition supports all power-of-2 sizes up to blockDim.x.
-        // In typed kernels blockDim.x == BS so meta_group_size==1 folds to a constant,
-        // giving the same zero register overhead as the old LightBlockTeam path.
         return cooperative_groups::tiled_partition<BS>(cooperative_groups::this_thread_block());
+    }
+
+    // Opt-in lightweight whole-block team for sync/atomic-heavy block<BS>
+    // kernels. sync()/shfl()/thread_rank() lower to __syncthreads() + threadIdx
+    // instead of the cooperative_groups tile path (see LightBlockTeam above for
+    // why that is faster for BS>32). Spans the WHOLE block, so it is only
+    // correct when blockDim.x == BS (guaranteed by the typed-kernel launch for
+    // BS>1). ExpectBS pins the block width the caller assumes: a mismatch with
+    // the flow's active .block<N>() is a hard compile error rather than a silent
+    // wrong-width __syncthreads.
+    template<uint32_t ExpectBS>
+    __device__ LightBlockTeam<BS> get_full_block_team() const {
+        static_assert(ExpectBS == BS,
+            "get_full_block_team<N>(): N must equal the flow's active block_size "
+            "(the .block<N>() applied to this op). This team syncs the whole CUDA "
+            "block via __syncthreads(), so its width is fixed to the group's true "
+            "block_size; a differing N would sync the wrong set of threads.");
+        return LightBlockTeam<BS>{};
     }
     // Sub-block tile of N threads partitioned off the block team. Users who
     // want cooperative tiles within a block call this with the tile width
@@ -942,6 +987,19 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
     // Run all holders, or all-but-last if last is CLOSE
     constexpr size_t run_count = last_is_close ? (N - 1) : N;
 
+    // Fast path for the common for_each -> transform -> close shape: a single
+    // TRANSFORM before CLOSE. No FILTER is possible in this shape, so every task
+    // survives and logical task 0 is always the valid "first surviving" close
+    // forward. That lets a single designated block do the forward instead of
+    // every block's rank-0 racing an atomicCAS (CloseMetadata::try_finalize) —
+    // that cross-grid CAS contention measured ~2.9x slower on the segmented
+    // sieve (d4067: 35.8ms -> 12.6ms at N=1e10). Any FILTER (run_count>1, or a
+    // leading FILTER) falls to the generic path below which keeps the CAS to
+    // honor first-surviving-task semantics.
+    constexpr bool fast_single_transform =
+        last_is_close && (run_count == 1) &&
+        (HCT::template holder_at<0>::operation == operator_type::TRANSFORM);
+
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
     auto local_args = kargs.args;
@@ -959,6 +1017,23 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
                 if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
                     using dest_type = decltype(local_args);
                     *static_cast<dest_type*>(close_dest) = local_args;
+                }
+            } else if constexpr (fast_single_transform) {
+                // Single TRANSFORM before CLOSE: run the functor on every task
+                // (side effects preserved), but only logical task 0 forwards the
+                // close result — no cross-grid atomicCAS. See fast_single_transform.
+                // `alive` is never flipped here (a lone TRANSFORM has no FILTER).
+                bool alive = true;
+                auto result = run_holder_chain_filtered<0, run_count>(
+                    kargs.holder_chain, ctx, local_args, alive);
+                if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
+                    using R = std::decay_t<decltype(result)>;
+                    if constexpr (is_arg_pack_v<R>) {
+                        *static_cast<R*>(close_dest) = result;
+                    } else {
+                        auto result_pack = tuple_to_argpack(result);
+                        *static_cast<std::decay_t<decltype(result_pack)>*>(close_dest) = result_pack;
+                    }
                 }
             } else {
                 // Walk holders [0, run_count). Filter-aware so [T, F, T, CLOSE]

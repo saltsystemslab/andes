@@ -93,6 +93,14 @@ ConfigureExecutableAndes(load_latency_lab
     "${CMAKE_CURRENT_SOURCE_DIR}/load_latency_lab.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
 
+# ── spawn_throughput_bench ───────────────────────────────────────────
+# Enqueue-bound microbenchmark: single-thread tasks that just forward + spawn,
+# so wall time is dominated by the createNextTask -> submit -> add_task path.
+# Used to measure register-outlining wins on the executor hot path.
+ConfigureExecutableAndes(spawn_throughput_bench
+    "${CMAKE_CURRENT_SOURCE_DIR}/spawn_throughput_bench.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
 # ── inline_filter_test ───────────────────────────────────────────────
 # Verify the generalized inline Group-0 path cancels filters / defers correctly.
 ConfigureExecutableAndes(inline_filter_test

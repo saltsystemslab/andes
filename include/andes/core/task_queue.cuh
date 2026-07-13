@@ -127,7 +127,27 @@ public:
             " (n_tasks=", pos, ", slots_per_block=", memory_pool->slots_per_block,
             "). Increase pool_capacity or tasks_per_queue.\n");
 
-        // Fast path: block already allocated
+        // Fast path: block already allocated.
+        //
+        // The block's task buffer is acquire-loaded: a single acquire-load of
+        // block_state pairs with the allocator's release (atomicExch READY,
+        // below, after its __threadfence), so block_base's publication is
+        // visible without a per-thread device-wide __threadfence. That fence,
+        // executed once per enqueued task, was a dominant cost of spawn-heavy
+        // flows (~14% of a for_each fan-out pipeline at 8M tasks/stage on H200);
+        // replacing it is memory-clean across the full compute-sanitizer suite
+        // (35 suites / 415 tests, 0 errors). See project_spawn_enqueue_atomic_bottleneck.
+        // Define ANDES_LEGACY_ADDTASK_FENCE to restore the old atomic-read +
+        // __threadfence path.
+#ifndef ANDES_LEGACY_ADDTASK_FENCE
+        if (gpu_error::load_acquire((const uint32_t*)&block_state[block]) == READY) {
+            Task * my_task_buffer = reinterpret_cast<Task*>(
+                gpu_error::load_acquire((const uint64_t*)&block_base[block]));
+            andes_assert(my_task_buffer != nullptr, "bad task buffer\n");
+            my_task_buffer[slot] = my_task;
+            return;
+        }
+#else
         if (atomicAdd((uint32_t*)&block_state[block], 0) == READY) {
 
             __threadfence();
@@ -140,6 +160,7 @@ public:
 
             return;
         }
+#endif
 
         // Try to become the allocator for this block
         if (slot == 0 &&

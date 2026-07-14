@@ -34,6 +34,15 @@ TEST(AggregateByKeyTest, WithPrecedingFilter) {
     EXPECT_EQ(test_abk_with_preceding_filter(), 0);
 }
 
+// aggregate_by_key as the terminal operation (nothing consumes the table).
+TEST(AggregateByKeyTest, TerminalWithResult) {
+    EXPECT_EQ(test_abk_terminal_with_result(), 0);
+}
+
+TEST(AggregateByKeyTest, TerminalFinalize) {
+    EXPECT_EQ(test_abk_terminal_finalize(), 0);
+}
+
 TEST(AggregateByKeyTest, HighCollision) {
     EXPECT_EQ(test_abk_high_collision(), 0);
 }

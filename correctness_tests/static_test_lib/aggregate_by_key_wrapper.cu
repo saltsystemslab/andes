@@ -326,6 +326,74 @@ int test_abk_with_preceding_filter() {
     return (total == 25) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
+// Verify kernel: count filled slots in a terminal-abk result table (runs on
+// device against the device-resident hash table the future handed back).
+template<typename Table>
+static __global__ void count_filled_slots_kernel(Table table, uint32_t* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        uint32_t n = 0;
+        for (uint64_t i = 0; i < table->capacity; ++i) {
+            if (table->is_index_filled(i)) ++n;
+        }
+        *out = n;
+    }
+}
+
+// Terminal aggregate_by_key with finalize_with_result(): nothing downstream
+// consumes the table, so abk is the last group. The future resolves to the
+// AggregateHashTable* (its traced output type). 100 items, keys = tid % 5 ->
+// 5 filled slots. Verifies the terminal path both compiles and builds the
+// table correctly.
+int test_abk_terminal_with_result() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    auto handle = flow(executor)
+        .set_table_size(SetCapacity<128>{})
+        .for_each(SpawnN<100>{})
+        .aggregate_by_key(KeyModN<5>{})
+        .finalize_with_result()
+        .submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    if (cudaGetLastError() != cudaSuccess) { TestExecutor::free_on_device(executor); return TEST_FAILURE; }
+
+    auto table = handle.get();  // AggregateHashTable<int,int>*
+    uint32_t* d_out = nullptr;
+    cudaMalloc(&d_out, sizeof(uint32_t));
+    count_filled_slots_kernel<<<1, 1>>>(table, d_out);
+    cudaDeviceSynchronize();
+    uint32_t n_keys = 0;
+    cudaMemcpy(&n_keys, d_out, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    cudaFree(d_out);
+
+    cudaError_t err = cudaGetLastError();
+    TestExecutor::free_on_device(executor);
+    return (err == cudaSuccess && n_keys == 5) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Terminal aggregate_by_key with plain finalize() (no result future): the
+// table is built purely for its side effects. Must compile and run clean.
+int test_abk_terminal_finalize() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    flow(executor)
+        .set_table_size(SetCapacity<128>{})
+        .for_each(SpawnN<100>{})
+        .aggregate_by_key(KeyModN<5>{})
+        .finalize()
+        .submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    cudaError_t err = cudaGetLastError();
+    TestExecutor::free_on_device(executor);
+    return (err == cudaSuccess) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
 // ============================================================================
 // Tests with different data types
 // ============================================================================

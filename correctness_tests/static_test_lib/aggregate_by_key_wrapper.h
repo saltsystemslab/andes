@@ -10,6 +10,8 @@ extern "C" {
     int test_abk_duplicate_keys_multiple_values();
     int test_abk_with_filter_and_reduce();
     int test_abk_with_preceding_filter();
+    int test_abk_terminal_with_result();
+    int test_abk_terminal_finalize();
     int test_abk_high_collision();
     int test_abk_with_args();
     int test_abk_uint64_keys();

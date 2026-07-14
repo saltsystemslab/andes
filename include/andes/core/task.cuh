@@ -1763,6 +1763,50 @@ public:
         }
     }
 
+    // Finalize an aggregate_by_key segment: either spawn the continuation that
+    // consumes the built hash table, or — when aggregate_by_key is the terminal
+    // operation (no downstream group) — resolve the flow directly. Called by the
+    // single should_finalize winner from both the scalar and LocalVector abk
+    // paths. Factored out so the terminal guard lives in one place.
+    template<typename MetaT, typename Context>
+    __device__ void finalize_aggregate_by_key(MetaT* meta, Context& ctx) {
+        if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
+            auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                make_arg_pack(meta->get_table()),
+                this->reducer_ptr,
+                this->future_ptr,
+                this->carry_ptr,
+                this->parent_reducer_ptr,
+                ctx.is_first
+            );
+            andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE_BY_KEY continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
+            ctx.executor->defer(next_task);
+        } else {
+            // Terminal aggregate_by_key: no downstream group consumes the table.
+            // finalize_with_result() traces the abk output as
+            // CudaTuple<AggregateHashTable<K,V>*> (see flow_types.cuh), so hand
+            // the table pointer to the result future. A plain finalize() leaves
+            // future_ptr null — the table was built for its side effects and
+            // nothing more is owed. Mirror run()'s end-of-chain bookkeeping:
+            // balance any parent-reducer defer since this is the final group.
+            if (this->future_ptr != nullptr) {
+                using ResultTuple = CudaTuple<decltype(meta->get_table())>;
+                using FutureType = typename TupleToDeviceFuture<ResultTuple>::type;
+                using FutureValueType = typename std::remove_pointer<FutureType>::type;
+                auto* future = reinterpret_cast<FutureValueType*>(this->future_ptr);
+                future->set(wrap(meta->get_table()));
+                if (future->flow_managed && future->chained_future != nullptr) {
+                    if (andes::claim_framework_slot(future, future->fw_slot)) {
+                        andes::global_free(future);
+                    }
+                }
+            }
+            if (this->parent_reducer_ptr != nullptr) {
+                atomicSub(&this->parent_reducer_ptr->pending_defers, 1);
+            }
+        }
+    }
+
     template<size_t Index, typename CurrentArgPack, typename Context>
     __device__ auto execute_chain(CurrentArgPack current_args, Context& ctx) {
         // Cleanup flow-managed futures in args at the start of the chain
@@ -4582,19 +4626,10 @@ public:
                     // Only one thread spawns continuation
                     bool should_finalize = meta->guaranteed_first ? ctx.is_first : meta->try_finalize(this->n_threads_in_task);
                     if (should_finalize) {
-                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                            make_arg_pack(meta->get_table()),
-                            this->reducer_ptr,
-                            this->future_ptr,
-                            this->carry_ptr,
-                            this->parent_reducer_ptr,
-                            ctx.is_first
-                        );
-                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE_BY_KEY continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
-                        ctx.executor->defer(next_task);
+                        finalize_aggregate_by_key(meta, ctx);
                     }
                     ctx.filter_passed = false;
-                    
+
                     return make_arg_pack(meta->get_table());
                 } else {
                     // Single key-value pair insertion
@@ -4614,19 +4649,10 @@ public:
                     // stays consistent.
                     bool should_finalize = meta->guaranteed_first ? ctx.is_first : meta->try_finalize(this->n_threads_in_task);
                     if (should_finalize) {
-                        auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                            make_arg_pack(meta->get_table()),
-                            this->reducer_ptr,
-                            this->future_ptr,
-                            this->carry_ptr,
-                            this->parent_reducer_ptr,
-                            ctx.is_first
-                        );
-                        andes_assert(next_task != nullptr, "global_malloc returned nullptr for AGGREGATE_BY_KEY continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
-                        ctx.executor->defer(next_task);
+                        finalize_aggregate_by_key(meta, ctx);
                     }
                     ctx.filter_passed = false;
-                    
+
                     return make_arg_pack(meta->get_table());
                 }
             }

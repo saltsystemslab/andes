@@ -1,7 +1,7 @@
 /**
  * @file smem_allocator.cuh
  * @brief Shared memory allocator for GPU tasks
- * 
+ *
  * Provides dynamic allocation within CUDA shared memory for task-local
  * data structures. Enables efficient per-block memory management.
  */
@@ -10,6 +10,7 @@
 #define SMEM_ALLOCATOR
 
 #include <cuda.h>
+#include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
 #include <gpu_error/log.cuh>
 #include <andes/utils/andes_assert.cuh>
@@ -21,18 +22,38 @@ namespace andes {
 
   /**
    * @brief Shared memory allocator for GPU tasks
-   * 
-   * Manages dynamic allocation within CUDA shared memory. Provides
-   * per-block memory allocation for task-local data structures.
-   * 
-   * @tparam Task_type Type of task using this allocator
-   * 
+   *
+   * Bump allocator over the kernel's dynamic shared memory region.
+   *
+   * ## Address space (why this stores an OFFSET, not a pointer)
+   *
+   * The executor invokes a task's run() through a function pointer
+   * (GpuTaskBase::run_direct). An indirect call is an optimization barrier: if
+   * the allocator carried its shared base as a POINTER VALUE across it, nvcc
+   * could no longer prove the pointer lives in the shared window, and the
+   * bump-pointer atomicAdd (plus every load/store through handed-out pointers)
+   * degraded to a slow GENERIC atom/ld/st. (Verified in PTX: the atomic became
+   * `atom.add.u32` instead of `atom.shared.add.u32`.)
+   *
+   * Fix: don't carry a shared pointer across the barrier. Store only a byte
+   * OFFSET (an integer, immune to the barrier) and re-derive the base from the
+   * `extern __shared__` DECLARATION at each point of use. A __shared__ decl is
+   * always known-shared to nvcc, and `shared_base + integer_offset` stays in the
+   * shared window, so the atomic lowers to a native `atom.shared.add.u32` and
+   * handed-out pointers are shared-provable within the using scope — with no
+   * inline PTX / __cvta.
+   *
+   * All callers construct this over the kernel's dynamic shared region (either
+   * at its base, or at a fixed byte offset — e.g. the reduce path reserves some
+   * scratch first), so base_off captures that offset correctly.
+   *
    * @code
    * extern __shared__ uint32_t smem[];
-   * smem_allocator<MyTask> alloc(smem, smem_size, num_tasks);
-   * void* ptr = alloc.malloc(128);  // Allocate 128 bytes
+   * smem_allocator alloc(smem, smem_size);
+   * uint8_t* ptr = alloc.allocate(128);   // 128 bytes, 16B-aligned
    * @endcode
    */
+
   // Tag type selecting the no-__syncthreads constructor variant of smem_allocator.
   // The default constructor calls __syncthreads() in its body, which deadlocks if
   // it is reached by only some threads of a multi-thread block (e.g. by a
@@ -42,65 +63,92 @@ namespace andes {
   inline constexpr smem_allocator_no_sync_t smem_allocator_no_sync{};
 
   // Tag selecting the null-sentinel constructor variant of smem_allocator.
-  // Produces an allocator with memory == nullptr; allocate() asserts on it.
-  // Used by inline Group 0 paths whose first_group_inline_safe trait guarantees
-  // no holder ever calls ctx.allocate(), so the caller doesn't have to reserve
-  // any __shared__ scratch just to satisfy run()'s allocator parameter.
+  // Produces an allocator with no backing storage (capacity == 0); allocate()
+  // asserts. Used by inline Group 0 paths whose first_group_inline_safe trait
+  // guarantees no holder ever calls ctx.allocate(), so the caller doesn't have
+  // to reserve any __shared__ scratch just to satisfy run()'s allocator param.
   struct smem_allocator_null_t {};
   inline constexpr smem_allocator_null_t smem_allocator_null{};
 
   struct smem_allocator {
 
-    uint32_t * memory;  ///< Pointer to shared memory
+    uint32_t base_off;   ///< Byte offset of this allocator's region within the dynamic __shared__ region.
+    uint32_t capacity;   ///< Usable bytes after the 16B header. 0 => no backing (null / smem too small).
 
+    // The first 16 bytes of the region are a header; only the leading uint32_t
+    // is used — the bump offset, which starts at 16 and is advanced atomically.
+    // capacity is register-resident (a per-thread constant), so allocate()
+    // touches shared memory only for the one atomic.
+
+    // Re-derive this allocator's shared base from the extern __shared__
+    // declaration. nvcc knows __andes_dyn_smem is shared, and shared + integer
+    // offset stays shared, so pointers/atomics off shared_base() are
+    // shared-provable even inside an indirectly-called run(). Must inline so the
+    // provenance materializes at the use site.
+    __device__ __forceinline__ uint8_t* shared_base() const {
+      extern __shared__ uint32_t __andes_dyn_smem[];
+      return reinterpret_cast<uint8_t*>(__andes_dyn_smem) + base_off;
+    }
 
     /**
      * @brief Round bytes up to 16-byte alignment
-     *
-     * @param n_bytes Number of bytes
-     * @return Aligned byte count
      */
     __device__ uint32_t round_bytes_up(uint32_t n_bytes){
       return ((n_bytes-1)/16+1)*16;
     }
 
-
     /**
      * @brief Get raw memory as uint64_t pointer
-     *
-     * @return Pointer to shared memory as uint64_t*
      */
     __device__ uint64_t * get_raw_memory_uint64(){
-      return (uint64_t *) memory;
+      return reinterpret_cast<uint64_t *>(shared_base());
+    }
+
+    // Byte offset from the dynamic __shared__ base to `p`. Used to translate a
+    // caller-supplied region pointer into the stored base_off.
+    __device__ static uint32_t offset_of(const void* p){
+      extern __shared__ uint32_t __andes_dyn_smem[];
+      return static_cast<uint32_t>(reinterpret_cast<const char*>(p)
+                                   - reinterpret_cast<const char*>(__andes_dyn_smem));
+    }
+
+    // Atomically advance the bump offset (the uint32_t at shared_base()[0]) by
+    // n_bytes_adjusted, returning the previous value. Lowers to a native
+    // atom.shared.add.u32 (see class note).
+    __device__ uint32_t bump_reserve(uint32_t n_bytes_adjusted){
+      return atomicAdd(reinterpret_cast<uint32_t*>(shared_base()), n_bytes_adjusted);
     }
 
 
-
     /**
-     * @brief Construct shared memory allocator
+     * @brief Construct shared memory allocator (block-wide).
      *
-     * @param shared_memory Pointer to shared memory
-     * @param n_bytes_smem Total shared memory size in bytes
-     * @param n_tasks_reserved Number of tasks to reserve space for
+     * @param shared_memory Pointer into the kernel's extern __shared__ region
+     * @param n_bytes_smem  Total shared memory available to this allocator, in bytes
+     *
+     * n_bytes_smem < 16 (notably 0) leaves no room for even the header, so the
+     * allocator degrades to a null allocator (capacity == 0): allocate()
+     * asserts, but the kernel boots and runs fine. This lets flows that never
+     * call ctx.allocate() launch with zero dynamic shared memory. The
+     * __syncthreads() is issued uniformly (n_bytes_smem is a kernel argument,
+     * identical across the block) so the zero-smem path cannot deadlock.
      */
     __device__ smem_allocator(uint32_t * shared_memory, uint32_t n_bytes_smem){
 
-      memory = shared_memory;
-
-      //first thread in block
-      if (threadIdx.x == 0){
-
-
-        //main memory controller.
-
-        //first 16 bytes reserved - after thah we have scratch for n_tasks_reserved.
-        memory[0] = 16;
-        memory[1] = n_bytes_smem;
-
-        andes_assert(memory[0] <= memory[1], "Too many bytes requested: space needed is ", memory[0], " space reserved is ", memory[1], "\n");
-
+      if (n_bytes_smem < 16u){
+        base_off = 0u;
+        capacity = 0u;
+        __syncthreads();
+        return;
       }
 
+      base_off = offset_of(shared_memory);
+      capacity = n_bytes_smem - 16u;
+
+      // first thread in block initializes the bump offset (past the header).
+      if (threadIdx.x == 0){
+        *reinterpret_cast<uint32_t*>(shared_base()) = 16u;
+      }
 
       //all threads must participate in sync.
       __syncthreads();
@@ -110,63 +158,63 @@ namespace andes {
 
     // Single-thread inline-path constructor: caller guarantees only one thread is
     // executing this code path, so the header init does not need a __syncthreads.
-    // Used by inline Group 0 fast paths invoked from the middle of a wider task
-    // where issuing a block-wide barrier would deadlock.
     __device__ smem_allocator(uint32_t * shared_memory, uint32_t n_bytes_smem,
                               smem_allocator_no_sync_t){
-      memory = shared_memory;
-      memory[0] = 16;
-      memory[1] = n_bytes_smem;
-      andes_assert(memory[0] <= memory[1],
-                   "Too many bytes requested: space needed is ", memory[0],
-                   " space reserved is ", memory[1], "\n");
+      if (n_bytes_smem < 16u){
+        base_off = 0u;
+        capacity = 0u;
+        return;
+      }
+      base_off = offset_of(shared_memory);
+      capacity = n_bytes_smem - 16u;
+      *reinterpret_cast<uint32_t*>(shared_base()) = 16u;
     }
 
 
-    // Null-sentinel constructor: produces an allocator with no backing storage.
-    // run()'s context plumbing accepts it like any other smem_allocator, but any
-    // attempt to allocate from it will trip the null check in allocate() below.
-    // Cheaper than a real allocator: no __shared__ buffer, no header write, no
-    // __syncthreads.  Use only when first_group_inline_safe guarantees the run
-    // will not call ctx.allocate().
-    __device__ smem_allocator(smem_allocator_null_t) : memory(nullptr) {}
+    // Null-sentinel constructor: no backing storage. allocate() trips the
+    // capacity check below. Cheaper than a real allocator: no header write, no
+    // sync.
+    __device__ smem_allocator(smem_allocator_null_t) : base_off(0u), capacity(0u) {}
 
 
     // Reset bump pointer without __syncthreads() — caller must sync externally.
+    // Null-safe so zero-smem (null) allocators are a no-op.
     __device__ void reset(){
-      memory[0] = 16;
+      if (capacity != 0u) *reinterpret_cast<uint32_t*>(shared_base()) = 16u;
     }
 
-    // Check if any allocation was made (bump pointer moved past initial 16)
+    // Check if any allocation was made (bump pointer moved past initial 16).
     __device__ bool was_used() const {
-      return memory[0] > 16;
+      return capacity != 0u && *reinterpret_cast<const uint32_t*>(shared_base()) > 16u;
     }
 
-    //alignment to 16 bytes.
-    __device__ void * allocate(uint32_t n_bytes){
+    // 16-byte-aligned bump allocation. Returns a byte pointer into shared memory
+    // (derived from the extern __shared__ decl, so shared-provable in scope).
+    __device__ uint8_t * allocate(uint32_t n_bytes){
 
-      // Fail fast if this is a null-sentinel allocator (constructed via
-      // smem_allocator_null).  Reaching here means an inline-Group-0 holder
-      // called ctx.allocate() despite the first_group_inline_safe trait — most
-      // likely a for_each lambda that needs smem and forgot the opt-out.
-      andes_assert(memory != nullptr,
-                   "ctx.allocate(", n_bytes, ") called on a null smem_allocator. "
-                   "If your for_each lambda allocates from smem, mark it with "
-                   "for_each_builder(...).may_smem_alloc() to take the executor path.\n");
+      // Fail fast if this is a null-sentinel allocator (or a zero-smem launch).
+      // Reaching here means a holder called ctx.allocate() when the first_group_
+      // inline_safe trait said it wouldn't, or a flow that allocates was launched
+      // with too little shared memory.
+      andes_assert(capacity != 0u,
+                   "ctx.allocate(", n_bytes, ") called on a null smem_allocator "
+                   "(no shared memory reserved). If your for_each lambda allocates "
+                   "from smem, mark it with for_each_builder(...).may_smem_alloc(); "
+                   "otherwise raise the executor's smem_bytes.\n");
 
       //16 byte alignment
       uint32_t n_bytes_adjusted = round_bytes_up(n_bytes);
-      uint32_t capacity = memory[1] - 16;  // usable space after header
 
-      andes_assert(n_bytes_adjusted <= capacity, "Single allocation of size ", n_bytes, " exceeds total smem ", capacity, "\n");
+      andes_assert(n_bytes_adjusted <= capacity, "Single allocation of size ",
+                   n_bytes, " exceeds total smem ", capacity, "\n");
 
       while (true) {
-          uint32_t reservation_start = atomicAdd(&memory[0], n_bytes_adjusted);
-          uint32_t offset = (reservation_start - 16) % capacity;
+          uint32_t reservation_start = bump_reserve(n_bytes_adjusted);
+          uint32_t offset = (reservation_start - 16u) % capacity;
 
           // Check if this allocation fits without wrapping mid-allocation
           if (offset + n_bytes_adjusted <= capacity) {
-              return (void *) &memory[(16 + offset) / 4];
+              return shared_base() + 16u + offset;
           }
 
           // Allocation straddled the wrap boundary — retry

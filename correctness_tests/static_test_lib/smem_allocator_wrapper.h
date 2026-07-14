@@ -13,6 +13,7 @@ extern "C" {
     int test_smem_multiple_allocations();
     int test_smem_allocation_alignment();
     int test_smem_concurrent_allocations();
+    int test_smem_indirect_allocation();
 }
 
 #endif // SMEM_ALLOCATOR_WRAPPER_H

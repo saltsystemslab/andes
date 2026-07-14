@@ -31,12 +31,16 @@ __global__ void test_init_kernel(int* result, uint32_t smem_size) {
     extern __shared__ uint32_t smem[];
     
     andes::smem_allocator allocator(smem, smem_size);
-    
+
+    // Header invariant: the bump offset (smem[0]) starts at 16 (past the 16B
+    // header). Capacity is now a register field (usable bytes after the header),
+    // not stored in smem[1] as it used to be — see smem_allocator.cuh.
     andes_assert(smem[0] == 16, "Rounded up init");
-    andes_assert(smem[1] == smem_size, "Bad init size read");
+    andes_assert(allocator.capacity == smem_size - 16u, "Bad capacity");
 
     if (threadIdx.x == 0) {
-        *result = (smem[1] == smem_size && smem[0] == 16) ? TEST_SUCCESS : TEST_FAILURE;
+        *result = (smem[0] == 16 && allocator.capacity == smem_size - 16u)
+                      ? TEST_SUCCESS : TEST_FAILURE;
     }
 }
 
@@ -123,7 +127,55 @@ __global__ void test_concurrent_alloc_kernel(int* result) {
     }
 }
 
+// Indirect-allocation correctness test. The executor reaches run() — and thus
+// allocate() — through a function pointer (GpuTaskBase::run_direct), an
+// optimization barrier across which the shared base can't be traced. This
+// mirrors that: allocate is reached ONLY via a __device__ function pointer.
+// Verifies concurrent allocations are 16-aligned and non-overlapping (each
+// thread's write through its handed-out shared pointer survives), i.e. the
+// offset-rederive allocator is correct across the indirect barrier. The
+// shared-vs-generic atom INSTRUCTION selection is a codegen property proven
+// separately in debug/smem_atomic_ptx_probe.cu.
+using SmemAllocFn = uint8_t* (*)(andes::smem_allocator*, uint32_t);
+__device__ __noinline__ uint8_t* smem_do_alloc(andes::smem_allocator* a, uint32_t sz) {
+    return a->allocate(sz);
+}
+__device__ SmemAllocFn g_smem_alloc_fn = smem_do_alloc;
+
+__global__ void test_indirect_alloc_kernel(int* result, uint32_t smem_size) {
+    extern __shared__ uint32_t smem[];
+    andes::smem_allocator allocator(smem, smem_size);
+
+    SmemAllocFn f = g_smem_alloc_fn;                              // opaque -> real indirect call
+    uint32_t* p = reinterpret_cast<uint32_t*>(f(&allocator, 16)); // 16B per thread, distinct
+
+    bool aligned = (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+
+    uint32_t sentinel = 0xC0DE0000u + threadIdx.x;
+    p[0] = sentinel;                 // write through the handed-out shared pointer
+    __syncthreads();
+    bool survived = (p[0] == sentinel);  // overlapping slots would clobber this
+
+    if (!(aligned && survived)) atomicAnd(result, 0);
+}
+
 extern "C" {
+
+int test_smem_indirect_allocation() {
+    int* d_result;
+    cudaMalloc(&d_result, sizeof(int));
+    int one = 1;  // starts true; any failing thread clears it
+    cudaMemcpy(d_result, &one, sizeof(int), cudaMemcpyHostToDevice);
+
+    // 255 threads * 16B = 4080 + 16B header = 4096.
+    test_indirect_alloc_kernel<<<1, 255, 4096>>>(d_result, 4096);
+    cudaDeviceSynchronize();
+
+    int result;
+    cudaMemcpy(&result, d_result, sizeof(int), cudaMemcpyDeviceToHost);
+    cudaFree(d_result);
+    return result ? TEST_SUCCESS : TEST_FAILURE;
+}
 
 int test_smem_init() {
     int* d_result;

@@ -31,3 +31,9 @@ TEST_F(SmemAllocatorTest, AllocationAlignment) {
 TEST_F(SmemAllocatorTest, ConcurrentAllocations) {
     EXPECT_EQ(test_smem_concurrent_allocations(), TEST_SUCCESS);
 }
+
+// Allocate across an indirect function-pointer call (mirrors the executor's
+// run_direct barrier) — the scenario the offset-rederive allocator exists for.
+TEST_F(SmemAllocatorTest, IndirectAllocation) {
+    EXPECT_EQ(test_smem_indirect_allocation(), TEST_SUCCESS);
+}

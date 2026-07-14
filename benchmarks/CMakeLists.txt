@@ -101,6 +101,12 @@ ConfigureExecutableAndes(spawn_throughput_bench
     "${CMAKE_CURRENT_SOURCE_DIR}/spawn_throughput_bench.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
 
+# ── smem_zero_boot ───────────────────────────────────────────────────
+# Regression: executor boots + runs a non-allocating flow with smem_bytes(0).
+ConfigureExecutableAndes(smem_zero_boot
+    "${CMAKE_CURRENT_SOURCE_DIR}/smem_zero_boot.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
 # ── inline_filter_test ───────────────────────────────────────────────
 # Verify the generalized inline Group-0 path cancels filters / defers correctly.
 ConfigureExecutableAndes(inline_filter_test

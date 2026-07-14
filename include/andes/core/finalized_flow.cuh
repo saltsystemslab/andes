@@ -762,11 +762,17 @@ __global__ void submit_with_future_kernel(
         // dereferenced by an inline run, so defer instead. ready() reads shared
         // future state, so it is uniform across the block.
         if (first_task->ready()) {
-            constexpr uint32_t kInlineSmemBytes = 8192;  // matches EXECUTOR_SMEM_SIZE_DEFAULT
-            __shared__ uint32_t inline_smem[kInlineSmemBytes / sizeof(uint32_t)];
-            // Block-cooperative (syncing) ctor: all block_size threads init the
-            // bump allocator together, so a block>1 setup op's ctx.allocate works.
-            smem_allocator inline_alloc(inline_smem, kInlineSmemBytes);
+            // first_group_inline_safe guarantees no Group 0 holder calls
+            // ctx.allocate(), so a null-sentinel smem_allocator (no backing
+            // storage) suffices — matching the analogous inline path in
+            // task_path.cuh. We must NOT build the offset-based smem_allocator
+            // over a *static* __shared__ array here: it stores a byte offset
+            // relative to the kernel's dynamic `extern __shared__` region and
+            // re-derives the base from that declaration, so a static array's
+            // offset is garbage and the header write lands out of bounds
+            // (observed as an illegal global write at submit time). An
+            // unexpected ctx.allocate() trips the null assertion.
+            smem_allocator inline_alloc(smem_allocator_null);
             first_task->run(inline_alloc, 2, /*logical_tid=*/0, /*block_id=*/threadIdx.x);
             __syncthreads();
             if (threadIdx.x == 0) andes::global_free(first_task);

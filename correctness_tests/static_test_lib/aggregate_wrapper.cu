@@ -268,6 +268,63 @@ int test_aggregate_tuples_dynamic(int for_each_fanout) {
 }
 
 
+// Filter that keeps pairs whose first coord is even. Placed immediately
+// before .aggregate() so the two operations fuse into one group.
+struct KeepFirstEven {
+    template<typename Context>
+    __host__ __device__ bool operator()(Context& ctx, int a, int b) const {
+        return (a % 2) == 0;
+    }
+};
+
+// Regression: a filter fused immediately before .aggregate(). Unlike
+// aggregate_by_key (count-based finalize), plain aggregate uses a one-shot
+// CAS finalize, so it must tolerate filtered-out tasks. for_each spawns
+// fanout*fanout pairs (dims[0], dims[1]); we keep pairs with even dims[0].
+// Surviving count = (#even in [0,fanout)) * fanout.
+int test_aggregate_with_filter(int for_each_fanout) {
+    ensure_allocator_aggregate();
+
+    const uint32_t n_queues = 32;
+    const uint32_t tasks_per_queue = 1000;
+    const uint64_t blocks_in_pool = 1000;
+    const uint64_t slots_per_block = 1024;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) {
+        printf("Failed to create executor\n");
+        return TEST_FAILURE;
+    }
+
+    auto test_flow = flow(executor)
+        .for_each(ForEachDimsQuadratic{})
+        .transform(MakePairQuad{})
+        .filter(KeepFirstEven{})
+        .aggregate(PassThroughPair{})
+        .transform(PrintPairs{});
+
+    auto finalized = test_flow.finalize_with_result();
+    auto handle = finalized.submit(for_each_fanout);
+
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(err));
+        TestExecutor::free_on_device(executor);
+        return TEST_FAILURE;
+    }
+
+    auto result_tuple = handle.get();
+    uint64_t result = result_tuple;
+    TestExecutor::free_on_device(executor);
+
+    int even_count = (for_each_fanout + 1) / 2;  // #even in [0, fanout)
+    uint64_t expected = (uint64_t)even_count * (uint64_t)for_each_fanout;
+    return (result == expected) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
 // Simple struct to return one item (ignores input)
 struct ReturnOne {
     template<typename Context, typename... Args>

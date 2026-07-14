@@ -26,6 +26,15 @@ TEST(AggregateTest, QuadFanoutFive) {
     EXPECT_EQ(test_aggregate_tuples_dynamic(5), TEST_SUCCESS);
 }
 
+// Regression: filter fused immediately before .aggregate().
+TEST(AggregateTest, WithFilterFanoutFour) {
+    EXPECT_EQ(test_aggregate_with_filter(4), TEST_SUCCESS);
+}
+
+TEST(AggregateTest, WithFilterFanoutTen) {
+    EXPECT_EQ(test_aggregate_with_filter(10), TEST_SUCCESS);
+}
+
 TEST(AggregateTest, AggregateBillion) {
     EXPECT_EQ(test_aggregate_billion(), TEST_SUCCESS);
 }

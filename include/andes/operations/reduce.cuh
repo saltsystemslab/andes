@@ -63,7 +63,18 @@ struct AggregateByKeyMetadata : AggregateByKeyMetadataBase {
     }
     
     __device__ bool try_finalize(uint32_t total_threads) {
-        return atomicAdd(&completed_threads, 1u) == (total_threads - 1);
+        // One-shot: the first task to reach aggregate_by_key claims the right
+        // to spawn the (deferred) continuation. A count-up-to-total_threads
+        // scheme leaves the result unresolved whenever a fused upstream filter
+        // drops tasks before they reach the aggregate_by_key handler — those
+        // tasks never call try_finalize, so completed_threads never reaches
+        // total_threads and the continuation never spawns (the result future is
+        // then marked was_skipped and reads back empty). Safe because the
+        // continuation is deferred to the next executor round, which runs only
+        // after every insert in this round has completed — identical to plain
+        // aggregate's one-shot ConcurrentVector::try_finalize().
+        (void)total_threads;
+        return atomicCAS(&completed_threads, 0u, 1u) == 0u;
     }
 
     __device__ void release_resources() override {

@@ -278,6 +278,54 @@ int test_abk_with_args() {
     return (total == 50) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
+// Filter that keeps even values — used to place a thread-killing op
+// immediately before aggregate_by_key (they fuse into one group).
+struct KeepEvenArg {
+    template<typename Ctx>
+    __device__ bool operator()(Ctx& ctx, int key) const { return (key % 2) == 0; }
+};
+
+// Regression: a filter fused immediately before aggregate_by_key. abk's
+// finalize is a countdown over n_threads_in_task (completed_threads must
+// reach the spawned-thread count), but a preceding fused filter makes
+// rejected tasks return early before ever reaching the abk handler — so
+// the count must still be able to complete or the continuation never
+// spawns and the result future never resolves (illegal access on get()).
+// 50 spawned, keys = tid, keep even tid -> 25 survivors -> 25 total values.
+int test_abk_with_preceding_filter() {
+    ensure_allocator_abk();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 10'000'000, 10'000, 1024);
+    if (!executor) return TEST_FAILURE;
+
+    auto f = flow(executor)
+        .set_table_size(SetCapacity<64>{})
+        .for_each(SpawnN<50>{})
+        .transform(TransformToKeyArg{})
+        .filter(KeepEvenArg{})
+        .aggregate_by_key(AbkWithIntArg{})
+        .for_each(SpawnTableCapacity{})
+        .transform(PassTableAndTid{})
+        .filter(FilterFilled{})
+        .transform(CountSlotValues{})
+        .reduce(ReducerWrapper<SumReducerU32>{});
+
+    auto handle = f.finalize_with_result().submit();
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(err));
+        TestExecutor::free_on_device(executor);
+        return TEST_FAILURE;
+    }
+
+    auto result = handle.get();
+    uint32_t total = result;
+    TestExecutor::free_on_device(executor);
+    return (total == 25) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
 // ============================================================================
 // Tests with different data types
 // ============================================================================

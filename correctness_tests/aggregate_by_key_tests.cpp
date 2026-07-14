@@ -29,6 +29,11 @@ TEST(AggregateByKeyTest, WithFilterAndReduce) {
     EXPECT_EQ(test_abk_with_filter_and_reduce(), 0);
 }
 
+// Regression: filter fused immediately BEFORE aggregate_by_key (not after).
+TEST(AggregateByKeyTest, WithPrecedingFilter) {
+    EXPECT_EQ(test_abk_with_preceding_filter(), 0);
+}
+
 TEST(AggregateByKeyTest, HighCollision) {
     EXPECT_EQ(test_abk_high_collision(), 0);
 }

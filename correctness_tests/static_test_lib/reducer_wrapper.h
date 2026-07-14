@@ -18,5 +18,6 @@ int test_max_reducer_uint64();
 int test_bug8_fanout_transform_filter_reduce();
 int test_bug11_legacy_reducer_stress();
 int test_pipe_syntax_sum_reducer();
+int test_large_reduce_typed_path();
 
 #endif // REDUCER_WRAPPER_H

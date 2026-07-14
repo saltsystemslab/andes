@@ -108,6 +108,54 @@ struct MaxReducerUint64 {
     }
 };
 
+// Large fan-out for the typed_reduce_kernel coverage test: > ExecutorBlockSize
+// (256) elements so the reduce task is dispatched via the single-task fast path
+// (typed_reduce_kernel) rather than the small-reduce slow path. Each element
+// contributes 1, so the sum equals the element count regardless of ordering.
+struct GenerateLargeRange {
+    template<typename Ctx>
+    __device__ DIMS<1> operator()(Ctx& ctx, uint64_t start) const { return DIMS<1>(100000); }
+};
+struct GetOneU64 {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t start) const { return wrap((uint64_t)1); }
+};
+
+// Reduce 100000 elements (>> 256) through a transform->reduce chain, forcing the
+// typed_reduce_kernel fast path. The existing reduce tests only reduce 10
+// elements (below the threshold) and so never exercise the typed kernel; this
+// guards it in CI. A regression in typed_reduce_kernel yields a wrong sum.
+int test_large_reduce_typed_path() {
+    ensure_reducer_allocator_initialized();
+
+    // n_queues=20 => max_threads_per_task = 2^19 = 524288, covering the 100000-
+    // thread reduce task's bucket (next_pow2_bit(100000)=17).
+    const uint32_t n_queues = 20;
+    const uint32_t tasks_per_queue = 100;
+    const uint64_t blocks_in_pool = 64;
+    const uint64_t slots_per_block = 256;
+
+    TestExecutor* executor = TestExecutor::generate_on_device(n_queues, tasks_per_queue, blocks_in_pool, slots_per_block);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto main_flow = flow(executor)
+        .for_each(GenerateLargeRange{})
+        .transform(GetOneU64{})
+        .reduce(ReducerWrapper<SumReducerUint64>{});
+
+    auto finalized = main_flow.finalize_with_result();
+    auto handle = finalized.submit((uint64_t)0);
+
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t value = handle.get();
+    bool success = (value == 100000ULL);
+
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
 int test_simple_sum_reducer() {
     ensure_reducer_allocator_initialized();
     

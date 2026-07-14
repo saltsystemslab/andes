@@ -107,6 +107,12 @@ ConfigureExecutableAndes(smem_zero_boot
     "${CMAKE_CURRENT_SOURCE_DIR}/smem_zero_boot.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
 
+# ── reduce_verify ────────────────────────────────────────────────────
+# Verify typed_reduce_kernel fast path engages (large-N reduce) + is correct.
+ConfigureExecutableAndes(reduce_verify
+    "${CMAKE_CURRENT_SOURCE_DIR}/reduce_verify.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
 # ── inline_filter_test ───────────────────────────────────────────────
 # Verify the generalized inline Group-0 path cancels filters / defers correctly.
 ConfigureExecutableAndes(inline_filter_test

@@ -21,6 +21,13 @@ TEST(ReducerTest, SumUint64) {
     EXPECT_EQ(test_sum_reducer_uint64(), TEST_SUCCESS);
 }
 
+// Large-N reduce (100000 elements >> 256) that forces the typed_reduce_kernel
+// fast path — the other reduce tests are 10 elements and take the slow path, so
+// this is the only CI coverage of the typed kernel.
+TEST(ReducerTest, LargeReduceTypedPath) {
+    EXPECT_EQ(test_large_reduce_typed_path(), TEST_SUCCESS);
+}
+
 TEST(ReducerTest, MinUint32) {
     EXPECT_EQ(test_min_reducer_uint32(), TEST_SUCCESS);
 }

@@ -40,8 +40,9 @@ using Exec = Executor<GpuTaskBase*, 256>;
 struct SpawnN { template <class C> __device__ DIMS<1> operator()(C&, int* c, int n) const { return DIMS<1>(n); } };
 struct Bump   { template <class C> __device__ CudaTuple<int*, int> operator()(C&, int* c, int n) const { atomicAdd(c, 1); return wrap(c, n); } };
 struct OneU64 { template <class C> __device__ CudaTuple<uint64_t> operator()(C&, int* c, int n) const { return wrap((uint64_t)1); } };
-struct KeepAll{ template <class C> __device__ bool operator()(C&, int* c, int n) const { return true; } };
-struct CollectU64 { template <class C> __device__ CudaTuple<uint64_t> operator()(C&, int* c, int n) const { return wrap((uint64_t)1); } };
+// These follow OneU64, so their input is the uint64_t it produces.
+struct KeepAll{ template <class C> __device__ bool operator()(C&, uint64_t x) const { return true; } };
+struct CollectU64 { template <class C> __device__ CudaTuple<uint64_t> operator()(C&, uint64_t x) const { return wrap(x); } };
 struct VecSize { template <class C, class V> __device__ CudaTuple<uint64_t> operator()(C&, V* v) const { return wrap((uint64_t)v->size()); } };
 struct SumU64 {
     __host__ __device__ static uint64_t identity() { return 0; }

@@ -1,0 +1,46 @@
+# neu-ci.yml — andes cluster CI whitelist.
+#
+# SECURITY: this file is the whitelist. Only the jobs under `jobs:` can run,
+# and their commands are read from THIS file on `main` (never from the ref/PR
+# under test). The CI SSH key is pinned to a forced command on the cluster
+# (neu-ci dispatch.sh), and the Build workflow triggers only on schedule /
+# manual dispatch against main — never on pull_request from forks.
+#
+# Nightly flow: .github/workflows/build.yml SSHes `mode=all ref=<sha>` to the
+# cluster; neu-ci runs these jobs in order inside ONE sbatch allocation and
+# posts a commit status + shields.io gist badge per job.
+
+version: 1
+
+repo:
+  slug: SaltSystemsLab/andes
+  default_branch: main
+
+cluster:
+  host: login.explorer.northeastern.edu
+  user: mccoy.hu
+  workdir: /projects/SaltSystemsLab/hunter/ci/andes   # dedicated CI clone (not a working copy)
+  sbatch:
+    partition: SaltSystemsLab
+    nodelist: d4067
+    gres: gpu:1
+    cpus_per_task: 32
+    time: "03:00:00"                # compile + full compute-sanitizer sweep
+    modules: [cuda/12.8, cmake]
+
+# `mode=all` runs these in order in one allocation, sharing the build/ dir:
+# compile populates build/, then the sanitizer gate reuses it. Each job posts
+# its own GitHub commit status + badge.
+jobs:
+  compile:
+    run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 32 --target all_tests
+    status: cluster/compile
+    parser: build
+  sanitizer:
+    run: bash run_tests.sh --sanitizer build
+    status: cluster/sanitizer
+    parser: gtest+sanitizer
+
+# shields.io endpoint badges backed by a gist of endpoint JSON.
+badges:
+  gist_id: ac1c55731000aa38d142a10b35d3ea18

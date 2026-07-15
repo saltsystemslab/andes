@@ -415,6 +415,17 @@ target_link_libraries(allTests PRIVATE gtest_main)
 # ── Test discovery ───────────────────────────────────────────────────
 include(GoogleTest)
 
+# Discover tests at ctest time (PRE_TEST), not as a POST_BUILD step. The
+# default POST_BUILD mode runs each freshly-built binary with
+# --gtest_list_tests and parses the output as JSON; on cmake 4.4.0 that parse
+# fails ("Syntax error: value, object or array expected") and returns nonzero,
+# which aborts the `all_tests` build for the affected suites (and, without
+# --keep-going, drops later suites entirely). We drive the binaries directly
+# from run_tests.sh (not ctest), so deferring discovery to test time costs us
+# nothing and lets `all_tests` build with a clean exit — which the nightly
+# cluster compile gate depends on.
+set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
+
 # Umbrella target so `make -j all_tests` builds everything in parallel
 add_custom_target(all_tests)
 

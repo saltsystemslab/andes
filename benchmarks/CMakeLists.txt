@@ -107,6 +107,13 @@ ConfigureExecutableAndes(smem_zero_boot
     "${CMAKE_CURRENT_SOURCE_DIR}/smem_zero_boot.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
 
+# ── ci_bench ─────────────────────────────────────────────────────────
+# Nightly CI benchmark driver: emits per_op / scaling / spawn CSVs for the
+# README result figures (see scripts/ci/run_benchmarks.sh + neu-ci.yml).
+ConfigureExecutableAndes(ci_bench
+    "${CMAKE_CURRENT_SOURCE_DIR}/ci_bench.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
 # ── reduce_verify ────────────────────────────────────────────────────
 # Verify typed_reduce_kernel fast path engages (large-N reduce) + is correct.
 ConfigureExecutableAndes(reduce_verify

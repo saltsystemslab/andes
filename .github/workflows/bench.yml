@@ -1,0 +1,38 @@
+name: Bench
+
+# Nightly benchmark figures — runs UNCONDITIONALLY (unlike Build, which is
+# gated on main moving), so the perf trend refreshes every night even on quiet
+# days. Dispatches mode=bench to the cluster; the self-reporting sbatch builds
+# ci_bench, produces the CSV/PNG figures, and injects them into the README
+# (ci-results branch) + updates the cluster/bench badge.
+on:
+  schedule:
+    - cron: '0 9 * * *'   # 09:00 UTC — 2h after the Build gate, avoids a
+                          # simultaneous cluster submit on commit nights.
+  workflow_dispatch:
+
+concurrency:
+  group: bench-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: Dispatch nightly benchmarks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Load CI SSH key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.CLUSTER_CI_SSH_KEY }}
+      - name: Trust cluster host key
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keyscan -H login.explorer.northeastern.edu >> ~/.ssh/known_hosts 2>/dev/null
+      - name: Dispatch cluster CI (mode=bench)
+        run: |
+          ssh -o BatchMode=yes \
+              -o PreferredAuthentications=publickey \
+              -o ConnectTimeout=30 \
+              mccoy.hu@login.explorer.northeastern.edu \
+              "mode=bench ref=${{ github.sha }}"

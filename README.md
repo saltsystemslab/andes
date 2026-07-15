@@ -1,12 +1,33 @@
 # Andes
 
 [![Compile](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-compile.json)](https://github.com/SaltSystemsLab/andes/commits/main)
-[![Tests](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-tests.json)](https://github.com/SaltSystemsLab/andes/commits/main)
+[![Bench](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-bench.json)](https://github.com/SaltSystemsLab/andes/commits/main)
 [![Sanitizer](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/huntermBerkeley/ac1c55731000aa38d142a10b35d3ea18/raw/andes-sanitizer.json)](https://github.com/SaltSystemsLab/andes/commits/main)
 
 ![Andes Logo](logo.jpg)
 
 **A library for recursive, on-the-fly task graph construction on GPUs.**
+
+## Nightly benchmark results
+
+Regenerated every night on the SaltSystemsLab cluster (RTX 6000 Pro / d4067)
+and refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
+
+### Per-operator throughput
+<!--neu-ci:per_op start-->
+_pending first nightly run_
+<!--neu-ci:per_op end-->
+
+### Throughput scaling — `for_each → transform → reduce`
+<!--neu-ci:throughput_scaling start-->
+_pending first nightly run_
+<!--neu-ci:throughput_scaling end-->
+
+### Device-side task spawn throughput
+<!--neu-ci:spawn_throughput start-->
+_pending first nightly run_
+<!--neu-ci:spawn_throughput end-->
+
 
 Andes brings functional programming patterns to GPU computing. You describe a pipeline on the host like any task-graph framework — but Andes can also grow that graph at runtime: tasks discover and spawn new work on the fly, directly on the device, without returning to the CPU.
 

@@ -27,10 +27,16 @@ cluster:
     cpus_per_task: 32
     time: "03:00:00"                # compile + full compute-sanitizer sweep
     modules: [cuda/12.8, cmake]
+  # Runs after checkout, before jobs. anaconda3 supplies python3 + matplotlib
+  # for the benchmark figure rendering (scripts/ci/plot_bench.py).
+  setup: |
+    module load anaconda3 2>/dev/null || true
 
-# `mode=all` runs these in order in one allocation, sharing the build/ dir:
-# compile populates build/, then the sanitizer gate reuses it. Each job posts
-# its own GitHub commit status + badge.
+# Job whitelist. The Build workflow (gated on new commits to main) dispatches
+# `mode=all` -> compile + sanitizer + bench in one allocation. The Bench
+# workflow (unconditional nightly) dispatches `mode=bench` -> figures only, so
+# the perf trend refreshes every night without paying the sanitizer cost when
+# main is unchanged. Each job posts its own commit status + badge.
 jobs:
   compile:
     run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 32 --target all_tests
@@ -40,7 +46,28 @@ jobs:
     run: bash run_tests.sh --sanitizer build
     status: cluster/sanitizer
     parser: gtest+sanitizer
+  bench:
+    run: bash scripts/ci/run_benchmarks.sh
+    status: cluster/bench
+    parser: build
 
 # shields.io endpoint badges backed by a gist of endpoint JSON.
 badges:
   gist_id: ac1c55731000aa38d142a10b35d3ea18
+
+# Artifacts pulled back after a run and injected into README.md between the
+# matching <!--neu-ci:NAME start--> / <!--neu-ci:NAME end--> markers. Stored on
+# a clean orphan branch so main history stays free of binary churn.
+outputs:
+  store: results-branch
+  branch: ci-results
+  items:
+    - name: per_op
+      produces: bench/per_op.csv
+      kind: csv-table
+    - name: throughput_scaling
+      produces: bench/throughput_scaling.png
+      kind: image
+    - name: spawn_throughput
+      produces: bench/spawn_throughput.png
+      kind: image

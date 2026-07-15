@@ -50,7 +50,7 @@ namespace andes {
    * @code
    * extern __shared__ uint32_t smem[];
    * smem_allocator alloc(smem, smem_size);
-   * uint8_t* ptr = alloc.allocate(128);   // 128 bytes, 16B-aligned
+   * void* ptr = alloc.allocate(128);   // 128 bytes, 16B-aligned
    * @endcode
    */
 
@@ -188,9 +188,12 @@ namespace andes {
       return capacity != 0u && *reinterpret_cast<const uint32_t*>(shared_base()) > 16u;
     }
 
-    // 16-byte-aligned bump allocation. Returns a byte pointer into shared memory
+    // 16-byte-aligned bump allocation. Returns a pointer into shared memory
     // (derived from the extern __shared__ decl, so shared-provable in scope).
-    __device__ uint8_t * allocate(uint32_t n_bytes){
+    // Returns void* — the conventional allocator contract — so callers can
+    // static_cast<T*>() the result (uint8_t* would force reinterpret_cast and
+    // silently breaks direct callers that static_cast, e.g. det_reduce_join).
+    __device__ void * allocate(uint32_t n_bytes){
 
       // Fail fast if this is a null-sentinel allocator (or a zero-smem launch).
       // Reaching here means a holder called ctx.allocate() when the first_group_

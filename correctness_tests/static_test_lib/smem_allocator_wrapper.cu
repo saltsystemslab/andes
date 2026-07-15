@@ -136,8 +136,8 @@ __global__ void test_concurrent_alloc_kernel(int* result) {
 // offset-rederive allocator is correct across the indirect barrier. The
 // shared-vs-generic atom INSTRUCTION selection is a codegen property proven
 // separately in debug/smem_atomic_ptx_probe.cu.
-using SmemAllocFn = uint8_t* (*)(andes::smem_allocator*, uint32_t);
-__device__ __noinline__ uint8_t* smem_do_alloc(andes::smem_allocator* a, uint32_t sz) {
+using SmemAllocFn = void* (*)(andes::smem_allocator*, uint32_t);
+__device__ __noinline__ void* smem_do_alloc(andes::smem_allocator* a, uint32_t sz) {
     return a->allocate(sz);
 }
 __device__ SmemAllocFn g_smem_alloc_fn = smem_do_alloc;

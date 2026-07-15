@@ -6,11 +6,11 @@
 #include <cstdint>
 #include <andes/utils/smem_allocator.cuh>
 
-using alloc_fn_t = uint8_t* (*)(andes::smem_allocator*, unsigned);
+using alloc_fn_t = void* (*)(andes::smem_allocator*, unsigned);
 
 // Reached only through a function pointer -> compiled standalone, no caller
 // provenance. This is where the executor's allocate() effectively lives.
-__device__ __noinline__ uint8_t* do_alloc(andes::smem_allocator* a, unsigned sz) {
+__device__ __noinline__ void* do_alloc(andes::smem_allocator* a, unsigned sz) {
     return a->allocate(sz);
 }
 __device__ alloc_fn_t g_alloc_fn = do_alloc;

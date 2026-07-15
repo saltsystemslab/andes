@@ -296,6 +296,12 @@ ConfigureTestExecutable(aggregate_by_key_tests
     ${WRAPPER_DIR}/aggregate_by_key_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(composition_matrix_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/composition_matrix_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/composition_matrix_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(ctx_allocate_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/ctx_allocate_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -442,6 +448,7 @@ gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
 gtest_discover_tests(carry_readd_tests)
 gtest_discover_tests(aggregate_by_key_tests)
+gtest_discover_tests(composition_matrix_tests)
 gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
@@ -485,6 +492,7 @@ add_dependencies(all_tests
     recurse_tests
     carry_readd_tests
     aggregate_by_key_tests
+    composition_matrix_tests
     ctx_allocate_tests
     with_timer_tests
     device_flow_tests

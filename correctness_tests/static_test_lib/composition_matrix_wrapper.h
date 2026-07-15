@@ -1,0 +1,24 @@
+#ifndef COMPOSITION_MATRIX_WRAPPER_H
+#define COMPOSITION_MATRIX_WRAPPER_H
+
+constexpr int TEST_SUCCESS = 0;
+constexpr int TEST_FAILURE = 1;
+
+int test_comp_foreach_transform_reduce();
+int test_comp_transform_transform_reduce();
+int test_comp_filter_reduce();
+int test_comp_filter_all_reduce();
+int test_comp_reduce_transform();
+int test_comp_aggregate_transform();
+int test_comp_aggregate_foreach_reduce();
+int test_comp_close_transform();
+int test_comp_filter_close_transform();
+int test_comp_close_reduce();
+int test_comp_close_terminal();
+int test_comp_reduce_foreach_reduce();
+int test_comp_filter_foreach_reduce();
+int test_comp_aggregate_close_transform();
+int test_comp_subflow_reduce();
+int test_comp_while_reduce();
+
+#endif // COMPOSITION_MATRIX_WRAPPER_H

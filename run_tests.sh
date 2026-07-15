@@ -78,6 +78,7 @@ TEST_TARGETS=(
     "local_vector_tests"
     "carry_readd_tests"
     "aggregate_by_key_tests"
+    "composition_matrix_tests"
     "ctx_allocate_tests"
     "with_timer_tests"
     "recurse_tests"

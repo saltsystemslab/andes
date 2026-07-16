@@ -17,12 +17,12 @@ and refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
 <!--neu-ci:per_op start-->
 | op | n | melems_per_s |
 | --- | --- | --- |
-| transform | 2000000 | 1507.55 |
-| filter | 2000000 | 1509.23 |
-| reduce | 2000000 | 1508.69 |
-| aggregate | 2000000 | 290.81 |
+| transform | 2000000 | 1507.58 |
+| filter | 2000000 | 1506.85 |
+| reduce | 2000000 | 1507.80 |
+| aggregate | 2000000 | 372.16 |
 
-_updated 2026-07-16 09:20 UTC_
+_updated 2026-07-16 10:57 UTC_
 <!--neu-ci:per_op end-->
 
 ### Throughput scaling — `for_each → transform → reduce`

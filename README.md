@@ -15,7 +15,14 @@ and refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
 
 ### Per-operator throughput
 <!--neu-ci:per_op start-->
-_pending first nightly run_
+| op | n | melems_per_s |
+| --- | --- | --- |
+| transform | 2000000 | 1507.55 |
+| filter | 2000000 | 1509.23 |
+| reduce | 2000000 | 1508.69 |
+| aggregate | 2000000 | 290.81 |
+
+_updated 2026-07-16 09:20 UTC_
 <!--neu-ci:per_op end-->
 
 ### Throughput scaling — `for_each → transform → reduce`

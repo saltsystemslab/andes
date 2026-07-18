@@ -88,13 +88,20 @@ int main(int argc, char** argv) {
     andes::scoped_runtime rt(16ULL << 30);
     int* d_cnt = nullptr; CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int)));
 
+    // ONE executor, sized for the largest N used below, reused across every
+    // section. scoped_runtime auto-registers it and frees it at scope exit, so
+    // we must NOT call Exec::free_on_device() ourselves — doing so double-frees
+    // (the manual free + ~scoped_runtime's free), which segfaults in
+    // move_to_host at teardown. build_exec's tasks_per_queue(~N) over-provisions
+    // for smaller N, which is fine.
+    Exec* e = build_exec(10'000'000LL);
+
     // ── 1. per-operator throughput (fixed N; each row = a representative
     //       pipeline that exercises the named op) ────────────────────────────
     {
         FILE* f = fopen((outdir + "/per_op.csv").c_str(), "w");
         fprintf(f, "op,n,melems_per_s\n");
         const int N = 2'000'000;
-        Exec* e = build_exec(N);
         auto row = [&](const char* op, double ms) {
             fprintf(f, "%s,%d,%.2f\n", op, N, (double)N / (ms * 1e3));
         };
@@ -110,7 +117,6 @@ int main(int argc, char** argv) {
         { auto fin = flow(e).for_each(SpawnN{}).transform(OneU64{})
                             .aggregate(CollectU64{}).transform(VecSize{}).finalize();
           row("aggregate", best_ms(fin, e, d_cnt, N, ITERS)); }
-        Exec::free_on_device(e);
         fclose(f);
         printf("[ci_bench] wrote %s/per_op.csv\n", outdir.c_str());
     }
@@ -123,12 +129,10 @@ int main(int argc, char** argv) {
         // fan-out materializes N child tasks, so memory scales with N.
         const long long Ns[] = {1'000'000LL, 2'500'000LL, 5'000'000LL, 10'000'000LL};
         for (long long N : Ns) {
-            Exec* e = build_exec(N);
             auto fin = flow(e).for_each(SpawnN{}).transform(OneU64{})
                               .reduce(ReducerWrapper<SumU64>{}).finalize();
             double ms = best_ms(fin, e, d_cnt, (int)N, ITERS);
             fprintf(f, "%lld,%.3f,%.4f\n", N, ms, (double)N / (ms * 1e6));
-            Exec::free_on_device(e);
         }
         fclose(f);
         printf("[ci_bench] wrote %s/scaling.csv\n", outdir.c_str());
@@ -140,11 +144,9 @@ int main(int argc, char** argv) {
         fprintf(f, "fanout,mtasks_per_s\n");
         const long long Fs[] = {250'000LL, 1'000'000LL, 2'500'000LL, 10'000'000LL};
         for (long long F : Fs) {
-            Exec* e = build_exec(F);
             auto fin = flow(e).for_each(SpawnN{}).transform(Bump{}).finalize();
             double ms = best_ms(fin, e, d_cnt, (int)F, ITERS);
             fprintf(f, "%lld,%.2f\n", F, (double)F / (ms * 1e3));
-            Exec::free_on_device(e);
         }
         fclose(f);
         printf("[ci_bench] wrote %s/spawn.csv\n", outdir.c_str());

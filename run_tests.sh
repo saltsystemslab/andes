@@ -33,6 +33,11 @@ fi
 # which some `tee` implementations refuse to open.
 BUILD_DIR="${BUILD_DIR%/}"
 mkdir -p "$BUILD_DIR"
+# Make BUILD_DIR absolute. RESULTS_FILE is derived from it and every `tee` runs
+# AFTER the `cd "$BUILD_DIR"` below; a relative BUILD_DIR (e.g. `run_tests.sh
+# --sanitizer build`) would then resolve RESULTS_FILE against the new CWD
+# ("build/build/…"), so tee fails and the script aborts before any test runs.
+BUILD_DIR="$(cd "$BUILD_DIR" && pwd)"
 RESULTS_FILE="${BUILD_DIR}/test_results_$(date +%Y%m%d_%H%M%S).txt"
 
 echo "========================================" | tee "$RESULTS_FILE"

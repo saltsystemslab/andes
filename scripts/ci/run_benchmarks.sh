@@ -22,7 +22,24 @@ mkdir -p bench
 echo "--- CSVs ---"; head -20 bench/*.csv
 
 echo "== render figures (bench/*.png) =="
-python3 scripts/ci/plot_bench.py bench
+# The shared anaconda3 module ships a matplotlib built against NumPy 1.x on top
+# of a NumPy 2.x runtime, which fails to import ("numpy.core.multiarray failed
+# to import"). Render in an isolated, cached venv with a self-consistent
+# matplotlib/numpy instead. Figures are BEST-EFFORT: the CSVs / per-op table are
+# the primary output, so a render failure must not fail the bench job (a red
+# badge for a plotting hiccup would be misleading).
+PLOT_VENV="${PLOT_VENV:-$HOME/.cache/andes-ci/plot-venv}"
+if [ ! -x "$PLOT_VENV/bin/python" ]; then
+  python3 -m venv "$PLOT_VENV" \
+    && "$PLOT_VENV/bin/pip" install --quiet --disable-pip-version-check matplotlib \
+    || echo "WARN: could not provision plot venv at $PLOT_VENV"
+fi
+if [ -x "$PLOT_VENV/bin/python" ]; then
+  "$PLOT_VENV/bin/python" scripts/ci/plot_bench.py bench \
+    || echo "WARN: figure render failed (non-fatal); PNGs skipped this run"
+else
+  echo "WARN: no plot venv available; PNGs skipped this run"
+fi
 
 echo "== artifacts =="
 ls -l bench/

@@ -1245,7 +1245,7 @@ __host__ __device__ auto op(F func) {
 // this holder's block_size to match the most recent preceding tunable holder
 // (its "lead"). Used via `.tune_fusion()` on the flow to keep adjacent fusable
 // ops sharing a block size — preserving fusion across the sweep.
-template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0, bool TiedToPrev = false>
+template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0, bool TiedToPrev = false, uint32_t Cutoff = 0, uint32_t MinCutoff = 0, uint32_t MaxCutoff = 0>
 struct lambda_holder {
     static constexpr operator_type operation = op;
     static constexpr bool fusable = can_fuse;
@@ -1256,6 +1256,14 @@ struct lambda_holder {
     static constexpr uint32_t max_block = MaxBlock;
     static constexpr bool is_tunable = (MinBlock > 0 && MaxBlock > 0);
     static constexpr bool is_tied    = TiedToPrev;
+    // Recurse->reduce fold cutoff (Lever B coarsening) — a recursion-DEPTH
+    // threshold. cutoff==0 disables coarsening. Fully automatic: ctx.subtask
+    // folds a child's subtree inline once depth >= cutoff (no user serial case).
+    // [min,max]_cutoff mark the autotuner sweep range.
+    static constexpr uint32_t cutoff = Cutoff;
+    static constexpr uint32_t min_cutoff = MinCutoff;
+    static constexpr uint32_t max_cutoff = MaxCutoff;
+    static constexpr bool cutoff_tunable = (MinCutoff > 0 && MaxCutoff > 0);
     
     using lambda_type = LambdaType;  // Expose lambda type for type checking
 
@@ -2974,6 +2982,26 @@ public:
         return modify_last_holder_tied();
     }
 
+    /// Recurse->reduce fold cutoff for automatic coarsening (Lever B). Fully
+    /// automatic: once a recurse node reaches depth `K`, ctx.subtask folds each
+    /// child's subtree inline on one thread — via the detected reducer's
+    /// combine — instead of spawning a task per node. The user's recurse functor
+    /// is UNCHANGED (no serial case). Pins K; use .cutoff_range<lo,hi>() to autotune.
+    template<uint32_t K>
+    __host__ __device__ auto cutoff() {
+        static_assert(sizeof...(Holders) > 0, "Cannot set cutoff on empty flow");
+        return modify_last_holder_cutoff<K, 0, 0>();
+    }
+
+    /// Mark the recurse cutoff tunable over [Min,Max]; the autotune driver
+    /// sweeps it as a second axis alongside block size.
+    template<uint32_t Min, uint32_t Max>
+    __host__ __device__ auto cutoff_range() {
+        static_assert(sizeof...(Holders) > 0, "Cannot set cutoff_range on empty flow");
+        static_assert(Min > 0 && Max >= Min, "cutoff_range requires 0 < Min <= Max");
+        return modify_last_holder_cutoff<Min, Min, Max>();
+    }
+
 private:
     // Helper to modify last holder's block_size
     template<uint32_t NewBlockSize, size_t... Is>
@@ -2988,6 +3016,34 @@ private:
     template<uint32_t NewBlockSize>
     __host__ __device__ auto modify_last_holder_block_size() {
         return modify_last_impl_block<NewBlockSize>(std::index_sequence_for<Holders...>{});
+    }
+
+    // ── Cutoff (Lever B) — mirrors the block-size modify path ──────────────
+    template<uint32_t C, uint32_t MinC, uint32_t MaxC, size_t Idx, size_t LastIdx, typename H>
+    __host__ __device__ auto modify_holder_cutoff(H holder) {
+        // Cutoff only applies to the RECURSE holder; rebuild it preserving all
+        // other params (incl. block size), set the cutoff triple. Every other
+        // holder passes through untouched.
+        if constexpr (Idx == LastIdx && H::operation == operator_type::RECURSE) {
+            return lambda_holder<decltype(holder.lambda), H::operation, H::fusable,
+                H::metadata_slot, H::block_size, H::min_block, H::max_block, H::is_tied,
+                C, MinC, MaxC>(holder.lambda);
+        } else {
+            return holder;
+        }
+    }
+
+    template<uint32_t C, uint32_t MinC, uint32_t MaxC, size_t... Is>
+    __host__ __device__ auto modify_last_impl_cutoff(std::index_sequence<Is...>) {
+        constexpr size_t last_idx = sizeof...(Holders) - 1;
+        return flow<ExecutorType, decltype(modify_holder_cutoff<C, MinC, MaxC, Is, last_idx>(holders.template get<Is>()))...>(
+            executor, modify_holder_cutoff<C, MinC, MaxC, Is, last_idx>(holders.template get<Is>())...
+        );
+    }
+
+    template<uint32_t C, uint32_t MinC, uint32_t MaxC>
+    __host__ __device__ auto modify_last_holder_cutoff() {
+        return modify_last_impl_cutoff<C, MinC, MaxC>(std::index_sequence_for<Holders...>{});
     }
     
     template<uint32_t NewBlockSize, size_t Idx, size_t LastIdx, typename H>

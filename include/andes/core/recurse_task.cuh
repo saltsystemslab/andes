@@ -38,6 +38,10 @@ struct RecurseTask : GpuTaskBase {
     Lambda func;
     ArgPack<Args...> args;
     DIMS<N_DIMS> dims;
+    // Lever B cutoff (depth threshold) + this task's recursion depth,
+    // propagated from the spawning context. 0 = coarsening disabled.
+    uint32_t cutoff = 0;
+    uint32_t depth = 0;
 
     __device__ RecurseTask(CleanTaskPathType* tp, ExecutorType* exec, Lambda f, ArgPack<Args...> a, DIMS<N_DIMS> d)
         : GpuTaskBase(d.get_size(), BlockSize), task_path_ptr(tp), executor(exec), func(f), args(a), dims(d) {
@@ -62,8 +66,28 @@ struct RecurseTask : GpuTaskBase {
         // parent task) describe the PARENT's chain, not this body's.
         ctx.det_subtask_count = 0;
         ctx.det_subtask_chain = nullptr;
+        // Lever B: seed the cutoff + depth (propagated from the parent).
+        ctx.recurse_cutoff = cutoff;
+        ctx.recurse_depth = depth;
+        // Lever B: identity-init the fold accumulator (compile-time no-op for
+        // non-recurse->reduce flows).
+        using _RRI_run = typename std::decay_t<decltype(ctx)>::_RRI;
+        if constexpr (_RRI_run::has_reduce)
+            if (cutoff != 0)
+                ctx._fold_acc = andes::fold_identity<typename _RRI_run::R, typename _RRI_run::E>();
 
         auto result = args.apply_with_context(func, ctx);
+
+        // A node that folded its children carries their combined subtree value:
+        // fold it into the node's contribution and FORCE the continuation
+        // (override the user's kill_task) so it reaches the reducer. Spawned
+        // nodes are untouched — their children contribute independently.
+        if constexpr (_RRI_run::has_reduce) {
+            if (ctx._did_fold) {
+                result = andes::fold_into_result<typename _RRI_run::R>(result, ctx._fold_acc);
+                ctx.filter_passed = true;
+            }
+        }
 
         if (ctx.filter_passed) {
             if constexpr (ContinuationIndex < CleanTaskPathType::task_count) {

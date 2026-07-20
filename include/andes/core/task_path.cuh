@@ -19,6 +19,7 @@
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/dims.cuh>
+#include <andes/core/serial_fold.cuh>   // SerialFoldCtx / serial_eval (Lever B recurse fold)
 #include <cooperative_groups.h>
 #include <andes/utils/dims.cuh>
 #include <stdexcept>
@@ -352,6 +353,13 @@ public:
         bool was_skipped;
         bool is_first;       // True if this thread is the designated "first" (tid==0)
         bool in_recurse;     // True when executing inside a recurse functor
+        // Lever B serial cutoff (as a recursion DEPTH threshold), seeded from
+        // the recurse holder's compile-time `cutoff` at the first invocation and
+        // propagated to spawned children. 0 = coarsening disabled.
+        uint32_t recurse_cutoff = 0;
+        // Current recursion depth (0 at the root recurse node; child = parent+1).
+        // ctx.subtask folds a child inline once recurse_depth+1 >= recurse_cutoff.
+        uint32_t recurse_depth = 0;
         // Per-tid hyperreducer subtask counter. ctx.subtask() increments this
         // and the downstream DETERMINISTIC_REDUCE op uses it to tell "no
         // subtasks" from "has subtasks — chain merge owes the subtree slot".
@@ -364,6 +372,29 @@ public:
         void*    det_subtask_chain = nullptr;
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
+
+        // Lever B automatic fold: recurse->reduce detection reachable from this
+        // context's FlowTaskType (void FlowTaskType, e.g. tracing, => no reduce).
+        // Always compiled; the fold is gated at runtime by recurse_cutoff!=0 and
+        // at compile time by _RRI::has_reduce, so non-recurse->reduce flows carry
+        // only a dummy int accumulator and no runtime cost.
+        struct _NoReduce { static constexpr bool has_reduce = false; using E = int; using R = void; };
+        template<typename FT, typename = void> struct rri_of { using type = _NoReduce; };
+        // Require a REAL TaskPath (one exposing fused_groups_type), not just any
+        // task_path_type: tracing / stub FlowTasks use `task_path_type = void`,
+        // which satisfies void_t<task_path_type> but has no fused_groups_type —
+        // gating on it directly routes those to _NoReduce (no fold).
+        template<typename FT> struct rri_of<FT,
+            std::void_t<typename FT::task_path_type::fused_groups_type>> {
+            using type = RecurseReduceInfo<typename FT::task_path_type, FT::task_index + 1>;
+        };
+        using _RRI = typename rri_of<FlowTaskType>::type;
+        typename _RRI::E _fold_acc{};   // subtree fold accumulator (identity-init in run)
+        // True once this body folded ≥1 child inline. A folding node carries the
+        // folded subtree sum and MUST contribute it, so we force filter_passed
+        // true even if the user body called ctx.kill_task() (which internal
+        // spawn nodes do so only their spawned children contribute).
+        bool _did_fold = false;
 
         __device__ void* allocate(uint32_t n_bytes) {
             return shared_allocator.allocate(n_bytes);
@@ -663,6 +694,22 @@ public:
             if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
                 andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
 
+                // Automatic Lever B fold: if this is a recurse->reduce flow and
+                // the child would be at/below the cutoff depth, run its subtree
+                // inline (single-thread, single-unit child == current size) and
+                // fold via R::combine instead of spawning. No user serial case.
+                // Gated at compile time by _RRI::has_reduce (compiled out for
+                // non-recurse->reduce flows) and at runtime by recurse_cutoff!=0
+                // (a flow without .cutoff<K>() never folds — byte-identical path).
+                if constexpr (_RRI::has_reduce && block_size == 1) {
+                    if (recurse_cutoff != 0 && recurse_depth + 1u >= recurse_cutoff) {
+                        _fold_acc = andes::fold_combine<typename _RRI::R, typename _RRI::E>(
+                            _fold_acc,
+                            andes::serial_eval<typename _RRI::E, typename _RRI::R>(func, sub_args...));
+                        _did_fold = true;
+                        return;
+                    }
+                }
                 constexpr size_t continuation = FlowTaskType::task_index + 1;
                 using TP = typename FlowTaskType::task_path_type;
                 using IAT = typename FlowTaskType::initial_args_tuple;
@@ -679,6 +726,8 @@ public:
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
+                new_task->cutoff = recurse_cutoff;   // Lever B: propagate cutoff to child
+                new_task->depth = recurse_depth + 1u;   // child is one level deeper
 
                 det_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
                 det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
@@ -709,6 +758,8 @@ public:
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
+                new_task->cutoff = recurse_cutoff;   // Lever B: propagate cutoff to child
+                new_task->depth = recurse_depth + 1u;   // child is one level deeper
 
                 det_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
                 det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());

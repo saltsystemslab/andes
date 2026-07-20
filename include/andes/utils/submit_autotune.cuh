@@ -171,6 +171,12 @@ struct HolderInfo {
     uint32_t                max_block;
     bool                    is_tunable;
     bool                    is_tied;        // .tune_fusion() marker
+    // Lever B recurse cutoff axis (parallel to the block axis; recurse holders
+    // are cutoff-tunable, not block-tunable).
+    uint32_t                cutoff;
+    uint32_t                min_cutoff;
+    uint32_t                max_cutoff;
+    bool                    cutoff_tunable;
     std::vector<int>        lead_path;       // path of the lead this holder ties to
                                              // (only valid when is_tied)
     std::vector<HolderInfo> sub_holders;     // for SUBFLOW / WHILE_BODY
@@ -209,6 +215,10 @@ inline HolderInfo describe_holder(int pos, const std::vector<int>& parent_path) 
     if constexpr (requires { H::max_block;  }) info.max_block  = H::max_block;  else info.max_block  = 0;
     if constexpr (requires { H::is_tunable; }) info.is_tunable = H::is_tunable; else info.is_tunable = false;
     if constexpr (requires { H::is_tied;    }) info.is_tied    = H::is_tied;    else info.is_tied    = false;
+    if constexpr (requires { H::cutoff;         }) info.cutoff         = H::cutoff;         else info.cutoff         = 0;
+    if constexpr (requires { H::min_cutoff;     }) info.min_cutoff     = H::min_cutoff;     else info.min_cutoff     = 0;
+    if constexpr (requires { H::max_cutoff;     }) info.max_cutoff     = H::max_cutoff;     else info.max_cutoff     = 0;
+    if constexpr (requires { H::cutoff_tunable; }) info.cutoff_tunable = H::cutoff_tunable; else info.cutoff_tunable = false;
 
     // Recurse into composite holders. subflow_holder<flow<...>> and
     // while_body_holder<flow<...>> both expose `SubFlowType_t`.
@@ -249,7 +259,7 @@ describe_flow(flow<ExecutorType, Holders...> const&) {
 inline void collect_tunable(const std::vector<HolderInfo>& holders,
                             std::vector<const HolderInfo*>& out) {
     for (const auto& h : holders) {
-        if (h.is_tunable && !h.is_tied) out.push_back(&h);
+        if ((h.is_tunable || h.cutoff_tunable) && !h.is_tied) out.push_back(&h);
         if (!h.sub_holders.empty()) collect_tunable(h.sub_holders, out);
     }
 }
@@ -441,6 +451,18 @@ inline std::string emit_simple_call(const HolderInfo& h, int override_block) {
             //   - non-tunable:            <0 (use compile-time default)
             std::ostringstream s;
             s << "." << info.method << "(" << h.functor_typename << "{})";
+            // Lever B cutoff axis (recurse->reduce coarsening). For a
+            // cutoff-tunable holder the resolved override IS the chosen cutoff;
+            // otherwise fall back to the holder's compile-time cutoff. Recurse
+            // holders are block_size==1, so the block branch below is a no-op
+            // for them and we return here.
+            if (h.cutoff_tunable || h.cutoff > 0) {
+                int cut = -1;
+                if (h.cutoff_tunable && override_block > 0) cut = override_block;
+                else if (h.cutoff > 0)                       cut = static_cast<int>(h.cutoff);
+                if (cut > 0) s << ".template cutoff<" << cut << ">()";
+                return s.str();
+            }
             int block_to_use = -1;
             if (override_block > 0)        block_to_use = override_block;
             else if (h.block_size > 1)      block_to_use = h.block_size;
@@ -680,6 +702,7 @@ template<typename ExecutorT>
 inline RunOutcome load_and_run(
     const std::string& so_path,
     int                variant_id,
+    ExecutorT*         aot_exec,   // reuse the user's executor (steal current config)
     void*              pool,
     void*              args_buf,
     void*              out_buf,
@@ -700,13 +723,16 @@ inline RunOutcome load_and_run(
         return {false, 0.0};
     }
 
-    ExecutorT* exec_v = ExecutorT::generate_on_device(10, 1000, 100, 64);
-
+    // Reuse the caller's (user's) executor — "steal the current config" — so
+    // each variant runs with the exact workload sizing the user provisioned. A
+    // fresh fixed-size executor mis-provisions: a small pool overflows spawn-
+    // heavy flows (e.g. a recurse->reduce being cutoff-swept), dropping tasks so
+    // the reducer never finalizes (get() throws "future not ready").
+    // launch_tasks drains the queues each run, so reuse across variants is safe.
     double best_ms = 0.0;
-    fn(reinterpret_cast<void*>(exec_v), pool, args_buf, out_buf,
+    fn(reinterpret_cast<void*>(aot_exec), pool, args_buf, out_buf,
        warmup, timed, &best_ms);
 
-    ExecutorT::free_on_device(exec_v);
     return {true, best_ms};
 }
 
@@ -716,6 +742,18 @@ inline std::vector<int> enumerate_pow2(uint32_t lo, uint32_t hi) {
     for (uint32_t x = 1; x <= hi; x <<= 1) {
         if (x >= lo) v.push_back(static_cast<int>(x));
     }
+    return v;
+}
+
+// ─── Cutoff candidates: linear sweep of [lo,hi] (recurse cutoff-depth isn't ──
+// naturally power-of-two). Capped at ~9 candidates via an adaptive stride.
+inline std::vector<int> enumerate_cutoff(uint32_t lo, uint32_t hi) {
+    std::vector<int> v;
+    if (lo == 0 || hi < lo) return v;
+    uint32_t span = hi - lo;
+    uint32_t step = span > 8 ? (span / 8) : 1;
+    for (uint32_t x = lo; x <= hi; x += step) v.push_back(static_cast<int>(x));
+    if (v.empty() || static_cast<uint32_t>(v.back()) != hi) v.push_back(static_cast<int>(hi));
     return v;
 }
 
@@ -930,7 +968,7 @@ inline bool winners_valid_for(const OverrideMap&             winners,
 // fast garbage. Pass nullptr to skip.
 template<typename ResultT, typename... ArgTypes, typename FlowInst, typename ExecutorT>
 inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
-                              ExecutorT*                      /*aot_exec*/,
+                              ExecutorT*                      aot_exec,
                               AutotuneOpts                    opts,
                               std::tuple<ArgTypes...> const&  pack,
                               const ResultT*                  baseline_ptr = nullptr)
@@ -1060,7 +1098,7 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
                     void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
                     const int warmup = resolve_opt(opts.warmup, "ANDES_AUTOTUNE_WARMUP", 1);
                     const int timed  = std::max(1, resolve_opt(opts.timed, "ANDES_AUTOTUNE_TIMED", 3));
-                    auto r = load_and_run<ExecutorT>(art.so_path, variant_id, pool,
+                    auto r = load_and_run<ExecutorT>(art.so_path, variant_id, aot_exec, pool,
                                                      args_buf, &res, warmup, timed, true);
                     if (r.ok) {
                         std::printf("[andes_autotune] cached run: %.4f ms\n", r.run_ms);
@@ -1083,7 +1121,9 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
     std::vector<std::vector<int>> per_tunable_cands;
     per_tunable_cands.reserve(tunable.size());
     for (const HolderInfo* th : tunable) {
-        per_tunable_cands.push_back(enumerate_pow2(th->min_block, th->max_block));
+        per_tunable_cands.push_back(th->cutoff_tunable
+            ? enumerate_cutoff(th->min_cutoff, th->max_cutoff)
+            : enumerate_pow2(th->min_block, th->max_block));
     }
     const auto combos = cartesian_product(per_tunable_cands);
 
@@ -1244,7 +1284,7 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
 
         ResultT res{};
         void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
-        auto r = load_and_run<ExecutorT>(a.so_path, static_cast<int>(v),
+        auto r = load_and_run<ExecutorT>(a.so_path, static_cast<int>(v), aot_exec,
                                          pool, args_buf, &res, warmup, timed, true);
 
         bool match = true;
@@ -1302,7 +1342,7 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
 // side has nothing to compare against, so no baseline check. Returns
 // void.
 template<typename FlowT, typename... ArgTypes, typename ExecutorT>
-inline void run_sweep_auto_void(ExecutorT*                     /*aot_exec*/,
+inline void run_sweep_auto_void(ExecutorT*                     aot_exec,
                                 AutotuneOpts                   opts,
                                 std::tuple<ArgTypes...> const& pack)
 {
@@ -1372,7 +1412,9 @@ inline void run_sweep_auto_void(ExecutorT*                     /*aot_exec*/,
 
     std::vector<std::vector<int>> per_tunable_cands;
     for (const HolderInfo* th : tunable)
-        per_tunable_cands.push_back(enumerate_pow2(th->min_block, th->max_block));
+        per_tunable_cands.push_back(th->cutoff_tunable
+            ? enumerate_cutoff(th->min_cutoff, th->max_cutoff)
+            : enumerate_pow2(th->min_block, th->max_block));
     const auto combos = cartesian_product(per_tunable_cands);
 
     const std::string exec_tn = type_name<ExecutorT>();
@@ -1400,7 +1442,7 @@ inline void run_sweep_auto_void(ExecutorT*                     /*aot_exec*/,
                     void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
                     const int warmup = resolve_opt(opts.warmup, "ANDES_AUTOTUNE_WARMUP", 1);
                     const int timed  = std::max(1, resolve_opt(opts.timed, "ANDES_AUTOTUNE_TIMED", 3));
-                    auto r = load_and_run<ExecutorT>(art.so_path, variant_id, pool,
+                    auto r = load_and_run<ExecutorT>(art.so_path, variant_id, aot_exec, pool,
                                                      args_buf, nullptr, warmup, timed, true);
                     if (r.ok) {
                         std::printf("[andes_autotune] cached run: %.4f ms\n", r.run_ms);
@@ -1459,7 +1501,7 @@ inline void run_sweep_auto_void(ExecutorT*                     /*aot_exec*/,
             continue;
         }
         void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
-        auto r = load_and_run<ExecutorT>(arts[v].so_path, (int)v, pool,
+        auto r = load_and_run<ExecutorT>(arts[v].so_path, (int)v, aot_exec, pool,
                                          args_buf, /*out_v=*/nullptr,
                                          warmup, timed, true);
         if (!r.ok) {
@@ -1499,7 +1541,7 @@ inline void run_sweep_auto_void(ExecutorT*                     /*aot_exec*/,
 // nested tunables get the sweep refused with a clear message.
 template<typename ResultT, typename... ArgTypes, typename FlowInst, typename ExecutorT>
 inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
-                                ExecutorT*                      /*aot_exec*/,
+                                ExecutorT*                      aot_exec,
                                 AutotuneOpts                    opts,
                                 std::tuple<ArgTypes...> const&  pack,
                                 const ResultT*                  baseline_ptr = nullptr)
@@ -1576,7 +1618,7 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
                 if (art.ok) {
                     ResultT res{};
                     void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
-                    auto r = load_and_run<ExecutorT>(art.so_path, variant_id, pool,
+                    auto r = load_and_run<ExecutorT>(art.so_path, variant_id, aot_exec, pool,
                                                      args_buf, &res, warmup, timed, true);
                     if (r.ok) {
                         std::printf("[andes_autotune_linear] cached run: %.4f ms\n",
@@ -1654,7 +1696,7 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
                 continue;
             }
             void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
-            auto r = load_and_run<ExecutorT>(arts[ci].so_path, probe_ids[ci],
+            auto r = load_and_run<ExecutorT>(arts[ci].so_path, probe_ids[ci], aot_exec,
                                              pool, args_buf, /*out_v=*/nullptr,
                                              warmup, timed, true);
             if (!r.ok) {
@@ -1696,7 +1738,7 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
     }
     ResultT res{};
     void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
-    auto fr = load_and_run<ExecutorT>(fc.so_path, final_id, pool, args_buf,
+    auto fr = load_and_run<ExecutorT>(fc.so_path, final_id, aot_exec, pool, args_buf,
                                       &res, warmup, timed, true);
     if (!fr.ok) {
         std::fprintf(stderr, "[andes_autotune_linear] final run failed\n");

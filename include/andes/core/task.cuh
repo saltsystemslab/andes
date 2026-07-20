@@ -30,6 +30,7 @@
 #include <andes/utils/warp_atomic.cuh>
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/local_vector.cuh>
+#include <andes/core/serial_fold.cuh>   // FoldCtx / fold_combine (Lever B recurse fold)
 #include <andes/operations/for_each.cuh>
 #include <andes/operations/reduce.cuh>
 #include <andes/core/det_reduce_view.cuh>
@@ -692,6 +693,77 @@ __host__ __device__ constexpr bool is_typed_kernel_middle_op(operator_type op) {
 ///
 /// Eligible shapes include [REDUCE], [T, REDUCE], [T, T, REDUCE],
 /// [T, F, T, REDUCE], … — any mix of TRANSFORMs and FILTERs, then REDUCE.
+// ── Lever B: recurse->reduce continuation detection ────────────────────────
+// Given a recurse task's TaskPath and its ContinuationIndex (the fused group
+// that runs immediately after the recurse body), determine whether that
+// continuation is a REDUCE and, if so, expose the reducer R (static combine/
+// identity via ReducerWrapper) and element type E. The framework uses these to
+// fold a recurse subtree inline below the cutoff — combining node contributions
+// with R::combine and contributing to the reducer once per folded subtree. Any
+// non-REDUCE (or out-of-range) continuation yields has_reduce=false (no fold;
+// still correct via the normal spawn path).
+
+// The continuation group's first holder (reduce is a non-fusable group of one).
+template<typename TaskPath, size_t CI>
+struct ContinuationHolder0 {
+    using FG = std::decay_t<decltype(std::declval<typename TaskPath::fused_groups_type>().template get<CI>())>;
+    using HC = decltype(HolderChain(std::declval<FG>()));
+    using type = typename HC::template holder_at<0>;
+};
+
+// SFINAE: can reducer R drive the inline serial fold? The requirement is the
+// UNIVERSAL runtime reducer interface the executor itself uses — an instance
+// get_result() plus a single-value operator()(ctx, E) — so BOTH flavours fold:
+// the static-combine LambdaReducer family AND legacy atomic-accumulator structs
+// (get_result()/operator() only, e.g. the hash-table SumReduceU32). SFINAE-safe:
+// a holder's lambda_type that is not a single-value reducer (plain functors,
+// multi-arg reducers) yields false with no hard error, so that flow simply does
+// not coarsen and takes the ordinary spawn path. E = the reducer's value type,
+// deduced from get_result(); defaults to a harmless int.
+template<typename R, typename = void>
+struct reducer_fold_api : std::false_type { using E = int; };
+template<typename R>
+struct reducer_fold_api<R, std::void_t<
+        decltype(std::declval<R>().get_result()),
+        decltype(std::declval<R&>()(std::declval<andes::FoldCtx&>(),
+                 std::declval<std::decay_t<decltype(std::declval<R>().get_result())>>()))>>
+    : std::true_type {
+    using E = std::decay_t<decltype(std::declval<R>().get_result())>;
+};
+
+// Foldability of a continuation holder H: true iff H is a REDUCE whose reducer
+// drives the fold. SFINAE-safe for ANY holder shape — a holder with no
+// lambda_type (e.g. for_each), a non-REDUCE op, or a reducer that isn't a
+// single-value accumulator all resolve to false without instantiating
+// reducer_value_type_of (which itself hard-errors on legacy reducers).
+template<typename H, typename = void>
+struct holder_fold_api : std::false_type { using R = void; using E = int; };
+template<typename H>
+struct holder_fold_api<H, std::void_t<typename H::lambda_type>>
+    : std::bool_constant<H::operation == operator_type::REDUCE &&
+                         reducer_fold_api<typename H::lambda_type>::value> {
+    using R = typename H::lambda_type;
+    using E = typename reducer_fold_api<R>::E;
+};
+
+// Primary (out-of-range CI, or the general fallback) => not foldable. The
+// in-range specialization probes the continuation holder; ContinuationHolder0
+// (and thus get<CI>) is only instantiated when CI is in range.
+template<typename TaskPath, size_t CI, bool InRange = (CI < TaskPath::fused_groups_type::size())>
+struct RecurseReduceInfo {
+    static constexpr bool has_reduce = false;
+    using E = int;      // dummy; unused when has_reduce is false
+    using R = void;
+};
+
+template<typename TaskPath, size_t CI>
+struct RecurseReduceInfo<TaskPath, CI, true> {
+    using H = typename ContinuationHolder0<TaskPath, CI>::type;
+    static constexpr bool has_reduce = holder_fold_api<H>::value;
+    using R = std::conditional_t<has_reduce, typename holder_fold_api<H>::R, void>;
+    using E = typename holder_fold_api<H>::E;
+};
+
 template<typename HolderChainType>
 struct LastHolderIsFastReduce {
     static constexpr size_t N = HolderChainType::num_holders;
@@ -2315,7 +2387,24 @@ public:
                         using TPCleanT = std::remove_reference_t<TaskPathType>;
                         using FlowTaskCleanT = std::remove_reference_t<decltype(*this)>;
                         typename TPCleanT::template RecurseContext<FlowTaskCleanT> rctx{ctx};
+                        // Lever B: seed the cutoff from the recurse holder's
+                        // compile-time value at the first (top-level) invocation;
+                        // ctx.subtask propagates it to every spawned child.
+                        rctx.recurse_cutoff = std::decay_t<decltype(holder)>::cutoff;
+                        // recurse_depth defaults to 0 at this top-level node.
+                        using _RRI_disp = typename std::decay_t<decltype(rctx)>::_RRI;
+                        if constexpr (_RRI_disp::has_reduce)
+                            if (rctx.recurse_cutoff != 0)
+                                rctx._fold_acc = andes::fold_identity<typename _RRI_disp::R, typename _RRI_disp::E>();
                         auto r = apply_holder(holder, current_args, rctx);
+                        // A node that folded carries its subtree value; fold it
+                        // in and force the contribution (override kill_task).
+                        if constexpr (_RRI_disp::has_reduce) {
+                            if (rctx._did_fold) {
+                                r = andes::fold_into_result<typename _RRI_disp::R>(r, rctx._fold_acc);
+                                rctx.filter_passed = true;
+                            }
+                        }
                         // Sync base-class state (filter_passed, was_skipped, …)
                         // back onto ctx. RecurseContext adds no new data
                         // members, so the slice-assign is a flat copy of all

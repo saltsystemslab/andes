@@ -776,6 +776,16 @@ public:
             }
         }
 
+        // Lightweight N-wide (N<=32) sub-warp team (see andes::LightTileTeam and
+        // LightCtx::get_light_tile_team) — native __syncwarp/__shfl_*_sync, no cg tile.
+        // Mirrored here so a functor using it compiles under both the heavy
+        // FlowTask::run (TaskPathContext) path and the typed-kernel (LightCtx) path.
+        template<uint32_t N>
+        __device__ LightTileTeam<N> get_light_tile_team() const {
+            static_assert(N <= 32, "get_light_tile_team<N>(): N must be <= 32 (sub-warp width).");
+            return LightTileTeam<N>{};
+        }
+
         // Opt-in lightweight whole-block team (see andes::LightBlockTeam and
         // LightCtx::get_full_block_team). sync()/shfl()/thread_rank() lower to
         // __syncthreads() + threadIdx rather than the cooperative_groups tile

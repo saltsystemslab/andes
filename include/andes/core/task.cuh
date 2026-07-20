@@ -760,6 +760,34 @@ struct LightBlockTeam {
     }
 };
 
+// Lightweight N-wide (N <= 32) sub-warp team: the sub-warp sibling of LightBlockTeam.
+// Tiles the CUDA block into contiguous, warp-aligned N-lane sub-groups (sub-group
+// g = threadIdx.x / N, lane = threadIdx.x % N), so one block<K> task can cooperatively
+// run K/N independent tiles at once. sync()/shfl()/shfl_up() lower to native
+// __syncwarp/__shfl_*_sync on the N-lane segment instead of a cooperative_groups
+// tiled_partition<N> — the cg tile path carries a Blackwell (sm_120) penalty on
+// sync/shfl-heavy tiled kernels (measured ~2x on the tile-SpGEMM symbolic pass; neutral
+// on sm_90). Unlike a cg tile it cannot be sub-partitioned; use get_tile_team<N>() for that.
+template<uint32_t N>
+struct LightTileTeam {
+    static_assert(N > 0 && N <= 32 && (N & (N - 1)) == 0,
+                  "LightTileTeam<N>: N must be a power of 2 in [1, 32].");
+    __device__ __forceinline__ unsigned mask() const {
+        unsigned seg = (N == 32u) ? 0xFFFFFFFFu : ((1u << N) - 1u);
+        return seg << (((threadIdx.x & 31u) / N) * N);   // this sub-group's N lanes in its warp
+    }
+    __device__ uint32_t thread_rank() const { return threadIdx.x % N; }      // lane within the tile
+    __device__ uint32_t meta_group_rank() const { return threadIdx.x / N; }  // which tile in the block
+    __device__ uint32_t size() const { return N; }
+    __device__ void sync() const { __syncwarp(mask()); }
+    template<typename T> __device__ T shfl(T val, uint32_t src) const {
+        return __shfl_sync(mask(), val, src, N);
+    }
+    template<typename T> __device__ T shfl_up(T val, uint32_t delta) const {
+        return __shfl_up_sync(mask(), val, delta, N);
+    }
+};
+
 // Lightweight context for typed kernels — minimal register footprint.
 // Templated on the executor type so we can expose defer_free without a vtable
 // indirection: typed kernels already carry the executor pointer as a kernel
@@ -816,6 +844,16 @@ struct LightCtx {
     template<uint32_t N>
     __device__ auto get_tile_team() const {
         return cooperative_groups::tiled_partition<N>(get_block_team());
+    }
+    // Opt-in lightweight N-wide (N<=32) sub-warp team: the sub-warp sibling of
+    // get_full_block_team. Returns a LightTileTeam<N> whose sync()/shfl()/shfl_up()
+    // lower to native __syncwarp/__shfl_*_sync instead of cooperative_groups, avoiding
+    // the cg-tile Blackwell penalty on sync/shfl-heavy tiled kernels (e.g. a block<256>
+    // op running 256/N cooperative N-lane tiles). N must be a power-of-2 <= 32.
+    template<uint32_t N>
+    __device__ LightTileTeam<N> get_light_tile_team() const {
+        static_assert(N <= 32, "get_light_tile_team<N>(): N must be <= 32 (sub-warp width).");
+        return LightTileTeam<N>{};
     }
     __device__ void* allocate(uint32_t n_bytes) { return alloc.allocate(n_bytes); }
     template<typename Group>

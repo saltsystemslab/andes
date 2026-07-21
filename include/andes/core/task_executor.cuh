@@ -930,6 +930,12 @@ public:
         bool     use_pool_capacity_ = false;
         uint64_t pool_capacity_     = 0;
 
+        // Host-scale-out: when true, the task-pointer pool and every queue's
+        // directories are allocated in managed (UVM) memory so the live
+        // frontier can oversubscribe VRAM and spill to host RAM. Default false
+        // => the existing device_only buffers, zero overhead.
+        bool     managed_ = false;
+
         /// Maximum threads per task. Must be a power of 2. Internally this picks
         /// the number of task-size queue buckets (n_queues = log2(N) + 1) so that
         /// tasks with 1, 2, 4, ..., N threads each have a dedicated queue.
@@ -969,27 +975,49 @@ public:
         /// Per-block shared-memory budget passed to the smem_allocator inside kernels.
         __host__ Builder& smem_bytes(uint32_t n) { smem_bytes_ = n; return *this; }
 
+        /// Enable host-scale-out (managed/UVM buffers) and size the task-pointer
+        /// pool to `total_bytes` of managed memory — i.e. pool_capacity =
+        /// total_bytes / sizeof(Task) task-slots. Size it to roughly 2x your peak
+        /// single-round frontier so the ring never wraps (a block is live for ~2
+        /// rounds; see mem_pool.cuh). The Gallatin task-OBJECT heap is sized
+        /// separately — boot it managed via scoped_runtime(AllocBacking::managed,
+        /// heap_bytes) / init_global_allocator_managed(...).
+        __host__ Builder& scale_out(uint64_t total_bytes) {
+            managed_           = true;
+            use_pool_capacity_ = true;
+            pool_capacity_     = total_bytes / sizeof(Task);
+            return *this;
+        }
+
+        /// Toggle managed buffers without changing pool sizing (advanced; pair
+        /// with pool_capacity()/pool_blocks()).
+        __host__ Builder& managed(bool on = true) { managed_ = on; return *this; }
+
         __host__ my_type* build() {
             if (use_pool_capacity_) {
                 pool_blocks_ = (pool_capacity_ + slots_per_block_ - 1) / slots_per_block_;
                 if (pool_blocks_ == 0) pool_blocks_ = 1;
             }
             return my_type::generate_on_device(
-                n_queues_, tasks_per_queue_, pool_blocks_, slots_per_block_, smem_bytes_);
+                n_queues_, tasks_per_queue_, pool_blocks_, slots_per_block_, smem_bytes_, managed_);
         }
     };
 
     /// Entry point for the fluent builder: `Executor::builder().max_threads_per_task(1024)....build()`.
     __host__ static Builder builder() { return Builder{}; }
 
-    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
+    // `managed` (opt-in host-scale-out): back the task-pointer pool + every
+    // queue's directories with managed (UVM) memory so the live frontier can
+    // oversubscribe VRAM and spill to host RAM. Default false => the existing
+    // device_only path, byte-for-byte unchanged.
+    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT, bool managed=false){
 
         my_type * host_version = gpu_error::get_host_version();
 
-        host_version->memory_pool = andesMemPool<Task>::generate_on_device(blocks_in_pool, slots_per_block);
+        host_version->memory_pool = andesMemPool<Task>::generate_on_device(blocks_in_pool, slots_per_block, managed);
 
         for (uint i = 0; i < 3; i++){
-            host_version->queues[i].populate_internally(ext_n_queues, tasks_per_queue, host_version->memory_pool);
+            host_version->queues[i].populate_internally(ext_n_queues, tasks_per_queue, host_version->memory_pool, managed);
         }
 
         host_version->n_queues = ext_n_queues;
@@ -1044,9 +1072,9 @@ public:
         memset(host_version->stats_round_segs_per_tree, 0, sizeof(host_version->stats_round_segs_per_tree));
 #endif
 
-        host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
+        host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool, managed);
 
-        host_version->free_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
+        host_version->free_queue.populate_internally(tasks_per_queue, host_version->memory_pool, managed);
 
         auto* device_version = gpu_error::move_to_device(host_version);
         scoped_runtime::register_executor(device_version);

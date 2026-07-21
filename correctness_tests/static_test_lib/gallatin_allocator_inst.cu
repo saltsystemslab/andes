@@ -18,6 +18,18 @@ void andes_test_init_global_allocator(uint64_t num_bytes, uint64_t seed, bool pr
     s_test_allocator_initialized = true;
 }
 
+void andes_test_init_global_allocator_managed(uint64_t num_bytes, uint64_t seed, bool print_info) {
+    if (s_test_allocator_initialized) return;
+    andes::init_global_allocator_managed(num_bytes, seed, print_info);
+    s_test_allocator_initialized = true;
+}
+
+void andes_test_init_global_allocator_combined(uint64_t device_bytes, uint64_t host_bytes, uint64_t seed, bool print_info) {
+    if (s_test_allocator_initialized) return;
+    andes::init_global_allocator_combined(device_bytes, host_bytes, seed, print_info);
+    s_test_allocator_initialized = true;
+}
+
 void andes_test_free_global_allocator() {
     andes::free_global_allocator();
     s_test_allocator_initialized = false;

@@ -25,11 +25,17 @@ __global__ void read_singleton_kernel(T *device_version) {
 
 }  // namespace
 
-template <typename T>
+// `Tag` distinguishes otherwise-identical singletons of the same T so they get
+// SEPARATE device-side `static s` storage. Without it, two aliases of
+// gpu_singleton<T> (e.g. a device pool and a host pool, both Gallatin*) collapse
+// to one instantiation and share one slot — the second write_instance clobbers
+// the first, so both ::instance() return the same pointer. Default 0 keeps every
+// existing single-pool use unchanged.
+template <typename T, int Tag = 0>
 struct gpu_singleton {
   using internal_type = T;
 
-  using my_type = gpu_singleton<T>;
+  using my_type = gpu_singleton<T, Tag>;
 
   __device__ static T &instance() {
     static T s;

@@ -35,11 +35,11 @@ public:
     //queues are allocated contiguously.
     queue_type * queues;
 
-    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block){
+    __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, bool managed=false){
 
         my_type * host_version = gpu_error::get_host_version();
 
-        host_version->memory_pool = andesMemPool<Task>::generate_on_device(blocks_in_pool, slots_per_block);
+        host_version->memory_pool = andesMemPool<Task>::generate_on_device(blocks_in_pool, slots_per_block, managed);
 
         host_version->n_queues = ext_n_queues;
 
@@ -47,17 +47,17 @@ public:
 
         uint32_t threads_per_task = 1;
         for (uint32_t i=0; i < host_version->n_queues; i++){
-            host_queues[i].populate_internally(threads_per_task, tasks_per_queue, host_version->memory_pool);
+            host_queues[i].populate_internally(threads_per_task, tasks_per_queue, host_version->memory_pool, managed);
             threads_per_task*=2;
         }
- 
+
         host_version->queues = gpu_error::move_to_device(host_queues, host_version->n_queues);
 
         return gpu_error::move_to_device(host_version);
 
     }
 
-    __host__ static my_type * generate_on_device_shared_pool(uint32_t ext_n_queues, uint32_t tasks_per_queue, andesMemPool<Task> * external_pool){
+    __host__ static my_type * generate_on_device_shared_pool(uint32_t ext_n_queues, uint32_t tasks_per_queue, andesMemPool<Task> * external_pool, bool managed=false){
 
         my_type * host_version = gpu_error::get_host_version();
 
@@ -69,17 +69,17 @@ public:
 
         uint32_t threads_per_task = 1;
         for (uint32_t i=0; i < host_version->n_queues; i++){
-            host_queues[i].populate_internally(threads_per_task, tasks_per_queue, host_version->memory_pool);
+            host_queues[i].populate_internally(threads_per_task, tasks_per_queue, host_version->memory_pool, managed);
             threads_per_task*=2;
         }
- 
+
         host_version->queues = gpu_error::move_to_device(host_queues, host_version->n_queues);
 
         return gpu_error::move_to_device(host_version);
 
     }
 
-    __host__ void populate_internally(uint32_t ext_n_queues, uint32_t tasks_per_queue, andesMemPool<Task> * external_pool){
+    __host__ void populate_internally(uint32_t ext_n_queues, uint32_t tasks_per_queue, andesMemPool<Task> * external_pool, bool managed=false){
 
 
         memory_pool = external_pool;
@@ -90,10 +90,10 @@ public:
 
         uint32_t threads_per_task = 1;
         for (uint32_t i=0; i < n_queues; i++){
-            host_queues[i].populate_internally(threads_per_task, tasks_per_queue, memory_pool);
+            host_queues[i].populate_internally(threads_per_task, tasks_per_queue, memory_pool, managed);
             threads_per_task*=2;
         }
- 
+
         queues = gpu_error::move_to_device(host_queues, n_queues);
 
         return;

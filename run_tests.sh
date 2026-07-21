@@ -97,6 +97,7 @@ TEST_TARGETS=(
     "lambda_diagnostics_tests"
     "lambda_coverage_tests"
     "monad_flow_tests"
+    "managed_scaleout_tests"
 )
 
 # Build all test targets in parallel via umbrella target

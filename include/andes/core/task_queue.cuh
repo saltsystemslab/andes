@@ -12,6 +12,7 @@
 #include <andes/core/task_base.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/global_allocator.cuh>
+#include <andes/utils/managed_alloc.cuh>
 
 namespace andes {
 
@@ -44,7 +45,7 @@ public:
     volatile Task** block_base;
     volatile uint32_t* block_state;  // State for each block
 
-    __host__ static my_type * generate_on_device(uint32_t ext_thread_per_task, uint64_t min_n_tasks, andesMemPool<Task> * ext_pool){
+    __host__ static my_type * generate_on_device(uint32_t ext_thread_per_task, uint64_t min_n_tasks, andesMemPool<Task> * ext_pool, bool managed=false){
 
         my_type * host_version = gpu_error::get_host_version();
 
@@ -58,11 +59,20 @@ public:
 
         andesMemPool<Task> * host_pool = gpu_error::copy_to_host(ext_pool);
 
-        host_version->block_base = gpu_error::get_device_version(host_pool->size);
-        
-        uint32_t* temp_state = gpu_error::get_device_version<uint32_t>(host_pool->size);
-        host_version->block_state = temp_state;
-        
+        // The directories must start zeroed (block_base=nullptr,
+        // block_state=UNALLOCATED==0). They are ~slots_per_block x smaller than
+        // the frontier and touched every round, so under scale-out they are
+        // managed but zero-inited + prefetched to device.
+        if (managed){
+            host_version->block_base  = andes_managed_alloc<volatile Task*>(host_pool->size, /*zero=*/true, /*prefetch=*/true);
+            host_version->block_state = andes_managed_alloc<uint32_t>(host_pool->size, /*zero=*/true, /*prefetch=*/true);
+        } else {
+            host_version->block_base = gpu_error::get_device_version(host_pool->size);
+
+            uint32_t* temp_state = gpu_error::get_device_version<uint32_t>(host_pool->size);
+            host_version->block_state = temp_state;
+        }
+
         host_version->n_tasks = 0;
 
         cudaFreeHost(host_pool);
@@ -81,7 +91,7 @@ public:
 
     }
 
-    __host__ void populate_internally(uint32_t ext_thread_per_task, uint64_t min_n_tasks, andesMemPool<Task> * ext_pool){
+    __host__ void populate_internally(uint32_t ext_thread_per_task, uint64_t min_n_tasks, andesMemPool<Task> * ext_pool, bool managed=false){
 
         my_type * host_version = this;
 
@@ -95,11 +105,19 @@ public:
 
         andesMemPool<Task> * host_pool = gpu_error::copy_to_host(ext_pool);
 
-        host_version->block_base = gpu_error::get_device_version(host_pool->size);
         host_version->n_tasks = 0;
 
-        uint32_t* temp_state = gpu_error::get_device_version<uint32_t>(host_pool->size);
-        host_version->block_state = temp_state;
+        // See generate_on_device: directories start zeroed; managed under
+        // scale-out (zero-inited + prefetched, they are small and hot).
+        if (managed){
+            host_version->block_base  = andes_managed_alloc<volatile Task*>(host_pool->size, /*zero=*/true, /*prefetch=*/true);
+            host_version->block_state = andes_managed_alloc<uint32_t>(host_pool->size, /*zero=*/true, /*prefetch=*/true);
+        } else {
+            host_version->block_base = gpu_error::get_device_version(host_pool->size);
+
+            uint32_t* temp_state = gpu_error::get_device_version<uint32_t>(host_pool->size);
+            host_version->block_state = temp_state;
+        }
 
         cudaFreeHost(host_pool);
 
@@ -119,13 +137,28 @@ public:
     __device__ void add_task(Task my_task){
 
         uint64_t pos = atomicAdd((unsigned long long*)&n_tasks, 1ULL);
-        uint32_t block = pos / memory_pool->slots_per_block;
+        uint64_t block = pos / memory_pool->slots_per_block;
         uint32_t slot  = pos % memory_pool->slots_per_block;
 
         andes_assert(block < memory_pool->size,
             "Queue overflow in add_task: block ", block, " >= pool size ", memory_pool->size,
             " (n_tasks=", pos, ", slots_per_block=", memory_pool->slots_per_block,
             "). Increase pool_capacity or tasks_per_queue.\n");
+
+        // Always-on overflow trap for scale-out builds. The andes_assert above
+        // is ANDES_DEBUG-only, but managed mode invites exactly the huge-frontier
+        // regime where a ring wrap silently overwrites live slots — so gate a
+        // real device trap behind ANDES_QUEUE_BOUNDS_CHECK (one compare, cheap
+        // next to the atomicAdd). Recommended for managed/scale-out builds.
+#ifdef ANDES_QUEUE_BOUNDS_CHECK
+        if (block >= memory_pool->size) {
+            printf("[andes] FATAL queue overflow in add_task: block %llu >= pool size %llu "
+                   "(n_tasks=%llu). Increase scale_out()/pool_capacity().\n",
+                   (unsigned long long)block, (unsigned long long)memory_pool->size,
+                   (unsigned long long)pos);
+            __trap();
+        }
+#endif
 
         // Fast path: block already allocated.
         //

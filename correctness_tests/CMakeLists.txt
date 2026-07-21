@@ -391,6 +391,44 @@ ConfigureTestExecutable(lambda_coverage_tests
     ${WRAPPER_DIR}/lambda_coverage_wrapper.cu
     ${GALLATIN_SRC})
 
+# Host-scale-out: managed (UVM) task heap + managed executor buffers spilling to
+# host RAM. Compile this binary's CUDA TUs with:
+#   ANDES_QUEUE_BOUNDS_CHECK        — always-on ring-overflow trap (managed mode
+#                                     invites the huge-frontier regime the
+#                                     ANDES_DEBUG-only asserts would miss).
+#   GALLATIN_MANAGED_SKIP_BOOT_MEMSET — skip Gallatin's full-pool boot memset so
+#                                     a large managed pool doesn't force itself
+#                                     resident at boot (inert until the matching
+#                                     Gallatin patch lands on the CPM-pulled tag).
+ConfigureTestExecutable(managed_scaleout_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/managed_scaleout_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/managed_scaleout_wrapper.cu
+    ${GALLATIN_SRC})
+target_compile_definitions(managed_scaleout_tests_culib PRIVATE
+    ANDES_QUEUE_BOUNDS_CHECK
+    GALLATIN_MANAGED_SKIP_BOOT_MEMSET)
+
+# Manual host-scale-out STRESS test: recursive fork to ~500 GB of live tasks,
+# spilling to host RAM via UVM. Deliberately excluded from all_tests / the
+# run_tests.sh suite and gtest discovery — it needs a large-RAM host and minutes
+# to run. Build + invoke directly: --target managed_scale500_tests.
+ConfigureTestExecutable(managed_scale500_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/managed_scale500_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/managed_scale500_wrapper.cu
+    ${GALLATIN_SRC})
+# ANDES_HOST_OVERFLOW compiles the two-tier device->host global_malloc_fused
+# fallback + global_free ownership routing. Default builds leave it undefined so
+# those hot paths stay byte-for-byte pristine (zero perf impact); this stress
+# test needs the routing to exercise the pinned-host overflow tier.
+target_compile_definitions(managed_scale500_tests_culib PRIVATE ANDES_QUEUE_BOUNDS_CHECK ANDES_HOST_OVERFLOW)
+# Opt-in: skip Gallatin's managed boot-memset (default OFF = memset runs, which
+# Gallatin's block bookkeeping relies on). Toggle with -DSCALE500_SKIP_MEMSET=ON.
+if(SCALE500_SKIP_MEMSET)
+    target_compile_definitions(managed_scale500_tests_culib PRIVATE GALLATIN_MANAGED_SKIP_BOOT_MEMSET)
+endif()
+
 # ── allTests (monolithic, links full static_test_lib) ────────────────
 # EXCLUDE_FROM_ALL: each per-suite wrapper TU defines its own test_* helpers
 # at file scope (some shared names like test_min_reducer_int are defined in
@@ -471,6 +509,7 @@ gtest_discover_tests(inline_optimization_tests)
 gtest_discover_tests(traceflow_access_tests)
 gtest_discover_tests(lambda_diagnostics_tests)
 gtest_discover_tests(lambda_coverage_tests)
+gtest_discover_tests(managed_scaleout_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -515,4 +554,5 @@ add_dependencies(all_tests
     traceflow_access_tests
     lambda_diagnostics_tests
     lambda_coverage_tests
+    managed_scaleout_tests
 )

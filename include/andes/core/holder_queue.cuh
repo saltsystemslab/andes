@@ -36,12 +36,12 @@ public:
 
     bool tasks_drained=false;
 
-    __host__ void populate_internally(uint32_t tasks_per_queue, andesMemPool<Task> * external_pool){
+    __host__ void populate_internally(uint32_t tasks_per_queue, andesMemPool<Task> * external_pool, bool managed=false){
 
         memory_pool = external_pool;
 
         for (uint32_t i=0; i < 2; i++){
-            queues[i].populate_internally(~0U, tasks_per_queue, memory_pool);
+            queues[i].populate_internally(~0U, tasks_per_queue, memory_pool, managed);
         }
 
         return;

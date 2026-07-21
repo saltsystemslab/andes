@@ -28,6 +28,14 @@
 
 namespace andes {
 
+/// Selects the backing memory for the global Gallatin pool.
+///   device  — cudaMalloc device DRAM (default; bounded by VRAM).
+///   managed — cudaMallocManaged (UVM): the pool oversubscribes VRAM and
+///             spills to host RAM (host-scale-out). Pair with
+///             Executor::builder().scale_out(...) to also place the executor's
+///             queue buffers in managed memory.
+enum class AllocBacking { device, managed };
+
 class scoped_runtime {
 public:
     /// Initialize the global Gallatin allocator with a `pool_bytes` device pool.
@@ -39,8 +47,21 @@ public:
     ///                    test harness; demos that want startup banners can pass true).
     __host__ explicit scoped_runtime(uint64_t pool_bytes,
                                      uint64_t seed = 42,
-                                     bool print_info = false) {
-        init_global_allocator(pool_bytes, seed, print_info);
+                                     bool print_info = false)
+        : scoped_runtime(AllocBacking::device, pool_bytes, seed, print_info) {}
+
+    /// Backing-selecting constructor. AllocBacking::managed boots the pool on
+    /// managed (UVM) memory so `pool_bytes` may exceed VRAM and spill to host.
+    ///   scoped_runtime rt(AllocBacking::managed, 1ULL << 40);  // 1 TiB heap
+    __host__ scoped_runtime(AllocBacking backing,
+                            uint64_t pool_bytes,
+                            uint64_t seed = 42,
+                            bool print_info = false) {
+        if (backing == AllocBacking::managed) {
+            init_global_allocator_managed(pool_bytes, seed, print_info);
+        } else {
+            init_global_allocator(pool_bytes, seed, print_info);
+        }
         active_ = this;
     }
 

@@ -42,7 +42,7 @@ namespace andes {
 
 using global_allocator_type = BuddyAllocator;
 using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
-using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 1>;  // Tag=1: distinct storage from the device pool singleton
 
 // Forward declarations — drain helpers are defined further below.
 __host__ inline void drain_framework_registry();
@@ -59,6 +59,12 @@ printf("Init Buddy allocator\n");
 #ifdef ANDES_TRACK_ALLOCS
   init_alloc_tracker(num_bytes);
 #endif
+}
+
+// Buddy allocator has no managed/UVM backend; fall back to the device pool so
+// callers (scoped_runtime) compile regardless of the selected allocator.
+__host__ inline void init_global_allocator_managed(uint64_t num_bytes, uint64_t seed, bool print_info=false){
+  init_global_allocator(num_bytes, seed, print_info);
 }
 
 __host__ inline void free_global_allocator(){
@@ -254,7 +260,7 @@ namespace andes {
 using global_allocator_type = gallatin::allocators::Gallatin<16ULL*1024*1024, 16ULL, 4096ULL>;
 
 using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
-using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
+using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*, 1>;  // Tag=1: distinct storage from the device pool singleton
 
 // =========================================================================
 // Poison layout (active under ANDES_POISON)
@@ -294,6 +300,26 @@ __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t seed, bo
   // keep the wrapper signature stable but ignore it internally.
   (void)seed;
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
+  global_gallatin_singleton::write_instance(local_copy);
+  init_framework_registry();
+#ifdef ANDES_TRACK_ALLOCS
+  init_alloc_tracker(num_bytes);
+#endif
+}
+
+// Managed/UVM-backed variant of init_global_allocator (opt-in host-scale-out).
+// Boots the SAME global Gallatin singleton but on cudaMallocManaged-backed
+// segment memory, so the pool oversubscribes VRAM and spills to host RAM — the
+// per-task global_malloc sites are unchanged and transparently draw from it.
+// free_global_allocator tears it down unchanged (memory_table::free_on_device
+// cudaFree's managed memory too). Idempotent, like the device variant.
+__host__ inline void init_global_allocator_managed(uint64_t num_bytes, uint64_t seed, bool print_info=false){
+  if (global_gallatin_singleton::read_instance() != nullptr) return;
+
+  printf("Init Gallatin (managed/UVM backend)\n");
+  // Unlike the device variant above (which passes only two args, so print_info
+  // binds to Gallatin's `seed` — harmless there), pass all three explicitly.
+  global_allocator_type* local_copy = global_allocator_type::generate_on_device_managed(num_bytes, seed, print_info);
   global_gallatin_singleton::write_instance(local_copy);
   init_framework_registry();
 #ifdef ANDES_TRACK_ALLOCS
@@ -545,6 +571,11 @@ __device__ inline unsigned long long andes_global_malloc_bytes = 0ULL;
 __device__ inline void* global_malloc(uint64_t num_bytes,
                                        const char* file = __builtin_FILE(),
                                        int line         = __builtin_LINE()) {
+  // Device-only. Control/sync objects (reducers, chains, metadata, futures,
+  // TaskPath) allocate through here and MUST stay device-resident: the executor
+  // does device-scope atomics on them (e.g. reducer pending_defers), which fault
+  // on host-mapped memory. Only bulk, atomic-free task objects opt into host
+  // overflow, via global_malloc_fused (see the two-tier / host-scale-out path).
 #ifdef ANDES_POISON
   void* p = _andes_poison_malloc_on(global_gallatin_singleton::instance(), num_bytes);
 #else
@@ -573,6 +604,28 @@ __device__ inline void global_free(void* ptr,
 #else
   (void)file; (void)line;
 #endif
+#ifdef ANDES_HOST_OVERFLOW
+  // Two-tier host-overflow routing — compiled ONLY when the mode is enabled at
+  // build time (-DANDES_HOST_OVERFLOW), so the default free path below is
+  // byte-for-byte the pristine device free (zero added cost when off). Route by
+  // the DEVICE pool's ownership. With the device/host singletons distinct
+  // (gpu_singleton Tag), device.owns is reliable: definitionally true for
+  // device-pool ptrs, empirically false for host ptrs (probe val=0x600D). So
+  // `!device.owns => host free` routes both tiers correctly regardless of how
+  // the host pool's VA sits relative to the device pool — unlike host.owns-
+  // first, which would misroute a device free if the device range nested inside
+  // the host range. Guarded by a runtime null-check so a build with the mode
+  // compiled in but no host pool configured still takes the device path.
+  if (global_host_gallatin_singleton::instance() != nullptr &&
+      !global_gallatin_singleton::instance()->owns_allocation(ptr)) {
+#ifdef ANDES_POISON
+    _andes_poison_free_on(global_host_gallatin_singleton::instance(), ptr);
+#else
+    _andes_raw_free_host(ptr);
+#endif
+    return;
+  }
+#endif  // ANDES_HOST_OVERFLOW
 #ifdef ANDES_POISON
   _andes_poison_free_on(global_gallatin_singleton::instance(), ptr);
 #else
@@ -636,15 +689,30 @@ __host__ inline void print_global_stats_host(){
   local_copy->print_info();
 }
 
+// Two-tier allocator: a device_only pool (num_bytes, sized BELOW VRAM to leave
+// headroom for the executor's own kernel launches) plus a pinned-host overflow
+// pool (host_bytes, zero-copy mapped — accessed over the interconnect, never
+// migrated into VRAM). global_malloc spills device->host on exhaustion;
+// global_free routes by owns_allocation. This gives an explicit, guaranteed
+// device/host split (unlike a single managed pool, which greedily fills VRAM
+// and starves launches).
 __host__ inline void init_global_allocator_combined(uint64_t num_bytes, uint64_t host_bytes, uint64_t seed, bool print_info=true){
-  printf("Init Gallatin\n");
-  // Upstream gallatin (origin/main) dropped the seed parameter;
-  // keep the wrapper signature stable but ignore it internally.
-  (void)seed;
-  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
-  global_gallatin_singleton::write_instance(local_copy);
-  global_allocator_type* local_copy_h = global_allocator_type::generate_on_device_host(host_bytes, print_info);
+  if (global_gallatin_singleton::read_instance() != nullptr) return;  // idempotent
+
+  printf("Init Gallatin (two-tier: %.1f GiB device + %.1f GiB pinned-host overflow)\n",
+         (double)num_bytes / (1024.0*1024*1024), (double)host_bytes / (1024.0*1024*1024));
+
+  // Mapped host memory requires cudaDeviceMapHost to be set BEFORE the CUDA
+  // context is created, and the host pool must therefore be booted before the
+  // device pool (which would otherwise create the context first).
+  cudaSetDeviceFlags(cudaDeviceMapHost);
+
+  global_allocator_type* local_copy_h = global_allocator_type::generate_on_device_host(host_bytes, seed, print_info);
   global_host_gallatin_singleton::write_instance(local_copy_h);
+
+  global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, seed, print_info);
+  global_gallatin_singleton::write_instance(local_copy);
+
   init_framework_registry();
 #ifdef ANDES_TRACK_ALLOCS
   init_alloc_tracker(num_bytes + host_bytes);
@@ -680,11 +748,32 @@ __device__ inline void global_free_combined(void* ptr, bool on_host = false,
   else         global_free     (ptr, file, line);
 }
 
+// Bulk task-object allocation for host-scale-out. Compiled to the plain device
+// `global_malloc` unless -DANDES_HOST_OVERFLOW is set, so the bulk task_path.cuh
+// call sites cost nothing extra by default (zero perf impact when off).
+//
+// Under ANDES_HOST_OVERFLOW: allocate bulk task objects from the HOST pool
+// first. Root cause (confirmed, d4067/sm_120 job 8511811): the device_only
+// Gallatin pool FAULTS under massively concurrent allocation — a parallel
+// exhaust hit `unspecified launch failure` at ~245K allocs while a single-thread
+// exhaust filled the whole 16 GiB pool cleanly — and a spawn-heavy frontier is
+// exactly that concurrent regime. The host (pinned-mapped) pool is concurrency-
+// safe (27M concurrent allocs verified) and CDP children read/execute host-
+// mapped tasks fine (probe host-flag=22). Routing bulk here keeps the device
+// pool holding only bounded control objects, so it never saturates into the
+// crash regime. `global_free` routes by device.owns, so host-allocated tasks
+// are freed back to the host pool. On hardware without the device-pool bug this
+// still works; it just prefers host for bulk (scale-out is PCIe-bound past VRAM
+// anyway). Falls back to the device pool if the host pool is exhausted.
 __device__ inline void* global_malloc_fused(uint64_t num_bytes,
                                              const char* file = __builtin_FILE(),
                                              int line         = __builtin_LINE()) {
-  void* alloc = global_malloc(num_bytes, file, line);
-  return alloc ? alloc : global_malloc_host(num_bytes, file, line);
+#ifdef ANDES_HOST_OVERFLOW
+  void* alloc = global_malloc_host(num_bytes, file, line);
+  return alloc ? alloc : global_malloc(num_bytes, file, line);
+#else
+  return global_malloc(num_bytes, file, line);
+#endif
 }
 
 __device__ inline void global_free_fused(void* ptr,

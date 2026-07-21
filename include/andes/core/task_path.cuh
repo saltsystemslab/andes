@@ -353,13 +353,14 @@ public:
         bool was_skipped;
         bool is_first;       // True if this thread is the designated "first" (tid==0)
         bool in_recurse;     // True when executing inside a recurse functor
-        // Lever B serial cutoff (as a recursion DEPTH threshold), seeded from
-        // the recurse holder's compile-time `cutoff` at the first invocation and
-        // propagated to spawned children. 0 = coarsening disabled.
-        uint32_t recurse_cutoff = 0;
-        // Current recursion depth (0 at the root recurse node; child = parent+1).
-        // ctx.subtask folds a child inline once recurse_depth+1 >= recurse_cutoff.
-        uint32_t recurse_depth = 0;
+        // Lever B coarsening SATURATION width, seeded from the recurse holder's
+        // compile-time `saturate` and propagated to spawned children. 0 = off.
+        uint32_t recurse_saturate = 0;
+        // Live recurse frontier (# concurrent recursive tasks in the current
+        // round), read once when the body starts. ctx.subtask folds a child
+        // inline once recurse_frontier >= recurse_saturate (the GPU is saturated,
+        // so more parallelism buys nothing — run the subtree locally instead).
+        uint64_t recurse_frontier = 0;
         // Per-tid hyperreducer subtask counter. ctx.subtask() increments this
         // and the downstream DETERMINISTIC_REDUCE op uses it to tell "no
         // subtasks" from "has subtasks — chain merge owes the subtree slot".
@@ -375,7 +376,7 @@ public:
 
         // Lever B automatic fold: recurse->reduce detection reachable from this
         // context's FlowTaskType (void FlowTaskType, e.g. tracing, => no reduce).
-        // Always compiled; the fold is gated at runtime by recurse_cutoff!=0 and
+        // Always compiled; the fold is gated at runtime by recurse_saturate!=0 and
         // at compile time by _RRI::has_reduce, so non-recurse->reduce flows carry
         // only a dummy int accumulator and no runtime cost.
         struct _NoReduce { static constexpr bool has_reduce = false; using E = int; using R = void; };
@@ -695,14 +696,16 @@ public:
                 andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
 
                 // Automatic Lever B fold: if this is a recurse->reduce flow and
-                // the child would be at/below the cutoff depth, run its subtree
-                // inline (single-thread, single-unit child == current size) and
-                // fold via R::combine instead of spawning. No user serial case.
-                // Gated at compile time by _RRI::has_reduce (compiled out for
-                // non-recurse->reduce flows) and at runtime by recurse_cutoff!=0
-                // (a flow without .cutoff<K>() never folds — byte-identical path).
+                // the live recurse frontier already saturates the GPU, run this
+                // child's subtree inline (single-thread, single-unit child ==
+                // current size) and fold via the reducer instead of spawning —
+                // more tasks past saturation only add overhead. No user serial
+                // case. Gated at compile time by _RRI::has_reduce (compiled out
+                // for non-recurse->reduce flows) and at runtime by
+                // recurse_saturate!=0 (a flow without .saturate<W>() never folds
+                // — byte-identical path).
                 if constexpr (_RRI::has_reduce && block_size == 1) {
-                    if (recurse_cutoff != 0 && recurse_depth + 1u >= recurse_cutoff) {
+                    if (recurse_saturate != 0 && recurse_frontier >= recurse_saturate) {
                         _fold_acc = andes::fold_combine<typename _RRI::R, typename _RRI::E>(
                             _fold_acc,
                             andes::serial_eval<typename _RRI::E, typename _RRI::R>(func, sub_args...));
@@ -717,7 +720,7 @@ public:
                 auto arg_pack = make_arg_pack(sub_args...);
                 using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, 1, block_size, F, SubArgs...>;
 
-                void* mem = global_malloc(sizeof(TaskType));
+                void* mem = global_malloc_fused(sizeof(TaskType));  // bulk recurse task: device-first, host-overflow (no device atomics on it)
                 andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
 
                 auto* new_task = new (mem) TaskType(
@@ -726,8 +729,7 @@ public:
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
-                new_task->cutoff = recurse_cutoff;   // Lever B: propagate cutoff to child
-                new_task->depth = recurse_depth + 1u;   // child is one level deeper
+                new_task->saturate = recurse_saturate;   // Lever B: propagate saturation width to child
 
                 det_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
                 det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/1u);
@@ -749,7 +751,7 @@ public:
                 auto arg_pack = make_arg_pack(sub_args...);
                 using TaskType = RecurseTask<TP, continuation, IAT, ExecutorType, M, block_size, F, SubArgs...>;
 
-                void* mem = global_malloc(sizeof(TaskType));
+                void* mem = global_malloc_fused(sizeof(TaskType));  // bulk recurse task: device-first, host-overflow (no device atomics on it)
                 andes_assert(mem != nullptr, "Failed to allocate RecurseTask\n");
 
                 auto* new_task = new (mem) TaskType(
@@ -758,8 +760,7 @@ public:
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
-                new_task->cutoff = recurse_cutoff;   // Lever B: propagate cutoff to child
-                new_task->depth = recurse_depth + 1u;   // child is one level deeper
+                new_task->saturate = recurse_saturate;   // Lever B: propagate saturation width to child
 
                 det_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
                 det_aggregate_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
@@ -1248,7 +1249,7 @@ public:
 
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 
-        void* mem = andes::global_malloc(sizeof(task_type));
+        void* mem = andes::global_malloc_fused(sizeof(task_type));  // bulk continuation task: device-first, host-overflow (no device atomics on it)
 
         andes_assert(mem != nullptr, "global_malloc returned nullptr for FlowTask (createNextTask Index=", Index, ", sizeof=", sizeof(task_type), "); allocator likely exhausted\n");
         auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
@@ -1291,7 +1292,7 @@ public:
         
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 
-        void* mem = andes::global_malloc(sizeof(task_type));
+        void* mem = andes::global_malloc_fused(sizeof(task_type));  // bulk continuation task: device-first, host-overflow (no device atomics on it)
 
         andes_assert(mem != nullptr, "global_malloc returned nullptr for FlowTask (getNextTask GroupIndex=", GroupIndex, ", sizeof=", sizeof(task_type), "); allocator likely exhausted\n");
         auto* task = new(mem) task_type(holder_chain, input_args, this, dims, dims.get_size());

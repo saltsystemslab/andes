@@ -698,7 +698,7 @@ __host__ __device__ constexpr bool is_typed_kernel_middle_op(operator_type op) {
 // that runs immediately after the recurse body), determine whether that
 // continuation is a REDUCE and, if so, expose the reducer R (static combine/
 // identity via ReducerWrapper) and element type E. The framework uses these to
-// fold a recurse subtree inline below the cutoff — combining node contributions
+// fold a recurse subtree inline once the frontier saturates — combining node contributions
 // with R::combine and contributing to the reducer once per folded subtree. Any
 // non-REDUCE (or out-of-range) continuation yields has_reduce=false (no fold;
 // still correct via the normal spawn path).
@@ -2387,14 +2387,17 @@ public:
                         using TPCleanT = std::remove_reference_t<TaskPathType>;
                         using FlowTaskCleanT = std::remove_reference_t<decltype(*this)>;
                         typename TPCleanT::template RecurseContext<FlowTaskCleanT> rctx{ctx};
-                        // Lever B: seed the cutoff from the recurse holder's
-                        // compile-time value at the first (top-level) invocation;
-                        // ctx.subtask propagates it to every spawned child.
-                        rctx.recurse_cutoff = std::decay_t<decltype(holder)>::cutoff;
-                        // recurse_depth defaults to 0 at this top-level node.
+                        // Lever B: seed the saturation width from the recurse
+                        // holder's compile-time value at the first (top-level)
+                        // invocation; ctx.subtask propagates it to every child.
+                        rctx.recurse_saturate = std::decay_t<decltype(holder)>::saturate;
+                        // live recurse frontier this round (1 at the root); exposed
+                        // to manual no-reduce functors too, not just the auto-fold.
+                        if (rctx.recurse_saturate != 0)
+                            rctx.recurse_frontier = rctx.executor->get_n_live_tasks(rctx.round, 0);
                         using _RRI_disp = typename std::decay_t<decltype(rctx)>::_RRI;
                         if constexpr (_RRI_disp::has_reduce)
-                            if (rctx.recurse_cutoff != 0)
+                            if (rctx.recurse_saturate != 0)
                                 rctx._fold_acc = andes::fold_identity<typename _RRI_disp::R, typename _RRI_disp::E>();
                         auto r = apply_holder(holder, current_args, rctx);
                         // A node that folded carries its subtree value; fold it

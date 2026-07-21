@@ -171,12 +171,12 @@ struct HolderInfo {
     uint32_t                max_block;
     bool                    is_tunable;
     bool                    is_tied;        // .tune_fusion() marker
-    // Lever B recurse cutoff axis (parallel to the block axis; recurse holders
-    // are cutoff-tunable, not block-tunable).
-    uint32_t                cutoff;
-    uint32_t                min_cutoff;
-    uint32_t                max_cutoff;
-    bool                    cutoff_tunable;
+    // Lever B recurse saturate axis (parallel to the block axis; recurse holders
+    // are saturate-tunable, not block-tunable).
+    uint32_t                saturate;
+    uint32_t                min_saturate;
+    uint32_t                max_saturate;
+    bool                    saturate_tunable;
     std::vector<int>        lead_path;       // path of the lead this holder ties to
                                              // (only valid when is_tied)
     std::vector<HolderInfo> sub_holders;     // for SUBFLOW / WHILE_BODY
@@ -215,10 +215,10 @@ inline HolderInfo describe_holder(int pos, const std::vector<int>& parent_path) 
     if constexpr (requires { H::max_block;  }) info.max_block  = H::max_block;  else info.max_block  = 0;
     if constexpr (requires { H::is_tunable; }) info.is_tunable = H::is_tunable; else info.is_tunable = false;
     if constexpr (requires { H::is_tied;    }) info.is_tied    = H::is_tied;    else info.is_tied    = false;
-    if constexpr (requires { H::cutoff;         }) info.cutoff         = H::cutoff;         else info.cutoff         = 0;
-    if constexpr (requires { H::min_cutoff;     }) info.min_cutoff     = H::min_cutoff;     else info.min_cutoff     = 0;
-    if constexpr (requires { H::max_cutoff;     }) info.max_cutoff     = H::max_cutoff;     else info.max_cutoff     = 0;
-    if constexpr (requires { H::cutoff_tunable; }) info.cutoff_tunable = H::cutoff_tunable; else info.cutoff_tunable = false;
+    if constexpr (requires { H::saturate;         }) info.saturate         = H::saturate;         else info.saturate         = 0;
+    if constexpr (requires { H::min_saturate;     }) info.min_saturate     = H::min_saturate;     else info.min_saturate     = 0;
+    if constexpr (requires { H::max_saturate;     }) info.max_saturate     = H::max_saturate;     else info.max_saturate     = 0;
+    if constexpr (requires { H::saturate_tunable; }) info.saturate_tunable = H::saturate_tunable; else info.saturate_tunable = false;
 
     // Recurse into composite holders. subflow_holder<flow<...>> and
     // while_body_holder<flow<...>> both expose `SubFlowType_t`.
@@ -259,7 +259,7 @@ describe_flow(flow<ExecutorType, Holders...> const&) {
 inline void collect_tunable(const std::vector<HolderInfo>& holders,
                             std::vector<const HolderInfo*>& out) {
     for (const auto& h : holders) {
-        if ((h.is_tunable || h.cutoff_tunable) && !h.is_tied) out.push_back(&h);
+        if ((h.is_tunable || h.saturate_tunable) && !h.is_tied) out.push_back(&h);
         if (!h.sub_holders.empty()) collect_tunable(h.sub_holders, out);
     }
 }
@@ -451,16 +451,16 @@ inline std::string emit_simple_call(const HolderInfo& h, int override_block) {
             //   - non-tunable:            <0 (use compile-time default)
             std::ostringstream s;
             s << "." << info.method << "(" << h.functor_typename << "{})";
-            // Lever B cutoff axis (recurse->reduce coarsening). For a
-            // cutoff-tunable holder the resolved override IS the chosen cutoff;
-            // otherwise fall back to the holder's compile-time cutoff. Recurse
+            // Lever B saturate axis (recurse->reduce coarsening). For a
+            // saturate-tunable holder the resolved override IS the chosen saturate;
+            // otherwise fall back to the holder's compile-time saturate. Recurse
             // holders are block_size==1, so the block branch below is a no-op
             // for them and we return here.
-            if (h.cutoff_tunable || h.cutoff > 0) {
+            if (h.saturate_tunable || h.saturate > 0) {
                 int cut = -1;
-                if (h.cutoff_tunable && override_block > 0) cut = override_block;
-                else if (h.cutoff > 0)                       cut = static_cast<int>(h.cutoff);
-                if (cut > 0) s << ".template cutoff<" << cut << ">()";
+                if (h.saturate_tunable && override_block > 0) cut = override_block;
+                else if (h.saturate > 0)                       cut = static_cast<int>(h.saturate);
+                if (cut > 0) s << ".template saturate<" << cut << ">()";
                 return s.str();
             }
             int block_to_use = -1;
@@ -726,7 +726,7 @@ inline RunOutcome load_and_run(
     // Reuse the caller's (user's) executor — "steal the current config" — so
     // each variant runs with the exact workload sizing the user provisioned. A
     // fresh fixed-size executor mis-provisions: a small pool overflows spawn-
-    // heavy flows (e.g. a recurse->reduce being cutoff-swept), dropping tasks so
+    // heavy flows (e.g. a recurse->reduce being saturate-swept), dropping tasks so
     // the reducer never finalizes (get() throws "future not ready").
     // launch_tasks drains the queues each run, so reuse across variants is safe.
     double best_ms = 0.0;
@@ -745,15 +745,18 @@ inline std::vector<int> enumerate_pow2(uint32_t lo, uint32_t hi) {
     return v;
 }
 
-// ─── Cutoff candidates: linear sweep of [lo,hi] (recurse cutoff-depth isn't ──
-// naturally power-of-two). Capped at ~9 candidates via an adaptive stride.
-inline std::vector<int> enumerate_cutoff(uint32_t lo, uint32_t hi) {
+// ─── Saturate candidates: GEOMETRIC (power-of-two) sweep of [lo,hi]. The
+// saturation width tracks GPU parallelism and spans orders of magnitude
+// (hundreds → tens of thousands), so a geometric sweep covers the space far
+// better than a linear one. Includes lo and hi as endpoints.
+inline std::vector<int> enumerate_saturate(uint32_t lo, uint32_t hi) {
     std::vector<int> v;
     if (lo == 0 || hi < lo) return v;
-    uint32_t span = hi - lo;
-    uint32_t step = span > 8 ? (span / 8) : 1;
-    for (uint32_t x = lo; x <= hi; x += step) v.push_back(static_cast<int>(x));
-    if (v.empty() || static_cast<uint32_t>(v.back()) != hi) v.push_back(static_cast<int>(hi));
+    v.push_back(static_cast<int>(lo));
+    // start at the first power of two strictly greater than lo
+    uint64_t p = 1; while (p <= lo) p <<= 1;
+    for (; p < hi; p <<= 1) v.push_back(static_cast<int>(p));
+    if (static_cast<uint32_t>(v.back()) != hi) v.push_back(static_cast<int>(hi));
     return v;
 }
 
@@ -1121,8 +1124,8 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
     std::vector<std::vector<int>> per_tunable_cands;
     per_tunable_cands.reserve(tunable.size());
     for (const HolderInfo* th : tunable) {
-        per_tunable_cands.push_back(th->cutoff_tunable
-            ? enumerate_cutoff(th->min_cutoff, th->max_cutoff)
+        per_tunable_cands.push_back(th->saturate_tunable
+            ? enumerate_saturate(th->min_saturate, th->max_saturate)
             : enumerate_pow2(th->min_block, th->max_block));
     }
     const auto combos = cartesian_product(per_tunable_cands);
@@ -1412,8 +1415,8 @@ inline void run_sweep_auto_void(ExecutorT*                     aot_exec,
 
     std::vector<std::vector<int>> per_tunable_cands;
     for (const HolderInfo* th : tunable)
-        per_tunable_cands.push_back(th->cutoff_tunable
-            ? enumerate_cutoff(th->min_cutoff, th->max_cutoff)
+        per_tunable_cands.push_back(th->saturate_tunable
+            ? enumerate_saturate(th->min_saturate, th->max_saturate)
             : enumerate_pow2(th->min_block, th->max_block));
     const auto combos = cartesian_product(per_tunable_cands);
 

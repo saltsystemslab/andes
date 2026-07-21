@@ -5,8 +5,9 @@
 //
 // When a flow is recurse->reduce(R) and a recurse node's children are
 // single-unit (DIMS<1>, block_size matches the parent — "child size matches
-// current size"), the whole subtree below a cutoff can be evaluated inline on
-// one thread instead of spawning a task per node. The subtree folds in
+// current size"), then once the recurse frontier saturates the GPU the whole
+// subtree can be evaluated inline on one thread instead of spawning a task per
+// node (more parallelism past saturation only adds overhead). The subtree folds in
 // registers and contributes to the real reducer exactly ONCE — no per-node
 // malloc, enqueue atomic, or round dispatch, and the result routing is a
 // structured return rather than the shared-reducer plumbing.
@@ -112,12 +113,12 @@ struct SerialFoldCtx {
     // exact. A per-node task_id, however, is ill-defined once nodes are folded
     // together — return 0 so bodies that merely *read* get_task_id() still
     // compile/run under a fold. A recurrence whose RESULT depends on distinct
-    // per-node task_ids is not fold-safe and must not be given a .cutoff().
+    // per-node task_ids is not fold-safe and must not be given a .saturate().
     __device__ uint64_t get_tid() const { return 0; }
     __device__ uint64_t get_task_id() const { return 0; }
 
     // Defensive stub: the automatic design never calls should_serialize (the
-    // fold is driven by ctx.subtask + the depth cutoff, with no user serial
+    // fold is driven by ctx.subtask + the saturation threshold, with no user serial
     // case). Provided only so a recurse body that *does* happen to branch on
     // ctx.should_serialize(n) still folds correctly — returning false makes it
     // fall through to its ctx.subtask calls, which fold here.

@@ -38,10 +38,9 @@ struct RecurseTask : GpuTaskBase {
     Lambda func;
     ArgPack<Args...> args;
     DIMS<N_DIMS> dims;
-    // Lever B cutoff (depth threshold) + this task's recursion depth,
-    // propagated from the spawning context. 0 = coarsening disabled.
-    uint32_t cutoff = 0;
-    uint32_t depth = 0;
+    // Lever B coarsening SATURATION width, propagated from the spawning
+    // context. 0 = coarsening disabled.
+    uint32_t saturate = 0;
 
     __device__ RecurseTask(CleanTaskPathType* tp, ExecutorType* exec, Lambda f, ArgPack<Args...> a, DIMS<N_DIMS> d)
         : GpuTaskBase(d.get_size(), BlockSize), task_path_ptr(tp), executor(exec), func(f), args(a), dims(d) {
@@ -66,14 +65,17 @@ struct RecurseTask : GpuTaskBase {
         // parent task) describe the PARENT's chain, not this body's.
         ctx.det_subtask_count = 0;
         ctx.det_subtask_chain = nullptr;
-        // Lever B: seed the cutoff + depth (propagated from the parent).
-        ctx.recurse_cutoff = cutoff;
-        ctx.recurse_depth = depth;
-        // Lever B: identity-init the fold accumulator (compile-time no-op for
-        // non-recurse->reduce flows).
+        // Lever B: seed the saturation width (propagated from the parent) and,
+        // when coarsening is enabled, read the live recurse frontier once (the #
+        // of concurrent recursive tasks this round — the parallelism already
+        // available). Exposed for BOTH the automatic recurse->reduce fold AND a
+        // manual functor (no reduce, e.g. karatsuba) that reads ctx.recurse_
+        // frontier to decide when to run its subtree locally.
+        ctx.recurse_saturate = saturate;
+        if (saturate != 0) ctx.recurse_frontier = executor->get_n_live_tasks(round, 0);
         using _RRI_run = typename std::decay_t<decltype(ctx)>::_RRI;
         if constexpr (_RRI_run::has_reduce)
-            if (cutoff != 0)
+            if (saturate != 0)
                 ctx._fold_acc = andes::fold_identity<typename _RRI_run::R, typename _RRI_run::E>();
 
         auto result = args.apply_with_context(func, ctx);

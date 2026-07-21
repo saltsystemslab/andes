@@ -59,7 +59,12 @@ badges:
 # matching <!--neu-ci:NAME start--> / <!--neu-ci:NAME end--> markers. Stored on
 # a clean orphan branch so main history stays free of binary churn.
 outputs:
-  store: results-branch
+  # andes is a PRIVATE repo, so raw.githubusercontent.com image URLs 404 for
+  # anyone not authenticated — the README figures never render. `store: main`
+  # commits the PNGs on main under results/ and references them by relative
+  # path, which GitHub renders for authenticated viewers of a private repo.
+  # (Switch back to results-branch only if andes ever goes public.)
+  store: main
   branch: ci-results
   items:
     - name: per_op

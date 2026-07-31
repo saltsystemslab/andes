@@ -2,7 +2,7 @@
  * @file scoped_runtime.cuh
  * @brief RAII guard for the Andes runtime — Gallatin allocator + executors.
  *
- *   andes::scoped_runtime rt(8ULL << 30);
+ *   andes::scoped_runtime rt;                             // 16 GiB device pool by default
  *   auto* exec = andes::Executor<>::builder().build();   // auto-registered
  *   // ... work ...
  *   // destructor frees executors in reverse order, then the Gallatin pool
@@ -31,13 +31,15 @@ namespace andes {
 class scoped_runtime {
 public:
     /// Initialize the global Gallatin allocator with a `pool_bytes` device pool.
-    /// @param pool_bytes  Bytes to reserve in the device pool. Common values:
-    ///                    8ULL << 30 (8 GiB) for typical workloads;
-    ///                    32ULL << 30 (32 GiB) for very large reductions.
+    /// @param pool_bytes  Bytes to reserve in the device pool. Defaults to 16 GiB,
+    ///                    sized so a bare `scoped_runtime rt;` covers most workloads
+    ///                    out of the box (above the ~8 GiB Gallatin floor, with
+    ///                    headroom for large reductions / spawn-heavy graphs).
+    ///                    Bump to 32ULL << 30+ for very large reductions.
     /// @param seed        Allocator seed. Defaults to 42 for reproducibility.
     /// @param print_info  Print init info to stdout. Off by default (matches
     ///                    test harness; demos that want startup banners can pass true).
-    __host__ explicit scoped_runtime(uint64_t pool_bytes,
+    __host__ explicit scoped_runtime(uint64_t pool_bytes = (16ULL << 30),
                                      uint64_t seed = 42,
                                      bool print_info = false) {
         init_global_allocator(pool_bytes, seed, print_info);

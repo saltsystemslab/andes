@@ -903,7 +903,9 @@ public:
     /**
      * @brief Fluent builder for Executor — named-parameter alternative to generate_on_device().
      *
-     * Replaces raw positional args with self-documenting setters:
+     * Replaces raw positional args with self-documenting setters. Defaults are
+     * provisioned large (see Builder) to cover most apps unmodified; override to
+     * shrink a small pipeline's footprint:
      * @code
      * auto exec = Executor::builder()
      *     .max_threads_per_task(1024)   // power of 2; covers tasks up to that block size
@@ -912,16 +914,22 @@ public:
      *     .build();
      * @endcode
      *
-     * All setters return *this so they chain. Defaults are reasonable for medium-scale
-     * pipelines; override what you need. `generate_on_device(...)` still works for
-     * direct positional construction.
+     * All setters return *this so they chain. `generate_on_device(...)` still works
+     * for direct positional construction.
      */
     struct Builder {
-        // Defaults — sensible medium-scale settings.
-        uint32_t n_queues_         = 11;          // max_threads_per_task = 2^10 = 1024
-        uint32_t tasks_per_queue_  = 1'000'000;
-        uint64_t pool_blocks_      = 10'000;
-        uint64_t slots_per_block_  = 1024;
+        // Defaults — provisioned large so a bare builder().build() covers most
+        // applications (deep recurse / wide for_each fan-out) without tuning.
+        // Invariant: pool_blocks_ * slots_per_block_ >= tasks_per_queue_, so a
+        // queue can grow to its full tasks_per_queue_ depth without overflowing
+        // block_base[] (indexed by position/slots_per_block; that bound check is
+        // ANDES_DEBUG-only, so under-provisioning silently corrupts in Release).
+        // pool_blocks_ is a power of two so andesMemPool::allocate_from_pool's
+        // `slot % size` ring-wrap is a cheap mask rather than a divide.
+        uint32_t n_queues_         = 32;           // max_threads_per_task = 2^31; covers wide DIMS spawns
+        uint32_t tasks_per_queue_  = 100'000'000;  // per-size-bucket ring depth
+        uint64_t slots_per_block_  = 1024;         // task slots per pool block (kept small)
+        uint64_t pool_blocks_      = 131'072;      // 2^17: next pow2 >= ceil(tasks_per_queue_/slots_per_block_)=97657; pool holds 128Mi >= tasks_per_queue_
         uint32_t smem_bytes_       = EXECUTOR_SMEM_SIZE_DEFAULT;
 
         // When set, build() recomputes pool_blocks_ from the requested capacity

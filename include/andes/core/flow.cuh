@@ -520,6 +520,92 @@ enum class operator_type {
 };
 
 /**
+ * @brief WS-fused-pipeline stage classification (compile-time fusion annotation).
+ *
+ * Characterises each operator by whether it can run as a STAGE inside a single
+ * persistent monomorphised work-stealing kernel — i.e. with no per-op task
+ * boundary, no cross-round metadata, and no heavy TaskPathContext. A maximal
+ * run of `EXPAND+ MAP* REDUCE_` is lowered to one WS kernel instead of one
+ * executor round (+ per-item global_malloc) per operator.
+ *
+ *   EXPAND   (FOR_EACH)            fan-out expanded inside the kernel via the WS
+ *                                  ring (DIMS<1> only, matching LightCtx).
+ *   MAP      (TRANSFORM, FILTER)   pure per-element dataflow, run via
+ *                                  run_holder_chain_filtered<>().
+ *   REDUCE_  (REDUCE)              terminal fast-path commit (ReducerWrapper
+ *                                  identity/combine/commit).
+ *   HELPER   (BUILD_METADATA,      injected around REDUCE; transparent to the WS
+ *             EXTRACT_REDUCER_RESULT) kernel (it owns reducer_ptr + defers EXTRACT).
+ *   INELIGIBLE                     hard boundary: AGGREGATE(_BY_KEY),
+ *                                  DETERMINISTIC_*, SUBFLOW/DEVICE_SUBFLOW,
+ *                                  WHILE_*, RECURSE, WAVE, FRONTIER, CARRY/READD,
+ *                                  CLOSE, monad ops — each needs a task boundary,
+ *                                  cross-round metadata, or self-relaunch.
+ */
+enum class ws_stage_kind { INELIGIBLE, EXPAND, MAP, REDUCE_, HELPER };
+
+__host__ __device__ constexpr ws_stage_kind ws_classify(operator_type op) {
+    switch (op) {
+        case operator_type::FOR_EACH:               return ws_stage_kind::EXPAND;
+        case operator_type::TRANSFORM:              return ws_stage_kind::MAP;
+        case operator_type::FILTER:                 return ws_stage_kind::MAP;
+        case operator_type::REDUCE:                 return ws_stage_kind::REDUCE_;
+        case operator_type::BUILD_METADATA:         return ws_stage_kind::HELPER;
+        case operator_type::EXTRACT_REDUCER_RESULT: return ws_stage_kind::HELPER;
+        default:                                    return ws_stage_kind::INELIGIBLE;
+    }
+}
+/// True iff `op` can appear anywhere inside a WS-fused pipeline (stage or helper).
+__host__ __device__ constexpr bool is_ws_stageable_op(operator_type op) {
+    return ws_classify(op) != ws_stage_kind::INELIGIBLE;
+}
+
+// SFINAE: does holder H wrap a reducer exposing the fast-path interface?
+template<typename H, typename = void>
+struct ws_has_fast_reduce : std::false_type {};
+template<typename H>
+struct ws_has_fast_reduce<H, std::void_t<decltype(H::lambda_type::supports_fast_reduce)>>
+    : std::bool_constant<H::lambda_type::supports_fast_reduce> {};
+
+/**
+ * @brief Chain-level WS-pipeline eligibility, evaluated over the FLAT injected
+ * holder chain (the metadata-injected chain, before grouping).
+ *
+ * Eligible iff:
+ *   - every holder is WS-stageable (is_ws_stageable_op), AND
+ *   - it contains >= 1 FOR_EACH (else the existing typed_reduce fast path already
+ *     covers it — no WS pipeline needed), AND
+ *   - it contains exactly one REDUCE and that reducer supports the fast path, AND
+ *   - every holder has block_size == 1.
+ *
+ * Deferred to future work (fall back to bulk-sync): block_size > 1 stages,
+ * multi-dim (DIMS<N>, N>1) for_each, and coordinate-dependent dynamic fan-out.
+ */
+template<typename HolderChainType>
+struct WsPipelineEligible {
+    static constexpr size_t N = HolderChainType::num_holders;
+    template<typename Seq> struct impl;
+    template<size_t... Is>
+    struct impl<std::index_sequence<Is...>> {
+        static constexpr bool all_stageable =
+            (is_ws_stageable_op(HolderChainType::template holder_at<Is>::operation) && ... && true);
+        static constexpr int n_for_each =
+            (0 + ... + (HolderChainType::template holder_at<Is>::operation == operator_type::FOR_EACH ? 1 : 0));
+        static constexpr int n_reduce =
+            (0 + ... + (HolderChainType::template holder_at<Is>::operation == operator_type::REDUCE ? 1 : 0));
+        static constexpr bool all_bs1 =
+            ((HolderChainType::template holder_at<Is>::block_size == 1) && ... && true);
+        static constexpr bool reduce_fast =
+            (((HolderChainType::template holder_at<Is>::operation != operator_type::REDUCE)
+              || ws_has_fast_reduce<typename HolderChainType::template holder_at<Is>>::value) && ... && true);
+    };
+    using seq = std::make_index_sequence<N>;
+    static constexpr bool value =
+        (N > 0) && impl<seq>::all_stageable && (impl<seq>::n_for_each >= 1) &&
+        (impl<seq>::n_reduce == 1) && impl<seq>::reduce_fast && impl<seq>::all_bs1;
+};
+
+/**
  * @brief Tag types identifying which context family an operator's functor receives.
  *
  * Every operator's functor is invoked with a `Context&` as its first argument,

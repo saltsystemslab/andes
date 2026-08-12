@@ -123,6 +123,13 @@ public:
     static constexpr size_t task_count = fused_groups_type::size();
     static constexpr size_t num_metadata_slots = ApplyMetadataInjectionToTuple<flow_chain_type>::num_metadata_slots;
 
+    // WS-fused-pipeline eligibility over the flat injected chain (see flow.cuh
+    // WsPipelineEligible). When true, the whole fe*->(transform|filter)*->reduce
+    // chain can be lowered to ONE persistent work-stealing kernel instead of one
+    // executor round (+ per-item global_malloc) per operator.
+    using injected_holder_chain_type = typename ConvertTupleToHolderChain<injected_chain_type>::type;
+    static constexpr bool is_ws_pipeline = WsPipelineEligible<injected_holder_chain_type>::value;
+
     // True when Group 0 can be safely executed by a single thread inline at submission
     // time.  Both conditions must hold:
     //   1. The first holder's block_size == 1 — Group 0 requires no thread cooperation,

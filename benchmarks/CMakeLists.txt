@@ -132,3 +132,25 @@ ConfigureExecutableAndes(inline_filter_test
 ConfigureExecutableAndes(block_inline_test
     "${CMAKE_CURRENT_SOURCE_DIR}/block_inline_test.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── ws_pipeline_baseline ─────────────────────────────────────────────
+# Phase-0 baseline for the WS-fused-pipeline (branch feat/ws-fused-pipeline):
+# times the stock bulk-sync executor on for_each(F)->for_each(F)->for_each(F)
+# ->transform(1)->reduce(sum) over a runtime fan-out sweep. Build with
+# -DPTXAS_VERBOSE=ON to capture FlowTask/reduce register usage (the number the
+# monomorphised WS kernel must drop below 128).
+ConfigureExecutableAndes(ws_pipeline_baseline
+    "${CMAKE_CURRENT_SOURCE_DIR}/ws_pipeline_baseline.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── ws_classify_test ─────────────────────────────────────────────────
+# G1 compile-only verification of the WS-fusion annotation + classifier.
+ConfigureExecutableAndes(ws_classify_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/ws_classify_test.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── ws_pipeline_gen_test ─────────────────────────────────────────────
+# G2 (Stage B) standalone verification of the generic WS pipeline kernel codegen.
+ConfigureExecutableAndes(ws_pipeline_gen_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/ws_pipeline_gen_test.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")

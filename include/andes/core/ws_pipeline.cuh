@@ -1,27 +1,26 @@
 #pragma once
 // ws_pipeline.cuh — generic monomorphised persistent work-stealing kernel that
-// fuses a  for_each* -> (transform|filter)* -> reduce  chain into ONE launch.
+// fuses  for_each+ -> (transform|filter)* -> reduce  into ONE launch.
 //
-// MUST be included AFTER task.cuh: it reuses LightCtx, run_holder_chain_filtered,
-// is_cuda_tuple, ArgPack, and smem_allocator defined there.
+// MUST be included AFTER task.cuh: reuses LightCtx, run_holder_chain_filtered,
+// is_cuda_tuple, ArgPack, smem_allocator.
 //
-// Codegen (all compile-time from the flat holder chain HC):
-//   * DEPTH   = number of leading FOR_EACH holders (chain[0..DEPTH)).
-//   * [Mid0,Mid1) = the transform/filter middle run (after the injected
-//     BUILD_METADATA, before REDUCE).
-//   * Reducer = the fast ReducerWrapper type (last real holder).
-//   * CUTOFF  = template param in [1, DEPTH-1]: ring-expand levels [0,CUTOFF);
-//     each level-CUTOFF record is a leaf-subtree run SERIALLY over [CUTOFF,DEPTH).
+// Design (RANGE-COARSENED, unified for single- and multi-level fan-out):
+//   * The FIRST for_each fans the seed into n0 level-0 coordinates. We chunk
+//     [0,n0) into ~K*R coarse RANGE records {base,count} seeded upfront across
+//     per-worker rings (no dynamic push; block-0 never expands the whole fan-out
+//     -> bounded rings, no flood).
+//   * A persistent grid of R = maxActiveBlocks*SMs blocks drains the range
+//     records (own ring + steal). For each record, the block's BS threads split
+//     its `count` level-0 coords; each coord runs the serial subtree over
+//     for_each levels [1,DEPTH) (heterogeneous fe functors) then the
+//     transform/filter tail [Mid0,Mid1) via run_holder_chain_filtered, folding
+//     into a per-thread accumulator. One block cg-reduce + one commit at exit.
+//   * DEPTH=1: count coords/record, block-parallel map-reduce. DEPTH>=2: G=1
+//     (count=1), one thread runs each big subtree (~n0 busy threads).
 //
-// Record = 8 bytes {level, coord}. andes for_each exposes only a node's IMMEDIATE
-// coordinate (get_coords unpacks my_tid vs one DIMS<N>), so carrying the node's
-// own coord is sufficient for coord-dependent fan-out AND coord-using transforms.
-//
-// The reduce result is committed (once per block) into a caller-supplied
-// accumulator (Reducer::value_type*) via Reducer::commit — the same field a
-// ReducerMetadata<Reducer> exposes, so the integrated path points it at
-// meta->reducer.accumulator and the EXTRACT_REDUCER_RESULT continuation resolves
-// the future exactly as for typed_reduce_kernel.
+// Reduce commits into a caller-supplied Reducer::value_type* (== the field a
+// ReducerMetadata exposes), so the future resolves as for typed_reduce_kernel.
 
 #include <andes/utils/ws_ring.cuh>
 #include <andes/utils/smem_allocator.cuh>
@@ -30,25 +29,23 @@
 #include <type_traits>
 #include <cuda_runtime.h>
 #include <cstdlib>
+#include <cstdint>
 
 namespace andes {
 
-namespace ws_detail { namespace cg = cooperative_groups; }
+// Range of level-0 coordinates [base, base+count).
+struct WsRec { uint32_t base; uint32_t count; };
 
-// 8-byte POD stage record.
-struct WsRec { uint32_t level; uint32_t coord; };
-
-// Runtime opt-out: set ANDES_NO_WS=1 to route WS-eligible flows through the
-// stock bulk-sync executor instead (for A/B comparison, or to disable the fused
-// path). Default: WS on. Cached after first query.
+// Runtime opt-out: ANDES_NO_WS=1 routes WS-eligible flows through the bulk-sync
+// executor instead (A/B comparison / disable). Default: WS on.
 inline bool ws_pipeline_enabled() {
     static int e = -1;
     if (e < 0) { const char* v = getenv("ANDES_NO_WS"); e = (v && v[0] && v[0] != '0') ? 0 : 1; }
     return e != 0;
 }
 
-// Extract the scalar a reducer folds from a run_holder_chain_filtered result,
-// which may be a CudaTuple, an ArgPack (empty middle), or a raw scalar.
+// Extract the scalar a reducer folds from a run_holder_chain_filtered result
+// (a CudaTuple, an ArgPack for an empty middle, or a raw scalar).
 template<typename T, typename = void>
 struct ws_has_get0 : std::false_type {};
 template<typename T>
@@ -61,25 +58,9 @@ __device__ __forceinline__ auto ws_extract_value(R&& result) {
     else return result;
 }
 
-// Runtime dispatch on a ring-expansion level in [0, CUTOFF): apply fe_level to
-// its (passed-through) args and return the fan-out count. if-chain over the
-// small compile-time set of expansion levels.
-template<size_t L, size_t CUTOFF, typename HC, typename Ctx, typename ArgPackT>
-__device__ __forceinline__ uint64_t ws_fanout(HC& holders, Ctx& ctx, ArgPackT& args, uint32_t level) {
-    if constexpr (L < CUTOFF) {
-        if (level == L) {
-            auto dims = args.apply_with_context(holders.holders.template get<L>(), ctx);
-            return dims.get_size();
-        }
-        return ws_fanout<L + 1, CUTOFF>(holders, ctx, args, level);
-    } else {
-        return 0;  // unreachable: level is always < CUTOFF here
-    }
-}
-
-// Serial leaf-subtree: expand for_each levels [L, DEPTH) with nested loops
-// (heterogeneous fe functors), then run the transform/filter middle [Mid0,Mid1)
-// and fold into `acc`. `coord` is this node's own immediate coordinate.
+// Serial subtree for one level-L coordinate: expand for_each levels [L,DEPTH)
+// with nested loops (heterogeneous fe functors), then run the transform/filter
+// middle [Mid0,Mid1) and fold into `acc`. `coord` is this node's IMMEDIATE coord.
 template<size_t L, size_t DEPTH, size_t Mid0, size_t Mid1,
          typename Reducer, typename HC, typename ExecT, typename ArgPackT>
 __device__ void ws_serial_subtree(HC& holders, ExecT* exec, smem_allocator& alloc,
@@ -89,12 +70,9 @@ __device__ void ws_serial_subtree(HC& holders, ExecT* exec, smem_allocator& allo
         LightCtx<1, ExecT> ctx{alloc, exec, (uint64_t)coord, 0};
         auto dims = seed.apply_with_context(holders.holders.template get<L>(), ctx);
         uint64_t n = dims.get_size();
-        for (uint64_t i = 0; i < n; i++) {
-            ws_serial_subtree<L + 1, DEPTH, Mid0, Mid1, Reducer>(
-                holders, exec, alloc, seed, (uint32_t)i, acc);
-        }
+        for (uint64_t i = 0; i < n; i++)
+            ws_serial_subtree<L + 1, DEPTH, Mid0, Mid1, Reducer>(holders, exec, alloc, seed, (uint32_t)i, acc);
     } else {
-        // leaf: transform/filter middle, then fold
         LightCtx<1, ExecT> ctx{alloc, exec, (uint64_t)coord, 0};
         bool alive = true;
         auto result = run_holder_chain_filtered<Mid0, Mid1>(holders, ctx, seed, alive);
@@ -102,12 +80,11 @@ __device__ void ws_serial_subtree(HC& holders, ExecT* exec, smem_allocator& allo
     }
 }
 
-// The persistent WS pipeline kernel.
+// The persistent range-draining kernel.
 template<typename HC, typename ExecT, typename ArgPackT, typename Reducer,
-         size_t DEPTH, size_t Mid0, size_t Mid1, size_t CUTOFF, uint32_t BS>
+         size_t DEPTH, size_t Mid0, size_t Mid1, uint32_t BS>
 __global__ void ws_pipeline_kernel(HC holders, ExecT* exec, ArgPackT seed,
                                    WSRing<WsRec>* rings, int R,
-                                   unsigned long long* g_outstanding,
                                    typename Reducer::value_type* accum,
                                    uint32_t smem_bytes) {
     namespace cg = cooperative_groups;
@@ -121,77 +98,38 @@ __global__ void ws_pipeline_kernel(HC holders, ExecT* exec, ArgPackT seed,
     uint32_t red_bytes = ((uint32_t)(((BS + 31) / 32) * sizeof(value_type)) + 15u) / 16u * 16u;
     smem_allocator alloc((uint32_t*)((char*)s_raw + red_bytes), smem_bytes);
 
-    __shared__ uint32_t s_n;
-    __shared__ int      s_src;
-    __shared__ unsigned long long s_base;
-    __shared__ unsigned long long s_children;
-    __shared__ bool     s_done;
+    __shared__ uint32_t s_base, s_count;
+    __shared__ int      s_state;   // 0 = work broadcast, 1 = done
 
     value_type acc = Reducer::default_value();
 
     for (;;) {
         if (threadIdx.x == 0) {
             uint32_t n = 0;
-            unsigned long long base = myring->bulk_claim(BS, &n);
-            int src = wid;
-            if (n == 0) {
+            unsigned long long idx = myring->bulk_claim(1, &n);
+            WsRec r{0, 0}; bool have = false;
+            if (n > 0) { r = myring->read_claimed(idx); have = true; }
+            else {
                 unsigned int start = (unsigned int)clock64() % (unsigned)R;
                 for (int k = 0; k < R; k++) {
                     int v = (int)((start + (unsigned)k) % (unsigned)R);
                     if (v == wid) continue;
                     uint32_t sn = 0;
-                    unsigned long long sb = rings[v].bulk_claim((BS + 1) / 2, &sn);
-                    if (sn > 0) { base = sb; n = sn; src = v; break; }
+                    unsigned long long sidx = rings[v].bulk_claim(1, &sn);
+                    if (sn > 0) { r = rings[v].read_claimed(sidx); have = true; break; }
                 }
             }
-            s_n = n; s_base = base; s_src = src; s_children = 0;
-            s_done = (n == 0 && atomicAdd(g_outstanding, 0ull) == 0ull);
+            s_base = r.base; s_count = r.count; s_state = have ? 0 : 1;
         }
         __syncthreads();
+        if (s_state == 1) break;   // records are pre-seeded (never re-added) -> all empty means done
 
-        if (s_done) break;
-        const uint32_t n = s_n;
-        if (n == 0) { __nanosleep(64); continue; }
-
-        WsRec r; r.level = 0xffffffffu; r.coord = 0;
-        uint64_t my_children = 0;
-        bool is_leaf = false;
-        if (threadIdx.x < n) {
-            r = rings[s_src].read_claimed(s_base + threadIdx.x);
-            if (r.level < CUTOFF) {
-                LightCtx<1, ExecT> ctx{alloc, exec, (uint64_t)r.coord, 0};
-                my_children = ws_fanout<0, CUTOFF>(holders, ctx, seed, r.level);
-            } else {
-                is_leaf = true;
-            }
-        }
-
-        // reserve children in outstanding BEFORE publishing them (block-batched)
-        if (my_children > 0) atomicAdd(&s_children, (unsigned long long)my_children);
-        __syncthreads();
-        if (threadIdx.x == 0 && s_children > 0)
-            atomicAdd(g_outstanding, (unsigned long long)s_children);
-        __syncthreads();
-
-        if (threadIdx.x < n) {
-            if (is_leaf) {
-                ws_serial_subtree<CUTOFF, DEPTH, Mid0, Mid1, Reducer>(
-                    holders, exec, alloc, seed, r.coord, acc);
-            } else {
-                for (uint64_t i = 0; i < my_children; i++) {
-                    WsRec child; child.level = r.level + 1; child.coord = (uint32_t)i;
-                    while (!myring->push(child)) { /* cap sized to peak: never full */ }
-                }
-            }
-        }
-        __threadfence();
-        __syncthreads();
-
-        if (threadIdx.x == 0) ws_atomic_sub_u64(g_outstanding, (unsigned long long)n);
+        uint32_t base = s_base, cnt = s_count;
+        for (uint32_t off = threadIdx.x; off < cnt; off += BS)
+            ws_serial_subtree<1, DEPTH, Mid0, Mid1, Reducer>(holders, exec, alloc, seed, base + off, acc);
         __syncthreads();
     }
 
-    // block tree-reduce acc -> one commit (typed_reduce_kernel style)
     auto warp = cg::tiled_partition<32>(cg::this_thread_block());
     auto comb = [] __device__ (value_type a, value_type b) { return Reducer::combine(a, b); };
     value_type v = cg::reduce(warp, acc, comb);
@@ -205,39 +143,13 @@ __global__ void ws_pipeline_kernel(HC holders, ExecT* exec, ArgPackT seed,
     }
 }
 
-// Seed ring 0 with the root record {level 0, coord 0}; reset all cursors.
-__global__ inline void ws_seed_kernel(WSRing<WsRec>* rings, int R,
-                                      unsigned long long* g_out) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < R) { rings[i].head = 0; rings[i].tail = 0; }
-    if (i == 0) { WsRec root{0u, 0u}; rings[0].push(root); *g_out = 1ull; }
-}
-
-// Host/device helper: adaptive cutoff for known per-level fan-outs (grain floor).
-// Largest L in [1, DEPTH] with product(fanout[L..DEPTH)) >= MIN_LPR (expand as
-// fine as possible while keeping >= MIN_LPR real leaves per coarse record).
-__host__ __device__ inline uint32_t ws_adaptive_cutoff(const uint64_t* fanout, uint32_t depth,
-                                                       uint64_t min_lpr) {
-    uint32_t best = 1;
-    for (uint32_t L = 2; L <= depth; L++) {
-        uint64_t lpr = 1;
-        for (uint32_t d = L; d < depth; d++) lpr *= fanout[d];
-        if (lpr >= min_lpr) best = L;
-    }
-    return best;
-}
-
-// ---- host-side orchestration --------------------------------------------------
-
-// Init the reduce accumulator to the reducer's identity (general; not just 0).
 template<typename Reducer>
 __global__ void ws_init_accum(typename Reducer::value_type* accum) {
     if (blockIdx.x == 0 && threadIdx.x == 0) *accum = Reducer::default_value();
 }
 
 // Per-level fan-out probe (single thread): fan-out at coord 0 for each fe level.
-// A uniform estimate used only to size rings + pick the cutoff (both perf, not
-// correctness). Coordinate-dependent fan-out is estimated at coord 0.
+// out[0]=n0 (level-0 fan-out) sizes the chunking; out[1..DEPTH) size the subtree.
 template<size_t L, size_t DEPTH, typename HC, typename ExecT, typename AP>
 __device__ inline void ws_probe_impl(HC& holders, ExecT* exec, smem_allocator& alloc, AP& seed, uint64_t* out) {
     if constexpr (L < DEPTH) {
@@ -255,16 +167,28 @@ __global__ void ws_probe_fanout(HC holders, ExecT* exec, AP seed, uint64_t* out)
     }
 }
 
-// Process-wide reusable WS scratch: ring backing (two big arrays, not 2R small
-// ones), the ring-struct array, the outstanding counter, the fan-out probe
-// buffer, and a cached device prop. Grown on demand and REUSED across submits —
-// per-submit cudaMalloc of R rings was ~13 ms; this makes repeated submits cheap.
+__global__ inline void ws_reset_rings(WSRing<WsRec>* rings, int R) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < R) { rings[i].head = 0; rings[i].tail = 0; }
+}
+// Seed `total` range records {i*G, min(G, n0-i*G)} round-robin across rings.
+__global__ inline void ws_seed_ranges(WSRing<WsRec>* rings, int R, uint32_t n0, uint32_t G, uint32_t total) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        uint32_t base = i * G;
+        uint32_t cnt  = (base + G <= n0) ? G : (n0 - base);
+        WsRec r{base, cnt};
+        rings[i % (uint32_t)R].push(r);
+    }
+}
+
+// Process-wide reusable scratch (rings + probe buffer + cached prop), grown on
+// demand and reused across submits (per-submit ring alloc was ~13 ms).
 struct WsScratch {
-    WSRing<WsRec>*      d_rings = nullptr;
-    WsRec*             d_buf   = nullptr;
-    int*               d_ready = nullptr;
-    unsigned long long* d_out  = nullptr;
-    uint64_t*          d_fan   = nullptr;
+    WSRing<WsRec>* d_rings = nullptr;
+    WsRec*         d_buf   = nullptr;
+    int*           d_ready = nullptr;
+    uint64_t*      d_fan   = nullptr;
     int  cur_R = 0; unsigned long long cur_cap = 0; int fan_depth = 0;
     cudaDeviceProp prop; bool have_prop = false;
 
@@ -278,7 +202,6 @@ struct WsScratch {
         cudaMalloc(&d_fan, sizeof(uint64_t) * depth);
         fan_depth = depth;
     }
-    // Ensure R rings each of >= cap capacity, laid out over two big arrays.
     void ensure_rings(int R, unsigned long long cap) {
         if (d_rings && R <= cur_R && cap <= cur_cap) return;
         int newR = R > cur_R ? R : cur_R;
@@ -301,65 +224,55 @@ struct WsScratch {
         cudaMemcpy(d_rings, h, sizeof(WSRing<WsRec>) * newR, cudaMemcpyHostToDevice);
         free(h);
         cur_R = newR; cur_cap = newcap;
-        if (!d_out) cudaMalloc(&d_out, sizeof(unsigned long long));
     }
 };
 inline WsScratch& ws_scratch() { static WsScratch s; return s; }
 
-// Launch the pipeline for a specific compile-time CUTOFF using the pooled
-// scratch (size the grid to occupancy, seed, run, commit to d_result).
-template<uint32_t CUT, typename Reducer, size_t DEPTH, size_t Mid0, size_t Mid1,
-         uint32_t BS, typename HC, typename ExecT, typename AP>
-inline void ws_launch_for_cut(HC hc, ExecT* exec, AP seed,
-                              typename Reducer::value_type* d_result,
-                              unsigned long long cap, const cudaDeviceProp& prop) {
-    int maxb = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &maxb, ws_pipeline_kernel<HC, ExecT, AP, Reducer, DEPTH, Mid0, Mid1, CUT, BS>, BS, 0);
-    if (maxb < 1) maxb = 1;
-    int R = maxb * prop.multiProcessorCount;
-
-    WsScratch& s = ws_scratch();
-    s.ensure_rings(R, cap);
-
-    uint32_t launch_smem = ((((BS + 31) / 32) * (uint32_t)sizeof(typename Reducer::value_type)) + 15u) / 16u * 16u;
-
-    ws_init_accum<Reducer><<<1, 1>>>(d_result);
-    ws_seed_kernel<<<(R + 255) / 256, 256>>>(s.d_rings, R, s.d_out);
-    ws_pipeline_kernel<HC, ExecT, AP, Reducer, DEPTH, Mid0, Mid1, CUT, BS>
-        <<<R, BS, launch_smem>>>(hc, exec, seed, s.d_rings, R, s.d_out, d_result, 0u);
-    cudaDeviceSynchronize();
-}
-
-// Runtime cutoff dispatcher: compile-time-bounded chain over [1, DEPTH].
-template<uint32_t C, typename Reducer, size_t DEPTH, size_t Mid0, size_t Mid1,
-         uint32_t BS, typename HC, typename ExecT, typename AP>
-inline void ws_dispatch_cut(uint32_t cut, HC hc, ExecT* exec, AP seed,
-                            typename Reducer::value_type* d_result,
-                            unsigned long long cap, const cudaDeviceProp& prop) {
-    if constexpr (C >= 1 && C <= DEPTH) {
-        if (cut == C) { ws_launch_for_cut<C, Reducer, DEPTH, Mid0, Mid1, BS>(hc, exec, seed, d_result, cap, prop); return; }
-        ws_dispatch_cut<C + 1, Reducer, DEPTH, Mid0, Mid1, BS>(cut, hc, exec, seed, d_result, cap, prop);
-    }
-}
-
-// Host orchestrator: probe fan-outs, pick cutoff + ring cap, dispatch, and leave
-// the reduced result in *d_result (a caller-owned device scalar).
+// Host orchestrator: probe -> chunk level-0 into ~4*R range records -> seed ->
+// launch -> commit to d_result.
 template<typename Reducer, size_t DEPTH, size_t Mid0, size_t Mid1, uint32_t BS = 256,
          typename HC, typename ExecT, typename AP>
 inline void ws_run_pipeline(HC hc, ExecT* exec, AP seed, typename Reducer::value_type* d_result) {
     WsScratch& s = ws_scratch();
     const cudaDeviceProp& prop = s.get_prop();
+
+    int maxb = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &maxb, ws_pipeline_kernel<HC, ExecT, AP, Reducer, DEPTH, Mid0, Mid1, BS>, BS, 0);
+    if (maxb < 1) maxb = 1;
+    int R = maxb * prop.multiProcessorCount;
+
     s.ensure_fan((int)DEPTH);
     ws_probe_fanout<DEPTH><<<1, 1>>>(hc, exec, seed, s.d_fan);
     cudaDeviceSynchronize();
     uint64_t h_fan[DEPTH]; cudaMemcpy(h_fan, s.d_fan, sizeof(uint64_t) * DEPTH, cudaMemcpyDeviceToHost);
 
-    uint32_t cut = ws_adaptive_cutoff(h_fan, (uint32_t)DEPTH, 1024);
-    unsigned long long peak = 1; for (uint32_t d = 0; d < cut; d++) peak *= h_fan[d];
-    unsigned long long cap = 1; while (cap < peak * 4ull) cap <<= 1; if (cap < 1024) cap = 1024;
+    uint64_t n0 = h_fan[0]; if (n0 == 0) n0 = 1;
+    // work per level-0 coord = product of the remaining fan-outs.
+    uint64_t work_per_coord = 1;
+    for (uint32_t d = 1; d < DEPTH; d++) work_per_coord *= (h_fan[d] ? h_fan[d] : 1);
 
-    ws_dispatch_cut<1, Reducer, DEPTH, Mid0, Mid1, BS>(cut, hc, exec, seed, d_result, cap, prop);
+    // Chunk size G: aim for ~4*R records for load balance across blocks; but keep
+    // G=1 when each coord is already a big subtree (work_per_coord large), so
+    // multi-level fan-out gets ~n0 busy workers.
+    uint64_t target_records = (uint64_t)4 * (uint64_t)R;
+    uint64_t G = (n0 + target_records - 1) / target_records;
+    if (G < 1) G = 1;
+    if (work_per_coord >= 1024) G = 1;   // subtree already >= grain floor per coord
+    uint64_t total = (n0 + G - 1) / G;
+
+    uint64_t per_ring = (total + (uint64_t)R - 1) / (uint64_t)R;
+    unsigned long long cap = 1; while (cap < per_ring + 64) cap <<= 1; if (cap < 64) cap = 64;
+    s.ensure_rings(R, cap);
+
+    uint32_t launch_smem = ((((BS + 31) / 32) * (uint32_t)sizeof(typename Reducer::value_type)) + 15u) / 16u * 16u;
+
+    ws_reset_rings<<<(R + 255) / 256, 256>>>(s.d_rings, R);
+    ws_seed_ranges<<<(uint32_t)((total + 255) / 256), 256>>>(s.d_rings, R, (uint32_t)n0, (uint32_t)G, (uint32_t)total);
+    ws_init_accum<Reducer><<<1, 1>>>(d_result);
+    ws_pipeline_kernel<HC, ExecT, AP, Reducer, DEPTH, Mid0, Mid1, BS>
+        <<<R, BS, launch_smem>>>(hc, exec, seed, s.d_rings, R, d_result, 0u);
+    cudaDeviceSynchronize();
 }
 
 // resolve a submission DeviceFuture from the reduced accumulator.
@@ -368,24 +281,20 @@ __global__ void ws_finalize_kernel(Future* fut, VT* accum) {
     if (blockIdx.x == 0 && threadIdx.x == 0) fut->set(wrap(*accum));
 }
 
-// build the kernel's HolderChain from the flow chain's first K holders (drops the
-// trailing reduce holder — its reducer is passed to the kernel separately).
+// build the kernel HolderChain from the flow chain's first K holders (drops the
+// trailing reduce holder).
 template<typename Tuple, size_t... Is>
 __host__ __device__ inline auto ws_tuple_prefix(const Tuple& t, std::index_sequence<Is...>) {
     return make_tuple(t.template get<Is>()...);
 }
 
-// SFINAE: a holder's lambda_type, or void if it has none (e.g. for_each/aggregate
-// endings). WsFlowChainInfo is instantiated for EVERY finalize_with_result flow,
-// so this must never hard-error on a non-reduce terminal holder.
+// SFINAE: a holder's lambda_type, or void if it has none.
 template<typename H, typename = void> struct ws_reducer_of { using type = void; };
 template<typename H> struct ws_reducer_of<H, std::void_t<typename H::lambda_type>> {
     using type = typename H::lambda_type;
 };
 
-// compile-time facts over the ORIGINAL flow chain (from to_chain()): the number
-// of for_each stages (DEPTH), the fast reducer type, the transform/filter middle
-// range [mid0, mid1), and whether the terminal holder is a REDUCE.
+// Compile-time facts over the ORIGINAL flow chain + the canonical-shape gate.
 template<typename HCFull>
 struct WsFlowChainInfo {
     static constexpr size_t N = HCFull::num_holders;
@@ -398,7 +307,7 @@ struct WsFlowChainInfo {
         static constexpr bool all_bs1 =
             ((HCFull::template holder_at<Is>::block_size == 1) && ... && true);
     };
-    static constexpr size_t depth  = impl<std::make_index_sequence<N>>::depth;
+    static constexpr size_t depth   = impl<std::make_index_sequence<N>>::depth;
     static constexpr bool   all_bs1 = impl<std::make_index_sequence<N>>::all_bs1;
     static constexpr bool last_is_reduce =
         (N > 0) && (HCFull::template holder_at<last>::operation == operator_type::REDUCE);
@@ -406,12 +315,9 @@ struct WsFlowChainInfo {
         ws_has_fast_reduce<typename HCFull::template holder_at<last>>::value;
     using Reducer = typename ws_reducer_of<typename HCFull::template holder_at<last>>::type;
     static constexpr size_t mid0 = depth;
-    static constexpr size_t mid1 = last;   // holders [depth, N-1) are the transforms/filters
+    static constexpr size_t mid1 = last;
 
-    // CANONICAL-SHAPE check (the exact shape the kernel handles): holders [0,depth)
-    // are ALL for_each, holders [depth, N-1) are ALL transform/filter, holder N-1 is
-    // a fast REDUCE. Rejects leading/interleaved transforms (e.g. transform->for_each
-    // ->reduce) that would otherwise mis-dispatch for_each expansion onto a transform.
+    // canonical shape: [0,depth) all FOR_EACH, [depth,N-1) all TRANSFORM/FILTER, [N-1] REDUCE.
     template<typename Seq> struct shape;
     template<size_t... Is>
     struct shape<std::index_sequence<Is...>> {

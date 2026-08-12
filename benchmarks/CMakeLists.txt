@@ -154,3 +154,9 @@ ConfigureExecutableAndes(ws_classify_test
 ConfigureExecutableAndes(ws_pipeline_gen_test
     "${CMAKE_CURRENT_SOURCE_DIR}/ws_pipeline_gen_test.cu"
     "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ── ws_g4_taskspan ───────────────────────────────────────────────────
+# G4: A/B (ANDES_NO_WS kill-switch) of the task_span_scalability shape.
+ConfigureExecutableAndes(ws_g4_taskspan
+    "${CMAKE_CURRENT_SOURCE_DIR}/ws_g4_taskspan.cu"
+    "${CMAKE_CURRENT_BINARY_DIR}")

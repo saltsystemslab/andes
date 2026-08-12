@@ -960,23 +960,25 @@ private:
         // fast-reduce chain runs in ONE persistent work-stealing kernel instead of N
         // executor rounds. WsInfo::ws_ok is the exact shape the kernel handles.
         if constexpr (WsInfo::ws_ok) {
-            (store_if_handle(args), ...);
-            SubmissionHandle<ResultTypes...> handle;
-            ActiveHandleManager::instance().add(
-                std::make_shared<SubmissionHandle<ResultTypes...>>(handle));
-            auto ws_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
-            using Reducer = typename WsInfo::Reducer;
-            using VT = typename Reducer::value_type;
-            // kernel chain = flow chain minus the trailing reduce holder
-            auto kchain = HolderChain(
-                ws_tuple_prefix(flow.to_chain(), std::make_index_sequence<WsInfo::N - 1>{}));
-            VT* d_accum = nullptr; cudaMalloc(&d_accum, sizeof(VT));
-            ws_run_pipeline<Reducer, WsInfo::depth, WsInfo::mid0, WsInfo::mid1>(
-                kchain, executor, ws_args, d_accum);
-            ws_finalize_kernel<<<1, 1>>>(handle.get_device_future(), d_accum);
-            cudaDeviceSynchronize();
-            cudaFree(d_accum);
-            return handle;
+            if (ws_pipeline_enabled()) {   // ANDES_NO_WS=1 falls through to bulk-sync
+                (store_if_handle(args), ...);
+                SubmissionHandle<ResultTypes...> handle;
+                ActiveHandleManager::instance().add(
+                    std::make_shared<SubmissionHandle<ResultTypes...>>(handle));
+                auto ws_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
+                using Reducer = typename WsInfo::Reducer;
+                using VT = typename Reducer::value_type;
+                // kernel chain = flow chain minus the trailing reduce holder
+                auto kchain = HolderChain(
+                    ws_tuple_prefix(flow.to_chain(), std::make_index_sequence<WsInfo::N - 1>{}));
+                VT* d_accum = nullptr; cudaMalloc(&d_accum, sizeof(VT));
+                ws_run_pipeline<Reducer, WsInfo::depth, WsInfo::mid0, WsInfo::mid1>(
+                    kchain, executor, ws_args, d_accum);
+                ws_finalize_kernel<<<1, 1>>>(handle.get_device_future(), d_accum);
+                cudaDeviceSynchronize();
+                cudaFree(d_accum);
+                return handle;
+            }
         }
 
         // ── normal bulk-sync executor path ───────────────────────────────────

@@ -38,6 +38,15 @@ namespace ws_detail { namespace cg = cooperative_groups; }
 // 8-byte POD stage record.
 struct WsRec { uint32_t level; uint32_t coord; };
 
+// Runtime opt-out: set ANDES_NO_WS=1 to route WS-eligible flows through the
+// stock bulk-sync executor instead (for A/B comparison, or to disable the fused
+// path). Default: WS on. Cached after first query.
+inline bool ws_pipeline_enabled() {
+    static int e = -1;
+    if (e < 0) { const char* v = getenv("ANDES_NO_WS"); e = (v && v[0] && v[0] != '0') ? 0 : 1; }
+    return e != 0;
+}
+
 // Extract the scalar a reducer folds from a run_holder_chain_filtered result,
 // which may be a CudaTuple, an ArgPack (empty middle), or a raw scalar.
 template<typename T, typename = void>

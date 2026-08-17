@@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 
 project(andes VERSION 1.0 LANGUAGES CXX CUDA)
 
+# PROJECT_IS_TOP_LEVEL is provided automatically by CMake >= 3.21. Define a
+# compatibility fallback so we can keep cmake_minimum_required at 3.18 while
+# still distinguishing "andes is the build" from "andes is add_subdirectory'd /
+# FetchContent'd into someone else's build".
+if(NOT DEFINED PROJECT_IS_TOP_LEVEL)
+  if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(PROJECT_IS_TOP_LEVEL ON)
+  else()
+    set(PROJECT_IS_TOP_LEVEL OFF)
+  endif()
+endif()
+
 
 
 ###################################################################################################
@@ -90,11 +102,23 @@ include(cmake/ConfigureExecutable.cmake)
 
 set(ANN_TESTS_BINARY_DIR "${CMAKE_BINARY_DIR}/tests")
 
-target_link_libraries(andes INTERFACE ssl crypto)
 target_link_libraries(andes INTERFACE gpu_error)
 target_link_libraries(andes INTERFACE gallatin)
 target_link_libraries(andes INTERFACE argparse)
 target_link_libraries(andes INTERFACE cudadevrt)
+
+# Namespaced alias so downstream FetchContent/add_subdirectory consumers can
+# link `andes::andes` — the `::` form also makes a typo'd target name fail
+# loudly at configure time instead of silently linking nothing.
+add_library(andes::andes ALIAS andes)
+
+# Propagate the language/flags any consumer compiling .cu against andes'
+# headers requires, so external (FetchContent) builds match the in-tree build.
+# These are additive; the in-tree build also sets the same flags globally
+# below (a duplicated nvcc flag is harmless).
+target_compile_features(andes INTERFACE cxx_std_20)
+target_compile_options(andes INTERFACE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda --expt-relaxed-constexpr -rdc=true>)
 
 
 option(LINFO "Add lineInfo for NSight Compute profiling" OFF)
@@ -199,27 +223,33 @@ target_compile_definitions(andes INTERFACE
     ANDES_TRACK_MIN_ALLOC=${ANDES_TRACK_MIN_ALLOC}
     ANDES_TRACK_LOAD_FACTOR=${ANDES_TRACK_LOAD_FACTOR})
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_C_COMPILER $ENV{CC})
-set(CMAKE_CXX_COMPILER $ENV{CXX})
-#disable for dcpt
-#set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --time timing.txt -res-usage")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-# `--expt-relaxed-constexpr` is on the default nvcc invocation so downstream
-# users (notably the andes_fuzz harnesses) building single-TU against andes'
-# headers exercise the same template paths the cmake suite does. Without it,
-# template-heavy paths that route a `<type_traits>` constexpr through device
-# code only fail in downstream builds — see andes_fuzz bug #10 for the
-# motivating regression.
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -rdc=true -lcudadevrt -lcudart --extended-lambda --expt-relaxed-constexpr")
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# Global toolchain/flag mutation. Only apply when andes is the top-level
+# project — otherwise these would silently clobber a parent build's compiler
+# selection and CUDA flags. External consumers instead receive what they need
+# via the andes INTERFACE target (cxx_std_20 + the nvcc flags set above).
+if(PROJECT_IS_TOP_LEVEL)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+  set(CMAKE_C_COMPILER $ENV{CC})
+  set(CMAKE_CXX_COMPILER $ENV{CXX})
+  #disable for dcpt
+  #set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --time timing.txt -res-usage")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  # `--expt-relaxed-constexpr` is on the default nvcc invocation so downstream
+  # users (notably the andes_fuzz harnesses) building single-TU against andes'
+  # headers exercise the same template paths the cmake suite does. Without it,
+  # template-heavy paths that route a `<type_traits>` constexpr through device
+  # code only fail in downstream builds — see andes_fuzz bug #10 for the
+  # motivating regression.
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -rdc=true -lcudadevrt -lcudart --extended-lambda --expt-relaxed-constexpr")
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 
 set_target_properties(andes PROPERTIES CMAKE_CUDA_RUNTIME_LIBRARY Static)
 set_target_properties(andes PROPERTIES CUDA_SEPARABLE_COMPILATION ON )
 
-option(ANDES_CORRECTNESS "Configure CMake to build correctness tests for components" ON)
+option(ANDES_CORRECTNESS "Configure CMake to build correctness tests for components" ${PROJECT_IS_TOP_LEVEL})
 
 
 if (ANDES_CORRECTNESS)
@@ -241,21 +271,21 @@ if (ANDES_BENCHMARKS)
 endif()
 
 # Add debug tests
-option(ANDES_DEBUG_TESTS "Build andes debug tests" ON)
+option(ANDES_DEBUG_TESTS "Build andes debug tests" ${PROJECT_IS_TOP_LEVEL})
 
 if (ANDES_DEBUG_TESTS)
   add_subdirectory(debug)
 endif(ANDES_DEBUG_TESTS)
 
 # Add demos
-option(ANDES_DEMOS "Build andes parallel demos" ON)
+option(ANDES_DEMOS "Build andes parallel demos" ${PROJECT_IS_TOP_LEVEL})
 
 if (ANDES_DEMOS)
   add_subdirectory(demos)
 endif(ANDES_DEMOS)
 
 # Add examples
-option(ANDES_EXAMPLES "Build andes examples" ON)
+option(ANDES_EXAMPLES "Build andes examples" ${PROJECT_IS_TOP_LEVEL})
 
 if (ANDES_EXAMPLES)
   add_subdirectory(examples)

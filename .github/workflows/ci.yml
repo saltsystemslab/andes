@@ -1,0 +1,48 @@
+# Fork-runnable CI: a GPU-less *compile* smoke test that runs on GitHub-hosted
+# runners for every push and pull request — so external contributors and forks
+# get real build signal. It compiles device code for sm_90 without needing a
+# physical GPU. Full correctness + compute-sanitizer runs execute on maintainer
+# GPU hardware (see the cluster workflows) and are the authoritative gate.
+#
+# NOTE: this workflow has not yet been exercised on GitHub's runners; do one
+# validation run (and adjust the CUDA sub-packages / version if the install step
+# is slow or runs out of disk) before treating its status as load-bearing.
+name: CI (compile smoke)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  compile-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        id: cuda-toolkit
+        with:
+          cuda: "12.8.0"
+          method: "network"
+          # Host-side compile smoke: nvcc + runtime/dev libs are enough; we do
+          # not run kernels here, so no driver is required.
+          sub-packages: '["nvcc", "cudart", "cudart-dev"]'
+
+      - name: Configure (headers-only consumer view, GPU-less)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGPU_ARCHS=90 \
+            -DGTEST_GPU_ARCHS=90 \
+            -DANDES_CORRECTNESS=OFF \
+            -DANDES_DEMOS=OFF \
+            -DANDES_DEBUG_TESTS=OFF \
+            -DANDES_BENCHMARKS=OFF \
+            -DANDES_AUTOTUNE=OFF \
+            -DANDES_EXAMPLES=ON
+
+      - name: Compile a representative example (validates the public headers)
+        run: cmake --build build --target simple_transform_chain --parallel 2

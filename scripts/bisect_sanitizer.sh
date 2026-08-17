@@ -5,7 +5,8 @@
 
 set -uo pipefail
 
-cd /projects/SaltSystemsLab/hunter/andes
+# Run from the repo root regardless of where `git bisect run` invokes us.
+cd "$(git rev-parse --show-toplevel)" || exit 125
 
 # Skip commits that can't even configure/build (treat as bisect-skip).
 mkdir -p build_bisect && cd build_bisect

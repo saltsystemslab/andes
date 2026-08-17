@@ -78,7 +78,7 @@ jobs:
       - name: Trust cluster host key
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          ssh-keyscan -H login.explorer.northeastern.edu >> ~/.ssh/known_hosts 2>/dev/null
+          ssh-keyscan -H "${{ secrets.CLUSTER_CI_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
 
       - name: Dispatch cluster CI (all modes)
         run: |
@@ -91,5 +91,5 @@ jobs:
           ssh -o BatchMode=yes \
               -o PreferredAuthentications=publickey \
               -o ConnectTimeout=30 \
-              mccoy.hu@login.explorer.northeastern.edu \
+              "${{ secrets.CLUSTER_CI_USER }}@${{ secrets.CLUSTER_CI_HOST }}" \
               "mode=all ref=${{ github.sha }}"

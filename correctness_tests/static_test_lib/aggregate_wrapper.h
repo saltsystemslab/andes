@@ -15,5 +15,9 @@ int test_aggregate_tuples_dynamic(int for_each_fanout);
 int test_aggregate_with_filter(int for_each_fanout);
 int test_aggregate_billion();
 int test_aggregate_two_aggregates();
+// Content verification (not just execution/size): aggregate [0,N) and check the
+// summed multiset; and the empty-input (filter-drops-all) edge.
+int test_aggregate_element_identity();
+int test_aggregate_empty_input();
 
 #endif // AGGREGATE_WRAPPER_H

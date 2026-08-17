@@ -28,6 +28,26 @@ TEST(ReducerTest, LargeReduceTypedPath) {
     EXPECT_EQ(test_large_reduce_typed_path(), TEST_SUCCESS);
 }
 
+// The typed_reduce_kernel path exercised above only covered SUM-of-ones. These
+// cover min / max / sum-of-tids / float-sum through the same large-N fast path,
+// each with a closed-form expected value, so a reducer-specific regression in
+// the typed kernel can't slip through silently.
+TEST(ReducerTest, LargeReduceTypedPathMinU64) {
+    EXPECT_EQ(test_large_reduce_typed_min_u64(), TEST_SUCCESS);
+}
+
+TEST(ReducerTest, LargeReduceTypedPathMaxU64) {
+    EXPECT_EQ(test_large_reduce_typed_max_u64(), TEST_SUCCESS);
+}
+
+TEST(ReducerTest, LargeReduceTypedPathSumU64Tids) {
+    EXPECT_EQ(test_large_reduce_typed_sum_u64_tids(), TEST_SUCCESS);
+}
+
+TEST(ReducerTest, LargeReduceTypedPathSumFloat) {
+    EXPECT_EQ(test_large_reduce_typed_sum_float(), TEST_SUCCESS);
+}
+
 TEST(ReducerTest, MinUint32) {
     EXPECT_EQ(test_min_reducer_uint32(), TEST_SUCCESS);
 }

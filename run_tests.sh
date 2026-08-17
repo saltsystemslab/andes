@@ -97,6 +97,19 @@ TEST_TARGETS=(
     "lambda_diagnostics_tests"
     "lambda_coverage_tests"
     "monad_flow_tests"
+    # Suites registered in correctness_tests/CMakeLists.txt that were previously
+    # built by CI but never executed by this runner (they were absent from this
+    # list). These cover headline features — determinism and the typed-reduce
+    # fast path — so they belong in the gate. Perf-only suites
+    # (deterministic_*_perf_tests) are intentionally excluded: they measure
+    # timing, not correctness.
+    "deterministic_aggregate_tests"
+    "deterministic_reduce_stability_tests"
+    "typed_kernel_chain_tests"
+    "agg_phase3_unit_tests"
+    "agg_tree_node_unit_tests"
+    # New coverage added in this pass.
+    "saturate_tests"
 )
 
 # Build all test targets in parallel via umbrella target

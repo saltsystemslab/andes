@@ -5,7 +5,9 @@
 - CUDA Toolkit 12.8 or later
 - CMake 3.18 or later
 - C++20 compatible host compiler (Andes uses C++20 features)
+- Python 3 (used by the build's split-compile wrapper and the `.submit_autotune()` JIT driver)
 - NVIDIA GPU with compute capability 7.0+ (Volta or newer)
+- Network access on the first configure (Gallatin and argparse are fetched via CPM)
 
 ## Building from Source
 
@@ -81,7 +83,7 @@ cmake .. -DCMAKE_BUILD_TYPE=Debug -DANDES_DEBUG=ON
 cmake --build . --parallel
 ```
 
-`-DCMAKE_BUILD_TYPE=Debug` adds `-G -g` to the CUDA compile lines (so `cuda-gdb` works). `-DANDES_DEBUG=ON` enables device-side `ANDES_ASSERT(...)` checks. They are independent — turn on whichever you need.
+`-DCMAKE_BUILD_TYPE=Debug` adds `-G -g` to the CUDA compile lines (so `cuda-gdb` works). `-DANDES_DEBUG=ON` enables device-side `andes_assert(cond, ...)` checks. They are independent — turn on whichever you need.
 
 ## Next Steps
 

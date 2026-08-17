@@ -16,7 +16,7 @@ Andes ships a set of single-file examples in `examples/`. Each one builds to a b
 |---|---|
 | [`for_each_parallel`](https://github.com/SaltSystemsLab/andes/blob/main/examples/for_each_parallel.cu) | `.for_each()` spawning N child tasks dynamically via `DIMS<1>(N)`. |
 | [`reduce_sum`](https://github.com/SaltSystemsLab/andes/blob/main/examples/reduce_sum.cu) | `.reduce()` with `ReducerWrapper<SumReducer>` and result retrieval. |
-| [`lambda_custom_reducer`](https://github.com/SaltSystemsLab/andes/blob/main/examples/lambda_custom_reducer.cu) | Writing a reducer with three captureless lambdas via `LambdaReducer`. |
+| [`lambda_custom_reducer`](https://github.com/SaltSystemsLab/andes/blob/main/examples/lambda_custom_reducer.cu) | Writing a custom reducer from three struct functors (identity / combine / commit) via `make_reducer(...)`. |
 | [`aggregate_collect`](https://github.com/SaltSystemsLab/andes/blob/main/examples/aggregate_collect.cu) | `.aggregate()` collecting flow output into a device-side `ConcurrentVector`. |
 | [`subflow_basic`](https://github.com/SaltSystemsLab/andes/blob/main/examples/subflow_basic.cu) | Nesting a pre-built `Flow` as a single stage with `.subflow(...)`. |
 | [`while_loop_basic`](https://github.com/SaltSystemsLab/andes/blob/main/examples/while_loop_basic.cu) | `.while_loop()` re-enqueueing tasks on-device until a predicate flips. |
@@ -26,7 +26,7 @@ Andes ships a set of single-file examples in `examples/`. Each one builds to a b
 | Example | What it shows |
 |---|---|
 | [`lambda_pipeline`](https://github.com/SaltSystemsLab/andes/blob/main/examples/lambda_pipeline.cu) | A full pipeline expressed entirely with `__device__` lambdas (no functor structs). |
-| [`assertions_example`](https://github.com/SaltSystemsLab/andes/blob/main/examples/assertions_example.cu) | `ANDES_ASSERT(...)` for device-side invariant checks under `-DANDES_DEBUG=ON`. |
+| [`assertions_example`](https://github.com/SaltSystemsLab/andes/blob/main/examples/assertions_example.cu) | `andes_assert(cond, ...)` for device-side invariant checks under `-DANDES_DEBUG=ON`. |
 | [`print_flow_structure`](https://github.com/SaltSystemsLab/andes/blob/main/examples/print_flow_structure.cu) | Inspecting the compile-time structure of a built flow for debugging. |
 | [`print_flow_with_subflow`](https://github.com/SaltSystemsLab/andes/blob/main/examples/print_flow_with_subflow.cu) | The same, with a nested subflow — useful for verifying fusion boundaries. |
 | [`autotune_example`](https://github.com/SaltSystemsLab/andes/blob/main/examples/autotune_example.cu) | Annotating operations with `.block_range<Min, Max>()` so `.submit_autotune()` can sweep block sizes at runtime via JIT. |

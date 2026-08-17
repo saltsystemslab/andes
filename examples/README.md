@@ -35,7 +35,7 @@ cmake --build . --target simple_transform_chain
 |---|---|
 | `for_each_parallel` | `.for_each()` spawning N child tasks dynamically via `DIMS<1>(N)`. |
 | `reduce_sum` | `.reduce()` with `ReducerWrapper<SumReducer>` and result retrieval. |
-| `lambda_custom_reducer` | Writing a reducer with three captureless lambdas via `LambdaReducer`. |
+| `lambda_custom_reducer` | Writing a custom reducer from three struct functors (identity / combine / commit) via `make_reducer(...)`. |
 | `aggregate_collect` | `.aggregate()` collecting flow output into a device-side `ConcurrentVector`. |
 | `subflow_basic` | Nesting a pre-built `Flow` as a single stage with `.subflow(...)`. |
 | `while_loop_basic` | `.while_loop()` re-enqueueing tasks on-device until a predicate flips. |
@@ -45,7 +45,7 @@ cmake --build . --target simple_transform_chain
 | Example | What it shows |
 |---|---|
 | `lambda_pipeline` | A full pipeline expressed entirely with `__device__` lambdas (no functor structs). |
-| `assertions_example` | `ANDES_ASSERT(...)` for device-side invariant checks under `-DANDES_DEBUG=ON`. |
+| `assertions_example` | `andes_assert(cond, ...)` for device-side invariant checks under `-DANDES_DEBUG=ON`. |
 | `print_flow_structure` | Inspecting the compile-time structure of a built flow for debugging. |
 | `print_flow_with_subflow` | The same, with a nested subflow — useful for verifying fusion boundaries. |
 | `autotune_example` | Annotating operations with `.block_range<Min, Max>()` so `.submit_autotune()` can sweep block sizes at runtime via JIT. |

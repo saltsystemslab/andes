@@ -149,12 +149,12 @@
  * };
  * 
  * // Use in flow
- * auto flow1 = flow()
+ * auto flow1 = flow(executor)
  *     .transform([](auto& ctx, int x) { return x * 2; })
  *     .reduce(SumReducer{});  // Sums all transformed values
  * 
  * // With parallel blocks
- * auto flow2 = flow()
+ * auto flow2 = flow(executor)
  *     .transform([](auto& ctx, int x) { return x * 2; })
  *     .reduce(op(SumReducer{}).block<256>());
  * ```
@@ -196,7 +196,7 @@
  *     }
  * };
  * 
- * auto flow1 = flow()
+ * auto flow1 = flow(executor)
  *     .for_each(Spawn2x2{})
  *     .transform(ProcessCoord{});
  * 
@@ -317,11 +317,11 @@
  * };
  * 
  * // Loop body
- * auto body = flow()
+ * auto body = flow(executor)
  *     .transform([](auto& ctx, int x) { return wrap(x * 2); });
  * 
  * // While loop
- * auto flow1 = flow()
+ * auto flow1 = flow(executor)
  *     .transform([](auto& ctx, int x) { return wrap(x + 1); })
  *     .while_loop(LessThan100{}, body);
  * ```
@@ -334,7 +334,7 @@
  * 
  * **Example**:
  * ```cpp
- * auto flow1 = flow()
+ * auto flow1 = flow(executor)
  *     .transform([](auto& ctx, int x) { return wrap(x + 1); })
  *     .block<256>();  // Execute with 256 threads per block
  * ```
@@ -361,7 +361,7 @@
  *     }
  * };
  *
- * auto flow1 = flow()
+ * auto flow1 = flow(executor)
  *     .transform(TileMax{})
  *     .block<256>();
  * ```
@@ -2595,7 +2595,7 @@ public:
      * };
      * 
      * ConcurrentVector<int> results;
-     * auto flow = flow()
+     * auto flow = flow(executor)
      *     .filter([](auto& ctx, int x) { return x > 0; })
      *     .aggregate(VectorAggregator{&results});
      * ```
@@ -2944,7 +2944,7 @@ public:
      * 
      * **Example**:
      * ```cpp
-     * auto flow = flow()
+     * auto flow = flow(executor)
      *     .transform([](auto& ctx, int x) { return x + 1; })
      *     .block<256>();  // Execute with 256 parallel blocks
      * ```

@@ -43,21 +43,6 @@ Four different ways to solve N-Queens on Andes. All produce the same answer; the
 | `n_queens_frontier.cu` | Frontier-based search — each round expands one board into its valid columns via `atomicAdd` into the next frontier buffer. |
 | `n_queens_wavefront.cu` | Ping-pong frontier variant — `close()` boundary between rounds explicitly synchronizes the wavefront. |
 
-### Graph & search
-
-| Demo | What it shows |
-|---|---|
-| `mst_multiphase_wave.cu` | Borůvka minimum spanning tree using the `multi_wave()` operator. Four phases (reset → find-min → merge → compress) run as a single composed flow. Argparse-driven; takes a graph file. |
-| `anns_beam_search.cu` | Approximate nearest-neighbor search via beam search over a directed graph, sized for the GIST-960 dataset. Shares helpers with `anns_common.cuh`. Demonstrates cooperative-group tile work inside a flow stage. |
-
-### Shared headers
-
-| File | Purpose |
-|---|---|
-| `anns_common.cuh` | Includes + namespace aliases shared between ANNS demos. Not a standalone target. |
-
 ## Notes
-
-- Demos that read input data (e.g. `mst_multiphase_wave`, `anns_jasper`) expect dataset paths on the command line; run `--help` for usage.
 - These programs run on the GPU you build for. Use `-DGPU_ARCHS=<arch>` if autodetect picks wrong.
 - For benchmarking, build with `cmake --preset release-profile` so `-lineinfo` is on and ptxas reports register usage.

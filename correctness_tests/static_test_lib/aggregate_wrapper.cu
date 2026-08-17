@@ -107,6 +107,108 @@ struct MakePairQuad {
     }
 };
 
+// ── Element-identity / empty-input coverage ───────────────────────────────
+// The existing aggregate tests only confirm execution completes (or print the
+// size on device); none assert the *contents*. These do, by summing the
+// aggregated multiset on device and returning it via finalize_with_result().
+struct GenN {
+    template<typename Context>
+    __device__ DIMS<1> operator()(Context& ctx, int n) const { return DIMS<1>(n); }
+};
+struct TidU64 {
+    template<typename Context>
+    __device__ CudaTuple<uint64_t> operator()(Context& ctx, int n) const {
+        return wrap((uint64_t)ctx.get_task_id());  // 0-based child index
+    }
+};
+struct PassU64 {
+    template<typename Context>
+    __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t x) const {
+        return wrap(x);
+    }
+};
+struct DropAll {
+    template<typename Context>
+    __host__ __device__ bool operator()(Context& ctx, uint64_t x) const { return false; }
+};
+// Sum the aggregated vector on the single downstream join task. Mirrors
+// PrintPairs' Vector* access + __CUDA_ARCH__ guard so the finalize type-tracer
+// (which probes on host) never dereferences the vector.
+struct SumVectorU64 {
+    template<typename Context, typename Vector>
+    __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, Vector* vec) const {
+        uint64_t s = 0;
+        #ifdef __CUDA_ARCH__
+        for (size_t i = 0; i < vec->size(); i++) {
+            auto elem = (*vec)[i];
+            s += (uint64_t)elem.template get<0>();
+        }
+        #endif
+        return wrap(s);
+    }
+};
+struct SizeVectorU64 {
+    template<typename Context, typename Vector>
+    __host__ __device__ CudaTuple<uint64_t> operator()(Context& ctx, Vector* vec) const {
+        uint64_t n = 0;
+        #ifdef __CUDA_ARCH__
+        n = (uint64_t)vec->size();
+        #endif
+        return wrap(n);
+    }
+};
+
+// Aggregate values [0, N), sum them on device, and check against the closed
+// form N*(N-1)/2. A dropped/duplicated element changes the sum, so this
+// verifies the aggregated multiset — not just its size.
+int test_aggregate_element_identity() {
+    ensure_allocator_aggregate();
+    const int N = 100000;
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1000, 1000, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto finalized = flow(executor)
+        .for_each(GenN{})
+        .transform(TidU64{})
+        .aggregate(PassU64{})
+        .transform(SumVectorU64{})
+        .finalize_with_result();
+    auto handle = finalized.submit(N);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t value = handle.get();
+    const uint64_t expected = (uint64_t)N * (uint64_t)(N - 1) / 2;
+    bool success = (value == expected);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Filter drops every element, so aggregate must produce an empty vector (size
+// 0) without crashing — the empty-input edge the existing tests never hit.
+int test_aggregate_empty_input() {
+    ensure_allocator_aggregate();
+    const int N = 4096;
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1000, 1000, 1024);
+    if (executor == nullptr) return TEST_FAILURE;
+
+    auto finalized = flow(executor)
+        .for_each(GenN{})
+        .transform(TidU64{})
+        .filter(DropAll{})
+        .aggregate(PassU64{})
+        .transform(SizeVectorU64{})
+        .finalize_with_result();
+    auto handle = finalized.submit(N);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t value = handle.get();
+    bool success = (value == 0ULL);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
 // Test: Create a simple flow with aggregate
 int test_aggregate_simple() {
     printf("\n=== Testing Simple Aggregate ===\n");

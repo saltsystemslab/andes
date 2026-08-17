@@ -121,6 +121,34 @@ struct GetOneU64 {
     __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t start) const { return wrap((uint64_t)1); }
 };
 
+// Transform each of the N for_each children to its 0-based index (get_task_id()
+// is the child index, as the small-N sum/min tests above rely on). Gives a
+// range [0, N) so min/max/sum have known closed-form answers through the typed
+// reduce path.
+struct GetTidValU64 {
+    template<typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t start) const {
+        return wrap((uint64_t)ctx.get_task_id());
+    }
+};
+struct GetOneFloat {
+    template<typename Ctx>
+    __device__ CudaTuple<float> operator()(Ctx& ctx, uint64_t start) const { return wrap(1.0f); }
+};
+
+struct MinReducerU64 {
+    __host__ __device__ static uint64_t identity() { return UINT64_MAX; }
+    __device__ static uint64_t combine(uint64_t a, uint64_t b) { return a < b ? a : b; }
+    __device__ static void commit(uint64_t* acc, uint64_t v) {
+        atomicMin((unsigned long long*)acc, (unsigned long long)v);
+    }
+};
+struct SumReducerFloat {
+    __host__ __device__ static float identity() { return 0.0f; }
+    __device__ static float combine(float a, float b) { return a + b; }
+    __device__ static void commit(float* acc, float v) { atomicAdd(acc, v); }
+};
+
 // Reduce 100000 elements (>> 256) through a transform->reduce chain, forcing the
 // typed_reduce_kernel fast path. The existing reduce tests only reduce 10
 // elements (below the threshold) and so never exercise the typed kernel; this
@@ -152,6 +180,86 @@ int test_large_reduce_typed_path() {
     uint64_t value = handle.get();
     bool success = (value == 100000ULL);
 
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Shared large-N (>256) config so the reduce dispatches via typed_reduce_kernel.
+// N=100000 values in range [0, N).
+static constexpr uint64_t kTypedPathN = 100000;
+
+int test_large_reduce_typed_min_u64() {
+    ensure_reducer_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(20, 100, 64, 256);
+    if (executor == nullptr) return TEST_FAILURE;
+    auto finalized = flow(executor)
+        .for_each(GenerateLargeRange{})
+        .transform(GetTidValU64{})
+        .reduce(ReducerWrapper<MinReducerU64>{})
+        .finalize_with_result();
+    auto handle = finalized.submit((uint64_t)0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t value = handle.get();
+    bool success = (value == 0ULL);  // min of [0, N)
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_large_reduce_typed_max_u64() {
+    ensure_reducer_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(20, 100, 64, 256);
+    if (executor == nullptr) return TEST_FAILURE;
+    auto finalized = flow(executor)
+        .for_each(GenerateLargeRange{})
+        .transform(GetTidValU64{})
+        .reduce(ReducerWrapper<MaxReducerUint64>{})
+        .finalize_with_result();
+    auto handle = finalized.submit((uint64_t)0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t value = handle.get();
+    bool success = (value == kTypedPathN - 1);  // max of [0, N) = N-1
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_large_reduce_typed_sum_u64_tids() {
+    ensure_reducer_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(20, 100, 64, 256);
+    if (executor == nullptr) return TEST_FAILURE;
+    auto finalized = flow(executor)
+        .for_each(GenerateLargeRange{})
+        .transform(GetTidValU64{})
+        .reduce(ReducerWrapper<SumReducerUint64>{})
+        .finalize_with_result();
+    auto handle = finalized.submit((uint64_t)0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t value = handle.get();
+    // sum of [0, N) = N*(N-1)/2
+    const uint64_t expected = kTypedPathN * (kTypedPathN - 1) / 2;
+    bool success = (value == expected);
+    TestExecutor::free_on_device(executor);
+    return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_large_reduce_typed_sum_float() {
+    ensure_reducer_allocator_initialized();
+    TestExecutor* executor = TestExecutor::generate_on_device(20, 100, 64, 256);
+    if (executor == nullptr) return TEST_FAILURE;
+    auto finalized = flow(executor)
+        .for_each(GenerateLargeRange{})
+        .transform(GetOneFloat{})
+        .reduce(ReducerWrapper<SumReducerFloat>{})
+        .finalize_with_result();
+    auto handle = finalized.submit((uint64_t)0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    float value = handle.get();
+    // Sum of N ones. N < 2^24, so every partial sum is exactly representable
+    // and the result is order-independent — an exact float count.
+    bool success = (fabsf(value - (float)kTypedPathN) < 0.5f);
     TestExecutor::free_on_device(executor);
     return success ? TEST_SUCCESS : TEST_FAILURE;
 }

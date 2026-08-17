@@ -43,6 +43,17 @@ TEST(AggregateTest, TwoAggregates) {
     EXPECT_EQ(test_aggregate_two_aggregates(), TEST_SUCCESS);
 }
 
+// Verify the aggregated *contents*, not just that execution completed: the sum
+// of the collected multiset must equal the closed form for inputs [0, N).
+TEST(AggregateTest, ElementIdentity) {
+    EXPECT_EQ(test_aggregate_element_identity(), TEST_SUCCESS);
+}
+
+// Empty input (filter drops everything) must yield a size-0 vector, no crash.
+TEST(AggregateTest, EmptyInput) {
+    EXPECT_EQ(test_aggregate_empty_input(), TEST_SUCCESS);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

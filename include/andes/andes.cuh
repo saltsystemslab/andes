@@ -16,4 +16,8 @@
 
 // Operations
 #include <andes/operations/reducer_wrapper.cuh>
+// Canned reducers (sum_reducer/min_reducer/max_reducer) and make_reducer(),
+// which the .reduce() error messages and README recommend by name. Included
+// here so `#include <andes/andes.cuh>` alone resolves them.
+#include <andes/operations/lambda_reducer.cuh>
 #include <andes/utils/local_vector.cuh>

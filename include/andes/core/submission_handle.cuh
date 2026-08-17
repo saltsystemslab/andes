@@ -391,16 +391,16 @@ template<typename... ResultTypes>
 struct FinishFuture {
     template<typename Context>
     __device__ CudaTuple<> operator()(Context& ctx, const ResultTypes&... results) const {
-        printf("FinishFuture called with %lu result(s)\n", sizeof...(ResultTypes));
         // Get future pointer from task metadata (last slot)
         auto* future = static_cast<DeviceFuture<ResultTypes...>*>(ctx.metadata());
-        printf("Future pointer from metadata: %p\n", future);
         if (future != nullptr) {
             future->set(CudaTuple<ResultTypes...>(results...));
-            printf("Future set successfully\n");
-        } else {
-            printf("WARNING: Future pointer is null!\n");
         }
+#ifdef ANDES_DEBUG
+        else {
+            printf("WARNING: FinishFuture: future pointer is null!\n");
+        }
+#endif
         return CudaTuple<>();
     }
 };

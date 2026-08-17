@@ -3490,16 +3490,20 @@ public:
                 // SET_TABLE_SIZE: Call lambda to get capacity, allocate metadata, and store it
                 auto dims_result = current_args.apply_with_context(holder.lambda, ctx);
                 uint64_t capacity = dims_result.dimensions[0];
-                
+
+#ifdef ANDES_DEBUG
                 printf("SET_TABLE_SIZE: tid=%llu capacity=%llu\n", ctx.get_task_id(), capacity);
-                
+#endif
+
                 // Allocate and store capacity metadata
                 void* meta_mem = andes::global_malloc(sizeof(TableCapacityMetadata));
                 auto* meta = new(meta_mem) TableCapacityMetadata(capacity);
                 ctx.current_task->reducer_ptr = meta;
-                
+
+#ifdef ANDES_DEBUG
                 printf("SET_TABLE_SIZE: tid=%llu stored metadata at %p\n", ctx.get_task_id(), meta);
-                
+#endif
+
                 // Pass through args unchanged
                 return current_args;
             }

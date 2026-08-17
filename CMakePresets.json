@@ -57,6 +57,16 @@
         "CMAKE_BUILD_TYPE": "Release",
         "ANDES_STATS": "ON"
       }
+    },
+    {
+      "name": "autotune",
+      "displayName": "Release + JIT autotune",
+      "description": "Release build with ANDES_AUTOTUNE so .submit_autotune() JIT-compiles and sweeps kernel-config variants. (Autotune is on by default; this preset makes the intent explicit.)",
+      "binaryDir": "${sourceDir}/build/autotune",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANDES_AUTOTUNE": "ON"
+      }
     }
   ],
   "buildPresets": [

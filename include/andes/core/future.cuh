@@ -123,8 +123,10 @@ struct FutureBase {
 #else
     actual_completions++;
 #endif
+#ifdef ANDES_DEBUG
     printf("Future %p: Completion %u/%u\n", this, actual_completions,
            expected_completions);
+#endif
   }
 
   /**
@@ -134,7 +136,9 @@ struct FutureBase {
    */
   __host__ __device__ void set_expected_completions(uint32_t count) {
     expected_completions = count;
+#ifdef ANDES_DEBUG
     printf("Future %p: Expecting %u completions\n", this, count);
+#endif
   }
 
   FutureBase(const FutureBase& other) = default;

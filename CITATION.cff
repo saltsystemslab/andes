@@ -1,0 +1,41 @@
+# This CITATION.cff makes GitHub show a "Cite this repository" widget and gives
+# users canonical citation metadata. FINALIZE the REPLACE-marked fields with the
+# paper's real title, author list, year, and DOI/arXiv ID before the public
+# launch.
+cff-version: 1.2.0
+message: "If you use Andes in your research, please cite both the software and the paper below."
+title: "Andes: Device-Side Task Graph Construction for GPUs"
+abstract: >-
+  Andes is a header-only CUDA C++20 library for device-side task graph
+  construction. Tasks spawn new tasks directly on the GPU — subflows nest
+  arbitrarily, transforms and filters fuse automatically, and the executor runs
+  entirely on-device until all work drains.
+type: software
+authors:
+  # REPLACE: list the real authors, in order.
+  - family-names: "REPLACE-Family"
+    given-names: "REPLACE-Given"
+    affiliation: "Salt Systems Lab, Northeastern University"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"
+repository-code: "https://github.com/SaltSystemsLab/andes"
+license: BSD-3-Clause
+version: "1.0.0"           # REPLACE with the tagged release version at launch
+date-released: "2026-01-01" # REPLACE with the release date
+keywords:
+  - GPU
+  - CUDA
+  - task graph
+  - dynamic parallelism
+  - device-side scheduling
+# Uncomment and fill in once the paper is published, so `preferred-citation`
+# points tooling at the paper rather than the software entry.
+# preferred-citation:
+#   type: conference-paper   # or article / proceedings
+#   title: "REPLACE with paper title"
+#   authors:
+#     - family-names: "REPLACE-Family"
+#       given-names: "REPLACE-Given"
+#   year: 2026
+#   collection-title: "REPLACE with venue / proceedings"
+#   doi: "REPLACE with DOI"
+#   url: "REPLACE with arXiv / publisher URL"

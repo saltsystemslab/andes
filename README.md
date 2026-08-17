@@ -89,10 +89,13 @@ The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are f
 - **filter** — Keep values matching predicates
 - **reduce** — Parallel reduction with a simplified wrapper API
 - **aggregate** — Collect values into device vectors
+- **aggregate_by_key** — Group values into an on-device hash table
 - **for_each** — Dynamic parallel task spawning
+- **recurse** — Self-referential task submission for divide-and-conquer (with `.saturate<W>()` auto-coarsening)
 - **subflow** — Nested asynchronous flows
 - **device_subflow** — Construct and launch flows entirely on-device
 - **while_loop** — Conditional iteration on device
+- **wave / frontier / multi_wave** — Bulk-synchronous frontier expansion for graph and search workloads
 - **block/tile** — Cooperative thread group control
 
 ### System Capabilities
@@ -112,6 +115,7 @@ The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are f
 - CUDA 12.8 or later
 - CMake 3.18+
 - C++20 compatible host compiler
+- Python 3 (build tooling + autotune JIT driver)
 - NVIDIA GPU with compute capability 7.0+
 
 ### Build
@@ -189,6 +193,8 @@ The repo ships a `CMakePresets.json` with the configurations you actually want:
 | `dev-debug` | Debug build + `-G -g` + `ANDES_DEBUG` assertions |
 | `dev-sanitizer` | Debug + `ANDES_POISON` + `ANDES_TRACK_ALLOCS` for memory bug hunts |
 | `release-profile` | Release + `-lineinfo` + ptxas register reporting |
+| `stats` | Release + `ANDES_STATS` per-round task/timing stats |
+| `autotune` | Release + `ANDES_AUTOTUNE` JIT config sweeps |
 
 ```bash
 cmake --preset dev-debug
@@ -270,6 +276,22 @@ Andes is designed for algorithms with irregular or data-dependent parallelism:
 ## Contributing
 
 Andes is under active development and not currently accepting external contributions. For questions or bug reports, please open an issue on GitHub.
+
+## Citation
+
+If you use Andes in academic work, please cite it. Machine-readable metadata is
+in [`CITATION.cff`](CITATION.cff) (GitHub renders a "Cite this repository"
+button from it). Once the paper is published, cite the paper:
+
+```bibtex
+@misc{andes,
+  title        = {Andes: Device-Side Task Graph Construction for GPUs},
+  author       = {REPLACE with author list},
+  year         = {2026},
+  howpublished = {\url{https://github.com/SaltSystemsLab/andes}},
+  note         = {REPLACE with paper venue / arXiv ID when available}
+}
+```
 
 ## License
 

@@ -992,6 +992,18 @@ public:
 
     __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
 
+        // Guard: the device allocator must be initialized before an executor is
+        // built. Without it, device-side task allocation dereferences a null
+        // allocator at launch and crashes with an opaque illegal-address error.
+        // Fail here with an actionable message instead.
+        if (andes::global_gallatin_singleton::read_instance() == nullptr) {
+            fprintf(stderr,
+                "[andes] ERROR: Executor built before the device allocator is "
+                "initialized. Create an `andes::scoped_runtime` (or call "
+                "init_global_allocator / andes_init) before building an executor.\n");
+            return nullptr;
+        }
+
         my_type * host_version = gpu_error::get_host_version();
 
         host_version->memory_pool = andesMemPool<Task>::generate_on_device(blocks_in_pool, slots_per_block);

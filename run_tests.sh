@@ -92,6 +92,7 @@ TEST_TARGETS=(
     "dynamic_hash_table_tests"
     "singleton_multi_tu_tests"
     "memory_safety_tests"
+    "memory_safety_trap_tests"
     "inline_optimization_tests"
     "traceflow_access_tests"
     "lambda_diagnostics_tests"

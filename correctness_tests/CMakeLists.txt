@@ -71,11 +71,12 @@ ConfigureTestExecutable(flow_chain_tests
     ${WRAPPER_DIR}/andes_flow_wrapper_2.cu
     ${GALLATIN_SRC})
 
-# multi_queue_tests disabled — multi_queue_wrapper.cu is #if 0'd out (spec changing)
-# ConfigureTestExecutable(multi_queue_tests
-#     "${CMAKE_CURRENT_SOURCE_DIR}/multi_queue_tests.cpp"
-#     "${CMAKE_CURRENT_BINARY_DIR}"
-#     ${WRAPPER_DIR}/multi_queue_wrapper.cu)
+# multi_queue_tests re-enabled — MultiQueue is the executor's per-step queue and
+# its API has stabilized (the wrapper's #if 0 is removed).
+ConfigureTestExecutable(multi_queue_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/multi_queue_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/multi_queue_wrapper.cu)
 
 ConfigureTestExecutable(task_executor_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/task_executor_tests.cpp"
@@ -455,6 +456,7 @@ set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 add_custom_target(all_tests)
 
 gtest_discover_tests(flow_chain_tests)
+gtest_discover_tests(multi_queue_tests)
 gtest_discover_tests(task_executor_tests)
 gtest_discover_tests(smem_allocator_tests)
 gtest_discover_tests(task_queue_tests)
@@ -502,6 +504,7 @@ gtest_discover_tests(lambda_coverage_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
+    multi_queue_tests
     task_executor_tests
     smem_allocator_tests
     task_queue_tests

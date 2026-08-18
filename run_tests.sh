@@ -62,6 +62,7 @@ echo -e "${YELLOW}Building tests...${NC}"
 # Build only the test targets
 TEST_TARGETS=(
     "flow_chain_tests"
+    "multi_queue_tests"
     "task_executor_tests"
     "task_queue_tests"
     "for_each_tests"

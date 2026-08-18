@@ -314,3 +314,51 @@ if (BUILD_DOCS)
 endif(BUILD_DOCS)
 
 
+# ------------------------------------------------------------------------------
+# Optional install + find_package(andes) support.
+#
+# OFF for non-top-level builds so FetchContent/add_subdirectory consumers are
+# unaffected. andes and ALL its dependencies (gpu_error, gallatin, argparse) are
+# header-only, so instead of install(EXPORT) — which would require exporting the
+# CPM-fetched dependency targets that have no coordinated export set — we install
+# the combined header tree and ship a small hand-written config that defines the
+# andes::andes imported target. A consumer then does:
+#
+#     find_package(andes REQUIRED)
+#     target_link_libraries(my_target PRIVATE andes::andes)
+#
+option(ANDES_INSTALL "Generate install rules and a find_package(andes) config" ${PROJECT_IS_TOP_LEVEL})
+if(ANDES_INSTALL)
+  include(GNUInstallDirs)
+  include(CMakePackageConfigHelpers)
+
+  # andes' own headers + its header-only dependencies, merged into one include
+  # tree (roots: andes/, gpu_error/, gallatin/, argparse/).
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/gpu_error/include/
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  if(gallatin_SOURCE_DIR AND EXISTS "${gallatin_SOURCE_DIR}/include")
+    install(DIRECTORY ${gallatin_SOURCE_DIR}/include/
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  endif()
+  if(argparse_SOURCE_DIR AND EXISTS "${argparse_SOURCE_DIR}/include")
+    install(DIRECTORY ${argparse_SOURCE_DIR}/include/
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  endif()
+
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/andes-config-version.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+  configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/andes-config.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/andes-config.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/andes)
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/andes-config.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/andes-config-version.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/andes)
+endif()
+
+

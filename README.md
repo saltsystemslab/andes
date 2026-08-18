@@ -8,38 +8,6 @@
 
 **A library for recursive, on-the-fly task graph construction on GPUs.**
 
-## Nightly benchmark results
-
-Regenerated every night on the SaltSystemsLab cluster (RTX 6000 Pro / d4067)
-and refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
-
-### Per-operator throughput
-<!--neu-ci:per_op start-->
-| op | n | melems_per_s |
-| --- | --- | --- |
-| transform | 2000000 | 1507.79 |
-| filter | 2000000 | 1508.02 |
-| reduce | 2000000 | 1508.54 |
-| aggregate | 2000000 | 290.95 |
-
-_updated 2026-07-31 16:19 UTC_
-<!--neu-ci:per_op end-->
-
-### Throughput scaling — `for_each → transform → reduce`
-<!--neu-ci:throughput_scaling start-->
-![throughput_scaling](results/throughput_scaling.png)
-
-_updated 2026-07-31 16:19 UTC_
-<!--neu-ci:throughput_scaling end-->
-
-### Device-side task spawn throughput
-<!--neu-ci:spawn_throughput start-->
-![spawn_throughput](results/spawn_throughput.png)
-
-_updated 2026-07-31 16:19 UTC_
-<!--neu-ci:spawn_throughput end-->
-
-
 Andes brings functional programming patterns to GPU computing. You describe a pipeline on the host like any task-graph framework — but Andes can also grow that graph at runtime: tasks discover and spawn new work on the fly, directly on the device, without returning to the CPU.
 
 ## Why Andes?
@@ -80,6 +48,37 @@ exec->launch_tasks();
 ```
 
 The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are fused where possible. The executor processes everything in rounds on the GPU — `launch_tasks()` is the only host call. When `rt` falls out of scope, the executor and the Gallatin pool are released in that order.
+
+## Nightly benchmark results
+
+Regenerated every night on the SaltSystemsLab cluster (RTX 6000 Pro / d4067)
+and refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
+
+### Per-operator throughput
+<!--neu-ci:per_op start-->
+| op | n | melems_per_s |
+| --- | --- | --- |
+| transform | 2000000 | 1507.79 |
+| filter | 2000000 | 1508.02 |
+| reduce | 2000000 | 1508.54 |
+| aggregate | 2000000 | 290.95 |
+
+_updated 2026-07-31 16:19 UTC_
+<!--neu-ci:per_op end-->
+
+### Throughput scaling — `for_each → transform → reduce`
+<!--neu-ci:throughput_scaling start-->
+![throughput_scaling](results/throughput_scaling.png)
+
+_updated 2026-07-31 16:19 UTC_
+<!--neu-ci:throughput_scaling end-->
+
+### Device-side task spawn throughput
+<!--neu-ci:spawn_throughput start-->
+![spawn_throughput](results/spawn_throughput.png)
+
+_updated 2026-07-31 16:19 UTC_
+<!--neu-ci:spawn_throughput end-->
 
 ## Features
 
@@ -257,7 +256,7 @@ andes/
 │   └── utils/             # Tuples, allocators, assertions
 ├── examples/              # Runnable single-file examples
 ├── correctness_tests/     # GTest suite
-├── debug/                 # Memory-safety demo programs
+├── debug/                 # Memory-safety demo + internal repros/probes
 ├── demos/                 # Larger benchmark and demo programs
 ├── scripts/               # Autotuner, CI helpers
 └── docs/                  # MkDocs documentation source

@@ -40,6 +40,9 @@ int test_autotune_fingerprint_distinguishes_bounds();
 // picks winner. Slow (multi-second) — gtest body should GTEST_SKIP unless
 // the user opts in via ANDES_AUTOTUNE_E2E=1.
 int test_autotune_e2e_basic_sweep();
+// Two-axis E2E sweeps: submit_autotune_full (cartesian) and _linear (per-axis).
+int test_autotune_e2e_full_sweep();
+int test_autotune_e2e_linear_sweep();
 
 // ── Sanitizer touch (always-run GPU test) ───────────────────────────────
 // Launches a trivial no-op kernel so a compute-sanitizer run of this binary

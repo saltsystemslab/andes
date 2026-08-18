@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file block_scan.cuh
  * @brief Block-wide (task-team-wide) prefix scan primitives.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file framework_registry.cuh
  * @brief Lifetime-tracked registry for framework-internal allocations

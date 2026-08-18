@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file fusion.cuh
  * @brief Task fusion for combining operations into single GPU kernels

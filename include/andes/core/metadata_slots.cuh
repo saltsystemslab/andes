@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file metadata_slots.cuh
  * @brief Compile-time metadata slot assignment for operations

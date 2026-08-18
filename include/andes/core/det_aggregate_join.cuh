@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file det_aggregate_join.cuh
  * @brief Cascade primitives for `deterministic_aggregate` Phase 3.

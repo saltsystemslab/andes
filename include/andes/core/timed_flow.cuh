@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file timed_flow.cuh
  * @brief `.with_timer(name)` — host-side cudaEvent timing wrapper for flows.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file reducer_wrapper.cuh
  * @brief Reducer wrapper — user provides identity + combine + commit.

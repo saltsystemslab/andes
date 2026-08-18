@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file frontier.cuh
  * @brief Double-buffered frontier operation for high-throughput recursive patterns

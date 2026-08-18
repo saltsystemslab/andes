@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file dynamic_hash_table.cuh
  * @brief GPU double-hashing table with automatic on-device resize via Andes recurse().

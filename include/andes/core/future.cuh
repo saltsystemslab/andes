@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file future.cuh
  * @brief Future types for asynchronous task coordination and result handling

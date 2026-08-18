@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef ANDES_STATS_CUH
 #define ANDES_STATS_CUH
 

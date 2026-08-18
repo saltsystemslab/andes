@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef andes_MULTI_QUEUE_CUH
 #include <andes/utils/andes_assert.cuh>
 #define andes_MULTI_QUEUE_CUH

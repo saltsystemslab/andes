@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file flow_types.cuh
  * @brief Compile-time type computation for flow chains

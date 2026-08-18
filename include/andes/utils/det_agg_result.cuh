@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file det_agg_result.cuh
  * @brief Flat-buffer result type for deterministic_aggregate.

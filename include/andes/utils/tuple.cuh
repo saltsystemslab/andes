@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file tuple.cuh
  * @brief GPU-compatible tuple implementation for andes

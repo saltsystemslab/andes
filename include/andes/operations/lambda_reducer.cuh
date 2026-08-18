@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file lambda_reducer.cuh
  * @brief Build a reducer from captureless device lambdas — no struct boilerplate.

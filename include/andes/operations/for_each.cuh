@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file for_each.cuh
  * @brief Parallel iteration operation for flows

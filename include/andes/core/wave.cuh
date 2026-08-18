@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file wave.cuh
  * @brief Self-relaunching wavefront with light and sync selector modes

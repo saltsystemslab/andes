@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 // Monad traits for the Andes Flow.
 //
 // Two trait layers:

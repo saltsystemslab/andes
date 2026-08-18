@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file type_annotation.cuh
  * @brief Type deduction helpers for flow operations

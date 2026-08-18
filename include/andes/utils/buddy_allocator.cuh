@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file buddy_allocator.cuh
  * @brief Device-side buddy allocator (toy implementation for benchmarking)

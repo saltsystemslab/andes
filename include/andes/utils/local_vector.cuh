@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file local_vector.cuh
  * @brief Thread-local dynamic vector using context smem allocator

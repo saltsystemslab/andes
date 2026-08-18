@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef ANDES_RECURSE_TASK_CUH
 #define ANDES_RECURSE_TASK_CUH
 

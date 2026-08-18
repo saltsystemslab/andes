@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file task_base.cuh
  * @brief Base class for all GPU tasks with dynamic dispatch support

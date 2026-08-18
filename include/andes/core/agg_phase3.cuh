@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file agg_phase3.cuh
  * @brief Phase 3 cascade data structures for `deterministic_aggregate`.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file reduce.cuh
  * @brief Parallel reduction operation support

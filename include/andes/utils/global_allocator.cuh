@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file global_allocator.cuh
  * @brief Global GPU memory allocator with optional poisoning + leak tracking.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 // JIT autotune driver for andes flows.
 //
 // Spawns nvcc as a subprocess at runtime to compile per-variant cubins, then

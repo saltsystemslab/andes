@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file agg_phase3_join.cuh
  * @brief Phase 1 cascade + Phase 2 per-level materialize + Phase 3 epilogue

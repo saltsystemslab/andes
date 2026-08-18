@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file det_reduce_view.cuh
  * @brief Per-spawn-site view array for deterministic_reduce.

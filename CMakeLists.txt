@@ -155,18 +155,27 @@ if(ANDES_AUTOTUNE)
     #      CONSUMING target at use time, not against andes itself — this is
     #      what makes the driver see e.g. -I/path/to/gallatin even if andes
     #      didn't declare that dir.
-    #   2. The CUDA arch to compile variants for. Pick the first arch from
-    #      CMAKE_CUDA_ARCHITECTURES and format it as `sm_NNN`.
+    #   2. The CUDA arch to compile variants for. Use GPU_ARCHS — the arch the
+    #      project actually builds for (targets get CUDA_ARCHITECTURES from it).
+    #      CMAKE_CUDA_ARCHITECTURES is NOT set globally here, so keying off it
+    #      left ANDES_AUTOTUNE_ARCH undefined and the JIT fell back to the wrong
+    #      hardcoded default (sm_120) — every variant then failed to compile.
+    #      Format the first entry as `sm_NNN`.
     # `|` separator avoids CMake's `;`-as-list-separator interpretation and
     # also stays out of trouble with shell parsing. The cuh splits on `|`.
     target_compile_definitions(andes INTERFACE
         "ANDES_AUTOTUNE_INCLUDES=\"$<JOIN:$<TARGET_PROPERTY:INCLUDE_DIRECTORIES>,|>\""
     )
-    if(CMAKE_CUDA_ARCHITECTURES)
-        list(GET CMAKE_CUDA_ARCHITECTURES 0 _andes_first_arch)
+    set(_andes_at_archs "${GPU_ARCHS}")
+    if(NOT _andes_at_archs AND CMAKE_CUDA_ARCHITECTURES)
+        set(_andes_at_archs "${CMAKE_CUDA_ARCHITECTURES}")
+    endif()
+    if(_andes_at_archs)
+        list(GET _andes_at_archs 0 _andes_first_arch)
         target_compile_definitions(andes INTERFACE
             "ANDES_AUTOTUNE_ARCH=\"sm_${_andes_first_arch}\""
         )
+        message(STATUS "Autotune JIT arch: sm_${_andes_first_arch}")
     endif()
 endif()
 

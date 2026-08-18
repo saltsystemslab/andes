@@ -289,6 +289,25 @@ __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t seed, bo
   // call wins; later calls are no-ops.
   if (global_gallatin_singleton::read_instance() != nullptr) return;
 
+  // Fail loudly if the pool can't fit. Gallatin reserves the entire pool up
+  // front, and an over-large request can hang inside the allocator rather than
+  // return an error — so report it clearly here and leave the singleton null
+  // (the Executor build guard reports the uninitialized allocator too).
+  {
+    size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && num_bytes > free_bytes) {
+      fprintf(stderr,
+        "[andes] ERROR: requested a %.2f GiB device pool but only %.2f GiB of "
+        "%.2f GiB is free on the GPU. Gallatin reserves the whole pool up front; "
+        "pass a smaller size, e.g. `andes::scoped_runtime rt(<bytes>);` (the "
+        "allocator still needs a multi-GiB pool to function).\n",
+        num_bytes   / (double)(1ULL << 30),
+        free_bytes  / (double)(1ULL << 30),
+        total_bytes / (double)(1ULL << 30));
+      return;
+    }
+  }
+
   printf("Init Gallatin\n");
   // Upstream gallatin (origin/main) dropped the seed parameter;
   // keep the wrapper signature stable but ignore it internally.

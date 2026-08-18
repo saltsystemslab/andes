@@ -2,7 +2,7 @@
  * @file scoped_runtime.cuh
  * @brief RAII guard for the Andes runtime — Gallatin allocator + executors.
  *
- *   andes::scoped_runtime rt;                             // 16 GiB device pool by default
+ *   andes::scoped_runtime rt;                             // pool auto-sized to the GPU's free memory
  *   auto* exec = andes::Executor<>::builder().build();   // auto-registered
  *   // ... work ...
  *   // destructor frees executors in reverse order, then the Gallatin pool
@@ -23,23 +23,57 @@
 #define ANDES_SCOPED_RUNTIME_CUH
 
 #include <andes/utils/global_allocator.cuh>
+#include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace andes {
 
+/// Minimum device pool the Gallatin allocator needs to function. Below a
+/// multi-GiB pool it fails to satisfy allocations, so we never auto-size under
+/// this floor.
+inline constexpr uint64_t ANDES_MIN_POOL_BYTES = 8ULL << 30;   // 8 GiB
+
+/// Choose a device-pool size scaled to the GPU actually present, rather than a
+/// fixed constant that OOMs small cards and under-uses large ones. Reads the
+/// GPU's *free* memory via cudaMemGetInfo and reserves ~75% of it (after a
+/// small headroom for the CUDA context and the executor's own buffers), clamped
+/// to [ANDES_MIN_POOL_BYTES, cap]. The cap keeps a bare `scoped_runtime rt;`
+/// from reserving a whole large/shared GPU (e.g. an 80–140 GiB datacenter card)
+/// and bounds the up-front pool zeroing cost. Pass an explicit `pool_bytes` to
+/// override in either direction. Because it reads *free* memory, it naturally
+/// accounts for other processes already resident on a shared GPU.
+__host__ inline uint64_t autosize_pool_bytes() {
+    constexpr uint64_t kCap     = 64ULL << 30;   // don't auto-grab more than 64 GiB
+    constexpr uint64_t kReserve = 2ULL  << 30;   // headroom: CUDA ctx + executor buffers
+
+    size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes == 0) {
+        // Can't query the device (no GPU / driver issue) — fall back to the
+        // floor; init_global_allocator will report clearly if even that can't fit.
+        return ANDES_MIN_POOL_BYTES;
+    }
+    uint64_t usable = (free_bytes > kReserve) ? (uint64_t)free_bytes - kReserve : 0;
+    uint64_t target = usable - usable / 4;       // ~75% of (free - reserve)
+    if (target < ANDES_MIN_POOL_BYTES) target = ANDES_MIN_POOL_BYTES;
+    if (target > kCap)                 target = kCap;
+    return target;
+}
+
 class scoped_runtime {
 public:
     /// Initialize the global Gallatin allocator with a `pool_bytes` device pool.
-    /// @param pool_bytes  Bytes to reserve in the device pool. Defaults to 16 GiB,
-    ///                    sized so a bare `scoped_runtime rt;` covers most workloads
-    ///                    out of the box (above the ~8 GiB Gallatin floor, with
-    ///                    headroom for large reductions / spawn-heavy graphs).
-    ///                    Bump to 32ULL << 30+ for very large reductions.
+    /// @param pool_bytes  Bytes to reserve in the device pool. Defaults to a
+    ///                    value auto-sized to the GPU's free memory via
+    ///                    autosize_pool_bytes() (~75% of free, floored at the
+    ///                    ~8 GiB Gallatin minimum, capped at 64 GiB). Pass an
+    ///                    explicit value for very large reductions or to cap
+    ///                    footprint on a shared GPU.
     /// @param seed        Allocator seed. Defaults to 42 for reproducibility.
     /// @param print_info  Print init info to stdout. Off by default (matches
     ///                    test harness; demos that want startup banners can pass true).
-    __host__ explicit scoped_runtime(uint64_t pool_bytes = (16ULL << 30),
+    __host__ explicit scoped_runtime(uint64_t pool_bytes = autosize_pool_bytes(),
                                      uint64_t seed = 42,
                                      bool print_info = false) {
         init_global_allocator(pool_bytes, seed, print_info);

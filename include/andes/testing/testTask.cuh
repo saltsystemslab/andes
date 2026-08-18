@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef andes_TEST_CONTEXT_CUH
 #define andes_TEST_CONTEXT_CUH
 

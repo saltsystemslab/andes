@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file finalized_flow.cuh
  * @brief Finalized flow execution with submission and result handling

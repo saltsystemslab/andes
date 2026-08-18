@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file dummy_context.cuh
  * @brief Dummy context for compile-time type deduction

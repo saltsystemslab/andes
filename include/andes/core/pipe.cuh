@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file pipe.cuh
  * @brief `|` pipelining for flow operators.

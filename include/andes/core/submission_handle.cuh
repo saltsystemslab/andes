@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file submission_handle.cuh
  * @brief Handle for submitted flow executions with result retrieval

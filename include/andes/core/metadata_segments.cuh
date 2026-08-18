@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file metadata_segments.cuh
  * @brief Segmentation of holder chains for metadata management

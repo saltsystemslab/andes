@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file agg_phase1_join.cuh
  * @brief Lock-free finalize for Phase 1 stride-1 flat

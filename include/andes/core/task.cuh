@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file task.cuh
  * @brief GPU task implementation for flow execution

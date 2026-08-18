@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef andes_TASKING_VECTOR_CUH
 #define andes_TASKING_VECTOR_CUH
 

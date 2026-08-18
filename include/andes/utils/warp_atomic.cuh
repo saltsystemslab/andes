@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file warp_atomic.cuh
  * @brief Warp-coalesced atomic helpers.

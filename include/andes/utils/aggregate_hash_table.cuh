@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file aggregate_hash_table.cuh
  * @brief Custom double hashing table for aggregate_by_key

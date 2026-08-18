@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file agg_phase2_join.cuh
  * @brief Parallel finalize for Phase 2 (stride-1, LocalVector lambda return).

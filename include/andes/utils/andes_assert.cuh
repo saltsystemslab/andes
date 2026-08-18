@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file andes_assert.cuh
  * @brief Lightweight device-side assertion system

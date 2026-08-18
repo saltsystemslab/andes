@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file det_aggregate_view.cuh
  * @brief Per-spawn-site view array for `deterministic_aggregate`.

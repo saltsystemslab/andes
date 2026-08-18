@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file agg_tree_node.cuh
  * @brief Lock-free depth-D tree primitive for deterministic_aggregate

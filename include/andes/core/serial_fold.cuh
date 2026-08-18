@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef ANDES_SERIAL_FOLD_CUH
 #define ANDES_SERIAL_FOLD_CUH
 

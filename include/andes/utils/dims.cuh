@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file dims.cuh
  * @brief Multi-dimensional indexing for parallel operations

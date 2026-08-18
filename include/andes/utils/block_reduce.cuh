@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file block_reduce.cuh
  * @brief Block-wide (task-team-wide) tree reduction primitive.

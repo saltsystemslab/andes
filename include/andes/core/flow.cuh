@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file flow.cuh
  * @brief Core flow building and chaining functionality for GPU-accelerated functional programming

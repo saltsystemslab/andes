@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef ANDES_OPERATIONS_LOAD_CUH
 #define ANDES_OPERATIONS_LOAD_CUH
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file alloc_tracker.cuh
  * @brief Valgrind-style allocation tracker for the andes global allocator.

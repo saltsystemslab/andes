@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file lambda_diagnostics.cuh
  * @brief Compile-time diagnostics for lambdas/functors passed to Flow ops.

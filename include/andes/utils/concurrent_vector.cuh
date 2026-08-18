@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file concurrent_vector.cuh
  * @brief Thread-safe dynamic vector for GPU

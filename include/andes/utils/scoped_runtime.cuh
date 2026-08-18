@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file scoped_runtime.cuh
  * @brief RAII guard for the Andes runtime — Gallatin allocator + executors.

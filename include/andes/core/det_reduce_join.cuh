@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file det_reduce_join.cuh
  * @brief Parallel ordered fold for `deterministic_reduce`, with cascading

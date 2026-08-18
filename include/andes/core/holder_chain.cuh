@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file holder_chain.cuh
  * @brief Type-level list of operation holders for flow chains

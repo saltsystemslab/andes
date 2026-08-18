@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef ANDES_HOLDER_QUEUE
 #include <andes/utils/andes_assert.cuh>
 #define ANDES_HOLDER_QUEUE

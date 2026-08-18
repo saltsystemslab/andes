@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #ifndef andes_TASK_PATH_BASE_CUH
 #define andes_TASK_PATH_BASE_CUH
 

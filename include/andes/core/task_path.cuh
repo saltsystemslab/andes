@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file task_path.cuh
  * @brief Task execution paths and context for flow operations

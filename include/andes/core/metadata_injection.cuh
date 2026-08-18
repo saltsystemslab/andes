@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file metadata_injection.cuh
  * @brief Automatic metadata injection for operations that need it

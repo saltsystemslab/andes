@@ -58,6 +58,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <atomic>
 #include <typeinfo>
 #include <unistd.h>   // getpid — PID-namespaced autotune temp files
 #include <utility>
@@ -101,6 +102,18 @@ namespace autotune_detail {
 inline std::mutex& autotune_mutex() {
     static std::mutex m;
     return m;
+}
+
+// Process-global, monotonically increasing variant id. The JIT .so paths,
+// dlopen handles, and exported symbols are all keyed on this id. Restarting it
+// per sweep meant a later sweep reused an earlier sweep's ids: dlopen dedups by
+// path (and nothing dlcloses the leaked handles), so the second sweep silently
+// got the FIRST sweep's stale kernel for those ids — wrong results, then a crash
+// on a signature mismatch. A global counter guarantees every variant across
+// every sweep in the process gets a unique id.
+inline int next_variant_id_global() {
+    static std::atomic<int> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Resolve an opts field against an env var with a hardcoded fallback.
@@ -1096,7 +1109,7 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
                     std::printf(" -> %d  (%s)\n",
                                 (*cached)[lead->path], lead->functor_typename.c_str());
                 }
-                int variant_id = 0;
+                int variant_id = next_variant_id_global();
                 std::string src = emit_variant_source(
                     holders, *cached, exec_tn, res_tn, arg_tns,
                     ANDES_AUTOTUNE_USER_SOURCE, variant_id, /*has_result=*/true);
@@ -1238,20 +1251,23 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
         for (size_t k = 0; k < tunable.size(); ++k) {
             overrides[tunable[k]->path] = combo[k];
         }
+        // Globally-unique id so this variant's .so path / dlopen handle / symbol
+        // never collide with another sweep's in the same process.
+        const int vid = next_variant_id_global();
         std::string src = emit_variant_source(
             holders, overrides, exec_tn, res_tn, arg_tns,
-            ANDES_AUTOTUNE_USER_SOURCE, static_cast<int>(v),
+            ANDES_AUTOTUNE_USER_SOURCE, vid,
             /*has_result=*/true);
 
         sem.acquire();
         compile_futs.push_back(std::async(std::launch::async,
-            [src = std::move(src), v, &inc, &arch, &sem]() {
-                auto a = compile_only(src, static_cast<int>(v), inc, arch);
+            [src = std::move(src), vid, &inc, &arch, &sem]() {
+                auto a = compile_only(src, vid, inc, arch);
                 sem.release();
                 return a;
             }));
 
-        outcomes[v].variant_id = static_cast<int>(v);
+        outcomes[v].variant_id = vid;
         outcomes[v].combo      = combo;
     }
 
@@ -1297,7 +1313,7 @@ inline ResultT run_sweep_auto(FlowInst const&                 flow_inst,
 
         ResultT res{};
         void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
-        auto r = load_and_run<ExecutorT>(a.so_path, static_cast<int>(v), aot_exec,
+        auto r = load_and_run<ExecutorT>(a.so_path, outcomes[v].variant_id, aot_exec,
                                          pool, args_buf, &res, warmup, timed, true);
 
         bool match = true;
@@ -1445,7 +1461,7 @@ inline void run_sweep_auto_void(ExecutorT*                     aot_exec,
         if (auto cached = load_winner_cache(cache_path)) {
             if (winners_valid_for(*cached, tunable)) {
                 std::printf("[andes_autotune] cache hit — %s\n", cache_path.c_str());
-                int variant_id = 0;
+                int variant_id = next_variant_id_global();
                 std::string src = emit_variant_source(
                     holders, *cached, exec_tn, /*result_typename=*/"void",
                     arg_tns, ANDES_AUTOTUNE_USER_SOURCE, variant_id,
@@ -1475,20 +1491,26 @@ inline void run_sweep_auto_void(ExecutorT*                     aot_exec,
     std::counting_semaphore<> sem(max_par);
     std::vector<std::future<CompileArtifacts>> futs;
 
+    // Globally-unique ids per variant so .so paths / dlopen handles / symbols
+    // never collide with another sweep's in the same process (see
+    // next_variant_id_global).
+    std::vector<int> vids(combos.size());
+
     auto wall_t0 = std::chrono::steady_clock::now();
 
     for (size_t v = 0; v < combos.size(); ++v) {
         OverrideMap overrides;
         for (size_t k = 0; k < tunable.size(); ++k)
             overrides[tunable[k]->path] = combos[v][k];
+        const int vid = vids[v] = next_variant_id_global();
         std::string src = emit_variant_source(
             holders, overrides, exec_tn, /*result_typename=*/"void",
-            arg_tns, ANDES_AUTOTUNE_USER_SOURCE, static_cast<int>(v),
+            arg_tns, ANDES_AUTOTUNE_USER_SOURCE, vid,
             /*has_result=*/false);
         sem.acquire();
         futs.push_back(std::async(std::launch::async,
-            [src = std::move(src), v, &inc, &arch, &sem]() {
-                auto a = compile_only(src, static_cast<int>(v), inc, arch);
+            [src = std::move(src), vid, &inc, &arch, &sem]() {
+                auto a = compile_only(src, vid, inc, arch);
                 sem.release();
                 return a;
             }));
@@ -1514,7 +1536,7 @@ inline void run_sweep_auto_void(ExecutorT*                     aot_exec,
             continue;
         }
         void* args_buf = const_cast<void*>(static_cast<const void*>(&pack));
-        auto r = load_and_run<ExecutorT>(arts[v].so_path, (int)v, aot_exec, pool,
+        auto r = load_and_run<ExecutorT>(arts[v].so_path, vids[v], aot_exec, pool,
                                          args_buf, /*out_v=*/nullptr,
                                          warmup, timed, true);
         if (!r.ok) {
@@ -1623,7 +1645,7 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
             if (winners_valid_for(*cached, leads)) {
                 std::printf("[andes_autotune_linear] cache hit — %s\n",
                             cache_path.c_str());
-                int variant_id = 0;
+                int variant_id = next_variant_id_global();
                 std::string src = emit_variant_source(
                     holders, *cached, exec_tn, res_tn, arg_tns,
                     ANDES_AUTOTUNE_USER_SOURCE, variant_id, /*has_result=*/true);
@@ -1650,7 +1672,8 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
                 leads.size(), warmup, timed);
 
     OverrideMap winners;       // built up as each lead locks in
-    int next_variant_id = 0;   // unique id across all probes
+    // Variant ids are drawn from the process-global counter (next_variant_id_global)
+    // so probes never reuse a path/handle across sweeps.
 
     for (const HolderInfo* lead : leads) {
         auto cands = enumerate_pow2(lead->min_block, lead->max_block);
@@ -1676,7 +1699,7 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
         for (size_t ci = 0; ci < cands.size(); ++ci) {
             OverrideMap probe = winners;
             probe[lead->path] = cands[ci];
-            probe_ids[ci] = next_variant_id++;
+            probe_ids[ci] = next_variant_id_global();
             std::string src = emit_variant_source(
                 holders, probe, exec_tn, res_tn, arg_tns,
                 ANDES_AUTOTUNE_USER_SOURCE, probe_ids[ci],
@@ -1738,7 +1761,7 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
         std::printf("    %s -> %d\n",
                     fmt_path(lead->path).c_str(), winners[lead->path]);
     }
-    int final_id = next_variant_id++;
+    int final_id = next_variant_id_global();
     std::string final_src = emit_variant_source(
         holders, winners, exec_tn, res_tn, arg_tns,
         ANDES_AUTOTUNE_USER_SOURCE, final_id, /*has_result=*/true,

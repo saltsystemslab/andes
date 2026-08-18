@@ -19,6 +19,9 @@ extern "C" {
     int test_abk_with_multi_args();
     int test_abk_uint64_key_with_args();
     int test_abk_tuple_value_type();
+    int test_abk_large_n_values();
+    int test_abk_large_n_keys();
+    int test_abk_large_n_rehash_growth();  // forces on-device table resize
 }
 
 #endif // AGGREGATE_BY_KEY_WRAPPER_H

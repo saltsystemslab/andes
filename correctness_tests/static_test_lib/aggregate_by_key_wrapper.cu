@@ -180,6 +180,9 @@ int run_abk_count_keys(uint32_t expected) {
     auto result = handle.get();
     uint32_t total = result;
 
+    if (total != expected) {
+        fprintf(stderr, "[abk_count_keys] got %u distinct keys, expected %u\n", total, expected);
+    }
     TestExecutor::free_on_device(executor);
     return (total == expected) ? TEST_SUCCESS : TEST_FAILURE;
 }
@@ -228,6 +231,29 @@ int test_abk_with_filter_and_reduce() {
 // 3 unique keys, total 1000 values.
 int test_abk_high_collision() {
     return run_abk_count_values<SetCapacity<128>, SpawnN<1000>, KeyModN<3>>(1000);
+}
+
+// Large-N values: 2,000,000 items across 64 keys (capacity 128 covers the
+// keys, no resize). Exercises heavy per-key ConcurrentVector growth and value
+// counting at a scale the other tests (<=1000 values) never reached.
+int test_abk_large_n_values() {
+    return run_abk_count_values<SetCapacity<128>, SpawnN<2000000>, KeyModN<64>>(2000000);
+}
+
+// Large distinct-key count with the table sized to hold the keys (no growth
+// needed): 100,000 distinct keys through the operator, versus the prior max of
+// ~64. Exercises large-scale insertion, collision handling, and slot iteration.
+int test_abk_large_n_keys() {
+    return run_abk_count_keys<SetCapacity<262144>, SpawnN<100000>, KeyIsTid_Val1>(100000);
+}
+
+// Growth/rehash through the operator: 100,000 distinct keys inserted into a
+// table whose initial capacity (set_table_size) is only 1024, forcing
+// AggregateHashTable's on-device auto-resize to fire repeatedly. Asserts every
+// distinct key survives (all 100000 counted). Regression guard for the former
+// key-loss bug where the fixed-capacity table silently dropped keys past ~1127.
+int test_abk_large_n_rehash_growth() {
+    return run_abk_count_keys<SetCapacity<1024>, SpawnN<100000>, KeyIsTid_Val1>(100000);
 }
 
 // ============================================================================

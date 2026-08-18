@@ -71,6 +71,24 @@ TEST(AggregateByKeyTest, TupleValueType) {
     EXPECT_EQ(test_abk_tuple_value_type(), 0);
 }
 
+// Scale: 2M values across 64 keys (heavy per-key vector growth).
+TEST(AggregateByKeyTest, LargeNValues) {
+    EXPECT_EQ(test_abk_large_n_values(), 0);
+}
+
+// Scale: 100k distinct keys through the operator (table sized to hold them).
+TEST(AggregateByKeyTest, LargeNKeys) {
+    EXPECT_EQ(test_abk_large_n_keys(), 0);
+}
+
+// Growth/rehash through the operator: 100k distinct keys from an initial
+// set_table_size of 1024 forces AggregateHashTable's on-device auto-resize to
+// fire repeatedly. Regression guard for the fixed key-loss bug (the fixed-
+// capacity table previously dropped keys past ~1127 of 100000).
+TEST(AggregateByKeyTest, LargeNRehashGrowth) {
+    EXPECT_EQ(test_abk_large_n_rehash_growth(), 0);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

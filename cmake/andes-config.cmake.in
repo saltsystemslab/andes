@@ -1,0 +1,21 @@
+@PACKAGE_INIT@
+
+# Andes is header-only. Its dependencies (gpu_error, gallatin, argparse) are
+# also header-only and were installed alongside andes into the same include
+# tree, so there is nothing to find or link for them here. We still require the
+# CUDA toolkit to be present (for a clear error if it is missing) and link the
+# device-runtime library by bare name — `-lcudadevrt`, exactly as the in-tree
+# build does — which nvcc resolves without needing an imported target.
+include(CMakeFindDependencyMacro)
+find_dependency(CUDAToolkit 12.8)
+
+if(NOT TARGET andes::andes)
+  add_library(andes::andes INTERFACE IMPORTED)
+  set_target_properties(andes::andes PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@"
+    INTERFACE_COMPILE_FEATURES "cxx_std_20"
+    INTERFACE_LINK_LIBRARIES "cudadevrt"
+    INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;--expt-relaxed-constexpr;-rdc=true>")
+endif()
+
+check_required_components(andes)

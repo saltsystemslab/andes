@@ -42,6 +42,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unistd.h>   // getpid — PID-namespaced JIT temp files
 
 #include <andes/utils/global_allocator.cuh>
 
@@ -309,8 +310,17 @@ class Autotuner {
         // Each cfg gets a unique filename so concurrent autotune runs don't collide.
         std::string tag;
         for (auto& kv : cfg.params) tag += "_" + kv.first + "_" + std::to_string(kv.second);
-        const std::string src_path  = "/tmp/andes_jit_variant" + tag + ".cu";
-        const std::string cubin_path = "/tmp/andes_jit_variant" + tag + ".cubin";
+        // Per-process, TMPDIR-aware temp paths. Keying only on the config (as
+        // before) collides when two processes/users autotune the same config in
+        // world-writable /tmp on a shared machine; the PID namespaces them, and
+        // $TMPDIR is honored for clusters whose /tmp is small or per-job. Files
+        // are unlinked on every return path so runs don't leak temp files.
+        const char* tmpdir_env = std::getenv("TMPDIR");
+        const std::string tmpdir = (tmpdir_env && *tmpdir_env) ? std::string(tmpdir_env)
+                                                               : std::string("/tmp");
+        const std::string base = tmpdir + "/andes_jit_" + std::to_string((long long)getpid()) + tag;
+        const std::string src_path  = base + ".cu";
+        const std::string cubin_path = base + ".cubin";
 
         { std::ofstream f(src_path); if (!f) return {}; f << src; }
 
@@ -325,15 +335,22 @@ class Autotuner {
         int rc = std::system(cmd.str().c_str());
         if (rc != 0) {
             std::fprintf(stderr, "[autotune] nvcc rc=%d on %s\n", rc, src_path.c_str());
+            std::remove(src_path.c_str());
             return {};
         }
 
         std::ifstream cubin_file(cubin_path, std::ios::binary | std::ios::ate);
-        if (!cubin_file) return {};
+        if (!cubin_file) {
+            std::remove(src_path.c_str());
+            return {};
+        }
         const std::streamsize n = cubin_file.tellg();
         cubin_file.seekg(0);
         std::vector<char> cubin(n);
         cubin_file.read(cubin.data(), n);
+        cubin_file.close();
+        std::remove(src_path.c_str());
+        std::remove(cubin_path.c_str());
         return cubin;
     }
 

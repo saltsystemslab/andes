@@ -58,6 +58,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <typeinfo>
+#include <unistd.h>   // getpid — PID-namespaced autotune temp files
 #include <utility>
 #include <vector>
 
@@ -663,7 +664,15 @@ inline CompileArtifacts compile_only(
     const std::string& inc_flags,
     const std::string& arch)
 {
-    const std::string base  = "/tmp/andes_autotune_v" + std::to_string(variant_id);
+    // PID- and TMPDIR-namespaced so concurrent autotune runs by different
+    // processes/users on a shared machine don't collide in world-writable /tmp
+    // (variant_id only disambiguates within one process). The .so persists here
+    // until load_and_run() dlopen's it.
+    const char* tmpdir_env = std::getenv("TMPDIR");
+    const std::string tmpdir = (tmpdir_env && *tmpdir_env) ? std::string(tmpdir_env)
+                                                           : std::string("/tmp");
+    const std::string base  = tmpdir + "/andes_autotune_" + std::to_string((long long)getpid())
+                              + "_v" + std::to_string(variant_id);
     const std::string src_p = base + ".cu";
     const std::string so_p  = base + ".so";
     const std::string log_p = base + ".log";

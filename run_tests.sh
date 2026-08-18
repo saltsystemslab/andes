@@ -110,6 +110,7 @@ TEST_TARGETS=(
     "agg_tree_node_unit_tests"
     # New coverage added in this pass.
     "saturate_tests"
+    "fusion_runtime_tests"
 )
 
 # Build all test targets in parallel via umbrella target

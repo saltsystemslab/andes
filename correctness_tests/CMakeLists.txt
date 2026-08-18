@@ -206,6 +206,14 @@ ConfigureTestExecutable(saturate_tests
     ${WRAPPER_DIR}/saturate_wrapper.cu
     ${GALLATIN_SRC})
 
+# Runtime equivalence of automatic fusion (long fused chain vs. a fusion-broken
+# variant, both against a closed form).
+ConfigureTestExecutable(fusion_runtime_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/fusion_runtime_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/fusion_runtime_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(deterministic_aggregate_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_aggregate_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -456,6 +464,7 @@ gtest_discover_tests(reducer_tests)
 gtest_discover_tests(lambda_reducer_tests)
 gtest_discover_tests(deterministic_reduce_tests)
 gtest_discover_tests(saturate_tests)
+gtest_discover_tests(fusion_runtime_tests)
 gtest_discover_tests(deterministic_reduce_stability_tests)
 gtest_discover_tests(deterministic_reduce_perf_tests)
 gtest_discover_tests(deterministic_aggregate_tests)
@@ -501,6 +510,7 @@ add_dependencies(all_tests
     lambda_reducer_tests
     deterministic_reduce_tests
     saturate_tests
+    fusion_runtime_tests
     deterministic_reduce_stability_tests
     deterministic_reduce_perf_tests
     deterministic_aggregate_tests

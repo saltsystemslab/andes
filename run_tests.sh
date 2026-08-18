@@ -220,7 +220,14 @@ for test in "${TESTS[@]}"; do
         rm -f "$TEST_OUTPUT"
         echo "" | tee -a "$RESULTS_FILE"
     else
-        echo -e "${YELLOW}Warning: $test not found${NC}" | tee -a "$RESULTS_FILE"
+        # A suite listed in TEST_TARGETS with no binary means the build never
+        # produced it — e.g. it was omitted from the all_tests dependency list.
+        # Treat that as a hard failure: silently skipping a missing binary is
+        # exactly how untested suites hid before (determinism, typed-reduce).
+        echo -e "${RED}✗ $test MISSING — binary not built (is it in the all_tests deps?)${NC}" | tee -a "$RESULTS_FILE"
+        TOTAL=$((TOTAL + 1))
+        FAILED=$((FAILED + 1))
+        FAILED_TESTS+=("$test (missing binary — not built)")
     fi
 done
 

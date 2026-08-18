@@ -369,6 +369,15 @@ ConfigureTestExecutable(memory_safety_tests
     ${WRAPPER_DIR}/memory_safety_wrapper.cu
     ${GALLATIN_SRC})
 
+# Expect-abort tests: verify the poison / leak-tracker device traps actually fire
+# on corruption. The binary re-execs itself as a subprocess per trap (real work
+# only under -DANDES_POISON / -DANDES_TRACK_ALLOCS, e.g. the dev-sanitizer preset).
+ConfigureTestExecutable(memory_safety_trap_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/memory_safety_trap_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/memory_safety_trap_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(inline_optimization_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/inline_optimization_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -485,6 +494,7 @@ gtest_discover_tests(frontier_tests)
 gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
 gtest_discover_tests(memory_safety_tests)
+gtest_discover_tests(memory_safety_trap_tests)
 gtest_discover_tests(inline_optimization_tests)
 gtest_discover_tests(traceflow_access_tests)
 gtest_discover_tests(lambda_diagnostics_tests)
@@ -532,6 +542,7 @@ add_dependencies(all_tests
     dynamic_hash_table_tests
     singleton_multi_tu_tests
     memory_safety_tests
+    memory_safety_trap_tests
     inline_optimization_tests
     traceflow_access_tests
     lambda_diagnostics_tests

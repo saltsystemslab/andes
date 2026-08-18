@@ -384,3 +384,70 @@ int test_autotune_e2e_basic_sweep() {
     return TEST_SUCCESS;
 #endif
 }
+
+#ifdef ANDES_AUTOTUNE
+// Shared driver for the full/linear E2E sweeps. Two independently-tunable axes
+// (AddOne + MulTwo, each block_range<1,4>) so submit_autotune_full enumerates
+// the 3x3 cartesian product while submit_autotune_linear walks each axis once —
+// both must converge on the same (tuning-invariant) result.
+static int run_autotune_e2e_two_axis(bool linear) {
+    ensure_autotune_allocator_initialized();
+
+    std::string cache_dir = make_temp_dir(linear ? "e2elinear" : "e2efull");
+    ::setenv("ANDES_AUTOTUNE_CACHE_DIR", cache_dir.c_str(), /*overwrite=*/1);
+
+    ExecutorT* exec = ExecutorT::generate_on_device(10, 1000, 100, 64);
+    if (exec == nullptr) { std::filesystem::remove_all(cache_dir); return TEST_FAILURE; }
+
+    auto f = andes::flow(exec)
+        .for_each(at_test::GenTen{})
+        .transform(at_test::AddOne{}).block_range<1, 4>()
+        .transform(at_test::MulTwo{}).block_range<1, 4>()
+        .reduce(andes::ReducerWrapper<at_test::SumReducer>{})
+        .finalize_with_result();
+
+    const int input = 5;
+    const int expected = 10 * ((input + 1) * 2);  // 120 — tuning must not change it
+
+    int result = -1;
+    bool threw = false;
+    try {
+        andes::AutotuneOpts opts{.warmup = 0, .timed = 1};
+        result = linear ? f.submit_autotune_linear(opts, input)
+                        : f.submit_autotune_full(opts, input);
+    } catch (const std::exception& e) {
+        std::printf("run_autotune_e2e_two_axis(%s): exception: %s\n",
+                    linear ? "linear" : "full", e.what());
+        threw = true;
+    }
+
+    ExecutorT::free_on_device(exec);
+
+    bool cache_present = false;
+    for (auto& entry : std::filesystem::directory_iterator(cache_dir)) {
+        if (entry.path().extension() == ".tune") { cache_present = true; break; }
+    }
+    std::filesystem::remove_all(cache_dir);
+
+    if (threw)               return TEST_FAILURE;
+    if (result != expected)  return TEST_FAILURE;
+    if (!cache_present)       return TEST_FAILURE;
+    return TEST_SUCCESS;
+}
+#endif
+
+int test_autotune_e2e_full_sweep() {
+#ifndef ANDES_AUTOTUNE
+    return TEST_SUCCESS;
+#else
+    return run_autotune_e2e_two_axis(/*linear=*/false);
+#endif
+}
+
+int test_autotune_e2e_linear_sweep() {
+#ifndef ANDES_AUTOTUNE
+    return TEST_SUCCESS;
+#else
+    return run_autotune_e2e_two_axis(/*linear=*/true);
+#endif
+}

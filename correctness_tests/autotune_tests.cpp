@@ -70,6 +70,33 @@ TEST(AutotuneE2E, BasicSweep) {
 #endif
 }
 
+// Full cartesian sweep over two tunable axes; tuned result must match the
+// untuned closed form. Same gating/cost profile as BasicSweep.
+TEST(AutotuneE2E, FullSweep) {
+    const char* gate = std::getenv("ANDES_AUTOTUNE_E2E");
+    if (!gate || std::strcmp(gate, "1") != 0) {
+        GTEST_SKIP() << "ANDES_AUTOTUNE_E2E not set; skipping JIT sweep.";
+    }
+#ifndef ANDES_AUTOTUNE
+    GTEST_SKIP() << "Built with -DANDES_AUTOTUNE=OFF — no JIT machinery to test.";
+#else
+    EXPECT_EQ(test_autotune_e2e_full_sweep(), TEST_SUCCESS);
+#endif
+}
+
+// Linear (per-axis) sweep over the same two axes; must reach the same result.
+TEST(AutotuneE2E, LinearSweep) {
+    const char* gate = std::getenv("ANDES_AUTOTUNE_E2E");
+    if (!gate || std::strcmp(gate, "1") != 0) {
+        GTEST_SKIP() << "ANDES_AUTOTUNE_E2E not set; skipping JIT sweep.";
+    }
+#ifndef ANDES_AUTOTUNE
+    GTEST_SKIP() << "Built with -DANDES_AUTOTUNE=OFF — no JIT machinery to test.";
+#else
+    EXPECT_EQ(test_autotune_e2e_linear_sweep(), TEST_SUCCESS);
+#endif
+}
+
 // ─── Always-run GPU touch ────────────────────────────────────────────────
 // The unit tests are pure host logic and AutotuneE2E.BasicSweep skips by
 // default, so without this the binary makes zero CUDA calls — under

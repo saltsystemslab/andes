@@ -1,5 +1,6 @@
-#if 0  // DISABLED: spec is changing
-
+// Re-enabled: MultiQueue is the executor's per-step queue (task_executor.cuh
+// uses MultiQueueType queues[3]) and its API has stabilized, so these tests are
+// back in the gate.
 #include "multi_queue_wrapper.h"
 #include <andes/core/multi_queue.cuh>
 #include <cuda_runtime.h>
@@ -897,5 +898,3 @@ int test_multi_queue_memory_recycling() {
     MultiQueue<CudaTestTask>::free_on_device(mq);
     return TEST_SUCCESS;
 }
-
-#endif  // DISABLED

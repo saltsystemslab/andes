@@ -22,6 +22,7 @@ void test_typed_kernel_transform_filter_reduce(int* result);
 void test_typed_kernel_interspersed_filter_reduce(int* result);
 void test_typed_kernel_transform_close(int* result);
 void test_typed_kernel_filter_close(int* result);
+void test_typed_kernel_block_scan_close(int* result);
 
 }
 

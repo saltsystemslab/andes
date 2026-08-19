@@ -48,3 +48,11 @@ TEST_F(TypedKernelChainTests, FilterClose) {
         << "[T, F, T, CLOSE, T] — close-forward via CloseMetadata::try_finalize "
            "should yield a positive even val (filtered tasks can't claim the slot)";
 }
+
+TEST_F(TypedKernelChainTests, BlockScanClose) {
+    int result = 0;
+    test_typed_kernel_block_scan_close(&result);
+    EXPECT_EQ(result, 1)
+        << "[FOR_EACH, TRANSFORM(block<256>), CLOSE<256>] — cooperative-block "
+           "prefix-sum compaction into a sink should sum to (n/8)*16";
+}

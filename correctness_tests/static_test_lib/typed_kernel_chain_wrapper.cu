@@ -240,3 +240,101 @@ extern "C" void test_typed_kernel_filter_close(int* result) {
     *result = (got >= 2ULL && got <= N && (got & 1ULL) == 0ULL) ? 1 : 0;
     TestExecutor::free_on_device(executor);
 }
+
+// ============================================================================
+// Heavy block-cooperative close chain — reproduces the SSB "star_tile" shape:
+// a block<256> prefix-sum compaction transform terminated by close<256>. Every
+// other typed-chain test above is BlockSize=1; this is the only COOPERATIVE
+// block close chain, and it is the register/occupancy-sensitive instantiation
+// of typed_run_kernel (drives the __launch_bounds__ in task.cuh). Ends in
+// .close<256>() with no continuation — the sink array is the output.
+// ============================================================================
+
+struct HeavyCtx { const int32_t* dim; int64_t* sink; uint64_t n; uint32_t nb; };
+
+struct BlockSpawnHeavy {
+    uint32_t nb;
+    template <typename Ctx>
+    __device__ DIMS<1> operator()(Ctx&, int) const { return DIMS<1>(nb); }
+};
+
+// Load a BS-wide tile, stage1 predicate, block-exclusive-scan the survivors,
+// compact (row, carry) into shared memory, stage2 on the dense survivors, and
+// scatter into the sink. Same technique as andesdb::star_tile.
+struct HeavyScanBody {
+    const HeavyCtx* qc;
+    template <class Ctx>
+    __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, int) const {
+        const int32_t* dim = qc->dim; int64_t* sink = qc->sink;
+        const uint64_t n = qc->n; const uint32_t nb = qc->nb;
+        __shared__ int64_t s_carry[256];
+        __shared__ int32_t s_row[256];
+        __shared__ int32_t sc[256];
+        const int t = (int)ctx.get_block_rank();
+        const uint64_t block_id = ctx.get_coords()[0];
+        const uint64_t n_tiles = (n + 256 - 1) / 256;
+        for (uint64_t tile = block_id; tile < n_tiles; tile += nb) {
+            const uint64_t base = tile * 256, row = base + t;
+            int64_t carry = 0; int pred = 0;
+            if (row < n) { int32_t v = dim[row]; if (v >= 0) { carry = v; pred = 1; } }
+            sc[t] = pred; __syncthreads();
+            for (int off = 1; off < 256; off <<= 1) { int v = (t >= off) ? sc[t - off] : 0; __syncthreads(); sc[t] += v; __syncthreads(); }
+            const int total = sc[255]; const int excl = sc[t] - pred;
+            if (pred) { s_row[excl] = t; s_carry[excl] = carry; }
+            __syncthreads();
+            for (int d = t; d < total; d += 256) {
+                const uint64_t grow = base + s_row[d];
+                const int64_t key = s_carry[d] & 1023;
+                const int64_t val = (int64_t)(grow & 7) + 1;
+                if ((grow & 1) == 0) atomicAdd((unsigned long long*)&sink[key], (unsigned long long)val);
+            }
+            __syncthreads();
+        }
+        return wrap(0u);
+    }
+};
+
+__global__ void heavy_fill_dim(int32_t* dim, uint64_t n) {
+    for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < n;
+         i += (uint64_t)gridDim.x * blockDim.x)
+        dim[i] = ((i & 1ULL) == 0ULL) ? (int32_t)(i & 1023ULL) : -1;
+}
+
+// [FOR_EACH, TRANSFORM(block<256>), CLOSE<256>] — cooperative-block close chain.
+extern "C" void test_typed_kernel_block_scan_close(int* result) {
+    ensure_allocator_typed_kernel();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1'000'000, 10'000, 1024);
+
+    const uint64_t n = 1ULL << 16;   // 65536 rows (multiple of 8 -> deterministic sum)
+    const uint32_t nb = 256;
+    int32_t* dim = nullptr; int64_t* sink = nullptr;
+    cudaMalloc(&dim, n * sizeof(int32_t));
+    cudaMalloc(&sink, 1024 * sizeof(int64_t));
+    cudaMemset(sink, 0, 1024 * sizeof(int64_t));
+    heavy_fill_dim<<<256, 256>>>(dim, n);
+
+    HeavyCtx h_qc{dim, sink, n, nb};
+    HeavyCtx* d_qc = nullptr; cudaMalloc(&d_qc, sizeof(HeavyCtx));
+    cudaMemcpy(d_qc, &h_qc, sizeof(HeavyCtx), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+
+    flow(executor)
+        .for_each(BlockSpawnHeavy{nb})
+        .transform(op(HeavyScanBody{d_qc}).block<256>())
+        .close<256>()
+        .finalize()
+        .submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    // Oracle: even rows survive; sink[i%1024] += (i&7)+1. Over every 8 indices
+    // the 4 even vals {1,3,5,7} sum to 16, so total = (n/8)*16.
+    int64_t h_sink[1024];
+    cudaMemcpy(h_sink, sink, 1024 * sizeof(int64_t), cudaMemcpyDeviceToHost);
+    int64_t got = 0; for (int i = 0; i < 1024; i++) got += h_sink[i];
+    const int64_t want = (int64_t)(n / 8) * 16;
+    *result = (got == want) ? 1 : 0;
+
+    cudaFree(dim); cudaFree(sink); cudaFree(d_qc);
+    TestExecutor::free_on_device(executor);
+}

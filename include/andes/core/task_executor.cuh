@@ -21,8 +21,14 @@
 #include <andes/core/holder_queue.cuh>
 
 
+// Default per-block dynamic shared memory the executor reserves for
+// ctx.allocate(). Kept small: this smem is reserved for EVERY launch (including
+// cooperative-block kernels that only use static __shared__ and never allocate),
+// so an oversized default silently caps occupancy. Measured on the SSB star-scan
+// (sm_120): 16KB -> 1.60x the raw kernel, 8KB -> 1.45x, 4KB -> 1.06x (parity).
+// Flows that allocate more from ctx should raise it via Builder::smem_bytes().
 #ifndef EXECUTOR_SMEM_SIZE_DEFAULT
-#define EXECUTOR_SMEM_SIZE_DEFAULT 8192
+#define EXECUTOR_SMEM_SIZE_DEFAULT 4096
 #endif
 
 #ifndef ANDES_ONE_TASK_KERNEL

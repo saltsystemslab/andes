@@ -1096,8 +1096,32 @@ __device__ auto run_holder_chain_filtered(HolderChainType& holders, Ctx& ctx, Ar
     }
 }
 
+// This kernel is launched with blockDim = block_sz (= BlockSize==1 ?
+// ExecutorBlockSize : BlockSize; see launch_custom_kernel).
+//
+// __launch_bounds__ is OFF by default. Measured on the SSB star-scan (a
+// block<256> cooperative transform + close, sm_120): once the per-task
+// scaffolding was slimmed (by-value smem_allocator in LightCtx + the BS>1
+// single-task-per-block loop specialization below), ptxas's UNBOUNDED heuristic
+// produced 38 regs / 100% occupancy, whereas __launch_bounds__(256) made it
+// spend registers up to the bound's budget — 50 regs / 83% occupancy. The bound
+// is thus counterproductive on the register-sensitive heavy path (it helps only
+// a fat unbounded kernel, which the scaffolding changes eliminated).
+//
+// Escape hatch: -DANDES_TYPED_LAUNCH_BOUNDS=1 re-enables the matching bound. Use
+// it only if a large .block<N>() (N>256) chain fails to launch register-limited
+// — the bound caps registers so the wide block fits — since it otherwise costs
+// occupancy here.
+#ifndef ANDES_TYPED_LAUNCH_BOUNDS
+#define ANDES_TYPED_LAUNCH_BOUNDS 0
+#endif
 template<typename KArgs, typename ExecutorType>
-__global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
+#if ANDES_TYPED_LAUNCH_BOUNDS
+__global__ void __launch_bounds__(KArgs::block_size == 1u ? ExecutorType::ExecutorBlockSize : KArgs::block_size)
+#else
+__global__ void
+#endif
+typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, ExecutorType>;
     using HCT = typename KArgs::holder_chain_type_alias;
@@ -1122,14 +1146,26 @@ __global__ void typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
     auto local_args = kargs.args;
-    uint32_t tasks_per_cuda_block = blockDim.x / BS;
-    uint32_t local_task_id = threadIdx.x / BS;
-    uint32_t block_rank = threadIdx.x % BS;
+    // For BS>1 (a block-cooperative op) the launch pins blockDim.x == BS, so each
+    // CUDA block runs exactly ONE logical task per grid-stride step:
+    // tasks_per_cuda_block==1, local_task_id==0, block_rank==threadIdx.x, and the
+    // task is always valid. Specializing on that (compile-time) drops the div/mod,
+    // the second loop index, and the per-iteration validity branch — state that
+    // otherwise stays live across the (heavy) functor body and costs occupancy.
+    uint32_t tasks_per_cuda_block, local_task_id, block_rank;
+    if constexpr (BS > 1) {
+        tasks_per_cuda_block = 1u; local_task_id = 0u; block_rank = threadIdx.x;
+    } else {
+        tasks_per_cuda_block = blockDim.x / BS; local_task_id = threadIdx.x / BS; block_rank = threadIdx.x % BS;
+    }
 
-    for (uint64_t base = blockIdx.x * tasks_per_cuda_block; base < n_logical_tasks; base += gridDim.x * tasks_per_cuda_block) {
+    for (uint64_t base = blockIdx.x * (uint64_t)tasks_per_cuda_block; base < n_logical_tasks; base += (uint64_t)gridDim.x * tasks_per_cuda_block) {
         uint64_t logical_tid = base + local_task_id;
-        bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
-        LCtx ctx{allocator, executor, valid ? logical_tid : 0, block_rank};
+        bool valid;
+        uint64_t ctx_tid;
+        if constexpr (BS > 1) { valid = true; ctx_tid = logical_tid; }
+        else { valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block); ctx_tid = valid ? logical_tid : 0; }
+        LCtx ctx{allocator, executor, ctx_tid, block_rank};
         if (valid) {
             if constexpr (run_count == 0) {
                 // CLOSE-only group: thread 0 writes input args directly

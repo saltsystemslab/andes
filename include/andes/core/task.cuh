@@ -867,7 +867,15 @@ struct LightTileTeam {
 // way to forward defer_free to the per-executor queue.
 template<uint32_t BS, typename ExecutorType = void>
 struct LightCtx {
-    smem_allocator& alloc;
+    // Held BY VALUE, not by reference: smem_allocator is an 8-byte POD (base_off
+    // + capacity) whose only mutable state — the bump offset — lives in shared
+    // memory (shared_base()[0]), NOT in the struct. base_off/capacity are
+    // per-thread constants, so a by-value copy is semantically identical to a
+    // reference while letting ptxas drop it entirely for functors that never
+    // call ctx.allocate() (a reference member is an aliasing barrier that pins
+    // the allocator live across the whole functor body — ~2 wasted registers
+    // on the register-sensitive block-cooperative close path).
+    smem_allocator alloc;
     ExecutorType* executor;
     uint64_t tid;
     uint32_t block_rank_val;

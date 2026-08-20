@@ -1096,6 +1096,79 @@ __device__ auto run_holder_chain_filtered(HolderChainType& holders, Ctx& ctx, Ar
     }
 }
 
+// Per-task body of the close-ending typed kernels, shared by the grid-stride
+// typed_run_kernel and the no-loop typed_run_close_blockwise. Factoring it here
+// keeps the two launch shapes identical while letting the blockwise kernel
+// compile with NONE of the grid-stride bookkeeping (base / n_logical_tasks /
+// stride) live across the inlined functor — the register reduction that lifts
+// occupancy on the block-cooperative close path (see
+// andes_database/TYPED_RUN_KERNEL_OPT.md).
+template<typename KArgs, typename ExecutorType, typename LCtx, typename ArgPackType>
+__device__ __forceinline__ void run_typed_close_task(
+    KArgs& kargs, LCtx& ctx, ArgPackType local_args,
+    uint64_t logical_tid, uint32_t block_rank, void* close_dest) {
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t N = HCT::num_holders;
+    constexpr bool last_is_close = (HCT::template holder_at<N - 1>::operation == operator_type::CLOSE);
+    constexpr size_t run_count = last_is_close ? (N - 1) : N;
+    // Fast path for for_each -> transform -> close: a single TRANSFORM before
+    // CLOSE. No FILTER, so every task survives and logical task 0 is always the
+    // valid "first surviving" forward — a single designated block writes it, no
+    // cross-grid atomicCAS (that CAS contention measured ~2.9x slower on the
+    // segmented sieve). Any FILTER falls to the generic try_finalize path below.
+    constexpr bool fast_single_transform =
+        last_is_close && (run_count == 1) &&
+        (HCT::template holder_at<0>::operation == operator_type::TRANSFORM);
+
+    if constexpr (run_count == 0) {
+        // CLOSE-only group: thread 0 of logical task 0 writes input args directly.
+        if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
+            using dest_type = decltype(local_args);
+            *static_cast<dest_type*>(close_dest) = local_args;
+        }
+    } else if constexpr (fast_single_transform) {
+        bool alive = true;
+        auto result = run_holder_chain_filtered<0, run_count>(
+            kargs.holder_chain, ctx, local_args, alive);
+        if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
+            using R = std::decay_t<decltype(result)>;
+            if constexpr (is_arg_pack_v<R>) {
+                *static_cast<R*>(close_dest) = result;
+            } else {
+                auto result_pack = tuple_to_argpack(result);
+                *static_cast<std::decay_t<decltype(result_pack)>*>(close_dest) = result_pack;
+            }
+        }
+    } else {
+        // Filter-aware [T, F, ..., CLOSE]: the first ALIVE task across the grid
+        // wins the forward via CloseMetadata::try_finalize()'s atomicCAS. Filtered
+        // tasks never reach the write, matching the slow path's first-surviving
+        // semantics.
+        bool alive = true;
+        auto result = run_holder_chain_filtered<0, run_count>(
+            kargs.holder_chain, ctx, local_args, alive);
+        if (alive) {
+            if constexpr (last_is_close) {
+                if (block_rank == 0 && close_dest != nullptr) {
+                    using args_t   = std::decay_t<decltype(local_args)>;
+                    using close_output =
+                        typename CloseOutputType<0, run_count, HCT, args_t>::type;
+                    auto* meta = static_cast<CloseMetadata<close_output>*>(kargs.reducer_ptr);
+                    if (meta != nullptr && meta->try_finalize()) {
+                        using R = std::decay_t<decltype(result)>;
+                        if constexpr (is_arg_pack_v<R>) {
+                            *static_cast<R*>(close_dest) = result;
+                        } else {
+                            auto result_pack = tuple_to_argpack(result);
+                            *static_cast<std::decay_t<decltype(result_pack)>*>(close_dest) = result_pack;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // This kernel is launched with blockDim = block_sz (= BlockSize==1 ?
 // ExecutorBlockSize : BlockSize; see launch_custom_kernel).
 //
@@ -1124,24 +1197,6 @@ __global__ void
 typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, ExecutorType>;
-    using HCT = typename KArgs::holder_chain_type_alias;
-    constexpr size_t N = HCT::num_holders;
-    constexpr bool last_is_close = (HCT::template holder_at<N - 1>::operation == operator_type::CLOSE);
-    // Run all holders, or all-but-last if last is CLOSE
-    constexpr size_t run_count = last_is_close ? (N - 1) : N;
-
-    // Fast path for the common for_each -> transform -> close shape: a single
-    // TRANSFORM before CLOSE. No FILTER is possible in this shape, so every task
-    // survives and logical task 0 is always the valid "first surviving" close
-    // forward. That lets a single designated block do the forward instead of
-    // every block's rank-0 racing an atomicCAS (CloseMetadata::try_finalize) —
-    // that cross-grid CAS contention measured ~2.9x slower on the segmented
-    // sieve (d4067: 35.8ms -> 12.6ms at N=1e10). Any FILTER (run_count>1, or a
-    // leading FILTER) falls to the generic path below which keeps the CAS to
-    // honor first-surviving-task semantics.
-    constexpr bool fast_single_transform =
-        last_is_close && (run_count == 1) &&
-        (HCT::template holder_at<0>::operation == operator_type::TRANSFORM);
 
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
@@ -1167,75 +1222,35 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
         else { valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block); ctx_tid = valid ? logical_tid : 0; }
         LCtx ctx{allocator, executor, ctx_tid, block_rank};
         if (valid) {
-            if constexpr (run_count == 0) {
-                // CLOSE-only group: thread 0 writes input args directly
-                if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
-                    using dest_type = decltype(local_args);
-                    *static_cast<dest_type*>(close_dest) = local_args;
-                }
-            } else if constexpr (fast_single_transform) {
-                // Single TRANSFORM before CLOSE: run the functor on every task
-                // (side effects preserved), but only logical task 0 forwards the
-                // close result — no cross-grid atomicCAS. See fast_single_transform.
-                // `alive` is never flipped here (a lone TRANSFORM has no FILTER).
-                bool alive = true;
-                auto result = run_holder_chain_filtered<0, run_count>(
-                    kargs.holder_chain, ctx, local_args, alive);
-                if (logical_tid == 0 && block_rank == 0 && close_dest != nullptr) {
-                    using R = std::decay_t<decltype(result)>;
-                    if constexpr (is_arg_pack_v<R>) {
-                        *static_cast<R*>(close_dest) = result;
-                    } else {
-                        auto result_pack = tuple_to_argpack(result);
-                        *static_cast<std::decay_t<decltype(result_pack)>*>(close_dest) = result_pack;
-                    }
-                }
-            } else {
-                // Walk holders [0, run_count). Filter-aware so [T, F, T, CLOSE]
-                // and [T, F, T, T] (transform-tail) shapes drop filtered tasks
-                // before the close-forward / future-write step.
-                //
-                // For close-ending chains the convention is "thread 0 of
-                // logical task 0 wins the forward". If that specific task
-                // filtered out, no forward fires — same observable behavior
-                // as the slow path which short-circuits filter-rejected
-                // chains before submit_next_task.
-                bool alive = true;
-                auto result = run_holder_chain_filtered<0, run_count>(
-                    kargs.holder_chain, ctx, local_args, alive);
-                if (alive) {
-                    if constexpr (last_is_close) {
-                        if (block_rank == 0 && close_dest != nullptr) {
-                            // Claim the close-forward slot via the same
-                            // atomicCAS-based CloseMetadata::try_finalize()
-                            // the slow path uses. The first ALIVE task across
-                            // any block wins and writes close_dest; filtered
-                            // tasks never reach this branch so they can't win.
-                            // Matches slow-path execute_chain CLOSE semantics
-                            // (first-surviving-task forwards args).
-                            using args_t   = std::decay_t<decltype(local_args)>;
-                            using close_output =
-                                typename CloseOutputType<0, run_count, HCT, args_t>::type;
-                            auto* meta = static_cast<CloseMetadata<close_output>*>(kargs.reducer_ptr);
-                            if (meta != nullptr && meta->try_finalize()) {
-                                // run_holder_chain_filtered's return type:
-                                //   TRANSFORM-last → CudaTuple (needs tuple_to_argpack)
-                                //   FILTER-last    → ArgPack of unchanged upstream args
-                                using R = std::decay_t<decltype(result)>;
-                                if constexpr (is_arg_pack_v<R>) {
-                                    *static_cast<R*>(close_dest) = result;
-                                } else {
-                                    auto result_pack = tuple_to_argpack(result);
-                                    using dest_type = decltype(result_pack);
-                                    *static_cast<dest_type*>(close_dest) = result_pack;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            run_typed_close_task<KArgs, ExecutorType>(
+                kargs, ctx, local_args, logical_tid, block_rank, close_dest);
         }
     }
+}
+
+// No-loop variant of typed_run_kernel for the block-cooperative (BlockSize>1,
+// so blockDim==BS) close path when every logical task maps to its own CUDA block
+// (n_logical_tasks <= gridDim.x). Dropping the grid-stride loop keeps base /
+// n_logical_tasks / stride out of the live set across the inlined functor, which
+// is what actually raises occupancy (see andes_database/TYPED_RUN_KERNEL_OPT.md;
+// __launch_bounds__ can't help — the CDP+rdc link into FlowTask::run's 188-reg
+// graph makes ptxas reject any maxregcount). launch_custom_kernel dispatches this
+// only when eligible; semantics are identical to the loop's one-task-per-block
+// mapping (close-forward still "logical task 0, rank 0 wins").
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
+    constexpr uint32_t BS = KArgs::block_size;
+    using LCtx = LightCtx<BS, ExecutorType>;
+
+    const uint64_t logical_tid = blockIdx.x;   // one logical task per CUDA block
+    if (logical_tid >= n_logical_tasks) return;
+
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
+    const uint32_t block_rank = threadIdx.x;   // blockDim.x == BS (BlockSize>1)
+    LCtx ctx{allocator, executor, logical_tid, block_rank};
+    run_typed_close_task<KArgs, ExecutorType>(
+        kargs, ctx, kargs.args, logical_tid, block_rank, close_dest);
 }
 
 template<typename KArgs, typename ExecutorType>
@@ -1502,8 +1517,25 @@ struct FlowTask : public GpuTaskBase {
             }
 
             uint32_t capped_blocks = n_blocks < executor->max_blocks() ? n_blocks : executor->max_blocks();
-            typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
-                kargs, executor, n_logical_tasks, close_dest);
+            // One-task-per-block fast path: for a block-cooperative op (BlockSize>1
+            // => blockDim==BS, exactly one logical task per CUDA block) where every
+            // task maps to its own block (n_logical_tasks <= capped_blocks), launch
+            // the no-loop kernel so grid-stride bookkeeping never goes live across
+            // the functor (raises occupancy — see TYPED_RUN_KERNEL_OPT.md). Falls
+            // back to the grid-stride kernel otherwise (BS==1, or more tasks than
+            // blocks so a block must handle several tasks).
+            if constexpr (BlockSize > 1) {
+                if (n_logical_tasks >= 1 && n_logical_tasks <= (uint64_t)capped_blocks) {
+                    typed_run_close_blockwise<KArgs, executor_type><<<(uint32_t)n_logical_tasks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
+                        kargs, executor, n_logical_tasks, close_dest);
+                } else {
+                    typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
+                        kargs, executor, n_logical_tasks, close_dest);
+                }
+            } else {
+                typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
+                    kargs, executor, n_logical_tasks, close_dest);
+            }
             ANDES_STATS_INC(stats_cdp_launches);
 
             if (next) executor->defer(next);

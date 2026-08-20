@@ -196,32 +196,38 @@ namespace andes {
     // silently breaks direct callers that static_cast, e.g. det_reduce_join).
     __device__ void * allocate(uint32_t n_bytes){
 
-      // Fail fast if this is a null-sentinel allocator (or a zero-smem launch).
-      // Reaching here means a holder called ctx.allocate() when the first_group_
-      // inline_safe trait said it wouldn't, or a flow that allocates was launched
-      // with too little shared memory.
-      andes_assert(capacity != 0u,
-                   "ctx.allocate(", n_bytes, ") called on a null smem_allocator "
-                   "(no shared memory reserved). If your for_each lambda allocates "
-                   "from smem, mark it with for_each_builder(...).may_smem_alloc(); "
-                   "otherwise raise the executor's smem_bytes.\n");
-
       //16 byte alignment
       uint32_t n_bytes_adjusted = round_bytes_up(n_bytes);
 
-      andes_assert(n_bytes_adjusted <= capacity, "Single allocation of size ",
-                   n_bytes, " exceeds total smem ", capacity, "\n");
+      // Fail LOUDLY — in Release too — when the request can never be satisfied.
+      // capacity==0 is a null / zero-smem allocator; n_bytes_adjusted>capacity
+      // means the executor's reserved dynamic smem is too small for this op.
+      // Without this guard the wrap-retry loop below spins FOREVER on an
+      // over-capacity single allocation (the andes_assert form is compiled out
+      // in Release), surfacing as a silent GPU hang instead of a clear error.
+      // Common trigger: a reduce/aggregate over a wide value_type — the tile
+      // buffer is TILE * sizeof(value_type) bytes (e.g. 256 * 16B = 4096) which
+      // must fit under the executor's smem_bytes (minus the 16B header).
+      if (capacity == 0u || n_bytes_adjusted > capacity) {
+          printf("[andes] ctx.allocate FAILED: requested %u bytes (16B-aligned: %u) "
+                 "but this block's shared-memory allocator has only %u usable bytes.\n"
+                 "  Fix: raise the executor's dynamic smem to >= %u bytes via "
+                 "Builder::smem_bytes(N) or generate_on_device(..., N). If a "
+                 "for_each lambda allocates from smem, also mark it .may_smem_alloc().\n",
+                 n_bytes, n_bytes_adjusted, capacity, n_bytes_adjusted + 16u);
+          __trap();
+      }
 
       while (true) {
           uint32_t reservation_start = bump_reserve(n_bytes_adjusted);
           uint32_t offset = (reservation_start - 16u) % capacity;
 
-          // Check if this allocation fits without wrapping mid-allocation
+          // Fits without straddling the wrap boundary — hand it out.
           if (offset + n_bytes_adjusted <= capacity) {
               return shared_base() + 16u + offset;
           }
-
-          // Allocation straddled the wrap boundary — retry
+          // Straddled the wrap — retry. Guaranteed to terminate since
+          // n_bytes_adjusted <= capacity (checked above).
       }
 
     }

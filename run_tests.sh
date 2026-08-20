@@ -117,8 +117,14 @@ TEST_TARGETS=(
 
 # Build all test targets in parallel via umbrella target
 echo "Building all test targets in parallel..." | tee -a "$RESULTS_FILE"
-if ! cmake --build . --parallel "$(nproc)" --target all_tests 2>&1 | tee -a "$RESULTS_FILE"; then
-    echo -e "${RED}Build failed!${NC}" | tee -a "$RESULTS_FILE"
+# NB: check cmake's exit via PIPESTATUS[0], not the pipeline's — piping into tee
+# makes the pipeline exit tee's status (always 0), which silently masked build
+# failures (a broken build then only surfaced as "MISSING binary" per-suite, or
+# rc=0 if the failed target wasn't in TEST_TARGETS).
+cmake --build . --parallel "$(nproc)" --target all_tests 2>&1 | tee -a "$RESULTS_FILE"
+BUILD_RC=${PIPESTATUS[0]}
+if [ "$BUILD_RC" -ne 0 ]; then
+    echo -e "${RED}Build failed (cmake exit $BUILD_RC)! Fix the build before running tests.${NC}" | tee -a "$RESULTS_FILE"
     exit 1
 fi
 

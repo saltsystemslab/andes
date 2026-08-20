@@ -56,9 +56,15 @@ struct AggregateHashTable {
     uint32_t active_probers;  ///< in-flight insert_or_append calls touching `table`
 
     __device__ static AggregateHashTable* create(uint64_t num_keys, uint64_t seed = 42) {
-        // 110% + 1 overhead for hash table efficiency
+        // 110% + 1 overhead, rounded up to a power of two. Double-hashing covers
+        // every slot only when gcd(stride, capacity) == 1; with a pow2 capacity and
+        // the ODD stride from hash2_cap that always holds, so a resize can never
+        // exhaust its probe on a table that still has room. (Even capacities + an
+        // even stride visited only a fraction of the slots, so rehash_insert could
+        // silently drop a key — the flaky LargeNRehashGrowth off-by-one.)
         uint64_t cap = num_keys + num_keys / 10 + 1;
         if (cap < 2) cap = 2;
+        { uint64_t p2 = 2; while (p2 < cap) p2 <<= 1; cap = p2; }
 
         void* table_mem = andes::global_malloc(sizeof(AggregateHashTable));
         AggregateHashTable* ht = new(table_mem) AggregateHashTable();
@@ -97,7 +103,9 @@ struct AggregateHashTable {
         h ^= h >> 33;
         h *= 0xc4ceb9fe1a85ec53ULL;
         h ^= h >> 33;
-        return (h % (cap - 1)) + 1;
+        // ODD stride in [1, cap-1]; with a power-of-two capacity this is always
+        // coprime with cap, so the probe sequence visits every slot (see create()).
+        return ((h % (cap >> 1)) << 1) | 1ULL;
     }
 
     __device__ uint64_t hash1(const Key& key) const { return hash1_cap(key, capacity); }
@@ -203,7 +211,9 @@ struct AggregateHashTable {
             }
             idx = (idx + stride) % ncap;
         }
-        // Unreachable: the new table is 2x, so it always has room.
+        andes_assert(false,
+                     "AggregateHashTable rehash_insert: no empty slot in a 2x table "
+                     "(double-hash coverage bug — stride not coprime with capacity?)\n");
     }
 
     __device__ void try_resize(uint64_t observed_cap) {

@@ -725,9 +725,13 @@ int test_det_reduce_minmax_sum_count_struct() {
     constexpr uint32_t exp_sum = N * (N + 1) / 2;
     constexpr uint32_t exp_cnt = N;
 
+    // MinMaxSumCount is 16B; the deterministic-reduce tile buffer is
+    // TILE(256) * sizeof(value_type) = 4096B, which must fit under the executor's
+    // dynamic smem (minus the 16B header). The 4KB default (4080 usable) is one
+    // header short, so reserve 8KB explicitly for this wide-value-type reduce.
     TestExecutor* executor = TestExecutor::generate_on_device(
         /*n_queues*/ 16, /*tasks_per_queue*/ 4096,
-        /*blocks_in_pool*/ 256, /*slots_per_block*/ 256);
+        /*blocks_in_pool*/ 256, /*slots_per_block*/ 256, /*smem_bytes*/ 8192);
     if (!executor) return TEST_FAILURE;
 
     auto reducer = andes::make_reducer(MMSCIdentity{}, MMSCCombine{}, MMSCCommit{});

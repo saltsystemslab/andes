@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file smem_allocator.cuh
  * @brief Shared memory allocator for GPU tasks
@@ -70,6 +69,25 @@ namespace andes {
   // to reserve any __shared__ scratch just to satisfy run()'s allocator param.
   struct smem_allocator_null_t {};
   inline constexpr smem_allocator_null_t smem_allocator_null{};
+
+  // Out-of-line failure reporter for allocate() below. Kept __noinline__ and
+  // separate from the (templated, widely-inlined) allocate() body on purpose:
+  // inlining a variadic printf into every allocate() instantiation bloats
+  // heavy-template translation units enough to tip nvcc's cudafe1 device-stub
+  // generator over its limit (observed on sm_120: subflow / ctx_allocate TUs
+  // failed to generate stubs for submit_with_future_kernel). One shared
+  // out-of-line copy avoids that while still giving a clear device-side error.
+  __device__ __noinline__ inline void smem_allocate_failed(uint32_t n_bytes,
+                                                           uint32_t n_bytes_adjusted,
+                                                           uint32_t capacity) {
+      printf("[andes] ctx.allocate FAILED: requested %u bytes (16B-aligned: %u) "
+             "but this block's shared-memory allocator has only %u usable bytes.\n"
+             "  Fix: raise the executor's dynamic smem to >= %u bytes via "
+             "Builder::smem_bytes(N) or generate_on_device(..., N). If a for_each "
+             "lambda allocates from smem, also mark it .may_smem_alloc().\n",
+             n_bytes, n_bytes_adjusted, capacity, n_bytes_adjusted + 16u);
+      __trap();
+  }
 
   struct smem_allocator {
 
@@ -202,20 +220,15 @@ namespace andes {
       // Fail LOUDLY — in Release too — when the request can never be satisfied.
       // capacity==0 is a null / zero-smem allocator; n_bytes_adjusted>capacity
       // means the executor's reserved dynamic smem is too small for this op.
-      // Without this guard the wrap-retry loop below spins FOREVER on an
-      // over-capacity single allocation (the andes_assert form is compiled out
-      // in Release), surfacing as a silent GPU hang instead of a clear error.
-      // Common trigger: a reduce/aggregate over a wide value_type — the tile
-      // buffer is TILE * sizeof(value_type) bytes (e.g. 256 * 16B = 4096) which
-      // must fit under the executor's smem_bytes (minus the 16B header).
+      // Without this the wrap-retry loop below spins FOREVER on an over-capacity
+      // single allocation (the andes_assert form is compiled out in Release),
+      // surfacing as a silent GPU hang. The reporter is out-of-line (see
+      // smem_allocate_failed) to keep the variadic printf from bloating this
+      // templated body past cudafe1's device-stub limit. Common trigger: a
+      // reduce/aggregate over a wide value_type whose TILE*sizeof(value_type)
+      // tile buffer exceeds the reserved smem (minus the 16B header).
       if (capacity == 0u || n_bytes_adjusted > capacity) {
-          printf("[andes] ctx.allocate FAILED: requested %u bytes (16B-aligned: %u) "
-                 "but this block's shared-memory allocator has only %u usable bytes.\n"
-                 "  Fix: raise the executor's dynamic smem to >= %u bytes via "
-                 "Builder::smem_bytes(N) or generate_on_device(..., N). If a "
-                 "for_each lambda allocates from smem, also mark it .may_smem_alloc().\n",
-                 n_bytes, n_bytes_adjusted, capacity, n_bytes_adjusted + 16u);
-          __trap();
+          smem_allocate_failed(n_bytes, n_bytes_adjusted, capacity);
       }
 
       while (true) {

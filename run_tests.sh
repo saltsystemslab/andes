@@ -154,6 +154,18 @@ for test in "${TESTS[@]}"; do
         
         TEST_OUTPUT=$(mktemp)
 
+        # Per-suite environment. The autotune JIT end-to-end cases (AutotuneE2E.
+        # BasicSweep/FullSweep/LinearSweep) self-skip unless ANDES_AUTOTUNE_E2E=1
+        # because each variant spawns nvcc + dlopen (multi-second). Enable them
+        # in the non-sanitizer gate so the full/linear sweep paths are actually
+        # exercised; leave them skipped under compute-sanitizer (running nvcc
+        # under memcheck is slow and isn't what that pass validates). Building
+        # the suite already requires nvcc, so it is on PATH here.
+        TEST_ENV=()
+        if [ "$test" = "autotune_tests" ] && [ "$USE_SANITIZER" = false ]; then
+            TEST_ENV=(ANDES_AUTOTUNE_E2E=1)
+        fi
+
         if [ "$USE_SANITIZER" = true ]; then
             # Run with compute-sanitizer. Use PIPESTATUS[0] — evaluating the
             # `if` on the pipeline checks tee's exit (always 0), not the
@@ -175,8 +187,9 @@ for test in "${TESTS[@]}"; do
                 echo "  Sanitizer errors: $ERROR_COUNT" | tee -a "$RESULTS_FILE"
             fi
         else
-            # Run without sanitizer
-            "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"
+            # Run without sanitizer (TEST_ENV is empty for every suite except
+            # autotune_tests — see the per-suite environment note above).
+            env "${TEST_ENV[@]}" "./correctness_tests/$test" 2>&1 | tee "$TEST_OUTPUT" | tee -a "$RESULTS_FILE"
             BINARY_EXIT=${PIPESTATUS[0]}
         fi
 

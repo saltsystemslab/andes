@@ -924,6 +924,9 @@ public:
     // Submit with future for result retrieval - deduces result types from actual arguments
     template<typename... Args>
     auto submit(Args&&... args) {
+#ifdef ANDES_STATS
+        andes::autotune_detail::register_flow_structure_for_stats<FlowType>();
+#endif
         // Convert SubmissionHandle arguments to their result types (as tuples)
         using UnwrappedTypes = std::tuple<typename UnwrapSubmissionHandle<std::decay_t<Args>>::type...>;
         
@@ -1148,6 +1151,9 @@ public:
     template<typename... Args>
     void submit(Args... args) {
         (store_if_handle(args), ...);
+#ifdef ANDES_STATS
+        andes::autotune_detail::register_flow_structure_for_stats<FlowType>();
+#endif
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
         static_assert(!TaskPathType::first_group_inline_safe ||
                       TaskPathType::first_group_block_uniform,

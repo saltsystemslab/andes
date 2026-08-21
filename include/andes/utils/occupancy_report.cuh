@@ -128,6 +128,27 @@ __host__ inline void print_occupancy_row(const char* name, const KernelOccupancy
            o.active_blocks, o.occupancy * 100.0f, o.limiter);
 }
 
+// Print a row from PRE-COMPUTED numbers (used for kernels whose attributes were
+// captured elsewhere — e.g. the typed flow kernels queried device-side at their
+// CDP launch). Occupancy is derived from blocks/SM and the device's warp slots.
+__host__ inline void print_occupancy_row_raw(const char* name, int num_regs,
+                                             size_t spill, size_t static_smem,
+                                             size_t dyn_smem, int active_blocks,
+                                             int block_size, unsigned long long launches,
+                                             int device = -1) {
+    float occ = 0.f;
+    if (device < 0) cudaGetDevice(&device);
+    cudaDeviceProp prop;
+    if (device >= 0 && cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.maxThreadsPerMultiProcessor > 0)
+        occ = (float)(active_blocks * block_size) / (float)prop.maxThreadsPerMultiProcessor;
+    char smem_col[32];
+    snprintf(smem_col, sizeof(smem_col), "%zu+%zu", static_smem, dyn_smem);
+    char note[32];
+    snprintf(note, sizeof(note), "x%llu launch%s", launches, launches == 1 ? "" : "es");
+    printf("  %-30s %5d %6zu %14s %10d %6.1f%%  %s\n",
+           name, num_regs, spill, smem_col, active_blocks, occ * 100.0f, note);
+}
+
 // Convenience: analyze `fn` and print its row in one call.
 template <typename KernelFn>
 __host__ inline KernelOccupancy report_kernel(const char* name, KernelFn fn,

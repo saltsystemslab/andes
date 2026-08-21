@@ -16,6 +16,7 @@
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_stats.cuh>
 #include <andes/utils/occupancy_report.cuh>
+#include <andes/utils/flow_stats_registry.cuh>
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/scoped_runtime.cuh>
@@ -880,6 +881,62 @@ public:
     // default config has 9 trees (sizes 16-4096 B); cap at 16 for safety.
     static constexpr int STATS_MAX_TREES = 16;
     unsigned long long stats_round_segs_per_tree[ANDES_STATS_MAX_ROUNDS][STATS_MAX_TREES];
+
+    // Occupancy of the typed fast-path kernels (typed_reduce_kernel /
+    // typed_run_close_blockwise / typed_run_kernel) captured at the CDP launch
+    // site, where the exact instantiation + launch config are concrete. Those
+    // kernels are launched device-side and their type depends on the flow's
+    // holder chain, so the host can't take their address; instead the device
+    // queries cudaFuncGetAttributes + cudaOccupancyMaxActiveBlocksPerMultiprocessor
+    // (both work under CDP/RDC) once per distinct (kind,block,smem) and stores
+    // it here for print_stats() to render. Slots are claimed race-safely
+    // (atomicCAS on the key) since the launcher runs on an arbitrary single
+    // thread per queue.
+    static constexpr int STATS_MAX_TYPED = 8;
+    unsigned long long stats_typed_key[STATS_MAX_TYPED];      // packed (kind,block,smem); 0 = empty
+    unsigned int       stats_typed_regs[STATS_MAX_TYPED];
+    unsigned int       stats_typed_spill[STATS_MAX_TYPED];     // per-thread local (spill) bytes
+    unsigned int       stats_typed_static_smem[STATS_MAX_TYPED];
+    unsigned int       stats_typed_blocks_sm[STATS_MAX_TYPED];
+    unsigned long long stats_typed_launches[STATS_MAX_TYPED];
+
+    // kind codes for stats_typed_key
+    static constexpr unsigned TYPED_KIND_REDUCE          = 0u;
+    static constexpr unsigned TYPED_KIND_CLOSE_BLOCKWISE = 1u;
+    static constexpr unsigned TYPED_KIND_CLOSE_GRIDSTRIDE= 2u;
+
+    static __host__ __device__ unsigned long long typed_key(unsigned kind, unsigned block, unsigned smem) {
+        return ((unsigned long long)(kind + 1u) << 40)
+             | ((unsigned long long)(block & 0xFFFFu) << 24)
+             | (unsigned long long)(smem & 0xFFFFFFu);
+    }
+
+    // Race-safe record of one typed-kernel launch. Claims a slot by CAS on the
+    // key; the claiming thread does the (one-time) occupancy query. `fn` is a
+    // device-visible pointer to the concrete __global__ instantiation.
+    template<typename KernelFn>
+    __device__ void stats_record_typed_kernel(unsigned kind, KernelFn fn, unsigned block_sz, unsigned smem) {
+        unsigned long long key = typed_key(kind, block_sz, smem);
+        for (int i = 0; i < STATS_MAX_TYPED; ++i) {
+            unsigned long long prev = atomicCAS(&stats_typed_key[i], 0ULL, key);
+            if (prev == 0ULL) {
+                cudaFuncAttributes attr;
+                if (cudaFuncGetAttributes(&attr, fn) == cudaSuccess) {
+                    stats_typed_regs[i]        = (unsigned)attr.numRegs;
+                    stats_typed_spill[i]       = (unsigned)attr.localSizeBytes;
+                    stats_typed_static_smem[i] = (unsigned)attr.sharedSizeBytes;
+                }
+                int nb = 0;
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fn, (int)block_sz, (size_t)smem) == cudaSuccess)
+                    stats_typed_blocks_sm[i] = (unsigned)nb;
+                __threadfence();
+                atomicAdd(&stats_typed_launches[i], 1ULL);
+                return;
+            }
+            if (prev == key) { atomicAdd(&stats_typed_launches[i], 1ULL); return; }
+        }
+        // table full — drop (STATS_MAX_TYPED distinct configs already recorded)
+    }
 #endif
 
     __device__ uint32_t max_blocks() const { return num_sms * ANDES_REDUCE_BLOCKS_PER_SM; }
@@ -1070,6 +1127,12 @@ public:
         memset(host_version->stats_round_alloc_segments, 0, sizeof(host_version->stats_round_alloc_segments));
         memset(host_version->stats_round_deferred_frees, 0, sizeof(host_version->stats_round_deferred_frees));
         memset(host_version->stats_round_segs_per_tree, 0, sizeof(host_version->stats_round_segs_per_tree));
+        memset(host_version->stats_typed_key, 0, sizeof(host_version->stats_typed_key));
+        memset(host_version->stats_typed_regs, 0, sizeof(host_version->stats_typed_regs));
+        memset(host_version->stats_typed_spill, 0, sizeof(host_version->stats_typed_spill));
+        memset(host_version->stats_typed_static_smem, 0, sizeof(host_version->stats_typed_static_smem));
+        memset(host_version->stats_typed_blocks_sm, 0, sizeof(host_version->stats_typed_blocks_sm));
+        memset(host_version->stats_typed_launches, 0, sizeof(host_version->stats_typed_launches));
 #endif
 
         host_version->holder_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
@@ -1104,7 +1167,21 @@ public:
     __host__ static void print_stats(my_type* device_executor) {
         my_type h;
         cudaMemcpy(&h, device_executor, sizeof(my_type), cudaMemcpyDeviceToHost);
-        
+
+        // Structure of each flow submitted since the last print (registered
+        // host-side at submit — the holder chain is a compile-time type the
+        // Executor can't see). Shows the user the shape that produced the stats.
+        {
+            auto& reg = andes::FlowStatsRegistry::instance();
+            if (!reg.empty()) {
+                printf("\n=== Andes Flows (submitted since last launch) ===\n");
+                const auto& fs = reg.structures();
+                for (size_t i = 0; i < fs.size(); ++i)
+                    printf("  Flow #%zu:\n%s", i, fs[i].c_str());
+                printf("=================================================\n");
+            }
+        }
+
         printf("\n=== Andes Stats ===\n");
         printf("  Executor rounds      : %llu\n", h.stats_rounds);
         printf("  CDP2 kernel launches : %llu\n", h.stats_cdp_launches);
@@ -1163,29 +1240,54 @@ public:
         andes::print_global_stats();
 
         // Occupancy / shared-memory tuning report for the kernels that ran.
-        print_occupancy(h.smem_bytes);
+        print_occupancy(h);
     }
 
-    // Occupancy + shared-memory report for the executor's core kernels, using
-    // the live smem_bytes the flow launched with so the reported blocks/SM
-    // reflect exactly what ran. All of transform / filter / for_each go through
-    // process_tasks_kernel, so its row is the one most flows should watch: if
-    // the limiter is "dynamic shared memory", lowering Builder::smem_bytes()
-    // raises occupancy; if it's "registers", the functor is the wall. Public so
-    // a flow or user can append their own kernels via andes::report_kernel(...).
-    __host__ static void print_occupancy(uint32_t smem_bytes) {
+    // Occupancy + shared-memory report for the kernels that ran, using the live
+    // smem_bytes the flow launched with so the reported blocks/SM reflect exactly
+    // what ran. Two groups:
+    //   * generic executor kernels (process_tasks_kernel etc.) — what
+    //     transform / filter / for_each flows dispatch through. If the limiter is
+    //     "dynamic shared memory", lowering Builder::smem_bytes() raises
+    //     occupancy; if "registers", the functor is the wall.
+    //   * typed fast-path kernels (typed_reduce_kernel / typed_run_*_kernel) —
+    //     captured at their device CDP launch site (see stats_record_typed_kernel)
+    //     because the host can't take their flow-dependent address. Only rows
+    //     for kernels that actually launched this run appear.
+    // Public so a flow or user can append their own kernels via
+    // andes::report_kernel(...).
+    __host__ static void print_occupancy(const my_type& h) {
         int device = -1;
         cudaGetDevice(&device);
         andes::print_occupancy_header(device);
         constexpr int BS = (int)my_type::ExecutorBlockSize;
         andes::report_kernel("process_tasks_kernel",
-                             &process_tasks_kernel<my_type>,        BS, smem_bytes, device);
+                             &process_tasks_kernel<my_type>,        BS, h.smem_bytes, device);
         andes::report_kernel("process_tasks_kernel_single",
-                             &process_tasks_kernel_single<my_type>, BS, smem_bytes, device);
+                             &process_tasks_kernel_single<my_type>, BS, h.smem_bytes, device);
         andes::report_kernel("process_single_task_kernel",
-                             &process_single_task_kernel<my_type>,  BS, smem_bytes, device);
+                             &process_single_task_kernel<my_type>,  BS, h.smem_bytes, device);
         andes::report_kernel("executor_main_kernel",
-                             &executor_main_kernel<my_type, Task>,   128, 0,         device);
+                             &executor_main_kernel<my_type, Task>,   128, 0,          device);
+
+        // Typed fast-path kernels captured at their launch site this run.
+        bool any_typed = false;
+        for (int i = 0; i < my_type::STATS_MAX_TYPED; ++i) {
+            if (h.stats_typed_key[i] == 0ULL) continue;
+            if (!any_typed) { printf("  --- typed flow kernels (launched this run) ---\n"); any_typed = true; }
+            unsigned long long key = h.stats_typed_key[i];
+            unsigned kind  = (unsigned)((key >> 40) & 0xFFULL) - 1u;
+            unsigned block = (unsigned)((key >> 24) & 0xFFFFULL);
+            unsigned smem  = (unsigned)(key & 0xFFFFFFULL);
+            const char* name = (kind == TYPED_KIND_REDUCE)          ? "typed_reduce_kernel"
+                             : (kind == TYPED_KIND_CLOSE_BLOCKWISE) ? "typed_run_close_blockwise"
+                             : (kind == TYPED_KIND_CLOSE_GRIDSTRIDE)? "typed_run_kernel (close)"
+                             : "typed_kernel";
+            andes::print_occupancy_row_raw(name, (int)h.stats_typed_regs[i],
+                                           h.stats_typed_spill[i], h.stats_typed_static_smem[i],
+                                           smem, (int)h.stats_typed_blocks_sm[i], (int)block,
+                                           h.stats_typed_launches[i], device);
+        }
         andes::print_occupancy_footer();
     }
 
@@ -1226,6 +1328,14 @@ public:
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_alloc_segments), 0, sizeof(((my_type*)0)->stats_round_alloc_segments));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_deferred_frees), 0, sizeof(((my_type*)0)->stats_round_deferred_frees));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_round_segs_per_tree), 0, sizeof(((my_type*)0)->stats_round_segs_per_tree));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_key), 0, sizeof(((my_type*)0)->stats_typed_key));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_regs), 0, sizeof(((my_type*)0)->stats_typed_regs));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_spill), 0, sizeof(((my_type*)0)->stats_typed_spill));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_static_smem), 0, sizeof(((my_type*)0)->stats_typed_static_smem));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_blocks_sm), 0, sizeof(((my_type*)0)->stats_typed_blocks_sm));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_launches), 0, sizeof(((my_type*)0)->stats_typed_launches));
+        // Drop the host-side flow-structure registry so the next launch starts fresh.
+        andes::FlowStatsRegistry::instance().clear();
     }
 #endif
 

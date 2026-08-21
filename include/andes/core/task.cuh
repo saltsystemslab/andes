@@ -1533,6 +1533,10 @@ struct FlowTask : public GpuTaskBase {
             typed_reduce_kernel<KArgs, executor_type><<<capped_blocks, block_sz, total_smem, cudaStreamFireAndForget>>>(
                 kargs, executor, n_logical_tasks, capped_blocks);
             ANDES_STATS_INC(stats_cdp_launches);
+#ifdef ANDES_STATS
+            executor->stats_record_typed_kernel(executor_type::TYPED_KIND_REDUCE,
+                &typed_reduce_kernel<KArgs, executor_type>, block_sz, total_smem);
+#endif
 
             if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
                 if (this->reducer_ptr != nullptr) {
@@ -1569,13 +1573,25 @@ struct FlowTask : public GpuTaskBase {
                 if (n_logical_tasks >= 1 && n_logical_tasks <= (uint64_t)capped_blocks) {
                     typed_run_close_blockwise<KArgs, executor_type><<<(uint32_t)n_logical_tasks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
                         kargs, executor, n_logical_tasks, close_dest);
+#ifdef ANDES_STATS
+                    executor->stats_record_typed_kernel(executor_type::TYPED_KIND_CLOSE_BLOCKWISE,
+                        &typed_run_close_blockwise<KArgs, executor_type>, block_sz, smem_bytes);
+#endif
                 } else {
                     typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
                         kargs, executor, n_logical_tasks, close_dest);
+#ifdef ANDES_STATS
+                    executor->stats_record_typed_kernel(executor_type::TYPED_KIND_CLOSE_GRIDSTRIDE,
+                        &typed_run_kernel<KArgs, executor_type>, block_sz, smem_bytes);
+#endif
                 }
             } else {
                 typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
                     kargs, executor, n_logical_tasks, close_dest);
+#ifdef ANDES_STATS
+                executor->stats_record_typed_kernel(executor_type::TYPED_KIND_CLOSE_GRIDSTRIDE,
+                    &typed_run_kernel<KArgs, executor_type>, block_sz, smem_bytes);
+#endif
             }
             ANDES_STATS_INC(stats_cdp_launches);
 

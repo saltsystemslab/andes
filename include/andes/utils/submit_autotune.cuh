@@ -65,6 +65,7 @@
 #include <vector>
 
 #include <andes/utils/global_allocator.cuh>
+#include <andes/utils/flow_stats_registry.cuh>
 
 // Sentinels so this header parses cleanly when re-included by JIT variants.
 // AOT compile -D's these to real values.
@@ -413,6 +414,47 @@ inline OpInfo classify_op(int op_kind) {
 // Backwards-compat shim used by debug printing.
 inline const char* method_for_op(int op_kind) {
     return classify_op(op_kind).method;
+}
+
+// ─── Flow-structure rendering (ANDES_STATS report) ─────────────────────────
+// Render a describe_flow_t<Flow>() holder tree into an indented, human-readable
+// block. Internal (Injected) ops are skipped so the user sees only the chain
+// they wrote; composite ops (subflow / while_loop) recurse one level indented.
+inline void render_flow_holders(const std::vector<HolderInfo>& holders,
+                                std::string& out, int depth) {
+    for (const auto& h : holders) {
+        OpInfo oi = classify_op(h.op_kind);
+        if (oi.cls == OpClass::Injected) continue;   // internal op — hide
+        const char* method = oi.method ? oi.method : "<op>";
+        out += std::string(2 + depth * 2, ' ');
+        out += "[" + std::to_string(h.position) + "] ";
+        std::string m = method;
+        out += m;
+        if (m.size() < 12) out += std::string(12 - m.size(), ' ');
+        if (h.functor_typename != "<no-functor>" && !h.functor_typename.empty()) {
+            std::string fn = h.functor_typename;
+            if (fn.size() > 48) fn = fn.substr(0, 45) + "...";  // keep tidy
+            out += " " + fn;
+        }
+        out += "  block=" + std::to_string(h.block_size);
+        if (h.saturate_tunable && h.saturate) out += " saturate=" + std::to_string(h.saturate);
+        out += "\n";
+        if (!h.sub_holders.empty()) render_flow_holders(h.sub_holders, out, depth + 1);
+    }
+}
+
+inline std::string render_flow_structure(const std::vector<HolderInfo>& holders) {
+    std::string out;
+    render_flow_holders(holders, out, 0);
+    return out;
+}
+
+// Describe FlowT and register its rendered structure for the ANDES_STATS report.
+// Called from the submit path (guarded by #ifdef ANDES_STATS at the call site).
+template<typename FlowT>
+inline void register_flow_structure_for_stats() {
+    FlowStatsRegistry::instance().register_structure(
+        render_flow_structure(describe_flow_t<FlowT>()));
 }
 
 // ─── Source emission via holder regen ──────────────────────────────────

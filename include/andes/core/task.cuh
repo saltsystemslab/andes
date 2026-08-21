@@ -806,6 +806,41 @@ struct LastHolderIsFastReduce {
 };
 
 
+// Whether a group's holder chain takes the CLOSE-ending typed fast path: last
+// holder is CLOSE and every earlier holder is a typed middle op (TRANSFORM /
+// FILTER). Mirrors FlowTask::has_close_ending, factored out so the ANDES_STATS
+// report can classify each fused group's kernel host-side (and kept in sync).
+template<typename HolderChainType>
+struct HolderChainHasCloseEnding {
+    static constexpr bool compute() {
+        if constexpr (HolderChainType::num_holders > 0) {
+            if constexpr (HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation
+                          != operator_type::CLOSE) {
+                return false;
+            } else {
+                return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                    return ((is_typed_kernel_middle_op(
+                        HolderChainType::template holder_at<Is>::operation)) && ...);
+                }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
+            }
+        }
+        return false;
+    }
+    static constexpr bool value = compute();
+};
+
+// Which kernel a fused group's holder chain dispatches. Used by the ANDES_STATS
+// per-group report to name the kernel + attach its occupancy.
+enum class ChainKernelKind { TypedReduce = 0, TypedClose = 1, Generic = 2 };
+
+template<typename HolderChainType>
+constexpr ChainKernelKind chain_kernel_kind() {
+    if constexpr (LastHolderIsFastReduce<HolderChainType>::value)  return ChainKernelKind::TypedReduce;
+    else if constexpr (HolderChainHasCloseEnding<HolderChainType>::value) return ChainKernelKind::TypedClose;
+    else return ChainKernelKind::Generic;
+}
+
+
 // Lightweight whole-block team, returned only on explicit request via
 // get_full_block_team<BS>(). sync()/shfl()/thread_rank() lower to
 // __syncthreads() + threadIdx + a shared-memory broadcast rather than the

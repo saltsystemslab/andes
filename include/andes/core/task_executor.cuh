@@ -1168,19 +1168,13 @@ public:
         my_type h;
         cudaMemcpy(&h, device_executor, sizeof(my_type), cudaMemcpyDeviceToHost);
 
-        // Structure of each flow submitted since the last print (registered
-        // host-side at submit — the holder chain is a compile-time type the
-        // Executor can't see). Shows the user the shape that produced the stats.
-        {
-            auto& reg = andes::FlowStatsRegistry::instance();
-            if (!reg.empty()) {
-                printf("\n=== Andes Flows (submitted since last launch) ===\n");
-                const auto& fs = reg.structures();
-                for (size_t i = 0; i < fs.size(); ++i)
-                    printf("  Flow #%zu:\n%s", i, fs[i].c_str());
-                printf("=================================================\n");
-            }
-        }
+        // Per-group breakdown of each flow submitted since the last print
+        // (registered host-side at submit — the holder chain + its fusion into
+        // task groups is a compile-time type the Executor can't see). For each
+        // "block of tasks" (fused group) we show which kernel it dispatches and
+        // that kernel's occupancy: typed kernels from the device capture,
+        // generic groups from a host query of process_tasks_kernel.
+        print_flow_groups(h);
 
         printf("\n=== Andes Stats ===\n");
         printf("  Executor rounds      : %llu\n", h.stats_rounds);
@@ -1289,6 +1283,83 @@ public:
                                            h.stats_typed_launches[i], device);
         }
         andes::print_occupancy_footer();
+    }
+
+    // Per-fused-group flow report. For each "block of tasks" (fused group) of
+    // each submitted flow, name the kernel it dispatches (determined statically
+    // at submit from the holder chain) and attach that kernel's occupancy —
+    // typed kernels from the device capture (matched by kind + launch block),
+    // generic groups from a host query of process_tasks_kernel. This ties the
+    // occupancy numbers to the exact stage of the user's flow that produced them.
+    __host__ static void print_flow_groups(const my_type& h) {
+        auto& reg = andes::FlowStatsRegistry::instance();
+        if (reg.empty()) return;
+
+        int device = -1; cudaGetDevice(&device);
+        cudaDeviceProp prop;
+        int max_threads_sm = (cudaGetDeviceProperties(&prop, device) == cudaSuccess)
+                                 ? prop.maxThreadsPerMultiProcessor : 0;
+
+        printf("\n=== Andes Flows (submitted since last launch) ===\n");
+        const auto& flows = reg.flows();
+        for (size_t fi = 0; fi < flows.size(); ++fi) {
+            printf("  Flow #%zu:\n", fi);
+            const auto& groups = flows[fi].groups;
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                const auto& g = groups[gi];
+                const char* kname = "process_tasks_kernel";
+                int regs = 0, blocks_sm = 0;
+                unsigned spill = 0, stat_smem = 0, dyn_smem = h.smem_bytes;
+                float occ = 0.f;
+                bool found = false;
+
+                if (g.kernel_kind == (int)andes::ChainKernelKind::Generic) {
+                    andes::KernelOccupancy o = andes::analyze_kernel(
+                        &process_tasks_kernel<my_type>, (int)my_type::ExecutorBlockSize,
+                        h.smem_bytes, device);
+                    if (o.ok) {
+                        regs = o.num_regs; spill = (unsigned)o.local_smem;
+                        stat_smem = (unsigned)o.static_smem; dyn_smem = (unsigned)o.dyn_smem;
+                        blocks_sm = o.active_blocks; occ = o.occupancy * 100.f; found = true;
+                    }
+                } else {
+                    // Typed group: match a captured row by kind + launch block.
+                    for (int i = 0; i < my_type::STATS_MAX_TYPED; ++i) {
+                        if (h.stats_typed_key[i] == 0ULL) continue;
+                        unsigned long long key = h.stats_typed_key[i];
+                        unsigned dkind = (unsigned)((key >> 40) & 0xFFULL) - 1u;
+                        unsigned dblock = (unsigned)((key >> 24) & 0xFFFFULL);
+                        unsigned dsmem = (unsigned)(key & 0xFFFFFFULL);
+                        bool kmatch =
+                            (g.kernel_kind == (int)andes::ChainKernelKind::TypedReduce && dkind == TYPED_KIND_REDUCE) ||
+                            (g.kernel_kind == (int)andes::ChainKernelKind::TypedClose &&
+                             (dkind == TYPED_KIND_CLOSE_BLOCKWISE || dkind == TYPED_KIND_CLOSE_GRIDSTRIDE));
+                        if (kmatch && dblock == g.launch_block) {
+                            regs = (int)h.stats_typed_regs[i]; spill = h.stats_typed_spill[i];
+                            stat_smem = h.stats_typed_static_smem[i]; dyn_smem = dsmem;
+                            blocks_sm = (int)h.stats_typed_blocks_sm[i];
+                            occ = max_threads_sm ? (float)(blocks_sm * (int)dblock) / (float)max_threads_sm * 100.f : 0.f;
+                            kname = (dkind == TYPED_KIND_REDUCE)          ? "typed_reduce_kernel"
+                                  : (dkind == TYPED_KIND_CLOSE_BLOCKWISE) ? "typed_run_close_blockwise"
+                                  :                                         "typed_run_kernel (close)";
+                            found = true; break;
+                        }
+                    }
+                    if (!found)
+                        kname = (g.kernel_kind == (int)andes::ChainKernelKind::TypedReduce)
+                                    ? "typed_reduce_kernel" : "typed_run_close_*";
+                }
+
+                if (found)
+                    printf("    Group %zu  %-26s block=%u  %d regs, %u spill, %u+%u B smem, %d blk/SM, %.1f%% occ\n",
+                           gi, kname, g.launch_block, regs, spill, stat_smem, dyn_smem, blocks_sm, occ);
+                else
+                    printf("    Group %zu  %-26s block=%u  (not launched this run)\n",
+                           gi, kname, g.launch_block);
+                printf("%s", g.holders.c_str());
+            }
+        }
+        printf("=================================================\n");
     }
 
     __host__ static void dump_stats(my_type* device_executor, const char* filename) {

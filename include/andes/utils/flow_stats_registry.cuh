@@ -2,23 +2,38 @@
 #ifndef ANDES_FLOW_STATS_REGISTRY_CUH
 #define ANDES_FLOW_STATS_REGISTRY_CUH
 
-// Host-side registry of submitted flows' structure, for the ANDES_STATS report.
+// Host-side registry of submitted flows, broken down per fused task group, for
+// the ANDES_STATS report.
 //
-// A flow's holder chain is a compile-time type known only at submit time (host).
-// print_stats() runs later (after launch_tasks, in the Executor) and has no
-// access to that type. This tiny singleton bridges the two: submit() renders the
-// flow structure to a string and registers it here; print_stats() reads and
-// prints the accumulated structures, then clears them for the next launch.
+// A flow's holder chain (and its segmentation into fused task groups) is a
+// compile-time type known only at submit time (host). print_stats() runs later
+// (after launch_tasks, in the Executor) and has no access to that type. At
+// submit the flow is enumerated group-by-group: each group's holders are
+// rendered to text and its kernel is determined statically (typed_reduce /
+// typed_close / generic) along with the block size the kernel launches with.
+// print_stats() reads these entries and attaches the measured occupancy per
+// group (typed kernels from the device capture, generic from a host query).
 //
 // Deliberately dependency-free (pure std) so both the submit path
-// (finalized_flow / submit_autotune) and the Executor (task_executor) can
-// include it without a circular include. Header-only inline singleton => one
-// shared instance across all TUs in the binary.
+// (finalized_flow) and the Executor (task_executor) can include it without a
+// circular include. Header-only inline singleton => one shared instance.
 
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace andes {
+
+// One fused task group: the "block of tasks" the report attaches stats to.
+struct FlowGroupEntry {
+    std::string holders;       // rendered holder lines for this group (indented)
+    int         kernel_kind;   // ChainKernelKind: 0=reduce, 1=close, 2=generic
+    unsigned    launch_block;  // block size the group's kernel launches with
+};
+
+struct FlowEntry {
+    std::vector<FlowGroupEntry> groups;
+};
 
 class FlowStatsRegistry {
 public:
@@ -27,20 +42,22 @@ public:
         return inst;
     }
 
-    // Register a rendered flow-structure block. De-duplicated: submitting the
-    // same flow N times (common) records it once, so the report isn't spammed.
-    void register_structure(const std::string& s) {
-        for (const auto& e : structures_) if (e == s) return;
-        structures_.push_back(s);
+    // Register one flow's per-group breakdown. De-duplicated by `sig` so
+    // submitting the same flow N times (common) records it once.
+    void register_flow(const std::string& sig, FlowEntry entry) {
+        for (const auto& s : sigs_) if (s == sig) return;
+        sigs_.push_back(sig);
+        flows_.push_back(std::move(entry));
     }
 
-    const std::vector<std::string>& structures() const { return structures_; }
-    bool  empty() const { return structures_.empty(); }
-    void  clear()       { structures_.clear(); }
+    const std::vector<FlowEntry>& flows() const { return flows_; }
+    bool  empty() const { return flows_.empty(); }
+    void  clear()       { flows_.clear(); sigs_.clear(); }
 
 private:
     FlowStatsRegistry() = default;
-    std::vector<std::string> structures_;
+    std::vector<FlowEntry>   flows_;
+    std::vector<std::string> sigs_;
 };
 
 }  // namespace andes

@@ -23,6 +23,71 @@
 
 namespace andes {
 
+// ─── ANDES_STATS per-group flow report ─────────────────────────────────────
+// Enumerate a flow's TaskPath fused groups (the "blocks of tasks") host-side at
+// submit: render each group's holders and statically determine which kernel it
+// dispatches (typed_reduce / typed_close / generic) plus the block size the
+// kernel launches with. Registered into FlowStatsRegistry; print_stats() reads
+// it and attaches measured occupancy per group.
+namespace stats_detail {
+
+// Render one group's holders (its HolderChain HC) to indented text lines.
+template<typename HC, size_t... Is>
+inline void render_group_holders_impl(std::string& out, std::index_sequence<Is...>) {
+    ([&]{
+        using H = typename HC::template holder_at<Is>;
+        andes::autotune_detail::HolderInfo info =
+            andes::autotune_detail::describe_holder<H>((int)Is, {});
+        andes::autotune_detail::OpInfo oi = andes::autotune_detail::classify_op(info.op_kind);
+        if (oi.cls == andes::autotune_detail::OpClass::Injected) return;  // hide internal ops
+        const char* method = oi.method ? oi.method : "<op>";
+        out += "        [" + std::to_string((int)Is) + "] ";
+        std::string m = method;
+        out += m;
+        if (m.size() < 12) out += std::string(12 - m.size(), ' ');
+        if (info.functor_typename != "<no-functor>" && !info.functor_typename.empty()) {
+            std::string fn = info.functor_typename;
+            if (fn.size() > 48) fn = fn.substr(0, 45) + "...";
+            out += " " + fn;
+        }
+        out += "\n";
+    }(), ...);
+}
+
+template<typename TaskPathType, size_t Index>
+inline FlowGroupEntry describe_group() {
+    using FGT = typename TaskPathType::fused_groups_type;
+    using FG  = std::decay_t<decltype(std::declval<FGT>().template get<Index>())>;
+    using HC  = std::decay_t<decltype(HolderChain(std::declval<FG>()))>;
+    FlowGroupEntry e;
+    render_group_holders_impl<HC>(e.holders, std::make_index_sequence<HC::num_holders>{});
+    e.kernel_kind = (int)chain_kernel_kind<HC>();
+    constexpr uint32_t bs =
+        std::decay_t<decltype(std::declval<HC>().holders.template get<0>())>::block_size;
+    e.launch_block = (bs == 1u)
+        ? (uint32_t)TaskPathType::executor_type::ExecutorBlockSize : bs;
+    return e;
+}
+
+template<typename TaskPathType, size_t... Is>
+inline void describe_groups_impl(FlowEntry& fe, std::index_sequence<Is...>) {
+    (fe.groups.push_back(describe_group<TaskPathType, Is>()), ...);
+}
+
+template<typename FlowType, typename ExecutorType>
+inline void register_flow_groups_for_stats() {
+    using TaskPathType = TaskPath<FlowType, ExecutorType>;
+    FlowEntry fe;
+    describe_groups_impl<TaskPathType>(
+        fe, std::make_index_sequence<TaskPathType::task_count>{});
+    std::string sig;
+    for (const auto& g : fe.groups)
+        sig += g.holders + "|" + std::to_string(g.kernel_kind) + "@" + std::to_string(g.launch_block);
+    FlowStatsRegistry::instance().register_flow(sig, std::move(fe));
+}
+
+}  // namespace stats_detail
+
 /**
  * @brief Unwrap DeviceFuture pointer types to their contained types
  * 
@@ -925,7 +990,7 @@ public:
     template<typename... Args>
     auto submit(Args&&... args) {
 #ifdef ANDES_STATS
-        andes::autotune_detail::register_flow_structure_for_stats<FlowType>();
+        andes::stats_detail::register_flow_groups_for_stats<FlowType, ExecutorType>();
 #endif
         // Convert SubmissionHandle arguments to their result types (as tuples)
         using UnwrappedTypes = std::tuple<typename UnwrapSubmissionHandle<std::decay_t<Args>>::type...>;
@@ -1152,7 +1217,7 @@ public:
     void submit(Args... args) {
         (store_if_handle(args), ...);
 #ifdef ANDES_STATS
-        andes::autotune_detail::register_flow_structure_for_stats<FlowType>();
+        andes::stats_detail::register_flow_groups_for_stats<FlowType, ExecutorType>();
 #endif
         auto initial_args = make_arg_pack(convert_arg_to_device(std::forward<Args>(args))...);
         static_assert(!TaskPathType::first_group_inline_safe ||

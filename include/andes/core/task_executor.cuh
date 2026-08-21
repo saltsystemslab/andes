@@ -15,6 +15,7 @@
 #include <gpu_error/helpers.cuh>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_stats.cuh>
+#include <andes/utils/occupancy_report.cuh>
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/scoped_runtime.cuh>
@@ -1157,9 +1158,35 @@ public:
         }
         
         printf("===================\n");
-        
+
         // Print Gallatin allocator stats
         andes::print_global_stats();
+
+        // Occupancy / shared-memory tuning report for the kernels that ran.
+        print_occupancy(h.smem_bytes);
+    }
+
+    // Occupancy + shared-memory report for the executor's core kernels, using
+    // the live smem_bytes the flow launched with so the reported blocks/SM
+    // reflect exactly what ran. All of transform / filter / for_each go through
+    // process_tasks_kernel, so its row is the one most flows should watch: if
+    // the limiter is "dynamic shared memory", lowering Builder::smem_bytes()
+    // raises occupancy; if it's "registers", the functor is the wall. Public so
+    // a flow or user can append their own kernels via andes::report_kernel(...).
+    __host__ static void print_occupancy(uint32_t smem_bytes) {
+        int device = -1;
+        cudaGetDevice(&device);
+        andes::print_occupancy_header(device);
+        constexpr int BS = (int)my_type::ExecutorBlockSize;
+        andes::report_kernel("process_tasks_kernel",
+                             &process_tasks_kernel<my_type>,        BS, smem_bytes, device);
+        andes::report_kernel("process_tasks_kernel_single",
+                             &process_tasks_kernel_single<my_type>, BS, smem_bytes, device);
+        andes::report_kernel("process_single_task_kernel",
+                             &process_single_task_kernel<my_type>,  BS, smem_bytes, device);
+        andes::report_kernel("executor_main_kernel",
+                             &executor_main_kernel<my_type, Task>,   128, 0,         device);
+        andes::print_occupancy_footer();
     }
 
     __host__ static void dump_stats(my_type* device_executor, const char* filename) {

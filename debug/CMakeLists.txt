@@ -20,3 +20,10 @@ if(ANDES_TRACK_ALLOCS)
   ConfigureExecutableAndes(memory_safety_demo memory_safety_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
+# occupancy_report_demo shows the per-group occupancy / flow-structure report,
+# which the executor only prints when ANDES_STATS is on. Only configure it then
+# (the demo is a no-op report without the stats build).
+if(ANDES_STATS)
+  ConfigureExecutableAndes(occupancy_report_demo occupancy_report_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+

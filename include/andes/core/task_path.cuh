@@ -412,6 +412,40 @@ public:
             return ptr;
         }
 
+        // Block-cooperative scratch as a pointer with a COMPILE-TIME offset off
+        // the extern __shared__ decl, so accesses lower to LDS/STS (shared) —
+        // unlike allocate(), whose runtime bump offset forces generic LD/ST (see
+        // LightCtx::smem_scratch). No atomic / team / shfl / __syncthreads; one
+        // region for the whole block; valid on the base allocator (base_off==0).
+        __device__ void* smem_scratch(uint32_t n_bytes) {
+            uint32_t adj = shared_allocator.round_bytes_up(n_bytes);
+            if (shared_allocator.capacity == 0u || adj > shared_allocator.capacity)
+                smem_allocate_failed(n_bytes, adj, shared_allocator.capacity);
+            extern __shared__ uint32_t __andes_dyn_smem[];
+            return reinterpret_cast<char*>(__andes_dyn_smem) + 16;
+        }
+
+        // Block-cooperative bump allocation that stays shared (LDS/STS) for
+        // multiple requests: re-derives the extern __shared__ base inline so nvcc
+        // traces the shared origin through the runtime cursor. ALL block threads
+        // must call it together; do NOT mix with allocate() (shared header cursor).
+        // See LightCtx::smem_alloc_block.
+        __device__ void* smem_alloc_block(uint32_t n_bytes) {
+            extern __shared__ uint32_t __andes_dyn_smem[];
+            uint32_t adj = shared_allocator.round_bytes_up(n_bytes);
+            if (threadIdx.x == 0) {
+                uint32_t cur = __andes_dyn_smem[0];
+                __andes_dyn_smem[1] = cur;
+                __andes_dyn_smem[0] = cur + adj;
+            }
+            __syncthreads();
+            uint32_t granted = __andes_dyn_smem[1];
+            if (shared_allocator.capacity == 0u || granted + adj > shared_allocator.capacity + 16u)
+                smem_allocate_failed(n_bytes, adj, shared_allocator.capacity);
+            __syncthreads();
+            return reinterpret_cast<char*>(__andes_dyn_smem) + granted;
+        }
+
         // rounds_remaining: 0 (default) = free at end of current round;
         // 1 = end of next round; ... up to 15. See Executor::defer_free.
         template <typename T>

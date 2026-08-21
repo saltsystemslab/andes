@@ -944,6 +944,47 @@ struct LightCtx {
         ptr = team.shfl(ptr, 0);
         return ptr;
     }
+    // Block-cooperative scratch as a pointer with a COMPILE-TIME offset off the
+    // extern __shared__ decl, so accesses through it lower to LDS/STS (shared) —
+    // unlike ctx.allocate(), whose runtime bump offset makes nvcc treat the
+    // handed-out pointer as generic (LD/ST: slower + extra address math; measured
+    // 69 generic ops / 600 instrs vs the raw kernel's 31 shared / 272). No atomic,
+    // no team/shfl, no __syncthreads: every thread derives the same pointer. One
+    // region for the whole block; valid on the executor base allocator (base_off
+    // == 0, which the for_each/typed paths use). n_bytes is only capacity-checked.
+    __device__ void* smem_scratch(uint32_t n_bytes) {
+        uint32_t adj = alloc.round_bytes_up(n_bytes);
+        if (alloc.capacity == 0u || adj > alloc.capacity) smem_allocate_failed(n_bytes, adj, alloc.capacity);
+        extern __shared__ uint32_t __andes_dyn_smem[];
+        return reinterpret_cast<char*>(__andes_dyn_smem) + 16;
+    }
+
+    // Block-cooperative BUMP allocation that stays in shared memory (LDS/STS) for
+    // MULTIPLE requests — unlike allocate(), whose base_off/%capacity/atomic
+    // machinery obscures the __shared__ origin so handed-out pointers go generic.
+    // The trick is to re-derive `extern __shared__ __andes_dyn_smem[]` INLINE here
+    // and return base + cursor; nvcc traces the shared origin and the runtime
+    // cursor rides along in the shared window (verified in SASS: 3 requests, all
+    // LDS/STS). The cursor + a broadcast slot live in the 16B header (words [0],
+    // [1]). Contract: ALL block threads must call it together (thread-0 bump +
+    // __syncthreads broadcast); do NOT mix with allocate() (they share the header
+    // cursor). Valid on the base allocator (base_off == 0). Prefer smem_scratch()
+    // when a single region for the whole block suffices (fewer syncs).
+    __device__ void* smem_alloc_block(uint32_t n_bytes) {
+        extern __shared__ uint32_t __andes_dyn_smem[];
+        uint32_t adj = alloc.round_bytes_up(n_bytes);
+        if (threadIdx.x == 0) {
+            uint32_t cur = __andes_dyn_smem[0];   // cursor (starts at 16)
+            __andes_dyn_smem[1] = cur;            // broadcast the grant
+            __andes_dyn_smem[0] = cur + adj;      // bump
+        }
+        __syncthreads();
+        uint32_t granted = __andes_dyn_smem[1];
+        if (alloc.capacity == 0u || granted + adj > alloc.capacity + 16u)
+            smem_allocate_failed(n_bytes, adj, alloc.capacity);
+        __syncthreads();  // let all threads read the grant before the next call bumps
+        return reinterpret_cast<char*>(__andes_dyn_smem) + granted;
+    }
     __device__ void kill_task() { filter_passed = false; }
 
     // rounds_remaining: 0 (default) = free at end of current round;

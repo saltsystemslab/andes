@@ -338,3 +338,144 @@ extern "C" void test_typed_kernel_block_scan_close(int* result) {
     cudaFree(dim); cudaFree(sink); cudaFree(d_qc);
     TestExecutor::free_on_device(executor);
 }
+
+// ============================================================================
+// Shared-scratch variants of the block-cooperative close chain. Identical
+// compaction to HeavyScanBody, but the three scratch arrays come from the ctx
+// smem APIs (smem_scratch / smem_alloc_block) instead of static __shared__.
+// This is the andes-repo coverage for those APIs — they were previously only
+// exercised by the external andes_database ssb bench, so the suite compiled but
+// never ran them. Same oracle as BlockScanClose: sum == (n/8)*16.
+//
+// The three arrays total 256*8 (i64) + 256*4 (i32) + 256*4 (i32) = 4096 B, so
+// the executor must reserve smem_bytes >= 4096 + 16 (header) = 4112. These
+// tests pass 8192 via the generate_on_device smem override.
+// ============================================================================
+
+static constexpr uint32_t SCRATCH_SMEM_BYTES = 8192u;
+static constexpr uint32_t SCRATCH_S_CARRY = 256u * sizeof(int64_t);  // 2048
+static constexpr uint32_t SCRATCH_S_ROW   = 256u * sizeof(int32_t);  // 1024
+static constexpr uint32_t SCRATCH_SC      = 256u * sizeof(int32_t);  // 1024
+
+// smem_scratch(): one region carved into the three arrays (compile-time offset).
+struct ScratchScanBody {
+    const HeavyCtx* qc;
+    template <class Ctx>
+    __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, int) const {
+        const int32_t* dim = qc->dim; int64_t* sink = qc->sink;
+        const uint64_t n = qc->n; const uint32_t nb = qc->nb;
+        char* region = reinterpret_cast<char*>(
+            ctx.smem_scratch(SCRATCH_S_CARRY + SCRATCH_S_ROW + SCRATCH_SC));
+        int64_t* s_carry = reinterpret_cast<int64_t*>(region);
+        int32_t* s_row   = reinterpret_cast<int32_t*>(region + SCRATCH_S_CARRY);
+        int32_t* sc      = reinterpret_cast<int32_t*>(region + SCRATCH_S_CARRY + SCRATCH_S_ROW);
+        const int t = (int)ctx.get_block_rank();
+        const uint64_t block_id = ctx.get_coords()[0];
+        const uint64_t n_tiles = (n + 256 - 1) / 256;
+        for (uint64_t tile = block_id; tile < n_tiles; tile += nb) {
+            const uint64_t base = tile * 256, row = base + t;
+            int64_t carry = 0; int pred = 0;
+            if (row < n) { int32_t v = dim[row]; if (v >= 0) { carry = v; pred = 1; } }
+            sc[t] = pred; __syncthreads();
+            for (int off = 1; off < 256; off <<= 1) { int v = (t >= off) ? sc[t - off] : 0; __syncthreads(); sc[t] += v; __syncthreads(); }
+            const int total = sc[255]; const int excl = sc[t] - pred;
+            if (pred) { s_row[excl] = t; s_carry[excl] = carry; }
+            __syncthreads();
+            for (int d = t; d < total; d += 256) {
+                const uint64_t grow = base + s_row[d];
+                const int64_t key = s_carry[d] & 1023;
+                const int64_t val = (int64_t)(grow & 7) + 1;
+                if ((grow & 1) == 0) atomicAdd((unsigned long long*)&sink[key], (unsigned long long)val);
+            }
+            __syncthreads();
+        }
+        return wrap(0u);
+    }
+};
+
+// smem_alloc_block(): three separate block-cooperative bump allocations. Every
+// thread calls each one together (the API's contract) — this is the multi-
+// request path that a single smem_scratch() region can't cover.
+struct AllocBlockScanBody {
+    const HeavyCtx* qc;
+    template <class Ctx>
+    __device__ CudaTuple<uint32_t> operator()(Ctx& ctx, int) const {
+        const int32_t* dim = qc->dim; int64_t* sink = qc->sink;
+        const uint64_t n = qc->n; const uint32_t nb = qc->nb;
+        int64_t* s_carry = reinterpret_cast<int64_t*>(ctx.smem_alloc_block(SCRATCH_S_CARRY));
+        int32_t* s_row   = reinterpret_cast<int32_t*>(ctx.smem_alloc_block(SCRATCH_S_ROW));
+        int32_t* sc      = reinterpret_cast<int32_t*>(ctx.smem_alloc_block(SCRATCH_SC));
+        const int t = (int)ctx.get_block_rank();
+        const uint64_t block_id = ctx.get_coords()[0];
+        const uint64_t n_tiles = (n + 256 - 1) / 256;
+        for (uint64_t tile = block_id; tile < n_tiles; tile += nb) {
+            const uint64_t base = tile * 256, row = base + t;
+            int64_t carry = 0; int pred = 0;
+            if (row < n) { int32_t v = dim[row]; if (v >= 0) { carry = v; pred = 1; } }
+            sc[t] = pred; __syncthreads();
+            for (int off = 1; off < 256; off <<= 1) { int v = (t >= off) ? sc[t - off] : 0; __syncthreads(); sc[t] += v; __syncthreads(); }
+            const int total = sc[255]; const int excl = sc[t] - pred;
+            if (pred) { s_row[excl] = t; s_carry[excl] = carry; }
+            __syncthreads();
+            for (int d = t; d < total; d += 256) {
+                const uint64_t grow = base + s_row[d];
+                const int64_t key = s_carry[d] & 1023;
+                const int64_t val = (int64_t)(grow & 7) + 1;
+                if ((grow & 1) == 0) atomicAdd((unsigned long long*)&sink[key], (unsigned long long)val);
+            }
+            __syncthreads();
+        }
+        return wrap(0u);
+    }
+};
+
+// Shared setup/verify for the two shared-scratch tests (see BlockScanClose).
+template <typename Body>
+static int run_scratch_scan_close() {
+    ensure_allocator_typed_kernel();
+    TestExecutor* executor =
+        TestExecutor::generate_on_device(32, 1'000'000, 10'000, 1024, SCRATCH_SMEM_BYTES);
+
+    const uint64_t n = 1ULL << 16;
+    const uint32_t nb = 256;
+    int32_t* dim = nullptr; int64_t* sink = nullptr;
+    cudaMalloc(&dim, n * sizeof(int32_t));
+    cudaMalloc(&sink, 1024 * sizeof(int64_t));
+    cudaMemset(sink, 0, 1024 * sizeof(int64_t));
+    heavy_fill_dim<<<256, 256>>>(dim, n);
+
+    HeavyCtx h_qc{dim, sink, n, nb};
+    HeavyCtx* d_qc = nullptr; cudaMalloc(&d_qc, sizeof(HeavyCtx));
+    cudaMemcpy(d_qc, &h_qc, sizeof(HeavyCtx), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+
+    // Body is a template parameter here, so op(Body{...}) is a dependent type:
+    // .block<256>()/.close<256>() need the `template` disambiguator (unlike the
+    // concrete-type BlockScanClose test above).
+    flow(executor)
+        .for_each(BlockSpawnHeavy{nb})
+        .transform(op(Body{d_qc}).template block<256>())
+        .template close<256>()
+        .finalize()
+        .submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int64_t h_sink[1024];
+    cudaMemcpy(h_sink, sink, 1024 * sizeof(int64_t), cudaMemcpyDeviceToHost);
+    int64_t got = 0; for (int i = 0; i < 1024; i++) got += h_sink[i];
+    const int64_t want = (int64_t)(n / 8) * 16;
+    int ok = (got == want) ? 1 : 0;
+
+    cudaFree(dim); cudaFree(sink); cudaFree(d_qc);
+    TestExecutor::free_on_device(executor);
+    return ok;
+}
+
+extern "C" void test_typed_kernel_smem_scratch_close(int* result) {
+    *result = run_scratch_scan_close<ScratchScanBody>();
+}
+
+extern "C" void test_typed_kernel_smem_alloc_block_close(int* result) {
+    *result = run_scratch_scan_close<AllocBlockScanBody>();
+}

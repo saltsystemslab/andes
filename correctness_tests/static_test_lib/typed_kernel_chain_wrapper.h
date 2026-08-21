@@ -23,6 +23,10 @@ void test_typed_kernel_interspersed_filter_reduce(int* result);
 void test_typed_kernel_transform_close(int* result);
 void test_typed_kernel_filter_close(int* result);
 void test_typed_kernel_block_scan_close(int* result);
+// Shared-scratch variants of the cooperative-block close chain — coverage for
+// the ctx smem APIs (smem_scratch / smem_alloc_block).
+void test_typed_kernel_smem_scratch_close(int* result);
+void test_typed_kernel_smem_alloc_block_close(int* result);
 
 }
 

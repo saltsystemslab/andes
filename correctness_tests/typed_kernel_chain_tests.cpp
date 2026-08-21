@@ -56,3 +56,22 @@ TEST_F(TypedKernelChainTests, BlockScanClose) {
         << "[FOR_EACH, TRANSFORM(block<256>), CLOSE<256>] — cooperative-block "
            "prefix-sum compaction into a sink should sum to (n/8)*16";
 }
+
+// Same cooperative-block compaction, but scratch comes from ctx.smem_scratch()
+// (one region, compile-time offset) — coverage for the shared-provable scratch
+// API. Must produce the identical (n/8)*16 sum as BlockScanClose.
+TEST_F(TypedKernelChainTests, SmemScratchClose) {
+    int result = 0;
+    test_typed_kernel_smem_scratch_close(&result);
+    EXPECT_EQ(result, 1)
+        << "smem_scratch() scratch should give the same sink sum as static __shared__";
+}
+
+// Same, but scratch comes from three separate ctx.smem_alloc_block() calls —
+// coverage for the block-cooperative multi-request bump API.
+TEST_F(TypedKernelChainTests, SmemAllocBlockClose) {
+    int result = 0;
+    test_typed_kernel_smem_alloc_block_close(&result);
+    EXPECT_EQ(result, 1)
+        << "smem_alloc_block() (3 requests) should give the same sink sum as static __shared__";
+}

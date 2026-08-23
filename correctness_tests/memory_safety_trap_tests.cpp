@@ -58,6 +58,16 @@ TEST(MemorySafetyTrapTest, UnknownPointerFreeTraps) {
     expect_trap("unknown-free");
 }
 
+// Always-run GPU touch. The three trap tests above run their CUDA work in
+// re-exec'd child processes (and all skip in the default build), so the DRIVER
+// process itself makes zero CUDA calls. Under compute-sanitizer that exits
+// non-zero ("Target application terminated before first instrumented API call")
+// and run_tests.sh reads the whole suite as failed. One no-op kernel launch
+// keeps the sanitizer gate green. Mirrors autotune_tests' AutotuneSanitizer.Touch.
+TEST(MemorySafetyTrapSanitizer, Touch) {
+    EXPECT_EQ(memsafe_sanitizer_touch(), 0);
+}
+
 int main(int argc, char** argv) {
     // Runner mode: trigger one trap and exit (invoked by run_trap_subprocess).
     for (int i = 1; i < argc; ++i) {

@@ -78,3 +78,12 @@ int memsafe_trap_track_enabled() {
     return 0;
 #endif
 }
+
+// See header: guarantees the driver process makes one instrumented CUDA call so
+// compute-sanitizer doesn't exit non-zero on the otherwise CUDA-less driver.
+static __global__ void memsafe_noop_kernel() {}
+int memsafe_sanitizer_touch() {
+    memsafe_noop_kernel<<<1, 1>>>();
+    cudaDeviceSynchronize();
+    return 0;
+}

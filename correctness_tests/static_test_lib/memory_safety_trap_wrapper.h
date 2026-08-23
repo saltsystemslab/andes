@@ -19,4 +19,13 @@ int memsafe_run_trap(const char* name);
 int memsafe_trap_poison_enabled();
 int memsafe_trap_track_enabled();
 
+// Always-run GPU touch: launches a no-op kernel + syncs so the driver process
+// makes at least one instrumented CUDA API call. Without it, the driver (whose
+// trap scenarios run in re-exec'd children, and whose tests all skip in the
+// default build) makes zero CUDA calls, and compute-sanitizer then exits
+// non-zero ("Target application terminated before first instrumented API call"),
+// which run_tests.sh reads as a suite failure. Returns 0. Mirrors autotune_tests'
+// AutotuneSanitizer.Touch.
+int memsafe_sanitizer_touch();
+
 #endif  // MEMORY_SAFETY_TRAP_WRAPPER_H

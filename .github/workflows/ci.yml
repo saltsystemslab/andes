@@ -25,7 +25,11 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.19
         id: cuda-toolkit
         with:
-          cuda: "12.8.0"
+          # 12.6.2 is the highest CUDA 12.x this action version supports (it has
+          # no 12.8.0 entry — the prior value failed with "Version not
+          # available: 12.8.0"). Any 12.x nvcc compiles the headers here; the
+          # authoritative cluster gate uses 12.8.
+          cuda: "12.6.2"
           method: "network"
           # Host-side compile smoke: nvcc + runtime/dev libs are enough; we do
           # not run kernels here, so no driver is required.

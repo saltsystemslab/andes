@@ -14,6 +14,7 @@
 #include <cuda_runtime_api.h>
 #include <gpu_error/log.cuh>
 #include <andes/utils/andes_assert.cuh>
+#include <andes/utils/device_trap.cuh>
 
 
 #include <type_traits>
@@ -77,7 +78,17 @@ namespace andes {
   // generator over its limit (observed on sm_120: subflow / ctx_allocate TUs
   // failed to generate stubs for submit_with_future_kernel). One shared
   // out-of-line copy avoids that while still giving a clear device-side error.
-  __device__ __noinline__ inline void smem_allocate_failed(uint32_t n_bytes,
+  //
+  // [[noreturn]]: the function always __trap()s (aborts the context). Telling
+  // the compiler it never returns lets it treat every call site as a control-
+  // flow terminator, so the caller needs NO ABI stack frame or caller-saved
+  // register discipline around the (cold) failure call. Without this, the mere
+  // presence of the call gives smem_scratch/allocate callers a STACK frame
+  // (measured STACK:40 on the SSB block-close kernel) that constrains register
+  // allocation across the hot loop — part of the wrapper-vs-raw gap in
+  // andes_database/TYPED_RUN_KERNEL_OPT.md (Lever 2). __builtin_unreachable()
+  // after __trap() keeps nvcc from warning that a [[noreturn]] fn falls through.
+  [[noreturn]] __device__ __noinline__ inline void smem_allocate_failed(uint32_t n_bytes,
                                                            uint32_t n_bytes_adjusted,
                                                            uint32_t capacity) {
       printf("[andes] ctx.allocate FAILED: requested %u bytes (16B-aligned: %u) "
@@ -86,7 +97,7 @@ namespace andes {
              "Builder::smem_bytes(N) or generate_on_device(..., N). If a for_each "
              "lambda allocates from smem, also mark it .may_smem_alloc().\n",
              n_bytes, n_bytes_adjusted, capacity, n_bytes_adjusted + 16u);
-      __trap();
+      device_trap();
   }
 
   struct smem_allocator {

@@ -167,7 +167,7 @@ __device__ inline void print_andes_assertion(bool assertion, Args... all_args) {
     // Don't release - let it stay in memory for debugging
     // msg.release();
     
-    asm volatile("trap;");
+    andes::device_trap();
 }
 
 } // namespace andes

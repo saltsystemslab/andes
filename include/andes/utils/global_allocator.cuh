@@ -29,6 +29,11 @@
 #ifndef ANDES_GLOBAL_ALLOCATOR
 #define ANDES_GLOBAL_ALLOCATOR
 
+// Canonical [[noreturn]] device trap — used by the poison/tracker abort paths
+// below (both the buddy and gallatin branches). Included before the #ifdef split
+// so it's visible regardless of allocator backend.
+#include <andes/utils/device_trap.cuh>
+
 #ifdef ANDES_USE_BUDDY_ALLOCATOR
 
 #include <andes/utils/buddy_allocator.cuh>
@@ -413,7 +418,7 @@ __device__ inline void* _andes_poison_malloc_on(Alloc* alloc, uint64_t user_size
 __device__ inline void _andes_check_poison(void* user_ptr){
   if (user_ptr == nullptr) {
     printf("[andes/poison] FATAL: check on nullptr\n");
-    asm volatile("trap;");
+    andes::device_trap();
   }
   uint64_t user = (uint64_t)user_ptr;
   uint64_t base = user - ANDES_POISON_HEAD_OFFSET;
@@ -425,25 +430,25 @@ __device__ inline void _andes_check_poison(void* user_ptr){
   if (total < user_size + ANDES_POISON_TOTAL_OVERHEAD) {
     printf("[andes/poison] FATAL: header corruption at user=%p (size=%llu total=%llu)\n",
            user_ptr, (unsigned long long)user_size, (unsigned long long)total);
-    asm volatile("trap;");
+    andes::device_trap();
   }
 
   AndesPoisonHeader* h_tail = (AndesPoisonHeader*)(base + total - sizeof(AndesPoisonHeader));
   if (h_tail->user_size != user_size || h_tail->total_size != total) {
     printf("[andes/poison] FATAL: tail header mismatch at user=%p\n", user_ptr);
-    asm volatile("trap;");
+    andes::device_trap();
   }
 
   uint64_t lead_magic = *(uint64_t*)(base + sizeof(AndesPoisonHeader));
   if (lead_magic != ANDES_POISON_MAGIC) {
     printf("[andes/poison] FATAL: leading red zone corrupted at user=%p\n", user_ptr);
-    asm volatile("trap;");
+    andes::device_trap();
   }
   if (!_andes_check_pattern((const void*)(base + sizeof(AndesPoisonHeader) + 8),
                             ANDES_POISON_HEAD_OFFSET - sizeof(AndesPoisonHeader) - 8,
                             ANDES_POISON_RED_BYTE)) {
     printf("[andes/poison] FATAL: leading red zone byte fill corrupted at user=%p\n", user_ptr);
-    asm volatile("trap;");
+    andes::device_trap();
   }
 
   uint64_t trail_byte_start = (uint64_t)user_ptr + user_size;
@@ -455,7 +460,7 @@ __device__ inline void _andes_check_poison(void* user_ptr){
                               trail_magic_at - trail_byte_start,
                               ANDES_POISON_RED_BYTE)) {
       printf("[andes/poison] FATAL: trailing red zone corrupted (head) at user=%p\n", user_ptr);
-      asm volatile("trap;");
+      andes::device_trap();
     }
   }
   if (trail_end >= trail_magic_at + 8) {
@@ -463,13 +468,13 @@ __device__ inline void _andes_check_poison(void* user_ptr){
     if (tmagic != ANDES_POISON_MAGIC) {
       printf("[andes/poison] FATAL: trailing red zone corrupted at user=%p (size=%llu)\n",
              user_ptr, (unsigned long long)user_size);
-      asm volatile("trap;");
+      andes::device_trap();
     }
     if (!_andes_check_pattern((const void*)(trail_magic_at + 8),
                               trail_end - (trail_magic_at + 8),
                               ANDES_POISON_RED_BYTE)) {
       printf("[andes/poison] FATAL: trailing red zone corrupted (tail) at user=%p\n", user_ptr);
-      asm volatile("trap;");
+      andes::device_trap();
     }
   }
 }

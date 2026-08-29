@@ -47,6 +47,7 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <gpu_error/gpu_singleton.cuh>
+#include <andes/utils/device_trap.cuh>
 
 #ifndef ANDES_TRACK_MIN_ALLOC
 #define ANDES_TRACK_MIN_ALLOC 32
@@ -250,7 +251,7 @@ __device__ inline void track_alloc(void* ptr, unsigned long long size,
     printf("[andes/track] FATAL: tracker full while inserting %p (size %llu, "
            "site %s:%d). Bump ANDES_TRACK_LOAD_FACTOR or shrink the pool.\n",
            ptr, size, file ? file : "?", line);
-    asm volatile("trap;");
+    andes::device_trap();
 }
 
 __device__ inline void track_free(void* ptr, const char* free_file, int free_line) {
@@ -266,7 +267,7 @@ __device__ inline void track_free(void* ptr, const char* free_file, int free_lin
             printf("[andes/track] FATAL: free of untracked pointer %p\n"
                    "   free site:    %s:%d\n",
                    ptr, free_file ? free_file : "?", free_line);
-            asm volatile("trap;");
+            andes::device_trap();
         }
         if (cur == key) {
             unsigned long long size  = t.slots[idx].size;
@@ -288,13 +289,13 @@ __device__ inline void track_free(void* ptr, const char* free_file, int free_lin
                    ptr, size,
                    alloc_file ? alloc_file : "?", alloc_line,
                    free_file  ? free_file  : "?", free_line);
-            asm volatile("trap;");
+            andes::device_trap();
         }
     }
     printf("[andes/track] FATAL: free of %p — full table scan found no match\n"
            "   free site:    %s:%d\n",
            ptr, free_file ? free_file : "?", free_line);
-    asm volatile("trap;");
+    andes::device_trap();
 }
 
 // =========================================================================

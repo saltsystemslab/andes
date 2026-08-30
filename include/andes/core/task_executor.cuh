@@ -897,7 +897,8 @@ public:
     unsigned int       stats_typed_regs[STATS_MAX_TYPED];
     unsigned int       stats_typed_spill[STATS_MAX_TYPED];     // per-thread local (spill) bytes
     unsigned int       stats_typed_static_smem[STATS_MAX_TYPED];
-    unsigned int       stats_typed_blocks_sm[STATS_MAX_TYPED];
+    unsigned int       stats_typed_blocks_sm[STATS_MAX_TYPED];        // static ceiling @ launched smem
+    unsigned int       stats_typed_blocks_possible[STATS_MAX_TYPED];  // reg/blocksize max @ 0 dyn smem
     unsigned long long stats_typed_launches[STATS_MAX_TYPED];
 
     // kind codes for stats_typed_key
@@ -929,6 +930,12 @@ public:
                 int nb = 0;
                 if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fn, (int)block_sz, (size_t)smem) == cudaSuccess)
                     stats_typed_blocks_sm[i] = (unsigned)nb;
+                // "possible" = same kernel with ZERO dynamic smem (reg/blocksize
+                // ceiling). The host report contrasts this with the CDP-measured
+                // achieved to flag occupancy lost to the smem reservation.
+                int nb0 = 0;
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb0, fn, (int)block_sz, (size_t)0) == cudaSuccess)
+                    stats_typed_blocks_possible[i] = (unsigned)nb0;
                 __threadfence();
                 atomicAdd(&stats_typed_launches[i], 1ULL);
                 return;
@@ -1132,6 +1139,7 @@ public:
         memset(host_version->stats_typed_spill, 0, sizeof(host_version->stats_typed_spill));
         memset(host_version->stats_typed_static_smem, 0, sizeof(host_version->stats_typed_static_smem));
         memset(host_version->stats_typed_blocks_sm, 0, sizeof(host_version->stats_typed_blocks_sm));
+        memset(host_version->stats_typed_blocks_possible, 0, sizeof(host_version->stats_typed_blocks_possible));
         memset(host_version->stats_typed_launches, 0, sizeof(host_version->stats_typed_launches));
 #endif
 
@@ -1254,15 +1262,20 @@ public:
         int device = -1;
         cudaGetDevice(&device);
         andes::print_occupancy_header(device);
+        andes::occ_summary_state() = andes::OccSummary{};   // fresh summary for this report
         constexpr int BS = (int)my_type::ExecutorBlockSize;
+        // Generic executor work kernels — is_generic=true selects the "restructure
+        // to the typed fast path" advice when they're register/occupancy-bound.
         andes::report_kernel("process_tasks_kernel",
-                             &process_tasks_kernel<my_type>,        BS, h.smem_bytes, device);
+                             &process_tasks_kernel<my_type>,        BS, h.smem_bytes, device, true, true);
         andes::report_kernel("process_tasks_kernel_single",
-                             &process_tasks_kernel_single<my_type>, BS, h.smem_bytes, device);
+                             &process_tasks_kernel_single<my_type>, BS, h.smem_bytes, device, true, true);
         andes::report_kernel("process_single_task_kernel",
-                             &process_single_task_kernel<my_type>,  BS, h.smem_bytes, device);
+                             &process_single_task_kernel<my_type>,  BS, h.smem_bytes, device, true, true);
+        // Controller kernel: low occupancy is by design (a few dispatch blocks) —
+        // advise=false suppresses a spurious low-occupancy note for it.
         andes::report_kernel("executor_main_kernel",
-                             &executor_main_kernel<my_type, Task>,   128, 0,          device);
+                             &executor_main_kernel<my_type, Task>,   128, 0,          device, false, false);
 
         // Typed fast-path kernels captured at their launch site this run.
         bool any_typed = false;
@@ -1279,9 +1292,11 @@ public:
                              : "typed_kernel";
             andes::print_occupancy_row_raw(name, (int)h.stats_typed_regs[i],
                                            h.stats_typed_spill[i], h.stats_typed_static_smem[i],
-                                           smem, (int)h.stats_typed_blocks_sm[i], (int)block,
+                                           smem, (int)h.stats_typed_blocks_sm[i],
+                                           (int)h.stats_typed_blocks_possible[i], (int)block,
                                            h.stats_typed_launches[i], device);
         }
+        andes::print_occ_summary();   // one-line health verdict / warning count
         andes::print_occupancy_footer();
     }
 
@@ -1308,7 +1323,7 @@ public:
             for (size_t gi = 0; gi < groups.size(); ++gi) {
                 const auto& g = groups[gi];
                 const char* kname = "process_tasks_kernel";
-                int regs = 0, blocks_sm = 0;
+                int regs = 0, blocks_sm = 0, possible = 0, bsize = (int)my_type::ExecutorBlockSize;
                 unsigned spill = 0, stat_smem = 0, dyn_smem = h.smem_bytes;
                 float occ = 0.f;
                 bool found = false;
@@ -1320,7 +1335,9 @@ public:
                     if (o.ok) {
                         regs = o.num_regs; spill = (unsigned)o.local_smem;
                         stat_smem = (unsigned)o.static_smem; dyn_smem = (unsigned)o.dyn_smem;
-                        blocks_sm = o.active_blocks; occ = o.occupancy * 100.f; found = true;
+                        blocks_sm = o.active_blocks; possible = o.possible_blocks;
+                        bsize = (int)my_type::ExecutorBlockSize;
+                        occ = o.occupancy * 100.f; found = true;
                     }
                 } else {
                     // Typed group: match a captured row by kind + launch block.
@@ -1338,6 +1355,7 @@ public:
                             regs = (int)h.stats_typed_regs[i]; spill = h.stats_typed_spill[i];
                             stat_smem = h.stats_typed_static_smem[i]; dyn_smem = dsmem;
                             blocks_sm = (int)h.stats_typed_blocks_sm[i];
+                            possible = (int)h.stats_typed_blocks_possible[i]; bsize = (int)dblock;
                             occ = max_threads_sm ? (float)(blocks_sm * (int)dblock) / (float)max_threads_sm * 100.f : 0.f;
                             kname = (dkind == TYPED_KIND_REDUCE)          ? "typed_reduce_kernel"
                                   : (dkind == TYPED_KIND_CLOSE_BLOCKWISE) ? "typed_run_close_blockwise"
@@ -1350,12 +1368,22 @@ public:
                                     ? "typed_reduce_kernel" : "typed_run_close_*";
                 }
 
-                if (found)
-                    printf("    Group %zu  %-26s block=%u  %d regs, %u spill, %u+%u B smem, %d blk/SM, %.1f%% occ\n",
-                           gi, kname, g.launch_block, regs, spill, stat_smem, dyn_smem, blocks_sm, occ);
-                else
+                if (found) {
+                    (void)occ;  // superseded by the verdict's CDP-aware occupancy
+                    // achieved = CDP-measured (the static blk/SM above can't see the
+                    // CDP dynamic-smem penalty); possible = reg/blocksize max @0 smem.
+                    andes::OccVerdict v = andes::occ_verdict(blocks_sm, possible, bsize, dyn_smem, device);
+                    printf("    Group %zu  %-26s block=%u  %d regs, %u spill, %u+%u B smem, "
+                           "%d/%d blk/SM (ach/poss), %.1f%% occ\n",
+                           gi, kname, g.launch_block, regs, spill, stat_smem, dyn_smem,
+                           v.achieved, v.possible, v.occ_pct);
+                    bool is_generic = (g.kernel_kind == (int)andes::ChainKernelKind::Generic);
+                    andes::print_occ_advice(v, regs, (size_t)spill, dyn_smem, is_generic,
+                                            /*advise=*/true, kname);
+                } else {
                     printf("    Group %zu  %-26s block=%u  (not launched this run)\n",
                            gi, kname, g.launch_block);
+                }
                 printf("%s", g.holders.c_str());
             }
         }
@@ -1404,6 +1432,7 @@ public:
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_spill), 0, sizeof(((my_type*)0)->stats_typed_spill));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_static_smem), 0, sizeof(((my_type*)0)->stats_typed_static_smem));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_blocks_sm), 0, sizeof(((my_type*)0)->stats_typed_blocks_sm));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_blocks_possible), 0, sizeof(((my_type*)0)->stats_typed_blocks_possible));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_launches), 0, sizeof(((my_type*)0)->stats_typed_launches));
         // Drop the host-side flow-structure registry so the next launch starts fresh.
         andes::FlowStatsRegistry::instance().clear();

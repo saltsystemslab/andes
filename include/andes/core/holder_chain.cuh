@@ -16,6 +16,19 @@
 
 namespace andes {
 
+/// Sentinel for a per-flow declared shared-memory size set via `.smem<N>()`.
+/// "Unset" (the default) means the typed-kernel launch keeps using the
+/// executor's runtime `smem_bytes` — the conservative status quo. Any explicit
+/// value (INCLUDING 0) overrides BOTH the typed-kernel dynamic-smem launch
+/// reservation and the in-kernel `smem_allocator` capacity. `.smem<0>()` on a
+/// flow that never calls `ctx.allocate()` launches its close/transform/filter
+/// typed kernel with zero dynamic smem — which is the only way to reach full
+/// CDP2 occupancy (8/8 on sm_90): reserving ANY dynamic smem, even unused,
+/// drops a device-launched grid to <=7 blocks/SM. See
+/// andes_database/TYPED_RUN_KERNEL_OPT.md. Carried as TaskPath's DeclaredSmem
+/// non-type param; read at the launch site and in the typed kernel bodies.
+static constexpr uint32_t flow_smem_unset = 0xFFFFFFFFu;
+
 /**
  * @brief Type-level list storing operation holders with compile-time introspection
  * 

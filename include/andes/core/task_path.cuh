@@ -113,11 +113,18 @@ __global__ void allocate_and_construct_taskpath_kernel(TaskPathType** out_ptr, I
 
 } // anonymous namespace
 
-template<typename FlowType, typename ExecutorType>
+// DeclaredSmem default is declared on the forward decl in flow.cuh (once).
+template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem>
 class TaskPath : public TaskPathBase {
 public:
     using flow_type = FlowType;  // Expose for type computation
     using executor_type = ExecutorType;
+    // Per-flow declared dynamic-smem size (from `.smem<N>()`); flow_smem_unset
+    // means "use the executor's runtime smem_bytes". Read at the typed-kernel
+    // launch site (FlowTask::launch_custom_kernel) and inside the typed kernels
+    // (via KArgs::task_path_type) to size both the launch reservation and the
+    // smem_allocator capacity. See holder_chain.cuh::flow_smem_unset.
+    static constexpr uint32_t declared_smem = DeclaredSmem;
     using flow_chain_type = decltype(std::declval<FlowType>().to_chain());
     using injected_chain_type = typename ApplyMetadataInjectionToTuple<flow_chain_type>::type;
     using fused_groups_type = decltype(fusion(std::declval<injected_chain_type>()));

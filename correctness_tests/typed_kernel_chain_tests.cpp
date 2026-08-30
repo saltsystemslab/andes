@@ -75,3 +75,24 @@ TEST_F(TypedKernelChainTests, SmemAllocBlockClose) {
     EXPECT_EQ(result, 1)
         << "smem_alloc_block() (3 requests) should give the same sink sum as static __shared__";
 }
+
+// .smem<0>() on a smem-free [T, T, CLOSE, T]: the zero-dynamic-smem launch (the
+// full-CDP2-occupancy path) must still produce the correct close-forward value.
+TEST_F(TypedKernelChainTests, TransformCloseSmemZero) {
+    int result = 0;
+    test_typed_kernel_transform_close_smem0(&result);
+    EXPECT_EQ(result, 1)
+        << ".smem<0>() smem-free close chain — zero-smem typed launch should still "
+           "land any val in [1, N]";
+}
+
+// .smem<8192>() on a cooperative scratch scan whose executor default smem (4096)
+// is too small for the 4112B scratch: the override must drive the allocator
+// capacity above the default so the scratch fits and the sum is exact.
+TEST_F(TypedKernelChainTests, SmemScratchCloseDeclared) {
+    int result = 0;
+    test_typed_kernel_smem_scratch_close_declared(&result);
+    EXPECT_EQ(result, 1)
+        << ".smem<8192>() must override a too-small executor default (4096): the "
+           "scratch fits and the sink sums to (n/8)*16";
+}

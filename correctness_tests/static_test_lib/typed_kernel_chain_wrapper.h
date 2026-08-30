@@ -27,6 +27,11 @@ void test_typed_kernel_block_scan_close(int* result);
 // the ctx smem APIs (smem_scratch / smem_alloc_block).
 void test_typed_kernel_smem_scratch_close(int* result);
 void test_typed_kernel_smem_alloc_block_close(int* result);
+// .smem<N>() coverage: smem-free flow declaring .smem<0>() (zero-smem launch)
+// and a smem-using scratch scan declaring .smem<8192>() over a too-small
+// executor default (override drives launch reservation + allocator capacity).
+void test_typed_kernel_transform_close_smem0(int* result);
+void test_typed_kernel_smem_scratch_close_declared(int* result);
 
 }
 

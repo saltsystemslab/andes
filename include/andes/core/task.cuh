@@ -1275,7 +1275,14 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
     using LCtx = LightCtx<BS, ExecutorType>;
 
     extern __shared__ uint32_t smem[];
-    auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
+    // Allocator capacity must match the launch reservation chosen in
+    // launch_custom_kernel: a per-flow .smem<N>() override (incl. 0) drives both,
+    // so an over-capacity allocate on a smem-free launch traps instead of writing
+    // past the zero-size region. Unset => executor's runtime smem_bytes.
+    constexpr uint32_t declared_smem = KArgs::task_path_type::declared_smem;
+    const uint32_t alloc_cap =
+        (declared_smem == flow_smem_unset) ? executor->smem_bytes : declared_smem;
+    auto allocator = smem_allocator(&smem[0], alloc_cap);
     auto local_args = kargs.args;
     // For BS>1 (a block-cooperative op) the launch pins blockDim.x == BS, so each
     // CUDA block runs exactly ONE logical task per grid-stride step:
@@ -1322,7 +1329,11 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
     if (logical_tid >= n_logical_tasks) return;
 
     extern __shared__ uint32_t smem[];
-    auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
+    // Capacity tracks the .smem<N>() launch reservation (see typed_run_kernel).
+    constexpr uint32_t declared_smem = KArgs::task_path_type::declared_smem;
+    const uint32_t alloc_cap =
+        (declared_smem == flow_smem_unset) ? executor->smem_bytes : declared_smem;
+    auto allocator = smem_allocator(&smem[0], alloc_cap);
     const uint32_t block_rank = threadIdx.x;   // blockDim.x == BS (BlockSize>1)
     LCtx ctx{allocator, executor, logical_tid, block_rank};
     run_typed_close_task<KArgs, ExecutorType>(
@@ -1597,6 +1608,17 @@ struct FlowTask : public GpuTaskBase {
             }
 
             uint32_t capped_blocks = n_blocks < executor->max_blocks() ? n_blocks : executor->max_blocks();
+            // Per-flow declared dynamic-smem override (.smem<N>()). Unset keeps
+            // the conservative executor smem_bytes; a declared value (incl. 0)
+            // sizes the launch reservation exactly. Launching with 0 for a
+            // flow that never calls ctx.allocate() recovers full CDP2 occupancy
+            // (see holder_chain.cuh::flow_smem_unset). The in-kernel allocator
+            // capacity is driven from the SAME constant (typed_run_kernel /
+            // typed_run_close_blockwise) so the two always agree.
+            constexpr uint32_t declared_smem =
+                std::remove_reference_t<TaskPathType>::declared_smem;
+            const uint32_t eff_smem =
+                (declared_smem == flow_smem_unset) ? smem_bytes : declared_smem;
             // One-task-per-block fast path: for a block-cooperative op (BlockSize>1
             // => blockDim==BS, exactly one logical task per CUDA block) where every
             // task maps to its own block (n_logical_tasks <= capped_blocks), launch
@@ -1606,26 +1628,26 @@ struct FlowTask : public GpuTaskBase {
             // blocks so a block must handle several tasks).
             if constexpr (BlockSize > 1) {
                 if (n_logical_tasks >= 1 && n_logical_tasks <= (uint64_t)capped_blocks) {
-                    typed_run_close_blockwise<KArgs, executor_type><<<(uint32_t)n_logical_tasks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
+                    typed_run_close_blockwise<KArgs, executor_type><<<(uint32_t)n_logical_tasks, block_sz, eff_smem, cudaStreamFireAndForget>>>(
                         kargs, executor, n_logical_tasks, close_dest);
 #ifdef ANDES_STATS
                     executor->stats_record_typed_kernel(executor_type::TYPED_KIND_CLOSE_BLOCKWISE,
-                        &typed_run_close_blockwise<KArgs, executor_type>, block_sz, smem_bytes);
+                        &typed_run_close_blockwise<KArgs, executor_type>, block_sz, eff_smem);
 #endif
                 } else {
-                    typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
+                    typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, eff_smem, cudaStreamFireAndForget>>>(
                         kargs, executor, n_logical_tasks, close_dest);
 #ifdef ANDES_STATS
                     executor->stats_record_typed_kernel(executor_type::TYPED_KIND_CLOSE_GRIDSTRIDE,
-                        &typed_run_kernel<KArgs, executor_type>, block_sz, smem_bytes);
+                        &typed_run_kernel<KArgs, executor_type>, block_sz, eff_smem);
 #endif
                 }
             } else {
-                typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, smem_bytes, cudaStreamFireAndForget>>>(
+                typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, eff_smem, cudaStreamFireAndForget>>>(
                     kargs, executor, n_logical_tasks, close_dest);
 #ifdef ANDES_STATS
                 executor->stats_record_typed_kernel(executor_type::TYPED_KIND_CLOSE_GRIDSTRIDE,
-                    &typed_run_kernel<KArgs, executor_type>, block_sz, smem_bytes);
+                    &typed_run_kernel<KArgs, executor_type>, block_sz, eff_smem);
 #endif
             }
             ANDES_STATS_INC(stats_cdp_launches);

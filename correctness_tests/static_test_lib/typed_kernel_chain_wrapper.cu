@@ -479,3 +479,80 @@ extern "C" void test_typed_kernel_smem_scratch_close(int* result) {
 extern "C" void test_typed_kernel_smem_alloc_block_close(int* result) {
     *result = run_scratch_scan_close<AllocBlockScanBody>();
 }
+
+// ============================================================================
+// .smem<N>() coverage — the per-flow declared dynamic-smem size that sizes the
+// typed-kernel launch reservation + allocator capacity (holder_chain.cuh::
+// flow_smem_unset). See andes_database/TYPED_RUN_KERNEL_OPT.md: launching a
+// smem-free typed kernel with 0 dynamic smem is the only way to reach full CDP2
+// occupancy (8/8 on sm_90); reserving even unused smem caps a device-launched
+// grid at <=7 blocks/SM.
+// ============================================================================
+
+// (1) smem-FREE [T, T, CLOSE, T] launched with .smem<0>(): none of these
+// functors call ctx.allocate(), so 0 dynamic smem is correct AND recovers full
+// occupancy. Same close-forward oracle as test_typed_kernel_transform_close.
+extern "C" void test_typed_kernel_transform_close_smem0(int* result) {
+    ensure_allocator_typed_kernel();
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1'000'000, 10'000, 1024);
+
+    auto f = flow(executor)
+        .for_each(SpawnN{})
+        .transform(InitId{})
+        .transform(PassThrough{})
+        .close()
+        .transform(PassThrough{})
+        .smem<0>()                 // <-- declare smem-free: launch with 0 dyn smem
+        .finalize_with_result();
+    auto h = f.submit(N);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    uint64_t got = h.get();
+    *result = (got >= 1ULL && got <= N) ? 1 : 0;
+    TestExecutor::free_on_device(executor);
+}
+
+// (2) smem-USING cooperative scratch scan launched with .smem<8192>() on an
+// executor whose DEFAULT smem (4096) is too small for the 4112B scratch
+// (2048+1024+1024 + 16 header). If the .smem<N>() override drives BOTH the
+// launch reservation and the allocator capacity above the executor default the
+// scratch fits and the sum is exact; otherwise the allocator (cap 4080) traps
+// via smem_allocate_failed and the sum is wrong. Proves the override wins.
+extern "C" void test_typed_kernel_smem_scratch_close_declared(int* result) {
+    ensure_allocator_typed_kernel();
+    // NOTE: default smem (no 5th arg) => executor->smem_bytes == 4096 < 4112.
+    TestExecutor* executor = TestExecutor::generate_on_device(32, 1'000'000, 10'000, 1024);
+
+    const uint64_t n = 1ULL << 16;
+    const uint32_t nb = 256;
+    int32_t* dim = nullptr; int64_t* sink = nullptr;
+    cudaMalloc(&dim, n * sizeof(int32_t));
+    cudaMalloc(&sink, 1024 * sizeof(int64_t));
+    cudaMemset(sink, 0, 1024 * sizeof(int64_t));
+    heavy_fill_dim<<<256, 256>>>(dim, n);
+
+    HeavyCtx h_qc{dim, sink, n, nb};
+    HeavyCtx* d_qc = nullptr; cudaMalloc(&d_qc, sizeof(HeavyCtx));
+    cudaMemcpy(d_qc, &h_qc, sizeof(HeavyCtx), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+
+    flow(executor)
+        .for_each(BlockSpawnHeavy{nb})
+        .transform(op(ScratchScanBody{d_qc}).block<256>())
+        .close<256>()
+        .smem<SCRATCH_SMEM_BYTES>()   // 8192 — overrides the too-small executor default
+        .finalize()
+        .submit(0);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+
+    int64_t h_sink[1024];
+    cudaMemcpy(h_sink, sink, 1024 * sizeof(int64_t), cudaMemcpyDeviceToHost);
+    int64_t got = 0; for (int i = 0; i < 1024; i++) got += h_sink[i];
+    const int64_t want = (int64_t)(n / 8) * 16;
+    *result = (got == want) ? 1 : 0;
+
+    cudaFree(dim); cudaFree(sink); cudaFree(d_qc);
+    TestExecutor::free_on_device(executor);
+}

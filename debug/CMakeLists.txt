@@ -27,3 +27,9 @@ if(ANDES_STATS)
   ConfigureExecutableAndes(occupancy_report_demo occupancy_report_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
+# smem_lever_occupancy_demo measures achieved blocks/SM (via an on-device %smid
+# probe) for a smem-free block<256> transform->close flow with vs without
+# .smem<0>(), validating the CDP2 occupancy recovery. Needs no special build
+# flag (self-contained probe); most meaningful on sm_90 (expect 6 -> 8).
+ConfigureExecutableAndes(smem_lever_occupancy_demo smem_lever_occupancy_demo.cu "${CMAKE_CURRENT_BINARY_DIR}")
+

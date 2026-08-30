@@ -471,10 +471,12 @@ namespace andes {
     template<typename... ResultTypes>
     struct DeviceFuture;
 
-    template<typename FlowType, typename ExecutorType>
+    // DeclaredSmem default lives HERE (first declaration); the definitions in
+    // finalized_flow.cuh and the re-decls below must NOT repeat it.
+    template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem = flow_smem_unset>
     class FinalizedFlow;
-    
-    template<typename FlowType, typename ExecutorType>
+
+    template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem = flow_smem_unset>
     class FinalizedFlowWithResult;
 
     template<typename FlowType, typename ExecutorType>
@@ -2132,6 +2134,24 @@ __host__ __device__ auto tuple_slice(const CudaTuple<Ts...>& t) {
  * 
  * @see transform(), filter(), reduce(), for_each(), aggregate(), subflow(), while_loop()
  */
+// Terminal modifier returned by flow::smem<N>(). It captures the built flow and
+// forwards .finalize()/.finalize_with_result() with the per-flow declared
+// dynamic-smem size N baked in (N==flow_smem_unset means "use the executor
+// default"). Called after all operators, right before finalize:
+//     flow(exec).transform(f).close<256>().smem<0>().finalize_with_result();
+// N==0 launches the close/transform/filter typed kernel with ZERO dynamic smem,
+// recovering full CDP2 occupancy for flows that never call ctx.allocate() (see
+// holder_chain.cuh::flow_smem_unset). If such a flow DOES allocate, its
+// allocator has capacity 0 and ctx.allocate() traps loudly rather than
+// corrupting the zero-size region.
+template<typename FlowT, uint32_t N>
+struct FlowSmemModifier {
+    FlowT flow_;
+    __host__ __device__ explicit FlowSmemModifier(FlowT f) : flow_(f) {}
+    auto finalize()             { return flow_.template finalize<N>(); }
+    auto finalize_with_result() { return flow_.template finalize_with_result<N>(); }
+};
+
 template<typename ExecutorType, typename... Holders>
 class flow {
     CudaTuple<Holders...> holders;
@@ -3299,7 +3319,10 @@ public:
     // Returns a DeviceFinalizedFlow handle for device-side submission.
     __device__ auto device_finalize() -> DeviceFinalizedFlow<flow<ExecutorType, Holders...>, ExecutorType>;
     
-    // Finalize flow for execution (executor already stored with type)
+    // Finalize flow for execution (executor already stored with type).
+    // Smem = per-flow declared dynamic-smem size (set via .smem<N>()); the
+    // default flow_smem_unset preserves the executor's runtime smem_bytes.
+    template<uint32_t Smem = flow_smem_unset>
     auto finalize() {
         static_assert(sizeof...(Holders) > 0,
             "\n\n"
@@ -3309,10 +3332,11 @@ public:
             "Add at least one operator before .finalize() — e.g. .transform(...),\n"
             ".filter(...), .for_each(...), .reduce(...), .aggregate(...), etc.\n"
             "================================================================================\n");
-        return FinalizedFlow<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
+        return FinalizedFlow<flow<ExecutorType, Holders...>, ExecutorType, Smem>(*this, executor);
     }
 
     // Finalize flow with automatic future completion
+    template<uint32_t Smem = flow_smem_unset>
     auto finalize_with_result() {
         static_assert(sizeof...(Holders) > 0,
             "\n\n"
@@ -3329,13 +3353,30 @@ public:
             if constexpr (LastHolder::operation == operator_type::SUBFLOW) {
                 // Add a passthrough transform after the subflow
                 auto flow_with_passthrough = this->transform(PassthroughTransform{});
-                return flow_with_passthrough.finalize_with_result();
+                return flow_with_passthrough.template finalize_with_result<Smem>();
             } else {
-                return FinalizedFlowWithResult<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
+                return FinalizedFlowWithResult<flow<ExecutorType, Holders...>, ExecutorType, Smem>(*this, executor);
             }
         } else {
-            return FinalizedFlowWithResult<flow<ExecutorType, Holders...>, ExecutorType>(*this, executor);
+            return FinalizedFlowWithResult<flow<ExecutorType, Holders...>, ExecutorType, Smem>(*this, executor);
         }
+    }
+
+    /// Declare this flow's per-launch dynamic shared-memory size for the typed
+    /// (close/transform/filter) fast-path kernels. Terminal modifier: call after
+    /// all operators, then .finalize()/.finalize_with_result() on the result.
+    ///
+    ///   flow(exec).transform(f).close<256>().smem<0>().finalize_with_result();
+    ///
+    /// N == 0 launches the typed kernel with ZERO dynamic smem — the only way to
+    /// reach full CDP2 occupancy (8/8 on sm_90) — valid iff the functors never
+    /// call ctx.allocate() (otherwise the allocator's capacity is 0 and
+    /// ctx.allocate() traps). N > 0 sizes the reservation + allocator exactly.
+    /// Not declaring .smem<N>() keeps the conservative executor smem_bytes.
+    template<uint32_t N>
+    __host__ __device__ auto smem() const {
+        static_assert(sizeof...(Holders) > 0, "Cannot set .smem<N>() on an empty flow");
+        return FlowSmemModifier<flow<ExecutorType, Holders...>, N>(*this);
     }
 
 private:
@@ -3476,12 +3517,13 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
     }
 }
 
-// Forward declare FinalizedFlow
-template<typename FlowType, typename ExecutorType>
+// Forward declare FinalizedFlow (default DeclaredSmem already given above)
+template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem>
 class FinalizedFlow;
 
-// Forward declare TaskPath
-template<typename FlowType, typename ExecutorType>
+// Forward declare TaskPath (DeclaredSmem default lives here; the definition in
+// task_path.cuh must NOT repeat it)
+template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem = flow_smem_unset>
 class TaskPath;
 
 /**

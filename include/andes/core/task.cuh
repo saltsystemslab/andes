@@ -1283,6 +1283,9 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
     const uint32_t alloc_cap =
         (declared_smem == flow_smem_unset) ? executor->smem_bytes : declared_smem;
     auto allocator = smem_allocator(&smem[0], alloc_cap);
+#ifdef ANDES_STATS
+    unsigned long long _andes_t0 = clock64();
+#endif
     auto local_args = kargs.args;
     // For BS>1 (a block-cooperative op) the launch pins blockDim.x == BS, so each
     // CUDA block runs exactly ONE logical task per grid-stride step:
@@ -1309,6 +1312,14 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
                 kargs, ctx, local_args, logical_tid, block_rank, close_dest);
         }
     }
+#ifdef ANDES_STATS
+    // Evidence for the occupancy report (measuring-only): did any block actually
+    // touch smem, and how many block-cycles did this config burn.
+    if (threadIdx.x == 0)
+        executor->stats_mark_typed_run(ExecutorType::TYPED_KIND_CLOSE_GRIDSTRIDE,
+                                       blockDim.x, alloc_cap, allocator.was_used(),
+                                       clock64() - _andes_t0);
+#endif
 }
 
 // No-loop variant of typed_run_kernel for the block-cooperative (BlockSize>1,
@@ -1334,10 +1345,19 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
     const uint32_t alloc_cap =
         (declared_smem == flow_smem_unset) ? executor->smem_bytes : declared_smem;
     auto allocator = smem_allocator(&smem[0], alloc_cap);
+#ifdef ANDES_STATS
+    unsigned long long _andes_t0 = clock64();
+#endif
     const uint32_t block_rank = threadIdx.x;   // blockDim.x == BS (BlockSize>1)
     LCtx ctx{allocator, executor, logical_tid, block_rank};
     run_typed_close_task<KArgs, ExecutorType>(
         kargs, ctx, kargs.args, logical_tid, block_rank, close_dest);
+#ifdef ANDES_STATS
+    if (threadIdx.x == 0)
+        executor->stats_mark_typed_run(ExecutorType::TYPED_KIND_CLOSE_BLOCKWISE,
+                                       blockDim.x, alloc_cap, allocator.was_used(),
+                                       clock64() - _andes_t0);
+#endif
 }
 
 template<typename KArgs, typename ExecutorType>
@@ -1365,6 +1385,9 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
 #endif
     auto local_args = kargs.args;
+#ifdef ANDES_STATS
+    unsigned long long _andes_t0 = clock64();
+#endif
     value_type local_accum = reducer_wrapper_type::default_value();
     uint32_t tasks_per_cuda_block = blockDim.x / BS;
     uint32_t local_task_id = threadIdx.x / BS;
@@ -1468,6 +1491,20 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
         using reducer_type = std::decay_t<reducer_wrapper_type>;
         auto* meta = static_cast<ReducerMetadata<reducer_type>*>(kargs.reducer_ptr);
         reducer_wrapper_type::commit(&meta->reducer.accumulator, local_accum);
+    }
+#endif
+#ifdef ANDES_STATS
+    if (threadIdx.x == 0) {
+#if ANDES_REDUCE_USE_TREE
+        uint32_t _key_smem = reduce_smem_used + executor->smem_bytes;   // == launched total_smem
+#else
+        uint32_t _key_smem = executor->smem_bytes;
+#endif
+        // reduce always uses tree smem -> smem_used=true (the .smem<0>() lever
+        // doesn't apply here; this row is for time attribution, not a warning).
+        executor->stats_mark_typed_run(ExecutorType::TYPED_KIND_REDUCE,
+                                       blockDim.x, _key_smem, /*smem_used=*/true,
+                                       clock64() - _andes_t0);
     }
 #endif
 }

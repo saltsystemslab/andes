@@ -130,6 +130,8 @@ When `ANDES_STATS` is not defined, this compiles to nothing.
 
 ## See Also
 
+- [Occupancy & Shared Memory](occupancy.md) — the per-kernel achieved/possible
+  occupancy report, the CDP smem penalty, and the `.smem<N>()` lever
 - [Architecture](architecture.md) — How rounds and queues work
 - [Debugging](debugging.md) — Runtime assertions
 - [Autotuning](../autotuning.md) — Using stats to guide block size selection

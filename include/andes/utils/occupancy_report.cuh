@@ -133,15 +133,28 @@ __host__ inline OccSummary& occ_summary_state() { static OccSummary s; return s;
 // typed); `advise_lowocc` suppresses the low-occ note for controller kernels
 // (whose low occupancy is by design). Returns #warnings printed and feeds the
 // report-wide summary.
+// smem_used: -1 unknown (no runtime evidence), 0 = allocator provably never
+// touched (definitive → the fix is safe), 1 = smem actually used (cap unavoidable
+// via the lever). Populated under ANDES_STATS from was_used() at the kernel.
 __host__ inline int print_occ_advice(const OccVerdict& v, int regs, size_t spill,
                                      size_t dyn_smem, bool is_generic, bool advise_lowocc,
-                                     const char* name) {
+                                     const char* name, int smem_used = -1) {
     int w = 0;
     if (v.smem_cap) {
-        printf("      ⚠ occupancy %d/%d blk/SM: losing %d to %zu B dynamic smem (CDP). %s\n",
-               v.achieved, v.possible, v.lost, dyn_smem,
-               is_generic ? "Lower Builder::smem_bytes() if the flow never calls ctx.allocate()."
-                          : ".smem<0>() before .finalize() if this flow never calls ctx.allocate().");
+        const char* lever = is_generic ? "lowering Builder::smem_bytes()"
+                                       : ".smem<0>() before .finalize()";
+        if (smem_used == 0)
+            printf("      ⚠ occupancy %d/%d blk/SM: reserved %zu B dynamic smem but NEVER "
+                   "touched it — %s recovers %d blk/SM (verified safe here).\n",
+                   v.achieved, v.possible, dyn_smem, lever, v.lost);
+        else if (smem_used == 1)
+            printf("      ⚠ occupancy %d/%d blk/SM: %zu B dynamic smem is in use — capped by the "
+                   "CDP penalty (%d blk/SM lost); unavoidable without a host-launched executor.\n",
+                   v.achieved, v.possible, dyn_smem, v.lost);
+        else
+            printf("      ⚠ occupancy %d/%d blk/SM: losing %d to %zu B dynamic smem (CDP). Use %s "
+                   "if this flow never calls ctx.allocate().\n",
+                   v.achieved, v.possible, v.lost, dyn_smem, lever);
         ++w;
     }
     if (spill > 0) {
@@ -239,19 +252,27 @@ __host__ inline void print_occupancy_row_raw(const char* name, int num_regs,
                                              size_t dyn_smem, int active_blocks,
                                              int possible_blocks,
                                              int block_size, unsigned long long launches,
-                                             int device = -1) {
+                                             int device = -1, int smem_used = -1,
+                                             unsigned long long cycles = 0,
+                                             unsigned long long total_cycles = 0) {
     char smem_col[32];
     snprintf(smem_col, sizeof(smem_col), "%zu+%zu", static_smem, dyn_smem);
-    char note[40];
-    snprintf(note, sizeof(note), "x%llu launch%s", launches, launches == 1 ? "" : "es");
+    char note[64];
+    if (total_cycles > 0 && cycles > 0)   // time attribution: share of typed GPU-cycles
+        snprintf(note, sizeof(note), "x%llu, %.0f%% cyc", launches,
+                 100.0 * (double)cycles / (double)total_cycles);
+    else
+        snprintf(note, sizeof(note), "x%llu launch%s", launches, launches == 1 ? "" : "es");
 #ifdef ANDES_STATS
     OccVerdict v = occ_verdict(active_blocks, possible_blocks, block_size, dyn_smem, device);
     char blk[24]; snprintf(blk, sizeof(blk), "%d/%d", v.achieved, v.possible);
     printf("  %-30s %5d %6zu %14s %10s %6.1f%%  %s\n",
            name, num_regs, spill, smem_col, blk, v.occ_pct, note);
     // typed fast-path kernel (is_generic=false); its .smem<N>() fix applies.
-    print_occ_advice(v, num_regs, spill, dyn_smem, /*is_generic=*/false, /*advise=*/true, name);
+    print_occ_advice(v, num_regs, spill, dyn_smem, /*is_generic=*/false, /*advise=*/true,
+                     name, smem_used);
 #else
+    (void)smem_used;
     float occ = 0.f;
     if (device < 0) cudaGetDevice(&device);
     cudaDeviceProp prop;

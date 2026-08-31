@@ -899,6 +899,8 @@ public:
     unsigned int       stats_typed_static_smem[STATS_MAX_TYPED];
     unsigned int       stats_typed_blocks_sm[STATS_MAX_TYPED];        // static ceiling @ launched smem
     unsigned int       stats_typed_blocks_possible[STATS_MAX_TYPED];  // reg/blocksize max @ 0 dyn smem
+    unsigned int       stats_typed_smem_used[STATS_MAX_TYPED];        // 1 if a block ever touched its smem allocator
+    unsigned long long stats_typed_cycles[STATS_MAX_TYPED];           // summed per-block clock64 span (work proxy)
     unsigned long long stats_typed_launches[STATS_MAX_TYPED];
 
     // kind codes for stats_typed_key
@@ -943,6 +945,28 @@ public:
             if (prev == key) { atomicAdd(&stats_typed_launches[i], 1ULL); return; }
         }
         // table full — drop (STATS_MAX_TYPED distinct configs already recorded)
+    }
+
+    // Called at the END of a typed kernel (thread 0 per block) to record whether
+    // the smem allocator was actually touched (turns the report's smem warning
+    // from "if you never allocate" into a definitive verdict) and to accumulate a
+    // per-block clock64 span as a work proxy for time attribution. Matches the
+    // slot claimed by stats_record_typed_kernel via the same (kind,block,smem) key
+    // (block == blockDim.x, smem == the launched dyn-smem == allocator capacity).
+    // Best-effort: if the slot isn't claimed yet (launch/record race) the sample
+    // is dropped. ANDES_STATS-only — never compiled into normal runs.
+    __device__ void stats_mark_typed_run(unsigned kind, unsigned block_sz, unsigned smem,
+                                         bool smem_used, unsigned long long cycles) {
+        unsigned long long key = typed_key(kind, block_sz, smem);
+        for (int i = 0; i < STATS_MAX_TYPED; ++i) {
+            unsigned long long k = stats_typed_key[i];
+            if (k == key) {
+                if (smem_used) atomicOr(&stats_typed_smem_used[i], 1u);
+                atomicAdd(&stats_typed_cycles[i], cycles);
+                return;
+            }
+            if (k == 0ULL) return;   // reached the unclaimed tail — slot not recorded yet
+        }
     }
 #endif
 
@@ -1140,6 +1164,8 @@ public:
         memset(host_version->stats_typed_static_smem, 0, sizeof(host_version->stats_typed_static_smem));
         memset(host_version->stats_typed_blocks_sm, 0, sizeof(host_version->stats_typed_blocks_sm));
         memset(host_version->stats_typed_blocks_possible, 0, sizeof(host_version->stats_typed_blocks_possible));
+        memset(host_version->stats_typed_smem_used, 0, sizeof(host_version->stats_typed_smem_used));
+        memset(host_version->stats_typed_cycles, 0, sizeof(host_version->stats_typed_cycles));
         memset(host_version->stats_typed_launches, 0, sizeof(host_version->stats_typed_launches));
 #endif
 
@@ -1278,6 +1304,11 @@ public:
                              &executor_main_kernel<my_type, Task>,   128, 0,          device, false, false);
 
         // Typed fast-path kernels captured at their launch site this run.
+        // Sum the per-config block-cycles first so each row can show its share
+        // of typed GPU-time (a work proxy for "which stage costs the most").
+        unsigned long long typed_total_cyc = 0ULL;
+        for (int i = 0; i < my_type::STATS_MAX_TYPED; ++i)
+            if (h.stats_typed_key[i] != 0ULL) typed_total_cyc += h.stats_typed_cycles[i];
         bool any_typed = false;
         for (int i = 0; i < my_type::STATS_MAX_TYPED; ++i) {
             if (h.stats_typed_key[i] == 0ULL) continue;
@@ -1294,7 +1325,9 @@ public:
                                            h.stats_typed_spill[i], h.stats_typed_static_smem[i],
                                            smem, (int)h.stats_typed_blocks_sm[i],
                                            (int)h.stats_typed_blocks_possible[i], (int)block,
-                                           h.stats_typed_launches[i], device);
+                                           h.stats_typed_launches[i], device,
+                                           (int)h.stats_typed_smem_used[i],
+                                           h.stats_typed_cycles[i], typed_total_cyc);
         }
         andes::print_occ_summary();   // one-line health verdict / warning count
         andes::print_occupancy_footer();
@@ -1315,6 +1348,11 @@ public:
         int max_threads_sm = (cudaGetDeviceProperties(&prop, device) == cudaSuccess)
                                  ? prop.maxThreadsPerMultiProcessor : 0;
 
+        // Typed GPU-cycle total (work proxy) for per-group time attribution.
+        unsigned long long typed_total_cyc = 0ULL;
+        for (int i = 0; i < my_type::STATS_MAX_TYPED; ++i)
+            if (h.stats_typed_key[i] != 0ULL) typed_total_cyc += h.stats_typed_cycles[i];
+
         printf("\n=== Andes Flows (submitted since last launch) ===\n");
         const auto& flows = reg.flows();
         for (size_t fi = 0; fi < flows.size(); ++fi) {
@@ -1324,6 +1362,7 @@ public:
                 const auto& g = groups[gi];
                 const char* kname = "process_tasks_kernel";
                 int regs = 0, blocks_sm = 0, possible = 0, bsize = (int)my_type::ExecutorBlockSize;
+                int smem_used_g = -1; unsigned long long cyc_g = 0ULL;   // runtime evidence (typed only)
                 unsigned spill = 0, stat_smem = 0, dyn_smem = h.smem_bytes;
                 float occ = 0.f;
                 bool found = false;
@@ -1356,6 +1395,7 @@ public:
                             stat_smem = h.stats_typed_static_smem[i]; dyn_smem = dsmem;
                             blocks_sm = (int)h.stats_typed_blocks_sm[i];
                             possible = (int)h.stats_typed_blocks_possible[i]; bsize = (int)dblock;
+                            smem_used_g = (int)h.stats_typed_smem_used[i]; cyc_g = h.stats_typed_cycles[i];
                             occ = max_threads_sm ? (float)(blocks_sm * (int)dblock) / (float)max_threads_sm * 100.f : 0.f;
                             kname = (dkind == TYPED_KIND_REDUCE)          ? "typed_reduce_kernel"
                                   : (dkind == TYPED_KIND_CLOSE_BLOCKWISE) ? "typed_run_close_blockwise"
@@ -1373,13 +1413,17 @@ public:
                     // achieved = CDP-measured (the static blk/SM above can't see the
                     // CDP dynamic-smem penalty); possible = reg/blocksize max @0 smem.
                     andes::OccVerdict v = andes::occ_verdict(blocks_sm, possible, bsize, dyn_smem, device);
+                    char cyc_col[24] = "";
+                    if (typed_total_cyc > 0 && cyc_g > 0)
+                        snprintf(cyc_col, sizeof(cyc_col), ", %.0f%% cyc",
+                                 100.0 * (double)cyc_g / (double)typed_total_cyc);
                     printf("    Group %zu  %-26s block=%u  %d regs, %u spill, %u+%u B smem, "
-                           "%d/%d blk/SM (ach/poss), %.1f%% occ\n",
+                           "%d/%d blk/SM (ach/poss), %.1f%% occ%s\n",
                            gi, kname, g.launch_block, regs, spill, stat_smem, dyn_smem,
-                           v.achieved, v.possible, v.occ_pct);
+                           v.achieved, v.possible, v.occ_pct, cyc_col);
                     bool is_generic = (g.kernel_kind == (int)andes::ChainKernelKind::Generic);
                     andes::print_occ_advice(v, regs, (size_t)spill, dyn_smem, is_generic,
-                                            /*advise=*/true, kname);
+                                            /*advise=*/true, kname, smem_used_g);
                 } else {
                     printf("    Group %zu  %-26s block=%u  (not launched this run)\n",
                            gi, kname, g.launch_block);
@@ -1433,6 +1477,8 @@ public:
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_static_smem), 0, sizeof(((my_type*)0)->stats_typed_static_smem));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_blocks_sm), 0, sizeof(((my_type*)0)->stats_typed_blocks_sm));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_blocks_possible), 0, sizeof(((my_type*)0)->stats_typed_blocks_possible));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_smem_used), 0, sizeof(((my_type*)0)->stats_typed_smem_used));
+        cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_cycles), 0, sizeof(((my_type*)0)->stats_typed_cycles));
         cudaMemset((char*)device_executor + offsetof(my_type, stats_typed_launches), 0, sizeof(((my_type*)0)->stats_typed_launches));
         // Drop the host-side flow-structure registry so the next launch starts fresh.
         andes::FlowStatsRegistry::instance().clear();

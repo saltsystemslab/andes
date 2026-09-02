@@ -20,5 +20,10 @@ int test_comp_filter_foreach_reduce();
 int test_comp_aggregate_close_transform();
 int test_comp_subflow_reduce();
 int test_comp_while_reduce();
+int test_comp_filter_filter_reduce();
+int test_comp_filter_transform_reduce();
+int test_comp_reduce_filter_transform();
+int test_comp_transform_chain_reduce();
+int test_comp_recurse_reduce();
 
 #endif // COMPOSITION_MATRIX_WRAPPER_H

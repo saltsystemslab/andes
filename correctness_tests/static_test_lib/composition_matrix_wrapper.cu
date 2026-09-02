@@ -73,6 +73,16 @@ struct MulTwo     { template<class C> __device__ CudaTuple<int> operator()(C& c,
 struct Decrement  { template<class C> __device__ CudaTuple<int> operator()(C& c, int x) const { return wrap(x - 1); } };
 struct GTZero     { template<class C> __device__ bool operator()(C& c, int x) const { return x > 0; } };
 
+// Binary-tree recurse: internal nodes spawn 2 children (contribute 0), leaves
+// contribute 1. Sum over the tree = number of leaves = 2^depth. (Kept in the
+// prelude so every split per-test TU sees it.)
+struct TreeRecurse {
+    template<class C> __device__ int operator()(C& ctx, int depth) const {
+        if (depth > 0) { ctx.subtask(TreeRecurse{}, depth - 1); ctx.subtask(TreeRecurse{}, depth - 1); return 0; }
+        return 1;
+    }
+};
+
 // ── Baselines: for_each → transform → reduce (sum of 1..8 = 36) ──────────
 int test_comp_foreach_transform_reduce() {
     ensure_allocator_comp();
@@ -277,4 +287,67 @@ int test_comp_while_reduce() {
     e->launch_tasks(); cudaDeviceSynchronize();
     int r = h.get(); TestExecutor::free_on_device(e);
     return (cudaGetLastError() == cudaSuccess && r == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ── Added interleavings (fill composition-matrix gaps) ───────────────────────
+
+// filter → filter → reduce  (evens ∩ keep-all = 2+4+6+8 = 20)
+int test_comp_filter_filter_reduce() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).for_each(Spawn8{}).transform(Tid1{}).filter(EvenI{}).filter(KeepAllI{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .finalize_with_result().submit(0);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 20) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// filter → transform → reduce  (filter NOT adjacent to the sink; evens+1 = 3+5+7+9 = 24)
+int test_comp_filter_transform_reduce() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).for_each(Spawn8{}).transform(Tid1{}).filter(EvenI{}).transform(IncI{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .finalize_with_result().submit(0);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 24) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// reduce → filter → transform  (sink result feeds a filter then a pipe op; 36 kept → *2 = 72)
+int test_comp_reduce_filter_transform() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).for_each(Spawn8{}).transform(Tid1{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .filter(GTZero{}).transform(TimesTwo{})
+                    .finalize_with_result().submit(0);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 72) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// deep transform fusion → reduce  ((x+1+1)*2 over 1..8 = sum(3..10)*2 = 104)
+int test_comp_transform_chain_reduce() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).for_each(Spawn8{}).transform(Tid1{}).transform(IncI{}).transform(IncI{}).transform(TimesTwo{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .finalize_with_result().submit(0);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 104) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// recurse → reduce  (adjacent; binary tree depth 4 = 16 leaves)
+int test_comp_recurse_reduce() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).recurse(TreeRecurse{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .finalize_with_result().submit(4);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 16) ? TEST_SUCCESS : TEST_FAILURE;
 }

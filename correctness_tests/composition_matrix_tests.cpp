@@ -21,6 +21,11 @@ TEST(CompositionMatrix, FilterForEachReduce) { EXPECT_EQ(test_comp_filter_foreac
 TEST(CompositionMatrix, AggregateCloseTransform) { EXPECT_EQ(test_comp_aggregate_close_transform(), TEST_SUCCESS); }
 TEST(CompositionMatrix, SubflowReduce) { EXPECT_EQ(test_comp_subflow_reduce(), TEST_SUCCESS); }
 TEST(CompositionMatrix, WhileReduce) { EXPECT_EQ(test_comp_while_reduce(), TEST_SUCCESS); }
+TEST(CompositionMatrix, FilterFilterReduce) { EXPECT_EQ(test_comp_filter_filter_reduce(), TEST_SUCCESS); }
+TEST(CompositionMatrix, FilterTransformReduce) { EXPECT_EQ(test_comp_filter_transform_reduce(), TEST_SUCCESS); }
+TEST(CompositionMatrix, ReduceFilterTransform) { EXPECT_EQ(test_comp_reduce_filter_transform(), TEST_SUCCESS); }
+TEST(CompositionMatrix, TransformChainReduce) { EXPECT_EQ(test_comp_transform_chain_reduce(), TEST_SUCCESS); }
+TEST(CompositionMatrix, RecurseReduce) { EXPECT_EQ(test_comp_recurse_reduce(), TEST_SUCCESS); }
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

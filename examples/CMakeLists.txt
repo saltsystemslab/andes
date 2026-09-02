@@ -52,3 +52,12 @@ ConfigureExecutableAndes(adaptive_mesh_refinement "${CMAKE_CURRENT_SOURCE_DIR}/a
 ConfigureExecutableAndes(mandelbrot_zoom_wave "${CMAKE_CURRENT_SOURCE_DIR}/mandelbrot_zoom_wave.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(game_of_life "${CMAKE_CURRENT_SOURCE_DIR}/game_of_life.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(marching_cubes "${CMAKE_CURRENT_SOURCE_DIR}/marching_cubes.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Operator-coverage examples — one focused runnable use case per operator that
+# previously had no example (see docs/api/operators.md).
+ConfigureExecutableAndes(saturate_recurse "${CMAKE_CURRENT_SOURCE_DIR}/saturate_recurse.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(carry_readd "${CMAKE_CURRENT_SOURCE_DIR}/carry_readd.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(deterministic_aggregate "${CMAKE_CURRENT_SOURCE_DIR}/deterministic_aggregate.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(frontier_expand "${CMAKE_CURRENT_SOURCE_DIR}/frontier_expand.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(smem_zero_close "${CMAKE_CURRENT_SOURCE_DIR}/smem_zero_close.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(monadic_maybe "${CMAKE_CURRENT_SOURCE_DIR}/monadic_maybe.cu" "${CMAKE_CURRENT_BINARY_DIR}")

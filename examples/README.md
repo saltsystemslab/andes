@@ -39,6 +39,11 @@ cmake --build . --target simple_transform_chain
 | `aggregate_collect` | `.aggregate()` collecting flow output into a device-side `ConcurrentVector`. |
 | `subflow_basic` | Nesting a pre-built `Flow` as a single stage with `.subflow(...)`. |
 | `while_loop_basic` | `.while_loop()` re-enqueueing tasks on-device until a predicate flips. |
+| `saturate_recurse` | `.recurse()` + `.saturate<W>()` auto-coarsening: subtrees fold inline once the live frontier reaches width W. Sums binary-tree leaves. |
+| `carry_readd` | `.carry()` stashes args and `.readd()` restores them, so an intermediate transform sees a narrower argument list. |
+| `deterministic_aggregate` | `.deterministic_aggregate()` collecting one element per task into a run-to-run stable (ordered) vector, read by a downstream transform. |
+| `frontier_expand` | `.frontier()` double-buffered on-GPU expansion (BFS-style); results via a side-channel counter (a frontier is a side-effecting terminal). |
+| `smem_zero_close` | `.smem<0>()` launching a smem-free typed `close` chain with zero dynamic shared memory to recover full CDP occupancy on Hopper. |
 
 ### Patterns
 

@@ -114,6 +114,13 @@ ANDES_DEFINE_PIPE_TAG(while_loop);
 // Each forwards its args into a pipe_op carrying the corresponding tag.
 // Argument count / shape matches the underlying Flow method so the
 // pipe form is a drop-in for the method form.
+//
+// These live in a nested `andes::ops` namespace (NOT `andes`) so that a
+// `using namespace andes;` does not inject common identifiers like
+// `close`/`filter`/`transform` into the user's scope. Use them qualified:
+//   flow(exec) | andes::ops::transform(F{}) | andes::ops::filter(G{})
+// (The `operator|` below stays in `namespace andes` so ADL on the flow finds it.)
+namespace ops {
 
 template<typename... Args>
 __host__ __device__ auto for_each(Args&&... args) {
@@ -187,6 +194,8 @@ template<typename... Args>
 __host__ __device__ auto while_loop(Args&&... args) {
     return pipe_detail::make_pipe<pipe_detail::while_loop_tag>(std::forward<Args>(args)...);
 }
+
+} // namespace ops
 
 // ─── operator| ────────────────────────────────────────────────────────
 // Constrained so it only kicks in for `Flow | andes::pipe_op<...>`.

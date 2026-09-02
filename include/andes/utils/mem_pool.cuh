@@ -7,6 +7,7 @@
 #include <gpu_error/transfer.cuh>
 #include <gpu_error/thread_selectors.cuh>
 #include <gpu_error/log.cuh>
+#include <andes/utils/andes_assert.cuh>
 #include <typeinfo>
 
 namespace andes {
@@ -24,6 +25,12 @@ public:
     using my_type = andesMemPool<T>;
 
     volatile uint32_t allocate_index;
+    // Count of pool blocks returned to the ring via reset_block. Only written
+    // under ANDES_DEBUG (in reset_block); read there to detect ring overflow —
+    // when (allocate_index - reclaim_index) exceeds `size`, the ring is about
+    // to hand out a slot whose previous occupant is still live. The field is
+    // always present so the struct layout is identical in Release and Debug.
+    volatile uint32_t reclaim_index;
     uint32_t size;
     uint32_t slots_per_block;
     T * pool;
@@ -34,6 +41,7 @@ public:
         my_type * host_version = gallatin::utils::get_host_version<my_type>();
 
         host_version->allocate_index = 0;
+        host_version->reclaim_index = 0;
         host_version->size = blocks_in_pool;
         host_version->slots_per_block = slots_per_block;
 
@@ -70,6 +78,21 @@ public:
         //     atomicAdd((uint32_t *)&allocate_index, ~size + 1);
         // }
 
+#ifdef ANDES_DEBUG
+        // Ring-overflow guard. `live` = blocks handed out but not yet returned
+        // (via reset_block) before this one. Including this allocation, the ring
+        // holds `live + 1` live blocks; if that exceeds `size` the `% size` wrap
+        // below aliases a still-live block by pigeonhole. Compiled out (and no
+        // register cost) in Release.
+        uint32_t reclaimed = *(volatile uint32_t*)&reclaim_index;
+        uint32_t live = my_pool_slot - reclaimed;
+        ANDES_CHECK(live < size,
+            "task pool ring overflow: %u blocks live >= pool_blocks=%u. The "
+            "shared task-pool ring wrapped onto a block still in use. Raise "
+            "pool_blocks / pool_capacity on Executor::builder().",
+            live, size);
+#endif
+
         T * pool_slot = pool+(slots_per_block*(my_pool_slot % size));
 
         return pool_slot;
@@ -81,7 +104,17 @@ public:
         if (threadIdx.x == 0) {
             uint32_t* addr = (uint32_t*)&allocate_index;
             uint32_t my_pool_slot = atomicAdd(addr, (uint32_t)n_buffers);
-            
+
+#ifdef ANDES_DEBUG
+            // Same ring-overflow guard as allocate_from_pool, for the bulk path.
+            uint32_t reclaimed = *(volatile uint32_t*)&reclaim_index;
+            uint64_t live = (uint64_t)my_pool_slot + n_buffers - reclaimed;
+            ANDES_CHECK(live <= size,
+                "task pool ring overflow (bulk): %llu blocks live > "
+                "pool_blocks=%u. Raise pool_blocks / pool_capacity.",
+                (unsigned long long)live, size);
+#endif
+
             for (uint64_t i = 0; i < n_buffers; i++){
                 gpu_error::store_release(&buffers[i], pool + (slots_per_block * ((my_pool_slot + i) % size)));
             }

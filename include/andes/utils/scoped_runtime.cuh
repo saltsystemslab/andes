@@ -24,6 +24,7 @@
 #define ANDES_SCOPED_RUNTIME_CUH
 
 #include <andes/utils/global_allocator.cuh>
+#include <andes/utils/andes_assert.cuh>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -77,7 +78,27 @@ public:
     __host__ explicit scoped_runtime(uint64_t pool_bytes = autosize_pool_bytes(),
                                      uint64_t seed = 42,
                                      bool print_info = false) {
+#ifdef ANDES_DEBUG
+        // Single-instance invariant. Two overlapping scoped_runtimes both drive
+        // the one global-allocator singleton: the inner one's dtor frees the
+        // pool and nulls `active_`, then the outer dtor frees executors built
+        // against freed memory and calls free_global_allocator() a second time.
+        // Catch the nested construction rather than let teardown corrupt.
+        ANDES_HOST_CHECK(active_ == nullptr,
+            "A second andes::scoped_runtime was constructed while one is still "
+            "alive. Only one runtime may own the global allocator — nested "
+            "scopes double-free the pool on teardown. Use a single top-level "
+            "scoped_runtime.");
+#endif
         init_global_allocator(pool_bytes, seed, print_info);
+#ifdef ANDES_DEBUG
+        // Surface a failed boot (e.g. the up-front OOM check tripped) here,
+        // instead of later as an opaque null executor from builder().build().
+        ANDES_HOST_CHECK(global_gallatin_singleton::read_instance() != nullptr,
+            "scoped_runtime: the device allocator failed to initialize (pool_bytes "
+            "= %llu). It likely exceeds free VRAM — lower pool_bytes.",
+            (unsigned long long)pool_bytes);
+#endif
         active_ = this;
     }
 

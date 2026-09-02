@@ -379,6 +379,16 @@ ConfigureTestExecutable(memory_safety_trap_tests
     ${WRAPPER_DIR}/memory_safety_trap_wrapper.cu
     ${GALLATIN_SRC})
 
+# Expect-abort tests for the ANDES_DEBUG safety checks (config validation, pool
+# ring-overflow, terminal-frontier future, etc.). Same re-exec pattern as
+# memory_safety_trap_tests; real work only under -DANDES_DEBUG (checks skip
+# otherwise via GTEST_SKIP).
+ConfigureTestExecutable(andes_debug_trap_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/andes_debug_trap_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/andes_debug_trap_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(inline_optimization_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/inline_optimization_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -497,6 +507,8 @@ gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
 gtest_discover_tests(memory_safety_tests)
 gtest_discover_tests(memory_safety_trap_tests)
+gtest_discover_tests(andes_debug_trap_tests)
+gtest_discover_tests(typed_kernel_chain_tests)
 gtest_discover_tests(inline_optimization_tests)
 gtest_discover_tests(traceflow_access_tests)
 gtest_discover_tests(lambda_diagnostics_tests)
@@ -546,8 +558,24 @@ add_dependencies(all_tests
     singleton_multi_tu_tests
     memory_safety_tests
     memory_safety_trap_tests
+    andes_debug_trap_tests
     inline_optimization_tests
     traceflow_access_tests
     lambda_diagnostics_tests
     lambda_coverage_tests
 )
+
+# Negative-compile tests: each MUST FAIL to compile (a static_assert fires on an
+# invalid flow, e.g. close()/readd() on an empty flow). Gated so normal builds
+# succeed; the validation job builds each target and asserts the build fails with
+# the expected message. Mirrors examples/ ANDES_BUILD_TUNE_FUSION_NEGATIVE.
+option(ANDES_BUILD_NEGATIVE_COMPILE
+       "Build the negative static_assert tests (each MUST FAIL to compile)" OFF)
+if(ANDES_BUILD_NEGATIVE_COMPILE)
+    ConfigureExecutableAndes(close_empty_fail
+        "${CMAKE_CURRENT_SOURCE_DIR}/negative_compile/close_empty_fail.cu"
+        "${CMAKE_CURRENT_BINARY_DIR}")
+    ConfigureExecutableAndes(readd_empty_fail
+        "${CMAKE_CURRENT_SOURCE_DIR}/negative_compile/readd_empty_fail.cu"
+        "${CMAKE_CURRENT_BINARY_DIR}")
+endif()

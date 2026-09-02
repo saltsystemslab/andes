@@ -538,7 +538,7 @@ enum class operator_type {
  *   - `task_path_context_tag`  — transform, filter, reduce, for_each,
  *                                 aggregate, aggregate_by_key, recurse,
  *                                 device_subflow, while_loop predicate
- *   - `wave_context_tag`       — wave (and multi_wave phases)
+ *   - `wave_context_tag`       — wave
  *   - `frontier_context_tag`   — frontier
  *
  * Usage:
@@ -2153,7 +2153,7 @@ struct FlowSmemModifier {
 };
 
 template<typename ExecutorType, typename... Holders>
-class flow {
+class [[nodiscard]] flow {
     CudaTuple<Holders...> holders;
     ExecutorType* executor;  // Store typed executor pointer
 
@@ -2232,8 +2232,8 @@ public:
      * .transform([](auto& ctx, int x) { return wrap(x * 2, x + 1); })
      * 
      * // Using context
-     * .transform([](auto& ctx, int x) { 
-     *     return x + ctx.thread_id; 
+     * .transform([](auto& ctx, int x) {
+     *     return x + (int)ctx.get_task_id();
      * })
      * ```
      */
@@ -2693,6 +2693,9 @@ public:
      */
     template<uint32_t BlockSize = 1>
     __host__ __device__ auto close() {
+        static_assert(sizeof...(Holders) > 0,
+            "close() needs at least one preceding operation — flow(exec).close() "
+            "is a no-op. Put close() after the fan-out/for_each it should join.");
         auto holder = close_holder<BlockSize>{};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2752,6 +2755,8 @@ public:
      */
     template<uint32_t BlockSize = 1>
     __host__ __device__ auto readd() {
+        static_assert(sizeof...(Holders) > 0,
+            "readd() needs a preceding carry() to retrieve stashed args from.");
         auto holder = readd_holder<BlockSize>{};
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -3242,9 +3247,10 @@ public:
      * @brief Single-stream wavefront: the kernel tail-launches itself instead of
      * returning to the executor between rounds.
      *
-     * Each wave runs @p func across the dimensions chosen by @p selector. One
-     * thread per wave calls `ctx.next_wave(DIMS<N>(size), args...)` to set up
-     * the next round; when no thread does, the chain terminates. Compared to
+     * Each wave runs @p func once per logical task; @p selector then advances the
+     * carried arguments and returns the next wave's thread count (`0` terminates
+     * the chain). There is no `ctx.next_wave` — the selector alone drives the
+     * loop. Compared to
      * `recurse`, `wave` avoids `executor_main_kernel` relaunches, queue
      * insertions, and per-task `global_malloc`/`global_free` — useful for
      * tight wavefront loops (Smith-Waterman, DP wavefronts).

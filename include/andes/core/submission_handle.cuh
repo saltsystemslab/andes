@@ -240,7 +240,7 @@ auto cuda_tuple_to_std_tuple(const CudaTuple<Ts...>& t) {
 
 // Host-side handle for accessing results
 template<typename... ResultTypes>
-class SubmissionHandle : public SubmissionHandleBase {
+class [[nodiscard]] SubmissionHandle : public SubmissionHandleBase {
     std::shared_ptr<DeviceFuture<ResultTypes...>> device_future;
     mutable std::optional<CudaTuple<ResultTypes...>> cached_result;
 

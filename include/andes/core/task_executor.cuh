@@ -1033,11 +1033,26 @@ public:
         // and slots_per_block() in either order without surprise.
         bool     use_pool_capacity_ = false;
         uint64_t pool_capacity_     = 0;
+        // Track which knobs the user set explicitly, so tasks_per_queue() can
+        // size the pool to back it (only when the pool wasn't set explicitly),
+        // and the invariant is enforced only when the depth was requested.
+        bool     pool_explicitly_set_ = false;   // pool_blocks() / pool_capacity() called
+        bool     tasks_per_queue_set_ = false;   // tasks_per_queue() called
 
         /// Maximum threads per task. Must be a power of 2. Internally this picks
         /// the number of task-size queue buckets (n_queues = log2(N) + 1) so that
         /// tasks with 1, 2, 4, ..., N threads each have a dedicated queue.
         __host__ Builder& max_threads_per_task(uint32_t n) {
+#ifdef ANDES_DEBUG
+            // Non-pow2 picks floor(log2(n))+1 buckets, so a task needing n
+            // threads maps to next_pow2_bit(n) == n_queues and indexes one past
+            // the queue array in MultiQueue::enqueue. Catch it here. Host-side,
+            // compiled out in Release.
+            ANDES_HOST_CHECK(n != 0 && (n & (n - 1)) == 0,
+                "max_threads_per_task(%u): must be a power of two (1, 2, 4, ..., "
+                "256). A non-pow2 value selects the wrong number of queue buckets "
+                "and can index past the queue array.", n);
+#endif
             // Find log2; require exact power of 2.
             uint32_t log2 = 0;
             uint32_t v = n;
@@ -1047,14 +1062,26 @@ public:
             return *this;
         }
 
-        /// Per-bucket queue capacity. Total queue slots = max_threads_per_task buckets × tasks_per_queue.
-        __host__ Builder& tasks_per_queue(uint32_t n) { tasks_per_queue_ = n; return *this; }
+        /// Per-bucket queue capacity: the maximum tasks a single size-bucket queue
+        /// can hold. When the pool is NOT set explicitly (no pool_blocks() /
+        /// pool_capacity()), build() sizes the pool to back a full
+        /// tasks_per_queue-deep queue — pool_blocks = next_pow2(ceil(
+        /// tasks_per_queue / slots_per_block)) — and block_base[] is sized by
+        /// pool_blocks, so this knob really determines capacity. If you set the
+        /// pool explicitly, keep the invariant pool_blocks*slots_per_block >=
+        /// tasks_per_queue (checked under ANDES_DEBUG).
+        __host__ Builder& tasks_per_queue(uint32_t n) {
+            tasks_per_queue_ = n;
+            tasks_per_queue_set_ = true;
+            return *this;
+        }
 
         /// Total task slots in the device memory pool. Splits internally into
         /// pool_blocks × slots_per_block; raise slots_per_block via its setter
         /// to change the split if needed.
         __host__ Builder& pool_capacity(uint64_t n) {
             use_pool_capacity_ = true;
+            pool_explicitly_set_ = true;
             pool_capacity_     = n;
             return *this;
         }
@@ -1063,6 +1090,7 @@ public:
         /// Mutually exclusive with pool_capacity(); the most recent call wins.
         __host__ Builder& pool_blocks(uint64_t n) {
             use_pool_capacity_ = false;
+            pool_explicitly_set_ = true;
             pool_blocks_       = n;
             return *this;
         }
@@ -1077,7 +1105,33 @@ public:
             if (use_pool_capacity_) {
                 pool_blocks_ = (pool_capacity_ + slots_per_block_ - 1) / slots_per_block_;
                 if (pool_blocks_ == 0) pool_blocks_ = 1;
+            } else if (tasks_per_queue_set_ && !pool_explicitly_set_) {
+                // Honor tasks_per_queue: size the pool (and thus block_base, which
+                // is sized by pool_blocks) to back a full tasks_per_queue-deep
+                // queue. Round up to a power of two so allocate_from_pool's
+                // `slot % size` ring-wrap stays a cheap mask rather than a divide.
+                uint64_t need = (tasks_per_queue_ + slots_per_block_ - 1) / slots_per_block_;
+                uint64_t pb = 1;
+                while (pb < need) pb <<= 1;
+                pool_blocks_ = pb;
             }
+            if (pool_blocks_ == 0) pool_blocks_ = 1;
+#ifdef ANDES_DEBUG
+            // When a depth was requested, enforce the invariant that a queue can
+            // grow to tasks_per_queue tasks without overflowing block_base[]
+            // (sized by pool_blocks). Only checked when tasks_per_queue was set
+            // explicitly, so a user who sets a small pool with the large default
+            // depth isn't falsely tripped.
+            if (tasks_per_queue_set_) {
+                ANDES_HOST_CHECK(
+                    (uint64_t)pool_blocks_ * slots_per_block_ >= (uint64_t)tasks_per_queue_,
+                    "Executor config: pool_blocks*slots_per_block (%llu) < "
+                    "tasks_per_queue (%u) — a queue can overflow block_base. Raise "
+                    "pool_capacity()/pool_blocks() or lower tasks_per_queue().",
+                    (unsigned long long)((uint64_t)pool_blocks_ * slots_per_block_),
+                    tasks_per_queue_);
+            }
+#endif
             return my_type::generate_on_device(
                 n_queues_, tasks_per_queue_, pool_blocks_, slots_per_block_, smem_bytes_);
         }
@@ -1099,6 +1153,22 @@ public:
                 "init_global_allocator / andes_init) before building an executor.\n");
             return nullptr;
         }
+
+#ifdef ANDES_DEBUG
+        // Config sanity: each of these produces a device divide-by-zero or an
+        // empty/degenerate executor if left at 0, surfacing later as an opaque
+        // crash. Catch the misconfiguration at build time. Host-side, compiled
+        // out in Release.
+        ANDES_HOST_CHECK(ext_n_queues > 0,
+            "Executor config: n_queues must be > 0 (max_threads_per_task >= 1).");
+        ANDES_HOST_CHECK(slots_per_block > 0,
+            "Executor config: slots_per_block must be > 0 (got %llu) — a 0 causes "
+            "a device divide-by-zero in add_task (pos / slots_per_block).",
+            (unsigned long long)slots_per_block);
+        ANDES_HOST_CHECK(blocks_in_pool > 0,
+            "Executor config: pool_blocks must be > 0 (got %llu).",
+            (unsigned long long)blocks_in_pool);
+#endif
 
         my_type * host_version = gpu_error::get_host_version();
 
@@ -1613,10 +1683,23 @@ public:
     __host__ void launch_tasks(){
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
 
-        cudaDeviceSynchronize();
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            printf("Executor launch error: %s\n", cudaGetErrorString(err));
+        // Capture the SYNC return, not just cudaGetLastError(): a device-side
+        // trap (an andes check firing under ANDES_DEBUG) or an illegal access
+        // surfaces as a sticky error on cudaDeviceSynchronize(), which the old
+        // code discarded. Report to stderr so it isn't lost in piped stdout.
+        cudaError_t sync_err = cudaDeviceSynchronize();
+        cudaError_t last_err = cudaGetLastError();
+        cudaError_t report   = (sync_err != cudaSuccess) ? sync_err : last_err;
+        if (report != cudaSuccess) {
+            fprintf(stderr, "[andes] Executor launch error: %s\n",
+                    cudaGetErrorString(report));
+#ifdef ANDES_DEBUG
+            fprintf(stderr,
+                "[andes] The executor kernel faulted or an andes check trapped "
+                "during launch_tasks(). See the messages above for the failing "
+                "invariant (pool ring overflow / allocator OOM / bad config). "
+                "Any results read after this point are undefined.\n");
+#endif
         }
 
         // Finalize any tracked handle whose device future the kernel never

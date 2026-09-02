@@ -12,6 +12,9 @@
 #define ANDES_ASSERT_CUH
 
 #include <andes/utils/global_allocator.cuh>
+#include <andes/utils/device_trap.cuh>
+#include <cstdio>
+#include <cstdlib>
 
 namespace andes {
 
@@ -184,6 +187,43 @@ __device__ inline void print_andes_assertion(bool assertion, Args... all_args) {
                                  __VA_ARGS__, "\033[0m")
 #else
 #define andes_assert(BOOL_FLAG, ...) ((void)0)
+#endif
+
+// ─── Allocation-free checks (ANDES_DEBUG only) ───────────────────────────────
+// andes_assert builds its message through global_malloc (make_andes_string),
+// which is unreliable precisely when the thing that failed is the allocator
+// (OOM / pool exhaustion): the message alloc also returns null and nothing
+// prints. ANDES_CHECK / ANDES_HOST_CHECK take a printf-style format and emit
+// directly with no heap use, so they stay legible under allocator failure.
+// Both compile to nothing unless ANDES_DEBUG is defined — zero cost, and no
+// effect on register use, in a normal Release build.
+//
+//   ANDES_CHECK(ptr != nullptr, "allocator OOM: %llu bytes", (unsigned long long)n);
+//   ANDES_HOST_CHECK(slots > 0, "slots_per_block must be > 0");
+#ifdef ANDES_DEBUG
+#define ANDES_CHECK(COND, ...)                                                 \
+    do {                                                                       \
+        if (!(COND)) {                                                         \
+            printf("\033[1;31m[andes] check failed at %s:%d: \033[0m",         \
+                   __FILE__, __LINE__);                                        \
+            printf(__VA_ARGS__);                                               \
+            printf("\n");                                                      \
+            andes::device_trap();                                             \
+        }                                                                      \
+    } while (0)
+#define ANDES_HOST_CHECK(COND, ...)                                            \
+    do {                                                                       \
+        if (!(COND)) {                                                         \
+            std::fprintf(stderr, "\033[1;31m[andes] check failed at %s:%d: ",  \
+                         __FILE__, __LINE__);                                  \
+            std::fprintf(stderr, __VA_ARGS__);                                 \
+            std::fprintf(stderr, "\033[0m\n");                                 \
+            std::abort();                                                      \
+        }                                                                      \
+    } while (0)
+#else
+#define ANDES_CHECK(COND, ...) ((void)0)
+#define ANDES_HOST_CHECK(COND, ...) ((void)0)
 #endif
 
 #endif // ANDES_ASSERT_CUH

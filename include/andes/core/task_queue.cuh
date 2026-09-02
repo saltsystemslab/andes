@@ -401,6 +401,17 @@ public:
             andes::global_free((void *)block_base[block_index]);
         }
 
+#ifdef ANDES_DEBUG
+        // Pool-backed block returning to the ring: bump the reclaim counter so
+        // allocate_from_pool can compute the live-block count and detect ring
+        // overflow. Guarded on non-null so a repeated reset can't double-count.
+        // uses_mempool is a compile-time constant, so this whole block folds
+        // away for the non-pool path (and entirely away in Release).
+        if (uses_mempool && block_base[block_index] != nullptr) {
+            atomicAdd((uint32_t*)&memory_pool->reclaim_index, 1u);
+        }
+#endif
+
         block_base[block_index] = nullptr;
         atomicExch((uint32_t*)&block_state[block_index], UNALLOCATED);
         __threadfence(); 

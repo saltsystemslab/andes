@@ -94,6 +94,7 @@ TEST_TARGETS=(
     "singleton_multi_tu_tests"
     "memory_safety_tests"
     "memory_safety_trap_tests"
+    "andes_debug_trap_tests"
     "inline_optimization_tests"
     "traceflow_access_tests"
     "lambda_diagnostics_tests"

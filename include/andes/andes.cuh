@@ -22,3 +22,8 @@
 // here so `#include <andes/andes.cuh>` alone resolves them.
 #include <andes/operations/lambda_reducer.cuh>
 #include <andes/utils/local_vector.cuh>
+// flow<...>::load() is declared in flow.cuh but defined out-of-line here (it
+// depends on finalized_flow/submission_handle, which include flow.cuh, so it
+// can't be pulled in from flow.cuh itself). Include it from the umbrella so
+// `#include <andes/andes.cuh>` + `.load()` resolves without a link error.
+#include <andes/operations/load.cuh>

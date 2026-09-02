@@ -17,6 +17,7 @@
 
 #include <gallatin/allocators/alloc_utils.cuh>
 #include <andes/utils/global_allocator.cuh>
+#include <andes/utils/andes_assert.cuh>
 #include <andes/utils/tuple.cuh>
 
 namespace andes {
@@ -212,6 +213,10 @@ class Future : public FutureBase {
 #ifdef __CUDA_ARCH__
     // Device code - use GPU allocator
     void* memory = andes::global_malloc(sizeof(future_type));
+    ANDES_CHECK(memory != nullptr,
+        "allocator OOM allocating a %llu-byte future — the device pool is "
+        "exhausted. Raise pool_bytes in init_global_allocator / scoped_runtime.",
+        (unsigned long long)sizeof(future_type));
     future_type* future = new (memory) future_type();
     return future;
 #else
@@ -222,12 +227,6 @@ class Future : public FutureBase {
     return future;
 #endif
   }
-
-  /**
-   * Attach a continuation that executes when this future is ready
-   */
-  template <size_t I, typename F, typename... Args>
-  __device__ auto then(F func, Future<Args...>* new_future);
 
   /**
    * Get the underlying result tuple
@@ -292,6 +291,10 @@ class Future<T> : public FutureBase {
 #ifdef __CUDA_ARCH__
     // Device code - use GPU allocator
     void* memory = andes::global_malloc(sizeof(future_type));
+    ANDES_CHECK(memory != nullptr,
+        "allocator OOM allocating a %llu-byte future — the device pool is "
+        "exhausted. Raise pool_bytes in init_global_allocator / scoped_runtime.",
+        (unsigned long long)sizeof(future_type));
     future_type* future = new (memory) future_type();
     return future;
 #else
@@ -303,11 +306,6 @@ class Future<T> : public FutureBase {
 #endif
   }
 
-  /**
-   * Attach a continuation that executes when this future is ready
-   */
-  template <typename F, typename... Args>
-  __device__ auto then(F func, Future<Args...>* new_future);
 
   /**
    * Get the underlying result
@@ -353,6 +351,10 @@ class Future<void> : public FutureBase {
 #ifdef __CUDA_ARCH__
     // Device code - use GPU allocator
     void* memory = andes::global_malloc(sizeof(future_type));
+    ANDES_CHECK(memory != nullptr,
+        "allocator OOM allocating a %llu-byte future — the device pool is "
+        "exhausted. Raise pool_bytes in init_global_allocator / scoped_runtime.",
+        (unsigned long long)sizeof(future_type));
     future_type* future = new (memory) future_type();
     return future;
 #else
@@ -364,11 +366,6 @@ class Future<void> : public FutureBase {
 #endif
   }
 
-  /**
-   * Attach a continuation that executes when this future is ready
-   */
-  template <typename F, typename... Args>
-  __device__ auto then(F func, Future<Args...>* new_future);
 };
 
 /**

@@ -203,6 +203,20 @@ __global__ void frontier_controller(
     } else {
         // Frontier drained — per-entry continuations already submitted during execution.
         // Just handle parent reducer decrement and cleanup.
+#ifdef ANDES_DEBUG
+        // A terminal frontier owns no single result value (it processed a *set* of
+        // entries, not one stream), so it cannot resolve an inherited result future.
+        // If one is owed, the awaiting subflow/while-loop/host would hang or be
+        // force-cancelled by the no-progress safety net — flag the misuse loudly.
+        if constexpr (ContinuationIndex >= TaskPathType::task_count) {
+            ANDES_CHECK(control->future_ptr == nullptr,
+                "terminal frontier cannot resolve a result future. To return a value "
+                "from a frontier, follow it with a terminal op that owns the future — "
+                ".close(), .reduce(), or .filter(). For a pure side-effecting frontier, "
+                "use finalize() (no result) and read results via ctx.write / a "
+                "__device__ global.");
+        }
+#endif
         if (control->parent_reducer_ptr != nullptr) {
             atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
                 control->parent_reducer_ptr)->pending_defers, 1);

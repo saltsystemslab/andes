@@ -546,6 +546,19 @@ __host__ inline void free_global_allocator(){
   destroy_alloc_tracker();
 #endif
   global_allocator_type* local_copy = global_gallatin_singleton::read_instance();
+  // Idempotency guard: a null singleton means the allocator was already freed
+  // or never initialized. free_on_device(nullptr) would cudaMemcpy from null
+  // and then cudaFree garbage pointers inside Gallatin (a cascade of silent
+  // CUDA errors / possible crash), so return early. Always on — it only
+  // prevents UB, costs one host branch, and touches no device code.
+  if (local_copy == nullptr) {
+#ifdef ANDES_DEBUG
+    fprintf(stderr, "[andes] free_global_allocator: allocator already freed or "
+                    "never initialized — skipping (double free_global_allocator "
+                    "or free-without-init?).\n");
+#endif
+    return;
+  }
   global_allocator_type::free_on_device(local_copy);
   // Clear the singleton so the idempotency guard in init_global_allocator
   // lets the next call (e.g. next GTest) reinitialize rather than reusing
@@ -574,6 +587,21 @@ __device__ inline void* global_malloc(uint64_t num_bytes,
   void* p = _andes_poison_malloc_on(global_gallatin_singleton::instance(), num_bytes);
 #else
   void* p = _andes_raw_malloc(num_bytes);
+#endif
+#ifdef ANDES_DEBUG
+  // OOM guard: a null return from a non-zero request means the device pool is
+  // exhausted. Left unchecked, callers placement-new / index through the null
+  // and the program dies with an opaque cudaErrorIllegalAddress far from the
+  // cause. Report the site and trap. Uses printf (not ANDES_CHECK / andes_assert,
+  // which would re-enter the just-failed allocator to build their message).
+  // Compiled out entirely in Release — no branch, no register cost.
+  if (num_bytes > 0 && p == nullptr) {
+    printf("\033[1;31m[andes] allocator OOM: global_malloc(%llu) returned null "
+           "at %s:%d — the device pool is exhausted. Raise pool_bytes in "
+           "init_global_allocator / scoped_runtime.\033[0m\n",
+           (unsigned long long)num_bytes, file, line);
+    andes::device_trap();
+  }
 #endif
 #ifdef ANDES_TRACK_ALLOCS
   track_alloc(p, num_bytes, file, line);

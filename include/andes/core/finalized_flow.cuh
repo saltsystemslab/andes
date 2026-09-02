@@ -960,7 +960,7 @@ inline void print_flow_structure(const char* header, size_t total_groups) {
 // Result types are deduced at submit() time based on input arguments
 // DeclaredSmem default is declared on the forward decl in flow.cuh (once).
 template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem>
-class FinalizedFlowWithResult {
+class [[nodiscard]] FinalizedFlowWithResult {
     FlowType flow;
     ExecutorType* executor;
 
@@ -1197,7 +1197,7 @@ public:
 // Host-side wrapper that manages device TaskPath (no futures)
 // DeclaredSmem default is declared on the forward decl in flow.cuh (once).
 template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem>
-class FinalizedFlow {
+class [[nodiscard]] FinalizedFlow {
 public:
     using executor_type = ExecutorType;
     using flow_type = FlowType;

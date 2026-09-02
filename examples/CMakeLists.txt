@@ -61,3 +61,6 @@ ConfigureExecutableAndes(deterministic_aggregate "${CMAKE_CURRENT_SOURCE_DIR}/de
 ConfigureExecutableAndes(frontier_expand "${CMAKE_CURRENT_SOURCE_DIR}/frontier_expand.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(smem_zero_close "${CMAKE_CURRENT_SOURCE_DIR}/smem_zero_close.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(monadic_maybe "${CMAKE_CURRENT_SOURCE_DIR}/monadic_maybe.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(load_object "${CMAKE_CURRENT_SOURCE_DIR}/load_object.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(aggregate_by_key "${CMAKE_CURRENT_SOURCE_DIR}/aggregate_by_key.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+ConfigureExecutableAndes(device_subflow "${CMAKE_CURRENT_SOURCE_DIR}/device_subflow.cu" "${CMAKE_CURRENT_BINARY_DIR}")

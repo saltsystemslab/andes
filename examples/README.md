@@ -44,6 +44,10 @@ cmake --build . --target simple_transform_chain
 | `deterministic_aggregate` | `.deterministic_aggregate()` collecting one element per task into a run-to-run stable (ordered) vector, read by a downstream transform. |
 | `frontier_expand` | `.frontier()` double-buffered on-GPU expansion (BFS-style); results via a side-channel counter (a frontier is a side-effecting terminal). |
 | `smem_zero_close` | `.smem<0>()` launching a smem-free typed `close` chain with zero dynamic shared memory to recover full CDP occupancy on Hopper. |
+| `monadic_maybe` | `wrap_in<Maybe>()` to enter an optional-typed chain, with `unwrap_or()` (default for empties) and `unwrap_present()` (drop empties). |
+| `aggregate_by_key` | `.set_table_size()` + `.aggregate_by_key()` grouping values into an on-device hash table, read back by fanning over the table's slots. |
+| `load_object` | `andes::load_object()` pulling a host value into device memory and handing back a future the downstream flow defers on (no host round-trip). |
+| `device_subflow` | `.device_subflow()` building and launching an entire inner flow on-device from inside a task, returning its result future. |
 
 ### Patterns
 

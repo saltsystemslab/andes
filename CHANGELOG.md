@@ -7,6 +7,13 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `.smem<N>()` terminal flow modifier: declares a flow's per-launch dynamic
+  shared-memory size for the typed fast-path kernels. `.smem<0>()` launches with
+  zero dynamic smem to recover full CDP occupancy on Hopper (sm_90). See
+  [Occupancy & Shared Memory](docs/concepts/occupancy.md).
+- Per-kernel occupancy report under `ANDES_STATS`: achieved vs. possible
+  blocks/SM (device-probed), binding-limiter and dynamic-smem-cap warnings,
+  and each stage's share of typed GPU-cycles.
 - `andes::andes` CMake alias and opt-in `install()` + `find_package(andes)`
   support (header-only bundling; `-DANDES_INSTALL=ON`).
 - Device pool auto-sizing: `scoped_runtime` now defaults its pool to a fraction

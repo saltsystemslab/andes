@@ -27,6 +27,7 @@ Spawn 100 million tasks on the GPU and reduce them to a single value:
 
 ```cpp
 #include <andes/core/flow.cuh>
+#include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/scoped_runtime.cuh>
 #include <andes/operations/lambda_reducer.cuh>
@@ -94,7 +95,8 @@ _updated 2026-08-30 14:15 UTC_
 - **subflow** — Nested asynchronous flows
 - **device_subflow** — Construct and launch flows entirely on-device
 - **while_loop** — Conditional iteration on device
-- **wave / frontier / multi_wave** — Bulk-synchronous frontier expansion for graph and search workloads
+- **wave** — Self-relaunching wavefront (one round spawns the next) for stencils and DP
+- **frontier** — Double-buffered frontier expansion for graph and search workloads
 - **block/tile** — Cooperative thread group control
 
 ### System Capabilities

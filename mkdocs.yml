@@ -39,6 +39,7 @@ nav:
     - Device Flows: concepts/device-flows.md
     - Wave & Frontier: concepts/wave-frontier.md
     - Performance Stats: concepts/stats.md
+    - Occupancy & Shared Memory: concepts/occupancy.md
     - Debugging: concepts/debugging.md
     - Memory Safety: concepts/memory-safety.md
   - API Reference:

@@ -39,18 +39,20 @@ docs/
 │   └── quickstart.md           # Step-by-step first flow
 ├── concepts/
 │   ├── flow-system.md          # Operations, fusion, data flow
+│   ├── writing-functors.md     # Device functor signatures and return types
 │   ├── architecture.md         # Executor rounds, queues, scheduling
 │   ├── task-execution.md       # Blocks, tiles, parallelism
 │   ├── futures.md              # Async result coordination
 │   ├── device-flows.md         # Device-side flow construction
+│   ├── wave-frontier.md        # Self-relaunching wave / frontier ops
 │   ├── stats.md                # Performance measurement
-│   └── debugging.md            # Assertions and cuda-gdb
+│   ├── occupancy.md            # Occupancy report + .smem<N>() lever
+│   ├── debugging.md            # Assertions and cuda-gdb
+│   └── memory-safety.md        # Poison / leak-tracker debug modes
 ├── api/
 │   ├── overview.md             # API summary
 │   └── operators.md            # All flow operators
 ├── autotuning.md               # Block size autotuner guide
-├── examples/
-│   ├── basic.md                # Introductory examples
-│   └── advanced.md             # Subflows, while loops, nesting
-└── contributing.md
+└── examples/
+    └── index.md                # Example gallery
 ```

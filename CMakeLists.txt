@@ -143,6 +143,11 @@ if(ANDES_STATS)
     target_compile_definitions(andes INTERFACE ANDES_STATS)
 endif()
 
+option(ANDES_PHASE_PROFILE "Enable named on-device clock64 phase counters (ncu can't see CDP tail-launches)" OFF)
+if(ANDES_PHASE_PROFILE)
+    target_compile_definitions(andes INTERFACE ANDES_PHASE_PROFILE)
+endif()
+
 option(ANDES_AUTOTUNE "Enable .submit_autotune() JIT autotune sweeps" ON)
 if(ANDES_AUTOTUNE)
     # Gate the .submit_autotune() body. When OFF, the method falls through

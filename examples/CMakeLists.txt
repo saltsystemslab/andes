@@ -76,3 +76,6 @@ ConfigureExecutableAndes(sort_histogram "${CMAKE_CURRENT_SOURCE_DIR}/sort_histog
 
 # Device-resident staged pipeline (pipeline().stage().until().run()).
 ConfigureExecutableAndes(pipeline_iterate "${CMAKE_CURRENT_SOURCE_DIR}/pipeline_iterate.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# ANDES_PHASE_PROFILE demo (named on-device clock64 phase timers).
+ConfigureExecutableAndes(phase_profile_demo "${CMAKE_CURRENT_SOURCE_DIR}/phase_profile_demo.cu" "${CMAKE_CURRENT_BINARY_DIR}")

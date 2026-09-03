@@ -32,6 +32,12 @@ You can see the exact round count for any run by building with `-DANDES_STATS=ON
 first.** The round count, not the functor body, is what usually moves iterative
 workloads.
 
+For finer, *inside-the-functor* profiling — which NSight Compute can't give you,
+since all wave/frontier/executor work is CDP tail-launched and invisible to it —
+build with `-DANDES_PHASE_PROFILE=ON` and wrap regions in `ANDES_PHASE_SCOPE(id)`;
+`andes::phase_profile_report()` prints the per-phase device-cycle breakdown after
+`launch_tasks()`. Both flags compile to nothing when off.
+
 ## Barrier cost table
 
 A "barrier" here is any point where downstream work must wait for all upstream

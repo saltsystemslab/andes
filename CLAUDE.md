@@ -39,6 +39,10 @@ cd ..
 **CMake flags of note:**
 - `-DANDES_DEBUG=ON` — enables `ANDES_DEBUG` assertions on device
 - `-DANDES_STATS=ON` — enables per-round task count / timing stats
+- `-DANDES_PHASE_PROFILE=ON` — enables named on-device `clock64` phase
+  counters (`ANDES_PHASE_SCOPE(id)` + `phase_profile_report()`), for
+  profiling CDP tail-launched work that NSight Compute can't see. See
+  `include/andes/utils/phase_profile.cuh`.
 - `-DLINFO=ON` — adds `-lineinfo` for NSight Compute profiling
 - `-DPTXAS_VERBOSE=ON` — prints register/smem usage per kernel
 - `-DANDES_POISON=ON` — wraps every allocation with red zones; traps on

@@ -67,3 +67,6 @@ ConfigureExecutableAndes(device_subflow "${CMAKE_CURRENT_SOURCE_DIR}/device_subf
 
 # Data plane — device_buffer<T> (host<->device transfer) + flow(...).run().
 ConfigureExecutableAndes(data_plane_run "${CMAKE_CURRENT_SOURCE_DIR}/data_plane_run.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# CUB-backed prefix-scan primitives over device_buffer<T>.
+ConfigureExecutableAndes(scan_prefix "${CMAKE_CURRENT_SOURCE_DIR}/scan_prefix.cu" "${CMAKE_CURRENT_BINARY_DIR}")

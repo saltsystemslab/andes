@@ -332,6 +332,13 @@ ConfigureTestExecutable(device_buffer_tests
     ${WRAPPER_DIR}/device_buffer_wrapper.cu
     ${GALLATIN_SRC})
 
+# CUB-backed prefix-scan primitives (andes::inclusive_scan / exclusive_scan).
+ConfigureTestExecutable(scan_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/scan_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/scan_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(with_timer_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/with_timer_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -508,6 +515,7 @@ gtest_discover_tests(aggregate_by_key_tests)
 gtest_discover_tests(composition_matrix_tests)
 gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(device_buffer_tests)
+gtest_discover_tests(scan_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
@@ -560,6 +568,7 @@ add_dependencies(all_tests
     composition_matrix_tests
     ctx_allocate_tests
     device_buffer_tests
+    scan_tests
     with_timer_tests
     device_flow_tests
     frontier_tests

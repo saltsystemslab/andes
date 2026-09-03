@@ -87,6 +87,7 @@ TEST_TARGETS=(
     "composition_matrix_tests"
     "ctx_allocate_tests"
     "device_buffer_tests"
+    "scan_tests"
     "with_timer_tests"
     "recurse_tests"
     "device_flow_tests"

@@ -14,6 +14,7 @@
 #include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
+#include <andes/operations/lambda_reducer.cuh>   // sum_reducer<T>() for deterministic_reduce
 #include "gallatin_allocator_inst.h"
 #include <stdio.h>
 
@@ -81,6 +82,26 @@ struct TreeRecurse {
         if (depth > 0) { ctx.subtask(TreeRecurse{}, depth - 1); ctx.subtask(TreeRecurse{}, depth - 1); return 0; }
         return 1;
     }
+};
+
+// Frontier: each entry spawns `value` children (value 0) and produces 1 for the
+// continuation. Root(v) -> 1 + v entries, each contributing 1.
+struct FrontierSpawnProduce {
+    template<class C> __device__ CudaTuple<int> operator()(C& ctx, int value) {
+        if (value > 0) for (int i = 0; i < value; ++i) ctx.spawn(0);
+        return wrap(1);   // don't kill -> flows to the continuation op
+    }
+};
+struct FrontierCap { __device__ uint32_t operator()(int value) const { return 1024; } };
+
+// Wave: advances a generation counter each round; the selector terminates at
+// `Rounds`. Carries the gen value; a terminal reduce folds the final value.
+struct WaveGen {
+    template<class C> __device__ CudaTuple<int> operator()(C& ctx, int gen) const { return wrap(gen); }
+};
+template<int Rounds>
+struct WaveSel {
+    __device__ uint32_t operator()(int& gen) const { ++gen; return (gen < Rounds) ? 1u : 0u; }
 };
 
 // ── Baselines: for_each → transform → reduce (sum of 1..8 = 36) ──────────
@@ -350,4 +371,61 @@ int test_comp_recurse_reduce() {
     e->launch_tasks(); cudaDeviceSynchronize();
     int r = h.get(); TestExecutor::free_on_device(e);
     return (cudaGetLastError() == cudaSuccess && r == 16) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ── Structural interleavings ─────────────────────────────────────────────────
+
+// deterministic_reduce → transform  (sum 1..8 = 36 -> *2 = 72): det sink feeds a pipe op
+int test_comp_detreduce_transform() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).for_each(Spawn8{}).transform(Tid1{})
+                    .deterministic_reduce(sum_reducer<int>())
+                    .transform(TimesTwo{})
+                    .finalize_with_result().submit(0);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 72) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// subflow → transform → reduce  (sub yields (5+1)*2=12; *2=24; reduce = 24).
+// NOTE: transform (not filter) after a subflow — transform unwraps the
+// subflow's DeviceFuture result, whereas filter passes it through unchanged, so
+// subflow→filter→reduce currently fails to compile (typed reduce kernel gets a
+// DeviceFuture<int>* instead of int). That's a known composition gap.
+int test_comp_subflow_transform_reduce() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto sub = flow(e).transform(AddOne{}).transform(MulTwo{});
+    auto h = flow(e).subflow(sub).transform(TimesTwo{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .finalize_with_result().submit(5);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 24) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// frontier → transform → reduce  (root(3)+3 children = 4 entries, each 1 -> *2 -> sum 8)
+int test_comp_frontier_transform_reduce() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).frontier(FrontierSpawnProduce{}, FrontierCap{})
+                    .transform(TimesTwo{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .finalize_with_result().submit(3);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 8) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// wave → reduce  (wave advances gen 0..5 then terminates; reduce folds final gen = 5)
+int test_comp_wave_reduce() {
+    ensure_allocator_comp();
+    TestExecutor* e = make_exec(); if (!e) return TEST_FAILURE;
+    auto h = flow(e).wave(WaveGen{}, WaveSel<5>{})
+                    .reduce(ReducerWrapper<SumReducerInt>{})
+                    .finalize_with_result().submit(0);
+    e->launch_tasks(); cudaDeviceSynchronize();
+    int r = h.get(); TestExecutor::free_on_device(e);
+    return (cudaGetLastError() == cudaSuccess && r == 5) ? TEST_SUCCESS : TEST_FAILURE;
 }

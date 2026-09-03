@@ -25,5 +25,9 @@ int test_comp_filter_transform_reduce();
 int test_comp_reduce_filter_transform();
 int test_comp_transform_chain_reduce();
 int test_comp_recurse_reduce();
+int test_comp_detreduce_transform();
+int test_comp_subflow_transform_reduce();
+int test_comp_frontier_transform_reduce();
+int test_comp_wave_reduce();
 
 #endif // COMPOSITION_MATRIX_WRAPPER_H

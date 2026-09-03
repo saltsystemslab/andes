@@ -70,3 +70,6 @@ ConfigureExecutableAndes(data_plane_run "${CMAKE_CURRENT_SOURCE_DIR}/data_plane_
 
 # CUB-backed prefix-scan primitives over device_buffer<T>.
 ConfigureExecutableAndes(scan_prefix "${CMAKE_CURRENT_SOURCE_DIR}/scan_prefix.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# CUB-backed sort + histogram primitives over device_buffer<T>.
+ConfigureExecutableAndes(sort_histogram "${CMAKE_CURRENT_SOURCE_DIR}/sort_histogram.cu" "${CMAKE_CURRENT_BINARY_DIR}")

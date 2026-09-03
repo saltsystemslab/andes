@@ -88,6 +88,7 @@ TEST_TARGETS=(
     "ctx_allocate_tests"
     "device_buffer_tests"
     "scan_tests"
+    "sort_histogram_tests"
     "with_timer_tests"
     "recurse_tests"
     "device_flow_tests"

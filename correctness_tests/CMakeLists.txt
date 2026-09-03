@@ -346,6 +346,13 @@ ConfigureTestExecutable(sort_histogram_tests
     ${WRAPPER_DIR}/sort_histogram_wrapper.cu
     ${GALLATIN_SRC})
 
+# Device-resident staged pipeline (while_loop-of-subflows sugar).
+ConfigureTestExecutable(pipeline_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/pipeline_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/pipeline_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(with_timer_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/with_timer_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -524,6 +531,7 @@ gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(device_buffer_tests)
 gtest_discover_tests(scan_tests)
 gtest_discover_tests(sort_histogram_tests)
+gtest_discover_tests(pipeline_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
@@ -578,6 +586,7 @@ add_dependencies(all_tests
     device_buffer_tests
     scan_tests
     sort_histogram_tests
+    pipeline_tests
     with_timer_tests
     device_flow_tests
     frontier_tests

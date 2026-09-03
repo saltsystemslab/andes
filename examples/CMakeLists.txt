@@ -73,3 +73,6 @@ ConfigureExecutableAndes(scan_prefix "${CMAKE_CURRENT_SOURCE_DIR}/scan_prefix.cu
 
 # CUB-backed sort + histogram primitives over device_buffer<T>.
 ConfigureExecutableAndes(sort_histogram "${CMAKE_CURRENT_SOURCE_DIR}/sort_histogram.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Device-resident staged pipeline (pipeline().stage().until().run()).
+ConfigureExecutableAndes(pipeline_iterate "${CMAKE_CURRENT_SOURCE_DIR}/pipeline_iterate.cu" "${CMAKE_CURRENT_BINARY_DIR}")

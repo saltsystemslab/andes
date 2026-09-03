@@ -4,6 +4,9 @@
 // Core Andes Framework
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>
+// pipeline(exec).stage(..).until(..) — device-resident multi-stage iteration
+// (sugar over while_loop + subflow). Depends on flow + finalized_flow above.
+#include <andes/core/pipeline.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/core/task.cuh>
 #include <andes/core/task_base.cuh>

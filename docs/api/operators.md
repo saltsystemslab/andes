@@ -531,6 +531,51 @@ executor->launch_tasks();
 
 ---
 
+## pipeline()
+
+Run several pre-built flows (**stages**) in sequence and iterate the whole
+sequence until a device predicate says stop — the entire loop runs on the GPU
+under a **single** `launch_tasks()`, with no per-iteration host↔device sync. It
+is sugar over `while_loop` + `subflow`, so it inherits their semantics.
+
+Include: `<andes/core/pipeline.cuh>` (also pulled in by `<andes/andes.cuh>`).
+
+**Signature:**
+```cpp
+template<typename ExecutorType>
+auto pipeline(ExecutorType* exec);          // then .stage(flow)... .until(pred)
+
+// on the builder:
+auto stage(StageFlow flow) const;           // append a stage (State -> State)
+auto until(Pred device_predicate) const;    // returns a FinalizedFlowWithResult
+```
+
+**Fusable:** No
+
+**Contract:** each stage is net **type-preserving** (takes the carried value,
+returns the same type) — stages typically thread a shared-device-state handle
+they mutate in place. `until(pred)` is a device predicate `(ctx, carried...) ->
+bool` that returns **true when the pipeline should stop**. `.run(seed)` seeds the
+first iteration and returns the final carried value.
+
+**Example:**
+```cpp
+auto stage1 = flow(exec).transform(AddOne{});    // x -> x+1
+auto stage2 = flow(exec).transform(TimesTwo{});  // x -> x*2
+
+int result = andes::pipeline(exec)
+    .stage(stage1)
+    .stage(stage2)
+    .until(Converged{})        // stop once x >= 100
+    .run(0);                   // 0->2->6->14->30->62->126, device-resident
+```
+
+Prefer `pipeline` over a host loop that re-submits flows per iteration — that
+pattern costs a host↔device sync every stage every iteration (see
+[Performance Cost Model](../concepts/performance-cost-model.md)).
+
+---
+
 ## block<N>()
 
 Set the number of threads per block for the preceding operation.

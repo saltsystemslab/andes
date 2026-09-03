@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file scan.cuh
- * @brief Prefix-scan primitives (inclusive / exclusive) — CUB parity.
+ * @brief Prefix-scan primitives (inclusive / exclusive) -- CUB parity.
  *
  * Nine of the canonical benchmarks hand-roll the same two-phase (local-chunk +
  * chunk-sums + finalize) scan, several with silent off-by-one bugs. This gives
  * Andes users a correct, fast, tested prefix scan they can call directly instead
- * of dropping to a raw kernel — the standard CUB `DeviceScan` semantics
+ * of dropping to a raw kernel -- the standard CUB `DeviceScan` semantics
  * (stable, positional; in-place aliasing `d_in == d_out` is allowed) behind a
  * clean `device_buffer<T>` API.
  *
@@ -19,14 +19,14 @@
  *   andes::inclusive_scan(d, out, [] __device__ (int a, int b){ return max(a,b); });
  *
  * This is a host-launched primitive (one CUB kernel), distinct from the on-device
- * flow operators. It pairs with `device_buffer` for the common "upload → scan →
+ * flow operators. It pairs with `device_buffer` for the common "upload -> scan ->
  * download" pass. A chainable `.inclusive_scan()` flow operator is a planned
  * follow-up; use this whenever the scan is a discrete stage over a buffer.
  *
  * Temp storage is allocated and freed per call; for tight loops, reuse the
  * `*_scan_into(..., temp)` overloads that take a caller-owned scratch buffer.
  *
- * Requires CUB (ships with the CUDA Toolkit). Include this header explicitly —
+ * Requires CUB (ships with the CUDA Toolkit). Include this header explicitly --
  * it is intentionally NOT pulled into <andes/andes.cuh> so the umbrella stays
  * light to compile.
  */
@@ -45,7 +45,7 @@ namespace scan_detail {
 using ::andes::device_buffer_detail::check;  // reuse the always-on cuda error check
 }  // namespace scan_detail
 
-// ─── raw-pointer overloads ───────────────────────────────────────────────────
+// --- raw-pointer overloads ---------------------------------------------------
 // d_in and d_out may alias (in-place). n == 0 is a no-op. These synchronize the
 // stream before returning (they free the CUB temp allocation), so on return the
 // scan is complete and d_out is readable.
@@ -120,7 +120,7 @@ inline void exclusive_scan(const T* d_in, T* d_out, std::size_t n, BinaryOp op, 
     cudaFree(d_temp);
 }
 
-// ─── device_buffer overloads ─────────────────────────────────────────────────
+// --- device_buffer overloads -------------------------------------------------
 
 /// Inclusive prefix sum, out-of-place (out is resized to in.size()).
 template<typename T>

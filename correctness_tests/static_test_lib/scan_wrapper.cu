@@ -1,5 +1,5 @@
 // Tests for the CUB-backed prefix-scan primitives. These are host-callable and
-// need only a CUDA context (device_buffer's cudaMalloc provides one) — no
+// need only a CUDA context (device_buffer's cudaMalloc provides one) -- no
 // Gallatin allocator or executor. Functors stay at TU scope per convention.
 
 #include "scan_wrapper.h"

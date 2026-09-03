@@ -1,6 +1,6 @@
-// Prefix-scan primitives — andes::inclusive_scan / exclusive_scan over
+// Prefix-scan primitives -- andes::inclusive_scan / exclusive_scan over
 // device_buffer<T>, backed by CUB DeviceScan. This is the discrete-stage form:
-// upload a buffer, scan it, read it back — no hand-rolled two-phase kernel.
+// upload a buffer, scan it, read it back -- no hand-rolled two-phase kernel.
 #include <andes/utils/device_buffer.cuh>
 #include <andes/primitives/scan.cuh>
 #include <cstdio>

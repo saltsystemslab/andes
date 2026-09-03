@@ -828,12 +828,12 @@ int test_lc_chain_pipe_syntax() {
     // operator| overloads work with lambda arguments end-to-end.
     auto piped =
           flow(e)
-        | andes::for_each ([] __device__ (auto& ctx, int n) { return DIMS<1>(n); })
-        | andes::transform([] __device__ (auto& ctx, int) {
+        | andes::ops::for_each ([] __device__ (auto& ctx, int n) { return DIMS<1>(n); })
+        | andes::ops::transform([] __device__ (auto& ctx, int) {
               return wrap(static_cast<int>(ctx.get_task_id()) + 1);
           })
-        | andes::filter   ([] __device__ (auto& ctx, int x) { return (x & 1) == 0; })
-        | andes::reduce(andes::sum_reducer<int>());
+        | andes::ops::filter   ([] __device__ (auto& ctx, int x) { return (x & 1) == 0; })
+        | andes::ops::reduce(andes::sum_reducer<int>());
 
     auto handle = piped.finalize_with_result().submit(10);
     e->launch_tasks();

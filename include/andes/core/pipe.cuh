@@ -7,10 +7,10 @@
  *
  * @code
  *   auto result = flow(exec)
- *               | andes::for_each(FanOut{})
- *               | andes::transform(MakeInput{})
- *               | andes::filter(Predicate{})
- *               | andes::reduce(ReducerWrapper<R>{});
+ *               | andes::ops::for_each(FanOut{})
+ *               | andes::ops::transform(MakeInput{})
+ *               | andes::ops::filter(Predicate{})
+ *               | andes::ops::reduce(ReducerWrapper<R>{});
  * @endcode
  *
  * Each free function in this header returns a small builder struct that

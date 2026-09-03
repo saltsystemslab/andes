@@ -1033,13 +1033,13 @@ int test_pipe_syntax_sum_reducer() {
     TestExecutor* executor = TestExecutor::generate_on_device(10, 100, 10, 64);
     if (executor == nullptr) return TEST_FAILURE;
 
-    // Pipe form. Note: `andes::` qualification is mandatory here because
-    // for_each/transform/reduce are member functions on the flow type as
-    // well — qualifying picks the free-function builder overloads.
+    // Pipe form. The free-function pipe builders live in andes::ops (the
+    // member for_each/transform/reduce on the flow type would otherwise shadow
+    // them); qualify with andes::ops:: to pick the builder overloads.
     auto piped = flow(executor)
-               | andes::for_each(GenerateRange{})
-               | andes::transform(GetTid{})
-               | andes::reduce(ReducerWrapper<SumReducerInt>{});
+               | andes::ops::for_each(GenerateRange{})
+               | andes::ops::transform(GetTid{})
+               | andes::ops::reduce(ReducerWrapper<SumReducerInt>{});
 
     auto handle = piped.finalize_with_result().submit(0);
     executor->launch_tasks();

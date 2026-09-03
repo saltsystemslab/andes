@@ -46,6 +46,15 @@ struct GpuTaskBase {
   /// whole block.
   bool is_embedded = false;
 
+  /// True iff this task's tid is a real fan-out coordinate (set at for_each /
+  /// aggregate-by-key table-init / ctx.subtask(DIMS<N>) spawns). false for the
+  /// seed task and all plain continuations, whose tid is a meaningless 0.
+  /// Under ANDES_DEBUG, ctx.get_task_id()/get_coords() trap when this is false
+  /// (a bug: reading a for_each coordinate two+ hops downstream silently got 0).
+  /// Compiled-in unconditionally (one bool) but only *read* by the ANDES_DEBUG
+  /// check, so Release behavior/registers are unaffected.
+  bool tid_is_coordinate = false;
+
   /// Hyperreducer view this task writes its body value into. Type-erased
   /// (DetView<T>*) so non-templated GpuTaskBase can carry it. nullptr when
   /// the flow doesn't use deterministic_reduce.

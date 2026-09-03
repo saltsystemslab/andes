@@ -79,6 +79,13 @@ TEST(AndesDebugTrapTest, EmptyForEachNotMarked) {
     expect_check_fires("empty-for-each");
 }
 
+// Verifies get_task_id() traps when read in a stage whose tid is not a fan-out
+// coordinate (device-side ANDES_CHECK in TaskPathContext::get_task_id).
+TEST(AndesDebugTrapTest, TidNotCoordinate) {
+    if (!andes_debug_trap_enabled()) GTEST_SKIP() << "ANDES_DEBUG not defined";
+    expect_check_fires("tid-not-coordinate");
+}
+
 // Always-run GPU touch (see memory_safety_trap_tests): keeps the sanitizer gate
 // green on the otherwise CUDA-less driver process.
 TEST(AndesDebugTrapSanitizer, Touch) {

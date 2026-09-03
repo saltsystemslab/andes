@@ -379,6 +379,10 @@ public:
         // call in the body. Type-erased so TaskPathContext stays non-templated
         // on T. Propagated to the continuation FlowTask at body end.
         void*    det_subtask_chain = nullptr;
+        // True iff my_tid is a real for_each/subtask fan-out coordinate. Copied
+        // from current_task->tid_is_coordinate in make_context. Only read by the
+        // ANDES_DEBUG guard in get_task_id()/get_coords().
+        bool tid_is_coordinate = false;
 
         static constexpr uint32_t block_size = FlowTaskType::block_size;
 
@@ -802,6 +806,7 @@ public:
                 new_task->parent_reducer_ptr = current_task->reducer_ptr;
                 new_task->future_ptr = current_task->future_ptr;
                 new_task->carry_ptr = current_task->carry_ptr;
+                new_task->tid_is_coordinate = true;      // subtask(DIMS<M>) gives real coords 0..M-1
                 new_task->saturate = recurse_saturate;   // Lever B: propagate saturation width to child
 
                 det_view_setup_for_subtask(new_task, /*spawn_count=*/sub_dims.get_size());
@@ -818,9 +823,23 @@ public:
                 // Type deduction placeholder - return DIMS<1> (DIMS<0> not allowed in device code)
                 return DIMS<1>{0};
             } else {
+#if defined(__CUDA_ARCH__)
+                ANDES_CHECK(tid_is_coordinate,
+                    "get_coords() called where the tid is not a fan-out coordinate. "
+                    "Coordinates are only valid in the op immediately following a "
+                    "for_each / aggregate_by_key / ctx.subtask(DIMS<N>) (and fused "
+                    "ops sharing it); two+ non-fused hops downstream it is a "
+                    "meaningless 0. Carry the coordinate forward as an explicit "
+                    "argument if a later stage needs it.");
+#endif
                 return current_task->dims.get_dims_from_tid(my_tid);
             }
         }
+
+        // Unchecked tid accessor for framework-internal plumbing (slot math,
+        // ==0 gating) that legitimately runs in non-coordinate contexts. Same
+        // value as get_task_id() but without the ANDES_DEBUG coordinate guard.
+        __device__ uint64_t raw_tid() const { return my_tid; }
 
         __host__ __device__ auto get_max_coords() const {
             if constexpr (std::is_void_v<FlowTaskType>) {
@@ -832,9 +851,15 @@ public:
         }
         
         __device__ uint64_t get_task_id() const {
+            ANDES_CHECK(tid_is_coordinate,
+                "get_task_id() called where the tid is not a fan-out coordinate. "
+                "It is only valid in the op immediately following a for_each / "
+                "aggregate_by_key / ctx.subtask(DIMS<N>) (and fused ops sharing "
+                "it); two+ non-fused hops downstream it is a meaningless 0. Carry "
+                "the id forward as an explicit argument if a later stage needs it.");
             return my_tid;
         }
-        
+
         __device__ uint32_t get_block_rank() const {
             return block_id;
         }
@@ -941,7 +966,8 @@ public:
         // Use the tid passed from executor (already gated and calculated correctly)
         // Fields (after the leading data): filter_passed=true, was_skipped=false, is_first=false
         auto ctx = TaskPathContext<FlowTaskType>{this, allocator, executor_ptr, round, task, tid, block_id, true, false, false};
-        ctx.is_first = task->is_first && (ctx.get_task_id() == 0) && (block_id == 0);
+        ctx.tid_is_coordinate = task->tid_is_coordinate;
+        ctx.is_first = task->is_first && (ctx.raw_tid() == 0) && (block_id == 0);
         // Carry the task-level det_subtask_count into ctx so the per-tid path
         // in DETERMINISTIC_REDUCE op sees it. RecurseTask propagates the count
         // on the continuation task; without this copy, the continuation's

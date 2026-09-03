@@ -114,12 +114,14 @@ extern "C" void test_close_multiple_loops(int* result) {
     
     auto test_flow = flow(executor)
         .for_each(GenerateRange{})
-        .transform(IncrementValue{})
+        .transform(IncrementValue{})   // post-for_each: get_task_id() is valid here
         .close()
         .for_each(GenerateRange{})
         .transform(MultiplyByTwo{})
         .close()
-        .transform(IncrementValue{});
+        // post-close: a single consolidated task with no for_each coordinate,
+        // so operate on the value (MultiplyByTwo), not get_task_id().
+        .transform(MultiplyByTwo{});
     
     auto future = test_flow.finalize_with_result().submit(1000ULL);
     executor->launch_tasks();
@@ -145,8 +147,10 @@ extern "C" void test_close_with_subflow(int* result) {
         .for_each(GenerateRange{})
         .subflow(subflow)
         .close()
-        .transform(IncrementValue{});
-    
+        // post-close: single consolidated task, no for_each coordinate -> use
+        // the value (MultiplyByTwo), not get_task_id().
+        .transform(MultiplyByTwo{});
+
     auto future = test_flow.finalize_with_result().submit(100ULL);
     executor->launch_tasks();
     cudaDeviceSynchronize();

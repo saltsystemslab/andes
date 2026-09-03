@@ -371,9 +371,11 @@ struct WriteReducedResult {
     
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int value) const {
-        uint64_t tid = ctx.get_task_id();
-        if (results && tid < 100) {
-            results[tid] = value;
+        // Runs AFTER a reduce -> a single consolidated result, not a for_each
+        // coordinate. get_task_id() is not valid here; the reduced value is one
+        // element, written at index 0.
+        if (results) {
+            results[0] = value;
         }
         return wrap(value);
     }
@@ -386,9 +388,10 @@ struct WriteReducedResultU64 {
     
     template<typename Context>
     __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t value) const {
-        uint64_t tid = ctx.get_task_id();
-        if (results && tid < 100) {
-            results[tid] = value;
+        // Runs AFTER a reduce -> single consolidated result, not a for_each
+        // coordinate; write the one reduced value at index 0.
+        if (results) {
+            results[0] = value;
         }
         return wrap(value);
     }

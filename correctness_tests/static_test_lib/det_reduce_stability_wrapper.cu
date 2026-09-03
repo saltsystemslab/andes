@@ -103,16 +103,23 @@ static float run_stability_float_subflow() {
     if (!executor) return 0.0f;
 
     constexpr int N = 16;
+    // The inner subflow takes the per-item coordinate as an explicit argument:
+    // a subflow's seed task has no for_each coordinate of its own, so reading
+    // get_task_id() inside `inner` would always be 0 (all N values identical).
+    // Capture the coordinate in the transform right after for_each (a valid
+    // coordinate stage) and thread it through the subflow.
     auto inner = flow(executor)
-        .transform([] __device__ (auto& ctx, int) -> CudaTuple<float> {
-            uint64_t tid = ctx.get_task_id();
-            float v = (tid & 1u) ? (1.0e-6f * static_cast<float>(tid + 1))
-                                 : (1.0e6f  + static_cast<float>(tid + 1));
+        .transform([] __device__ (auto& ctx, int tid) -> CudaTuple<float> {
+            float v = (tid & 1) ? (1.0e-6f * static_cast<float>(tid + 1))
+                                : (1.0e6f  + static_cast<float>(tid + 1));
             return wrap(v);
         });
 
     auto outer = flow(executor)
         .for_each([] __device__ (auto& ctx, int) { return DIMS<1>(N); })
+        .transform([] __device__ (auto& ctx, int) -> CudaTuple<int> {
+            return wrap(static_cast<int>(ctx.get_task_id()));  // coordinate stage
+        })
         .subflow(inner)
         .deterministic_reduce(sum_reducer<float>());
 

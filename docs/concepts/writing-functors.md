@@ -132,6 +132,60 @@ flow(exec)
     });
 ```
 
+## Cooperative-functor pitfalls (silent-wrongness traps)
+
+These three produce *plausible-but-wrong* results with no compile error. Under
+`-DANDES_DEBUG` the first now traps loudly; the other two are conventions you
+must follow.
+
+### `ctx.get_task_id()` / `get_coords()` are only valid at a coordinate stage
+
+The task id / coordinates are meaningful **only in the op immediately following
+a `for_each` (or `aggregate_by_key` table scan, or `ctx.subtask(DIMS<N>)`)** and
+in ops fused onto it. Two-plus *non-fused* hops downstream there is no fan-out
+coordinate, and `get_task_id()` returns a meaningless `0`. Silently reading that
+`0` (e.g. as a node index) can build a near-empty result that looks like it ran.
+
+If a later stage needs the coordinate, **carry it forward as an explicit
+argument**:
+
+```cpp
+.for_each(FanOut{})
+.transform([] __device__ (auto& ctx, Args...) {
+    return wrap(ctx.get_task_id(), /* other values */);   // capture it HERE
+})
+.reduce(/* downstream sees the id as a normal arg */)
+```
+
+Under `-DANDES_DEBUG`, calling `get_task_id()`/`get_coords()` at a non-coordinate
+stage traps with an actionable message (zero cost in Release — the guard reads a
+single flag that only the debug build inspects).
+
+### Static `__shared__` inside `.block<N>()` for N < 256 is a cross-task race
+
+The executor packs multiple N-wide logical tasks into one 256-thread hardware
+block. A `static __shared__` array (including a cub `Block*` `TempStorage`) is
+shared across *all* of those co-resident tasks, and cub block primitives index
+`TempStorage` by `threadIdx.x` over the whole hardware block — so tasks corrupt
+each other's scratch with no error. Use `ctx.allocate()` for per-task shared
+scratch (it hands each task its own slice), and reserve cub-block cooperation for
+`block<256>` (a whole hardware block per task). See
+[Occupancy & Shared Memory](occupancy.md).
+
+### Construct `LocalVector` (and other owning scratch) on rank 0 only
+
+In a cooperative (`block<N>`) functor, `LocalVector<T> v(cap);` runs on *every*
+thread of the team, so a team of N leaks N-1 allocations per task (Gallatin
+absorbs it until it doesn't). Construct owning per-task scratch on the leader and
+broadcast the POD handle:
+
+```cpp
+auto team = ctx.get_block_team();
+LocalVector<T>* v = nullptr;
+if (team.thread_rank() == 0) v = /* allocate once */;
+v = team.shfl(v, 0);   // broadcast the handle to the whole team
+```
+
 ## Compile-time diagnostics
 
 If the functor's call shape doesn't match what the operator expects,

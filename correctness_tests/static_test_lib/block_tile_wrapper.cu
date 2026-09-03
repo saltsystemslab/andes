@@ -46,15 +46,16 @@ struct BlockAwareOp {
     
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int input) const {
+        // This is the flow's first (seed) op — there is no for_each coordinate,
+        // so it operates on the block rank, not get_task_id().
         uint32_t block_id = ctx.get_block_rank();
-        uint64_t tid = ctx.get_task_id();
-        
-        printf("BlockAwareOp: tid=%llu, block_id=%u, input=%d, writing to output[%u]\n", 
-               tid, block_id, input, block_id);
-        
+
+        printf("BlockAwareOp: block_id=%u, input=%d, writing to output[%u]\n",
+               block_id, input, block_id);
+
         // Write to output: each block writes input + block_id
         output[block_id] = input + (int)block_id;
-        
+
         return wrap(input);
     }
 };

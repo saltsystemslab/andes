@@ -920,6 +920,11 @@ struct LightCtx {
 
     __device__ uint64_t get_task_id() const { return tid; }
     __device__ uint64_t get_tid() const { return tid; }
+    // Unchecked accessor for framework-internal plumbing (mirrors
+    // TaskPathContext::raw_tid). The typed-kernel path is always a for_each
+    // coordinate, so LightCtx::get_task_id has no ANDES_DEBUG guard; raw_tid
+    // exists only so the internal get_task_id->raw_tid redirect is uniform.
+    __device__ uint64_t raw_tid() const { return tid; }
     __device__ uint32_t get_block_rank() const { return block_rank_val; }
 
     // Single-dim coords for the typed-kernel path. The typed kernel is only
@@ -1749,7 +1754,7 @@ public:
         // det_view_array / det_aggregate_view is non-null in any given flow.
         continuation_task->det_view_array     = ctx.current_task->det_view_array;
         continuation_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
-        continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+        continuation_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.raw_tid() * SLOTS_PER_CHILD;
         continuation_task->det_subtask_count  = ctx.det_subtask_count;
         continuation_task->det_subtask_chain  = ctx.det_subtask_chain;
         ctx.executor->defer(continuation_task);
@@ -2177,7 +2182,7 @@ public:
                 using abk_value_type = std::decay_t<decltype(std::declval<abk_result_type>().template get<1>())>;
                 
                 auto* meta = static_cast<AggregateByKeyMetadata<abk_key_type, abk_value_type>*>(ctx.current_task->reducer_ptr);
-                meta->get_table()->init_slot(ctx.get_task_id());
+                meta->get_table()->init_slot(ctx.raw_tid());
                 
                 // Use init_count (not finalized_flag) to avoid conflict with aggregate_by_key
                 bool should_finalize;
@@ -2283,7 +2288,7 @@ public:
                                     // We released the last chain token — run the inline
                                     // merge: fold chain slots into the subtree slot,
                                     // then atomicSub view.pending by 1.
-                                    uint64_t body_slot_idx = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                                    uint64_t body_slot_idx = ctx.current_task->det_view_slot_idx + ctx.raw_tid() * spc;
                                     det_value_ft acc = chain->identity;
                                     uint32_t total = chain->count;
                                     SubtreeChunk<det_value_ft>* cur = chain->head;
@@ -2450,7 +2455,7 @@ public:
                                                 __threadfence();
                                                 uint64_t body_slot =
                                                     ctx.current_task->det_view_slot_idx
-                                                    + ctx.get_task_id() * spc;
+                                                    + ctx.raw_tid() * spc;
                                                 uint64_t chain_total = agg_chain_total<EE>(chain);
                                                 chain->total_elements = chain_total;
                                                 node->slots()[body_slot + 1u] = AggSlot<EE>{
@@ -2679,7 +2684,7 @@ public:
                     if (!maybe_first.has_value()) {
                         unwrapped_pack_t empty_pack{};
                         if constexpr (has_valid_executor<TaskPathType>::value) {
-                            if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                            if (ctx.raw_tid() == 0 && ctx.block_id == 0) {
                                 if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
                                     auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                                         empty_pack,
@@ -2703,7 +2708,7 @@ public:
                     // Present → unwrap and launch wave on the inner value.
                     unwrapped_pack_t unwrapped_pack = make_arg_pack(*maybe_first);
                     if constexpr (has_valid_executor<TaskPathType>::value) {
-                        if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                        if (ctx.raw_tid() == 0 && ctx.block_id == 0) {
                             using TP = std::remove_reference_t<TaskPathType>;
                             using ET = typename TP::executor_type;
                             constexpr size_t continuation = TaskIndex + 1;
@@ -2732,7 +2737,7 @@ public:
 
                 if constexpr (has_valid_executor<TaskPathType>::value) {
                     // Only block_id 0, tid 0 launches the wave
-                    if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                    if (ctx.raw_tid() == 0 && ctx.block_id == 0) {
                         using TP = std::remove_reference_t<TaskPathType>;
                         using ET = typename TP::executor_type;
                         constexpr size_t continuation = TaskIndex + 1;
@@ -2783,7 +2788,7 @@ public:
                     if (!maybe_first.has_value()) {
                         unwrapped_pack_t empty_pack{};
                         if constexpr (has_valid_executor<TaskPathType>::value) {
-                            if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                            if (ctx.raw_tid() == 0 && ctx.block_id == 0) {
                                 if constexpr (TaskIndex + 1 < TaskPathType::task_count) {
                                     auto* skip_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                                         empty_pack,
@@ -2806,7 +2811,7 @@ public:
 
                     unwrapped_pack_t unwrapped_pack = make_arg_pack(*maybe_first);
                     if constexpr (has_valid_executor<TaskPathType>::value) {
-                        if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                        if (ctx.raw_tid() == 0 && ctx.block_id == 0) {
                             using TP = std::remove_reference_t<TaskPathType>;
                             using ET = typename TP::executor_type;
                             constexpr size_t continuation = TaskIndex + 1;
@@ -2834,7 +2839,7 @@ public:
                 } else {
 
                 if constexpr (has_valid_executor<TaskPathType>::value) {
-                    if (ctx.get_task_id() == 0 && ctx.block_id == 0) {
+                    if (ctx.raw_tid() == 0 && ctx.block_id == 0) {
                         using TP = std::remove_reference_t<TaskPathType>;
                         using ET = typename TP::executor_type;
                         constexpr size_t continuation = TaskIndex + 1;
@@ -3186,7 +3191,7 @@ public:
                         // this task's hyperreducer slot.
                         skip_task->det_view_array     = ctx.current_task->det_view_array;
                         skip_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
-                        skip_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                        skip_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.raw_tid() * SLOTS_PER_CHILD;
                         skip_task->det_subtask_count  = ctx.det_subtask_count;
                         skip_task->det_subtask_chain  = ctx.det_subtask_chain;
                         andes_assert(skip_task != nullptr, "global_malloc returned nullptr for WHILE_CONDITION skip task (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
@@ -3285,7 +3290,7 @@ public:
                 // det_view / det_aggregate_view to the downstream operator.
                 condition_task->det_view_array     = ctx.current_task->det_view_array;
                 condition_task->det_aggregate_view = ctx.current_task->det_aggregate_view;
-                condition_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                condition_task->det_view_slot_idx  = ctx.current_task->det_view_slot_idx + ctx.raw_tid() * SLOTS_PER_CHILD;
                 condition_task->det_subtask_count  = ctx.det_subtask_count;
                 condition_task->det_subtask_chain  = ctx.det_subtask_chain;
 
@@ -3377,7 +3382,7 @@ public:
                             // slots_per_child=2 since its segment contains this
                             // FOR_EACH (not simple). The constant 2 here matches
                             // cur_view->slots_per_child by construction.
-                            uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                            uint64_t base = ctx.current_task->det_view_slot_idx + ctx.raw_tid() * SLOTS_PER_CHILD;
                             parent_slot   = &cur_view->slots()[base + 1];
                             parent_pending = &cur_view->pending;
                             // FOR_EACH-spawning thread has no body and uses exactly
@@ -3491,7 +3496,7 @@ public:
                                 op_ctx    = parent_node->op;
                                 new_depth = parent_node->depth + 1u;
                                 uint64_t base = ctx.current_task->det_view_slot_idx
-                                              + ctx.get_task_id() * agg_slots_per_child;
+                                              + ctx.raw_tid() * agg_slots_per_child;
                                 if constexpr (agg_needs_stride2) {
                                     agg_parent_slot    = &parent_node->slots()[base + 1u];
                                     agg_parent_pending = &parent_node->pending;
@@ -3571,7 +3576,7 @@ public:
                             det_agg_slot_type* agg_parent_slot   = nullptr;
                             uint32_t*          agg_parent_pending = nullptr;
                             if (cur_view_agg != nullptr) {
-                                uint64_t base = ctx.current_task->det_view_slot_idx + ctx.get_task_id() * SLOTS_PER_CHILD;
+                                uint64_t base = ctx.current_task->det_view_slot_idx + ctx.raw_tid() * SLOTS_PER_CHILD;
                                 agg_parent_slot    = &cur_view_agg->slots()[base + 1];
                                 agg_parent_pending = &cur_view_agg->pending;
                                 atomicSub(agg_parent_pending, SLOTS_PER_CHILD - 1u);
@@ -3660,6 +3665,7 @@ public:
                               ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr,
                               ctx.is_first);
                     next_task->n_threads_in_task = total_size;
+                    next_task->tid_is_coordinate = true;  // fan-out children get real coords 0..N-1
 
                     if constexpr (has_downstream_det_reduce) {
                         // Wire the children's shared DetView<T>. The DETERMINISTIC_REDUCE
@@ -3713,6 +3719,7 @@ public:
                     auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         current_args, dims, ctx.current_task->reducer_ptr, ctx.current_task->future_ptr, ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
                     next_task->n_threads_in_task = total_size;
+                    next_task->tid_is_coordinate = true;  // fan-out children get real coords 0..N-1
 
                     __threadfence();
                     ctx.executor->submit(next_task, ctx.round);
@@ -3727,7 +3734,7 @@ public:
                 uint64_t capacity = dims_result.dimensions[0];
 
 #ifdef ANDES_DEBUG
-                printf("SET_TABLE_SIZE: tid=%llu capacity=%llu\n", ctx.get_task_id(), capacity);
+                printf("SET_TABLE_SIZE: tid=%llu capacity=%llu\n", ctx.raw_tid(), capacity);
 #endif
 
                 // Allocate and store capacity metadata
@@ -3736,7 +3743,7 @@ public:
                 ctx.current_task->reducer_ptr = meta;
 
 #ifdef ANDES_DEBUG
-                printf("SET_TABLE_SIZE: tid=%llu stored metadata at %p\n", ctx.get_task_id(), meta);
+                printf("SET_TABLE_SIZE: tid=%llu stored metadata at %p\n", ctx.raw_tid(), meta);
 #endif
 
                 // Pass through args unchanged
@@ -3777,7 +3784,7 @@ public:
                     auto carried_data = result.template get<0>();
                     auto passthrough_args = result.template get<1>();
 
-                    if (ctx.get_task_id() == 0) {
+                    if (ctx.raw_tid() == 0) {
                         using carry_tuple_type = decltype(carried_data);
                         void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
                         auto* carry_ptr_typed = new(carry_mem) carry_tuple_type(carried_data);
@@ -3795,7 +3802,7 @@ public:
                 auto passthrough_args = result.template get<1>();  // CudaTuple<Args...>
 
                 // Store carried data in carry_ptr (only once per task)
-                if (ctx.get_task_id() == 0) {
+                if (ctx.raw_tid() == 0) {
                     using carry_tuple_type = decltype(carried_data);
                     void* carry_mem = andes::global_malloc(sizeof(carry_tuple_type));
                     auto* carry_ptr_typed = new(carry_mem) carry_tuple_type(carried_data);
@@ -4144,7 +4151,7 @@ public:
                     //     spawn sites always use slots_per_child=2 (recurse can
                     //     re-call ctx.subtask), so the stride baked into
                     //     det_view_slot_idx is 2.
-                    //   - slots_per_child * ctx.get_task_id(): meaningful for
+                    //   - slots_per_child * ctx.raw_tid(): meaningful for
                     //     multi-thread tasks (FOR_EACH children) where every
                     //     CUDA thread maps to a distinct logical_tid;
                     //     det_view_slot_idx is 0 on those tasks since one task
@@ -4153,10 +4160,10 @@ public:
                     // The two never both contribute, so we just add them.
                     const uint32_t spc = view->slots_per_child;
                     uint64_t body_slot = ctx.current_task->det_view_slot_idx
-                                         + ctx.get_task_id() * spc;
+                                         + ctx.raw_tid() * spc;
                     andes_assert(body_slot < view->slot_count(),
                                  "DETERMINISTIC_REDUCE: slot index out of bounds (logical_tid=",
-                                 ctx.get_task_id(), ", slot_count=", view->slot_count(), ")\n");
+                                 ctx.raw_tid(), ", slot_count=", view->slot_count(), ")\n");
                     view->slots()[body_slot] = static_cast<det_value_type>(val);
                     __threadfence();
 
@@ -4353,7 +4360,7 @@ public:
                         // single slot, no ctx.subtask possible.
                         constexpr uint32_t spc = agg_needs_stride2_ah ? 2u : 1u;
                         const uint64_t body_slot =
-                            ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                            ctx.current_task->det_view_slot_idx + ctx.raw_tid() * spc;
                         andes_assert(body_slot < node->fanout,
                                      "DET_AGGREGATE Phase 3: body_slot ", body_slot,
                                      " out of bounds (fanout=", node->fanout, ")\n");
@@ -4481,7 +4488,7 @@ public:
                     // FOR_EACH); body_slot = det_view_slot_idx + tid*2.
                     const uint32_t spc = view->slots_per_child;
                     const uint64_t body_slot =
-                        ctx.current_task->det_view_slot_idx + ctx.get_task_id() * spc;
+                        ctx.current_task->det_view_slot_idx + ctx.raw_tid() * spc;
                     andes_assert(body_slot < view->slot_count(),
                                  "DETERMINISTIC_AGGREGATE: slot index out of bounds (body_slot=",
                                  body_slot, ", slot_count=", view->slot_count(), ")\n");
@@ -4550,7 +4557,7 @@ public:
                         // of the planned parallel-tree aggregate model
                         // (see agg_phase1_join.cuh).
                         if constexpr (!agg_needs_subtree) {
-                            if (ctx.get_task_id() == 0) {
+                            if (ctx.raw_tid() == 0) {
                                 using E_local = det_agg_element_type;
                                 using FinT = Phase1FlatFinalizeTask<
                                     E_local, TaskPathType,
@@ -5086,7 +5093,7 @@ public:
                     return meta->get_stored_value();
                 } else {
 
-                //printf("CLOSE: tid=%llu executing\n", ctx.get_task_id());
+                //printf("CLOSE: tid=%llu executing\n", ctx.raw_tid());
 
                 // Get metadata with stored value type
                 using stored_type = std::decay_t<decltype(current_args)>;

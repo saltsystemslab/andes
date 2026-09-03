@@ -71,6 +71,19 @@ int andes_debug_run_trap(const char* name) {
                      .submit(0);
         (void)h;
         e->launch_tasks();
+    } else if (std::strcmp(name, "tid-not-coordinate") == 0) {
+        // DEVICE trap: get_task_id() read in a NON-coordinate stage (a transform
+        // on the seed task, with no upstream for_each/subtask) hits the
+        // ANDES_DEBUG guard in TaskPathContext::get_task_id(). This is the class
+        // of silent bug where a for_each coordinate read two+ hops downstream
+        // returns a meaningless 0.
+        auto* e = TrapExecutor::generate_on_device(32, 1'000'000, 4'000, 1024);
+        auto h = flow(e)
+                     .transform(TidI{})   // reads get_task_id() with no coordinate
+                     .finalize_with_result()
+                     .submit(0);
+        (void)h;
+        e->launch_tasks();
     } else {
         std::fprintf(stderr, "ANDES_TRAP_BADNAME name=%s\n", name);
         return 2;

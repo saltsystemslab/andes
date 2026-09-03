@@ -62,6 +62,9 @@ struct DummyContext {
 
     /// Thread ID access
     __device__ uint64_t get_task_id() const { return 0; }
+    /// Unchecked mirror (matches TaskPathContext/LightCtx raw_tid) so the
+    /// framework-internal get_task_id->raw_tid redirect resolves uniformly.
+    __device__ uint64_t raw_tid() const { return 0; }
     __device__ uint64_t get_parent_tid() const { return 0; }
 
     /// Block rank access

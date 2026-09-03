@@ -72,6 +72,13 @@ TEST(AndesDebugTrapTest, TasksPerQueueOverflow) {
     expect_check_fires("tasks-per-queue-overflow");
 }
 
+// Verifies a for_each that expands to 0 tasks without .may_be_empty() traps at
+// runtime (device-side ANDES_CHECK in the FOR_EACH handler).
+TEST(AndesDebugTrapTest, EmptyForEachNotMarked) {
+    if (!andes_debug_trap_enabled()) GTEST_SKIP() << "ANDES_DEBUG not defined";
+    expect_check_fires("empty-for-each");
+}
+
 // Always-run GPU touch (see memory_safety_trap_tests): keeps the sanitizer gate
 // green on the otherwise CUDA-less driver process.
 TEST(AndesDebugTrapSanitizer, Touch) {

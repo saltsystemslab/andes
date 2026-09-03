@@ -3311,7 +3311,14 @@ public:
                 uint64_t total_size = dims.get_size();
 
                 if constexpr (!holder.may_be_empty) {
-                    andes_assert(total_size != 0, "for_each returned 0 dimensions without .may_be_empty() annotation\n");
+                    // A for_each that expands to 0 tasks with no downstream work is
+                    // almost always a bug; if it's intended, mark it may_be_empty().
+                    // Allocation-free check (ANDES_CHECK) so it reports even under
+                    // allocator pressure; compiled out in Release.
+                    ANDES_CHECK(total_size != 0,
+                        "for_each expanded to 0 tasks but was not marked .may_be_empty(). "
+                        "If an empty expansion is intended, wrap the functor: "
+                        ".for_each(for_each_builder(F{}).may_be_empty()).");
                 }
 
                 // Hyperreducer hook: if the downstream reducer is deterministic, allocate

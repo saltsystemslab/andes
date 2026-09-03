@@ -14,6 +14,15 @@
 using namespace andes;
 using TrapExecutor = Executor<GpuTaskBase*, 256>;
 
+// Functors for the empty-for_each device-trap case.
+struct EmptyForEach { template<class C> __device__ DIMS<1> operator()(C&, int) const { return DIMS<1>(0); } };  // 0 tasks, NOT .may_be_empty()
+struct TidI         { template<class C> __device__ CudaTuple<int> operator()(C& c, int) const { return wrap((int)c.get_task_id()); } };
+struct SumI {
+    __host__ __device__ static int identity() { return 0; }
+    __device__ static int combine(int a, int b) { return a + b; }
+    __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
+};
+
 static void ensure_alloc() {
     static bool init = false;
     if (!init) { andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42); init = true; }
@@ -48,6 +57,20 @@ int andes_debug_run_trap(const char* name) {
                       .slots_per_block(64)
                       .build();
         (void)e;
+    } else if (std::strcmp(name, "empty-for-each") == 0) {
+        // DEVICE trap (not a host abort): a for_each expanding to 0 tasks without
+        // .may_be_empty() hits the ANDES_CHECK in task.cuh's FOR_EACH handler.
+        // Run the flow and fall through to the cudaDeviceSynchronize below, which
+        // observes the device trap.
+        auto* e = TrapExecutor::generate_on_device(32, 1'000'000, 4'000, 1024);
+        auto h = flow(e)
+                     .for_each(EmptyForEach{})     // DIMS<1>(0), unmarked
+                     .transform(TidI{})
+                     .reduce(ReducerWrapper<SumI>{})
+                     .finalize_with_result()
+                     .submit(0);
+        (void)h;
+        e->launch_tasks();
     } else {
         std::fprintf(stderr, "ANDES_TRAP_BADNAME name=%s\n", name);
         return 2;

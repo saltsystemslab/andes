@@ -38,6 +38,7 @@ nav:
     - Futures: concepts/futures.md
     - Device Flows: concepts/device-flows.md
     - Wave & Frontier: concepts/wave-frontier.md
+    - Performance Cost Model: concepts/performance-cost-model.md
     - Performance Stats: concepts/stats.md
     - Occupancy & Shared Memory: concepts/occupancy.md
     - Debugging: concepts/debugging.md

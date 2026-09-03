@@ -1018,7 +1018,26 @@ public:
         // Extract result types from CudaTuple
         return submit_with_result_type<FinalResultType>(std::forward<Args>(args)...);
     }
-    
+
+    // Convenience: submit + launch + block for the result, in one call.
+    //
+    //   int s = flow(exec).for_each(...).reduce(...)
+    //               .finalize_with_result().run(n);
+    //
+    // Exactly equivalent to:
+    //   auto h = f.submit(n); executor->launch_tasks(); return h.get();
+    //
+    // Reach for .submit(...) directly when you want to batch several flows into
+    // a single launch_tasks() drain, or need the handle for try_get() /
+    // was_skipped(). For the common single-flow case, .run() removes the
+    // three-line submit/launch/get dance every call site was repeating.
+    template<typename... Args>
+    auto run(Args&&... args) {
+        auto handle = submit(std::forward<Args>(args)...);
+        executor->launch_tasks();
+        return handle.get();
+    }
+
 private:
     template<typename... ResultTypes, typename... Args>
     auto submit_with_result_type_impl(Args&&... args) {
@@ -1245,6 +1264,18 @@ public:
         // launch_tasks() syncs at the end. The sync was a redundant host↔device
         // round-trip (~15 us/call on small loads) that serialized the host on a
         // trivial seed kernel for no correctness benefit.
+    }
+
+    // Convenience: submit + launch, in one call, for fire-and-forget flows.
+    //
+    //   flow(exec).for_each(...).finalize().run(n);
+    //
+    // Equivalent to: f.submit(n); executor->launch_tasks();
+    // Use .submit(...) directly to batch several flows into one drain.
+    template<typename... Args>
+    void run(Args&&... args) {
+        submit(std::forward<Args>(args)...);
+        executor->launch_tasks();
     }
 
     // Fire-and-forget autotune sweep. Same UX as the FinalizedFlowWithResult

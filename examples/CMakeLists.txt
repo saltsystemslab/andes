@@ -64,3 +64,6 @@ ConfigureExecutableAndes(monadic_maybe "${CMAKE_CURRENT_SOURCE_DIR}/monadic_mayb
 ConfigureExecutableAndes(load_object "${CMAKE_CURRENT_SOURCE_DIR}/load_object.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(aggregate_by_key "${CMAKE_CURRENT_SOURCE_DIR}/aggregate_by_key.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 ConfigureExecutableAndes(device_subflow "${CMAKE_CURRENT_SOURCE_DIR}/device_subflow.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Data plane — device_buffer<T> (host<->device transfer) + flow(...).run().
+ConfigureExecutableAndes(data_plane_run "${CMAKE_CURRENT_SOURCE_DIR}/data_plane_run.cu" "${CMAKE_CURRENT_BINARY_DIR}")

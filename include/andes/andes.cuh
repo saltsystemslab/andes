@@ -14,6 +14,9 @@
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/andes_assert.cuh>
+// device_buffer<T>: RAII host-managed device data plane (upload/download without
+// hand-rolling cudaMalloc/cudaMemcpy/cudaFree). Pairs with flow(...).run().
+#include <andes/utils/device_buffer.cuh>
 
 // Operations
 #include <andes/operations/reducer_wrapper.cuh>

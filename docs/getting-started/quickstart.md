@@ -122,6 +122,40 @@ After `launch_tasks()` returns, every future is ready:
 
 That's the whole program. `rt`'s destructor frees the executor first, then the Gallatin pool — no manual cleanup.
 
+## Shortcut: `.run()`
+
+Steps 6–8 (submit → launch → get) are the common case, so a finalized flow has a
+one-call shortcut that does all three:
+
+```cpp
+    int result = my_flow.finalize_with_result().run(42);   // = submit + launch + get
+```
+
+`.run(args...)` submits the input, calls `launch_tasks()`, and returns the
+result. Fire-and-forget flows have it too: `flow(exec)....finalize().run(args...)`
+submits and launches. Reach for the explicit `submit()` / `launch_tasks()` /
+`get()` form only when you want to batch several flows into one `launch_tasks()`
+drain, or need the handle for `try_get()` / `was_skipped()`.
+
+## Moving data in and out
+
+The example above threads a single scalar through the flow. For real arrays, use
+`andes::device_buffer<T>` instead of hand-rolling `cudaMalloc` / `cudaMemcpy` /
+`cudaFree`:
+
+```cpp
+#include <andes/utils/device_buffer.cuh>   // (also in <andes/andes.cuh>)
+
+std::vector<int> host = {1, 2, 3, 4};
+andes::device_buffer<int> d = andes::to_device(host);   // upload
+// ... pass d.data() / d.size() into a flow, then .run() it ...
+std::vector<int> back = d.to_host();                    // download
+// d frees itself at scope exit.
+```
+
+See [`examples/data_plane_run.cu`](../examples/index.md) for a full
+upload → `.run()` → download cycle.
+
 ## Complete Example
 
 This is `examples/simple_transform_chain.cu` end-to-end:

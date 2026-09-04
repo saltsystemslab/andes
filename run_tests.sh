@@ -89,6 +89,8 @@ TEST_TARGETS=(
     "device_buffer_tests"
     "scan_tests"
     "sort_histogram_tests"
+    "segmented_reduce_tests"
+    "top_k_tests"
     "pipeline_tests"
     "with_timer_tests"
     "recurse_tests"

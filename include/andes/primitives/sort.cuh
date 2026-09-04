@@ -141,6 +141,35 @@ inline void sort_pairs(device_buffer<K>& keys, device_buffer<V>& vals,
                                   cudaMemcpyDeviceToDevice), "sort_pairs vals copyback");
 }
 
+/// Sort keys DESCENDING and permute values alongside (in-place on both buffers).
+template<typename K, typename V>
+inline void sort_pairs_descending(device_buffer<K>& keys, device_buffer<V>& vals,
+                                  cudaStream_t stream = 0) {
+    std::size_t n = keys.size();
+    if (n < 2) return;
+    device_buffer<K> ko(n);
+    device_buffer<V> vo(n);
+    std::size_t temp_bytes = 0;
+    sort_detail::check(
+        cub::DeviceRadixSort::SortPairsDescending(nullptr, temp_bytes, keys.data(), ko.data(),
+                                                  vals.data(), vo.data(), (int)n,
+                                                  0, (int)(sizeof(K) * 8), stream),
+        "cub::DeviceRadixSort::SortPairsDescending (sizing)");
+    void* d_temp = nullptr;
+    sort_detail::check(cudaMalloc(&d_temp, temp_bytes), "sort_pairs_desc temp cudaMalloc");
+    sort_detail::check(
+        cub::DeviceRadixSort::SortPairsDescending(d_temp, temp_bytes, keys.data(), ko.data(),
+                                                  vals.data(), vo.data(), (int)n,
+                                                  0, (int)(sizeof(K) * 8), stream),
+        "cub::DeviceRadixSort::SortPairsDescending");
+    sort_detail::check(cudaStreamSynchronize(stream), "sort_pairs_desc stream sync");
+    cudaFree(d_temp);
+    sort_detail::check(cudaMemcpy(keys.data(), ko.data(), n * sizeof(K),
+                                  cudaMemcpyDeviceToDevice), "sort_pairs_desc keys copyback");
+    sort_detail::check(cudaMemcpy(vals.data(), vo.data(), n * sizeof(V),
+                                  cudaMemcpyDeviceToDevice), "sort_pairs_desc vals copyback");
+}
+
 }  // namespace andes
 
 #endif  // ANDES_PRIMITIVES_SORT_CUH

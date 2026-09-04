@@ -346,6 +346,20 @@ ConfigureTestExecutable(sort_histogram_tests
     ${WRAPPER_DIR}/sort_histogram_wrapper.cu
     ${GALLATIN_SRC})
 
+# CUB-backed per-segment reduction primitives.
+ConfigureTestExecutable(segmented_reduce_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/segmented_reduce_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/segmented_reduce_wrapper.cu
+    ${GALLATIN_SRC})
+
+# Whole-array top-K / bottom-K primitives.
+ConfigureTestExecutable(top_k_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/top_k_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/top_k_wrapper.cu
+    ${GALLATIN_SRC})
+
 # Device-resident staged pipeline (while_loop-of-subflows sugar).
 ConfigureTestExecutable(pipeline_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/pipeline_tests.cpp"
@@ -531,6 +545,8 @@ gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(device_buffer_tests)
 gtest_discover_tests(scan_tests)
 gtest_discover_tests(sort_histogram_tests)
+gtest_discover_tests(segmented_reduce_tests)
+gtest_discover_tests(top_k_tests)
 gtest_discover_tests(pipeline_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
@@ -586,6 +602,8 @@ add_dependencies(all_tests
     device_buffer_tests
     scan_tests
     sort_histogram_tests
+    segmented_reduce_tests
+    top_k_tests
     pipeline_tests
     with_timer_tests
     device_flow_tests

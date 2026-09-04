@@ -74,6 +74,12 @@ ConfigureExecutableAndes(scan_prefix "${CMAKE_CURRENT_SOURCE_DIR}/scan_prefix.cu
 # CUB-backed sort + histogram primitives over device_buffer<T>.
 ConfigureExecutableAndes(sort_histogram "${CMAKE_CURRENT_SOURCE_DIR}/sort_histogram.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 
+# CUB-backed per-segment reduction over device_buffer<T>.
+ConfigureExecutableAndes(segmented_reduce_demo "${CMAKE_CURRENT_SOURCE_DIR}/segmented_reduce_demo.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Whole-array top-K / bottom-K over device_buffer<T>.
+ConfigureExecutableAndes(top_k_demo "${CMAKE_CURRENT_SOURCE_DIR}/top_k_demo.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
 # Device-resident staged pipeline (pipeline().stage().until().run()).
 ConfigureExecutableAndes(pipeline_iterate "${CMAKE_CURRENT_SOURCE_DIR}/pipeline_iterate.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 

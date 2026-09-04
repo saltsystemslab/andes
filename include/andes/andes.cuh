@@ -36,3 +36,6 @@
 // for_each_csr_neighbor(exec, row_off, col_idx, nv, body) -- edge-parallel CSR
 // neighbor iteration (nested for_each). Flow-based helper; lightweight.
 #include <andes/operations/csr_neighbor.cuh>
+// for_each_antidiagonal(exec, rows, cols, body) -- anti-diagonal wavefront over a
+// 2D grid (Smith-Waterman / wavefront DP). Flow-based helper; lightweight.
+#include <andes/operations/stencil.cuh>

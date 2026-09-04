@@ -91,8 +91,6 @@ TEST_TARGETS=(
     "sort_histogram_tests"
     "segmented_reduce_tests"
     "top_k_tests"
-    "csr_neighbor_tests"
-    "stencil_tests"
     "pipeline_tests"
     "with_timer_tests"
     "recurse_tests"

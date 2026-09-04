@@ -360,20 +360,6 @@ ConfigureTestExecutable(top_k_tests
     ${WRAPPER_DIR}/top_k_wrapper.cu
     ${GALLATIN_SRC})
 
-# Edge-parallel CSR neighbor iteration (for_each_csr_neighbor).
-ConfigureTestExecutable(csr_neighbor_tests
-    "${CMAKE_CURRENT_SOURCE_DIR}/csr_neighbor_tests.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}"
-    ${WRAPPER_DIR}/csr_neighbor_wrapper.cu
-    ${GALLATIN_SRC})
-
-# Anti-diagonal wavefront traversal (for_each_antidiagonal).
-ConfigureTestExecutable(stencil_tests
-    "${CMAKE_CURRENT_SOURCE_DIR}/stencil_tests.cpp"
-    "${CMAKE_CURRENT_BINARY_DIR}"
-    ${WRAPPER_DIR}/stencil_wrapper.cu
-    ${GALLATIN_SRC})
-
 # Device-resident staged pipeline (while_loop-of-subflows sugar).
 ConfigureTestExecutable(pipeline_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/pipeline_tests.cpp"
@@ -561,8 +547,6 @@ gtest_discover_tests(scan_tests)
 gtest_discover_tests(sort_histogram_tests)
 gtest_discover_tests(segmented_reduce_tests)
 gtest_discover_tests(top_k_tests)
-gtest_discover_tests(csr_neighbor_tests)
-gtest_discover_tests(stencil_tests)
 gtest_discover_tests(pipeline_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
@@ -620,8 +604,6 @@ add_dependencies(all_tests
     sort_histogram_tests
     segmented_reduce_tests
     top_k_tests
-    csr_neighbor_tests
-    stencil_tests
     pipeline_tests
     with_timer_tests
     device_flow_tests

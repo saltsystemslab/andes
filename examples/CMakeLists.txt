@@ -80,6 +80,9 @@ ConfigureExecutableAndes(segmented_reduce_demo "${CMAKE_CURRENT_SOURCE_DIR}/segm
 # Whole-array top-K / bottom-K over device_buffer<T>.
 ConfigureExecutableAndes(top_k_demo "${CMAKE_CURRENT_SOURCE_DIR}/top_k_demo.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 
+# Edge-parallel CSR neighbor iteration (for_each_csr_neighbor).
+ConfigureExecutableAndes(csr_neighbor_demo "${CMAKE_CURRENT_SOURCE_DIR}/csr_neighbor_demo.cu" "${CMAKE_CURRENT_BINARY_DIR}")
+
 # Device-resident staged pipeline (pipeline().stage().until().run()).
 ConfigureExecutableAndes(pipeline_iterate "${CMAKE_CURRENT_SOURCE_DIR}/pipeline_iterate.cu" "${CMAKE_CURRENT_BINARY_DIR}")
 

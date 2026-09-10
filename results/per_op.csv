@@ -1,5 +1,5 @@
 op,n,melems_per_s
-transform,2000000,1507.67
-filter,2000000,1507.21
-reduce,2000000,1507.88
-aggregate,2000000,269.80
+transform,2000000,1502.46
+filter,2000000,1505.45
+reduce,2000000,1505.87
+aggregate,2000000,279.22

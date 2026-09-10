@@ -58,26 +58,26 @@ and refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
 <!--neu-ci:per_op start-->
 | op | n | melems_per_s |
 | --- | --- | --- |
-| transform | 2000000 | 1502.46 |
-| filter | 2000000 | 1505.45 |
-| reduce | 2000000 | 1505.87 |
-| aggregate | 2000000 | 279.22 |
+| transform | 2000000 | 1506.13 |
+| filter | 2000000 | 1506.10 |
+| reduce | 2000000 | 1506.28 |
+| aggregate | 2000000 | 282.29 |
 
-_updated 2026-09-10 12:01 UTC_
+_updated 2026-09-10 13:18 UTC_
 <!--neu-ci:per_op end-->
 
 ### Throughput scaling — `for_each → transform → reduce`
 <!--neu-ci:throughput_scaling start-->
 ![throughput_scaling](results/throughput_scaling.png)
 
-_updated 2026-09-10 12:01 UTC_
+_updated 2026-09-10 13:18 UTC_
 <!--neu-ci:throughput_scaling end-->
 
 ### Device-side task spawn throughput
 <!--neu-ci:spawn_throughput start-->
 ![spawn_throughput](results/spawn_throughput.png)
 
-_updated 2026-09-10 12:01 UTC_
+_updated 2026-09-10 13:18 UTC_
 <!--neu-ci:spawn_throughput end-->
 
 ## Features

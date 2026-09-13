@@ -790,6 +790,13 @@ public:
             if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
                 andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
 
+                // Spawning zero children is a no-op: the body simply contributes
+                // its own value with no subtree. Bailing here (before touching the
+                // det-view chain / allocating a task) keeps variable fanout that
+                // hits 0 well-behaved — otherwise a 0-slot sub-DetView (pending=0,
+                // no child ever runs to trigger its fold) would stall the reduce.
+                if (sub_dims.get_size() == 0) return;
+
                 constexpr size_t continuation = FlowTaskType::task_index + 1;
                 using TP = typename FlowTaskType::task_path_type;
                 using IAT = typename FlowTaskType::initial_args_tuple;

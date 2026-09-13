@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 
-project(andes VERSION 1.0 LANGUAGES CXX CUDA)
+project(andes VERSION 1.0.0 LANGUAGES CXX CUDA)
 
 # PROJECT_IS_TOP_LEVEL is provided automatically by CMake >= 3.21. Define a
 # compatibility fallback so we can keep cmake_minimum_required at 3.18 while

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file smem_allocator.cuh
  * @brief Shared memory allocator for GPU tasks

@@ -6,6 +6,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-09-14
+
+Initial public release.
+
 ### Added
 - `andes::andes` CMake alias and opt-in `install()` + `find_package(andes)`
   support (header-only bundling; `-DANDES_INSTALL=ON`).
@@ -15,8 +19,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Larger correctness coverage: large-N typed-reduce (min/max/sum/float),
   aggregate element-identity / empty-input, and a `saturate_tests` suite for the
   recurse→reduce coarsening lever.
-- `CITATION.cff`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and a
-  fork-runnable compile-smoke CI workflow.
+- `CITATION.cff`, `SECURITY.md`, `CONTRIBUTING.md`, and `CODE_OF_CONDUCT.md`
+  governance files.
 
 ### Changed
 - CMake: `-rdc`/PIC/compiler mutation and the test/demo/example tree are now
@@ -37,4 +41,5 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Removed internal automation and personal data from the public tree; corrected
   documentation drift (`andes_assert`, `make_reducer`, prerequisites, presets).
 
-[Unreleased]: https://github.com/SaltSystemsLab/andes/commits/main
+[Unreleased]: https://github.com/SaltSystemsLab/andes/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/SaltSystemsLab/andes/releases/tag/v1.0.0

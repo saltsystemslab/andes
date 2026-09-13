@@ -19,8 +19,8 @@ authors:
     # orcid: "https://orcid.org/0000-0000-0000-0000"
 repository-code: "https://github.com/SaltSystemsLab/andes"
 license: BSD-3-Clause
-version: "1.0.0"           # REPLACE with the tagged release version at launch
-date-released: "2026-01-01" # REPLACE with the release date
+version: "1.0.0"
+date-released: "2026-09-14"
 keywords:
   - GPU
   - CUDA

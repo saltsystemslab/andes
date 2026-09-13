@@ -1,4 +1,4 @@
-![Andes Logo](../logo.jpg)
+![Andes Logo](logo.jpg)
 
 **A library for recursive, on-the-fly task graph construction on GPUs.**
 

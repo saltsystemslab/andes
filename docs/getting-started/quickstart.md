@@ -112,8 +112,7 @@ You do **not** need to call `cudaDeviceSynchronize()` afterwards — `launch_tas
 After `launch_tasks()` returns, every future is ready:
 
 ```cpp
-    auto result_tuple = handle.get();
-    int result = result_tuple.template get<0>();   // (42 + 1) * 2 = 86
+    int result = handle.get();   // (42 + 1) * 2 = 86
 
     printf("Result: %d\n", result);
     return 0;

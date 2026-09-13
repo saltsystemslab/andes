@@ -39,6 +39,7 @@ nav:
     - Device Flows: concepts/device-flows.md
     - Wave & Frontier: concepts/wave-frontier.md
     - Performance Stats: concepts/stats.md
+    - Occupancy: concepts/occupancy.md
     - Debugging: concepts/debugging.md
     - Memory Safety: concepts/memory-safety.md
   - API Reference:
@@ -47,6 +48,13 @@ nav:
     - Full API (Doxygen): doxygen/html/index.html
   - Autotuning: autotuning.md
   - Examples: examples/index.md
+
+# Internal engineering notes / AI guides that live under docs/ but are not part
+# of the published site (they reference issues, commit hashes, and proposed work).
+exclude_docs: |
+  dev/
+  README.md
+  ANDES_AI_GUIDE.md
 
 # Hook to copy Doxygen output
 hooks:

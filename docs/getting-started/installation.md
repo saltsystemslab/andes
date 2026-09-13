@@ -85,6 +85,35 @@ cmake --build . --parallel
 
 `-DCMAKE_BUILD_TYPE=Debug` adds `-G -g` to the CUDA compile lines (so `cuda-gdb` works). `-DANDES_DEBUG=ON` enables device-side `andes_assert(cond, ...)` checks. They are independent — turn on whichever you need.
 
+## Using Andes in Your Project
+
+Andes is a header-only `INTERFACE` library exposing the `andes::andes` target
+(which applies C++20, `-rdc=true` / separable compilation, and links
+`cudadevrt` for you). There are two ways to consume it.
+
+**As a subdirectory** (or via FetchContent / CPM):
+
+```cmake
+add_subdirectory(third_party/andes)
+
+add_executable(my_app main.cu)
+target_link_libraries(my_app PRIVATE andes::andes)
+```
+
+**As an installed package.** Configure with `-DANDES_INSTALL=ON`, install, then
+`find_package` it — this bundles the `andes`, `gpu_error`, and Gallatin headers
+and generates `andes-config.cmake`:
+
+```bash
+cmake .. -DANDES_INSTALL=ON -DCMAKE_INSTALL_PREFIX=/path/to/prefix
+cmake --build . && cmake --install .
+```
+
+```cmake
+find_package(andes REQUIRED)
+target_link_libraries(my_app PRIVATE andes::andes)
+```
+
 ## Next Steps
 
 Continue to the [Quick Start Guide](quickstart.md) to write your first flow.

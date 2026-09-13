@@ -51,8 +51,8 @@ The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are f
 
 ## Nightly benchmark results
 
-Regenerated every night on the SaltSystemsLab cluster (RTX 6000 Pro / d4067)
-and refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
+Regenerated every night on the SaltSystemsLab cluster (RTX 6000 Pro) and
+refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
 
 ### Per-operator throughput
 <!--neu-ci:per_op start-->
@@ -143,8 +143,8 @@ Examples build by default. The `examples/` directory is organised as a chain —
 3. [`multi_value_operations`](examples/multi_value_operations.cu) — stages emitting and consuming `CudaTuple` with multiple values.
 4. [`filter_example`](examples/filter_example.cu) — `.filter()` predicates and how they fuse with adjacent transforms.
 5. [`for_each_parallel`](examples/for_each_parallel.cu) — `.for_each()` dynamically spawning N child tasks via `DIMS<1>(N)`.
-6. [`reduce_sum`](examples/reduce_sum.cu) — `.reduce()` with `sum_reducer<T>()` and result retrieval.
-7. [`lambda_custom_reducer`](examples/lambda_custom_reducer.cu) — three-lambda reducers via `make_reducer` when the canned ones don't fit.
+6. [`reduce_sum`](examples/reduce_sum.cu) — `.reduce()` with a `ReducerWrapper<SumReducer>` struct and result retrieval.
+7. [`lambda_custom_reducer`](examples/lambda_custom_reducer.cu) — custom reducers built from three captureless functor structs via `make_reducer` when the canned ones don't fit.
 8. [`aggregate_collect`](examples/aggregate_collect.cu) — `.aggregate()` collecting flow output into a device-side `ConcurrentVector`.
 9. [`subflow_basic`](examples/subflow_basic.cu) — nesting a pre-built `Flow` as a single stage.
 10. [`while_loop_basic`](examples/while_loop_basic.cu) — `.while_loop()` re-enqueueing on-device until a predicate flips.
@@ -171,16 +171,27 @@ cmake --build build --target simple_transform_chain
 
 ### Using Andes from Your CMake Project
 
-Andes is a header-only `INTERFACE` library. Add it as a subdirectory (or pull it in via FetchContent / CPM) and link against the `andes` target:
+Andes is a header-only `INTERFACE` library exposing the `andes::andes` target
+(the bare `andes` name also works). Add it as a subdirectory (or pull it in via
+FetchContent / CPM):
 
 ```cmake
 add_subdirectory(third_party/andes)
 
 add_executable(my_app main.cu)
-target_link_libraries(my_app PRIVATE andes)
+target_link_libraries(my_app PRIVATE andes::andes)
 ```
 
-Setting `CUDA_SEPARABLE_COMPILATION` and `-rdc=true` is required because Andes relies on CUDA dynamic parallelism — those flags are already applied to anything linking the `andes` target.
+Or install it once (`cmake -DANDES_INSTALL=ON …` then `cmake --install …`, which
+bundles the `andes`, `gpu_error`, and Gallatin headers) and consume it with
+`find_package`:
+
+```cmake
+find_package(andes REQUIRED)
+target_link_libraries(my_app PRIVATE andes::andes)
+```
+
+Setting `CUDA_SEPARABLE_COMPILATION` and `-rdc=true` is required because Andes relies on CUDA dynamic parallelism — those flags are already applied to anything linking the `andes::andes` target.
 
 ## CMake Presets
 

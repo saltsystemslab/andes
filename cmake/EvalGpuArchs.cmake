@@ -38,9 +38,10 @@ int main(int argc, char** argv) {
       archs.insert(buff);
     }
   }
-  //empty arch defaults to 90 for building on H200 (CUDA 13 dropped sm_70)
+  // No visible GPU: emit a sentinel so the CMake side can warn before it
+  // falls back to sm_90 (CUDA 13 dropped sm_70; 90 = Hopper/H200 default).
   if(archs.empty()) {
-    printf(\"90\");
+    printf(\"EMPTY\");
   } else {
     bool first = true;
     for(const auto& arch : archs) {
@@ -61,6 +62,14 @@ int main(int argc, char** argv) {
     OUTPUT_VARIABLE __gpu_archs
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_FILE ${error_file})
+  if(__gpu_archs STREQUAL "EMPTY")
+    message(WARNING
+      "Andes: no CUDA GPU detected at configure time — defaulting GPU_ARCHS to 90 "
+      "(Hopper / H200). If you are building for a different GPU, pass "
+      "-DGPU_ARCHS=<arch> (e.g. 120 for RTX 6000 Blackwell, 80 for A100) so you "
+      "don't ship wrong-arch binaries.")
+    set(__gpu_archs "90")
+  endif()
   message("Auto detection of gpu-archs: ${__gpu_archs}")
   set(${gpu_archs} ${__gpu_archs} PARENT_SCOPE)
 endfunction(evaluate_gpu_archs)

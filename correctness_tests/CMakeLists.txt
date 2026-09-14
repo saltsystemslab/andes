@@ -501,6 +501,7 @@ gtest_discover_tests(inline_optimization_tests)
 gtest_discover_tests(traceflow_access_tests)
 gtest_discover_tests(lambda_diagnostics_tests)
 gtest_discover_tests(lambda_coverage_tests)
+gtest_discover_tests(typed_kernel_chain_tests)
 
 add_dependencies(all_tests
     flow_chain_tests

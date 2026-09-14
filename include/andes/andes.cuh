@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include <andes/version.h>
+
 // Core Andes Framework
 #include <andes/core/flow.cuh>
 #include <andes/core/finalized_flow.cuh>

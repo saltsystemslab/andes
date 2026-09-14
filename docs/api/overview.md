@@ -1,6 +1,6 @@
 # API Overview
 
-Andes provides a comprehensive API for building GPU-accelerated flows.
+Andes' API for building device-side task flows on the GPU.
 
 ## Core Components
 
@@ -49,9 +49,13 @@ Operations for building flows:
 - `filter()` - Keep elements matching condition
 - `reduce()` - Combine elements into single value
 - `for_each()` - Spawn parallel tasks
+- `recurse()` - Self-referential task spawning (divide-and-conquer)
 - `aggregate()` - Collect into vector
-- `subflow()` - Execute nested flow
+- `subflow()` / `device_subflow()` - Execute a nested flow
 - `while_loop()` - Loop until condition false
+- `wave()` / `frontier()` - Self-relaunching wavefront patterns
+
+See [Flow Operators](operators.md) for the full list and signatures.
 
 ### Execution Control
 

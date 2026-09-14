@@ -43,6 +43,20 @@ cmake --build . --target simple_transform_chain
 
 For walkthroughs of specific patterns, read the source — each file is short, single-purpose, and self-contained. The [Quick Start](../getting-started/quickstart.md) narrates `simple_transform_chain.cu` line by line.
 
+## Showcase
+
+Larger, visually striking examples — each is self-contained and shows a different mix of Andes operators on a non-trivial workload. Most write a PPM image; one emits a video as a sequence of PPM frames.
+
+| Example | Andes structure | Output |
+|---|---|---|
+| `adaptive_mandelbrot` | `.recurse()` subdivides image tiles by escape-time variance; uniform regions flood-fill. One root task spawns the whole subdivision tree on-device. | `mandelbrot.ppm` |
+| `mandelbrot_zoom_wave` | A 1080² double-precision deep zoom. A single `.wave()`: each frame is one wave, the selector advances frame state and tail-launches — the whole animation is one `launch_tasks()`. | `mandel_frames/frame_*.ppm` |
+| `sdf_ray_marcher` | `for_each(W*H) -> transform`: one task per pixel marches an SDF and shades it (glossy/metallic Blinn-Phong, single-bounce reflection). | `raymarch.ppm` |
+| `deterministic_billion_histogram` | `deterministic_reduce(sum_reducer<float>)` over 1 B pseudo-random events; runs twice and asserts the float sum is bit-identical. | stdout + exit code |
+| `adaptive_mesh_refinement` | 2D quadtree AMR via `.recurse()`: cells split where the field gradient is high; each leaf paints its rectangle into the image. | `amr.ppm` |
+| `game_of_life` | Conway's CA inside one `.wave()` chain — each generation is one wave; the selector advances `gen` and tail-launches the next. | `gol_frames/frame_*.ppm` |
+| `marching_cubes` | 3D isosurface extraction over a metaball field: `for_each(NX*NY*NZ) -> transform`, one task per cube, atomic-append triangles into a managed buffer. | `mesh.obj` |
+
 ## Bigger programs
 
-The [`demos/`](https://github.com/SaltSystemsLab/andes/blob/main/demos/README.md) directory contains larger, algorithm-oriented programs (N-Queens variants, Borůvka MST, approximate nearest-neighbor search, Skynet recursive fan-out) — useful when you've outgrown the examples and want to see Andes on a real workload.
+The [`demos/`](https://github.com/SaltSystemsLab/andes/blob/main/demos/README.md) directory contains larger, algorithm-oriented programs (N-Queens variants, Skynet recursive fan-out, and an autotuning demo) — useful when you've outgrown the examples and want to see Andes on a real workload.

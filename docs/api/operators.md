@@ -114,30 +114,31 @@ The helpers cover the everyday workloads:
 
 Supported element types: `int32_t`, `uint32_t`, `int64_t`, `uint64_t`, `float`, `double` for sum; integer types for the bitwise/min/max variants. The two 64-bit variants of `sum_reducer` use the appropriate atomic shape internally (CAS-based on signed 64-bit, where there's no native atomic).
 
-### Custom reducers from three lambdas (preferred)
+### Custom reducers from three functors (preferred)
 
-If your reduction isn't one of the canned ones but you can write a native atomic commit, hand `identity` + `combine` + `commit` to `make_reducer`:
+If your reduction isn't one of the canned ones but you can write a native atomic commit, hand three captureless functor structs — `identity` + `combine` + `commit` — to `make_reducer`:
 
 ```cpp
+struct Zero       { __host__ __device__ int  operator()()            const { return 0; } };
+struct AddCombine { __host__ __device__ int  operator()(int a, int b) const { return a + b; } };
+struct AddCommit  { __device__          void operator()(int* p, int v) const { atomicAdd(p, v); } };
+
 auto flow2 = flow(executor)
     .for_each(GenerateNumbers{})
-    .reduce(andes::make_reducer(
-        []__host__ __device__()              { return 0; },
-        []__host__ __device__(int a, int b)  { return a + b; },     // sum
-        []__device__         (int* p, int v) { atomicAdd(p, v); }   // native atomic
-    ));
+    .reduce(andes::make_reducer(Zero{}, AddCombine{}, AddCommit{}));   // sum, native atomic
 ```
 
-All three callables must be captureless (default-constructible).
+`make_reducer` invokes the callables statically (`Fn{}()`), so they must be default-constructible. nvcc's extended `__device__` lambdas are *not* default-constructible even when captureless — use named captureless functor structs, as above.
 
-### Custom reducers from two lambdas (CAS-loop, slow path)
+### Custom reducers from two functors (CAS-loop, slow path)
 
-For combines that don't have a corresponding native atomic intrinsic (e.g. product, custom struct), use the two-lambda form. The system synthesizes `commit` as an `atomicCAS` retry loop driven by your `combine`:
+For combines that don't have a corresponding native atomic intrinsic (e.g. product, custom struct), use the two-functor form. The system synthesizes `commit` as an `atomicCAS` retry loop driven by your `combine`:
 
 ```cpp
-auto product = andes::make_reducer(
-    []__host__ __device__()                  { return 1.0f; },
-    []__host__ __device__(float a, float b)  { return a * b; });
+struct One        { __host__ __device__ float operator()()                   const { return 1.0f; } };
+struct MulCombine { __host__ __device__ float operator()(float a, float b)   const { return a * b; } };
+
+auto product = andes::make_reducer(One{}, MulCombine{});
 ```
 
 ⚠ **This is materially slower than the three-lambda form.** The atomicCAS loop serializes committing threads against each other; cost grows linearly with the number of threads targeting the same accumulator (empirically 2-10× the three-lambda form on hot reductions). Use this when correctness is the priority and you can't write a hand-tuned atomic. For sum/min/max/bitwise, prefer the canned helpers above. `T` must be trivially-copyable and 4 or 8 bytes in size (atomicCAS only comes in 32-bit and 64-bit variants).
@@ -555,52 +556,51 @@ auto flow1 = flow(executor)
 
 ## wave()
 
-Self-relaunching wavefront operation. Each round, one thread calls `ctx.next_wave()` to set up the next round's dimensions and arguments. The kernel tail-launches itself via CDP2 — no executor round-trip between waves.
+Self-relaunching wavefront operation. Each wave runs `func` once per logical task; a `selector` functor then advances the carried arguments and returns the next wave's thread count (`0` terminates). The kernel tail-launches itself via CDP2 — no executor round-trip between waves.
 
 **Signature:**
 ```cpp
-template<typename Func>
-auto wave(Func func)
+template<typename Func, typename Selector>
+auto wave(Func func, Selector selector)
 ```
 
 **Fusable:** No
 
-**Context methods:**
+**Selector:** a functor `uint32_t operator()(Args&... args)` that mutates the carried args in place and returns the next wave's thread count (`0` stops). Wrap it in `wave_sync(selector)` when the selector must read state the current wave wrote — it then runs on the last block to finish, after a device-wide fence. A plain (light) selector runs at block 0 / thread 0 and lets the runtime batch-issue waves.
 
-- `ctx.next_wave(DIMS<N>(size), args...)` — set up the next wave
+**Context methods (`WaveContext`):**
+
 - `ctx.get_task_id()` — logical task index within the wave
-- `ctx.get_block_rank()` — thread rank within cooperative block
-- `ctx.get_block_team()` — cooperative group handle
+- `ctx.get_block_rank()` — thread rank within the cooperative block
+- `ctx.get_block_team()` / `ctx.get_tile_team<N>()` — cooperative group handles
 - `ctx.allocate(n_bytes)` / `ctx.allocate(n_bytes, team)` — shared memory
-- `ctx.kill_task()` — prevent continuation
+- `ctx.kill_task()` — drop this task's continuation
 
-**Example (Smith-Waterman tiled wavefront):**
+**Example (Game of Life — one wave per generation):**
 ```cpp
-struct WavefrontTile {
+struct WaveBody {                       // runs once per cell, each generation
+    GolConfig cfg;
     template<typename Ctx>
-    __device__ CudaTuple<> operator()(Ctx& ctx, float* seq1, float* seq2,
-                                       int* matrix, uint32_t n_tiles, uint32_t waveId) {
-        auto team = ctx.get_block_team();
-        uint32_t tile_idx = ctx.get_task_id();
-        // ... process tile ...
-
-        // One thread spawns the next wave
-        if (ctx.get_block_rank() == 0 && tile_idx == 0) {
-            uint32_t nextWave = waveId + 1;
-            if (nextWave < 2 * n_tiles - 1) {
-                uint32_t waveLen = /* compute tiles in next wave */;
-                ctx.next_wave(DIMS<1>(waveLen), seq1, seq2, matrix, n_tiles, nextWave);
-            }
-        }
+    __device__ CudaTuple<> operator()(Ctx& ctx, int gen) const {
+        if (gen < 0 || gen >= cfg.n_gens) { ctx.kill_task(); return wrap(); }
+        uint64_t cell = ctx.get_task_id();
+        // ... evolve `cell` for generation `gen`, writing into cfg.grid ...
         ctx.kill_task();
         return wrap();
     }
 };
+struct WaveSelector {                    // advance gen, return the next wave's width
+    uint32_t n_cells; int n_gens;
+    __device__ uint32_t operator()(int& gen) const {
+        ++gen;
+        return (gen < n_gens) ? n_cells : 0u;   // 0 terminates
+    }
+};
 
-auto sw = flow(executor)
-    .wave(WavefrontTile{}).block<32>()
+auto life = flow(executor)
+    .wave(WaveBody{cfg}, wave_sync(WaveSelector{n_cells, n_gens}))
     .finalize();
-sw.submit(seq1, seq2, matrix, n_tiles, 0U);
+life.submit(-1);   // sentinel gen; the selector advances to gen 0 on the first wave
 ```
 
 ---

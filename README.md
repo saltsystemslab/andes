@@ -27,6 +27,7 @@ Spawn 100 million tasks on the GPU and reduce them to a single value:
 
 ```cpp
 #include <andes/core/flow.cuh>
+#include <andes/core/finalized_flow.cuh>
 #include <andes/core/task_executor.cuh>
 #include <andes/utils/scoped_runtime.cuh>
 #include <andes/operations/lambda_reducer.cuh>

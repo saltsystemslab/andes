@@ -2,9 +2,9 @@
 
 Most GPU task-graph frameworks construct their graphs on the host. Andes can also construct flows *on the device* — a running task can build a new flow, submit it, and coordinate the result through a `DeviceFuture`. This enables recursive and data-dependent graph construction without returning to the CPU.
 
-## Overview
+## The `device_subflow` operation
 
-The `device_subflow` operation lets a device functor construct and launch an entirely new flow. The system handles future allocation, result propagation, and deferred execution transparently.
+The `device_subflow` operation lets a device functor construct and launch an entirely new flow. The system handles future allocation, result propagation, and deferred execution for you.
 
 ```cpp
 auto my_flow = flow(executor)

@@ -95,11 +95,11 @@ auto flow1 = flow(executor)
     .transform(Op1{})   // \
     .transform(Op2{})   //  } Fused group 1
     .filter(Op3{})      // /
-    .reduce(Reducer{})  // Task boundary (part of group 1)
+    .reduce(Reducer{})  // closes group 1 (fast hand-off, no queue hop)
     .transform(Op4{});  // Fused group 2
 ```
 
-This creates 2 GPU tasks: `fused group 1` (up to and including reduce) and `fused group 2`.
+This creates 2 GPU tasks: group 1 (the fused transforms/filters, reduced at the end) and group 2 (`Op4`). `reduce` is a boundary — nothing downstream fuses into it — but the transform→reduce hand-off has no intermediate queue hop.
 
 ### Execution Model
 
@@ -118,7 +118,7 @@ executor->launch_tasks();    // blocks until the GPU drains
 auto result = handle.get();  // safe immediately after launch_tasks()
 ```
 
-`launch_tasks()` is host-blocking — it calls `cudaDeviceSynchronize()` internally. By the time it returns, every future is ready and `handle.get()` will not assert.
+`launch_tasks()` is host-blocking — it calls `cudaDeviceSynchronize()` internally. By the time it returns every future is ready, so `handle.get()` returns immediately. (`get()` only throws if you call it *before* `launch_tasks()`.)
 
 ### Context
 

@@ -89,8 +89,7 @@ Futures and temporary data are automatically managed:
 1. **Maximize fusion**: Chain `transform()` and `filter()` operations
 2. **Minimize data movement**: Keep data on device
 3. **Use appropriate block sizes**: Typically 128-256 threads
-4. **Avoid small tasks**: Fusion overhead can dominate for tiny operations
-5. **Profile**: Use CUDA profiling tools to identify bottlenecks
+4. **Avoid tiny tasks**: per-task scheduling overhead can dominate the useful work
 
 ## Next Steps
 

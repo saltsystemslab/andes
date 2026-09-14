@@ -431,11 +431,6 @@
 #ifndef andes_FLOW_CUH
 #define andes_FLOW_CUH
 
-// #include <andes/core/future.cuh>
-// #include <andes/core/fusion.cuh>
-// #include <andes/core/operation_list.cuh>
-// #include <andes/utils/function_traits.cuh>
-// #include <andes/utils/tuple.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/dims.cuh>

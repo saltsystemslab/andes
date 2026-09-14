@@ -71,11 +71,11 @@ Key files:
 - `include/andes/core/flow.cuh` — `Flow` class, all operator methods
 - `include/andes/core/holder_chain.cuh` — compile-time chain of operation holders
 - `include/andes/core/finalized_flow.cuh` — result of `.finalize()` / `.finalize_with_result()`
-- `include/andes/core/fusion.cuh` — `FusedTaskExecutor`, adjacency fusion logic
+- `include/andes/core/task_path.cuh` — `fused_groups_type`, the adjacency-fusion grouping of the holder chain
 
 ### Task Fusion
 
-Adjacent fusable operations (transforms, filters) are merged into a single kernel launch. Fusion eligibility is a `static constexpr bool is_fusable` on the task type. `FusedTaskExecutor` chains them without intermediate queue hops.
+Adjacent fusable operations (transforms, filters) are merged into a single kernel launch. Fusion eligibility is a `static constexpr bool fusable` on each operation holder. The compile-time `fusion()` pass (`flow.cuh`) groups maximal runs of fusable holders into `fused_groups_type` (`task_path.cuh`), and each group runs as one `FlowTask` without intermediate queue hops.
 
 ### Device-Side Operations
 

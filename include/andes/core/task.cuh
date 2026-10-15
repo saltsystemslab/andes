@@ -972,12 +972,11 @@ struct LightCtx {
         return LightTileTeam<N>{};
     }
     __device__ void* allocate(uint32_t n_bytes) { return alloc.allocate(n_bytes); }
+    // Team-collective allocation (offset broadcast keeps the pointer shared-provable;
+    // see smem_allocator::allocate(n, team)).
     template<typename Group>
-    __device__ void* allocate(uint32_t n_bytes, Group& team) {
-        void* ptr = nullptr;
-        if (team.thread_rank() == 0) ptr = alloc.allocate(n_bytes);
-        ptr = team.shfl(ptr, 0);
-        return ptr;
+    __device__ __forceinline__ void* allocate(uint32_t n_bytes, Group& team) {
+        return alloc.allocate(n_bytes, team);
     }
     // Block-cooperative scratch as a pointer with a COMPILE-TIME offset off the
     // extern __shared__ decl, so accesses through it lower to LDS/STS (shared) —
@@ -1555,7 +1554,9 @@ struct FlowTask : public GpuTaskBase {
 
         // Enable typed kernel for tasks that end with REDUCE (fast path) or CLOSE
         // but not for FOR_EACH or other spawning operations
-        if constexpr (has_fast_reduce || has_close_ending) {
+        // (Ablation: ANDES_FAST_REDUCE gates the typed reduce kernel, ANDES_DEVIRT
+        // the vtable-free typed CLOSE kernel — see task_base.cuh.)
+        if constexpr ((has_fast_reduce && ANDES_FAST_REDUCE) || (has_close_ending && ANDES_DEVIRT)) {
             fast_reduce = true;
         }
     }

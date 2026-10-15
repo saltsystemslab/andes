@@ -477,7 +477,7 @@ __global__ void dispatch_large_tasks_kernel(Executor* executor, uint32_t round, 
         auto task = executor->get_task(round, queue_id, task_id);
         andes_assert(task != nullptr, "dispatch_large_tasks_kernel: null task at id ", task_id, "\n");
 
-        if (ANDES_ONE_TASK_KERNEL && task->run_direct != nullptr) {
+        if (ANDES_ONE_TASK_KERNEL && ANDES_TASK_DIRECT_DISPATCH(task)) {
             uint64_t n_logical = task->n_threads_in_task;
             uint32_t bs = task->block_size;
             uint32_t tasks_per_cuda_block = Executor::ExecutorBlockSize / bs;
@@ -587,7 +587,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             auto task = executor->get_task(round, queue_id, 0);
 
-            if (task->run_direct != nullptr) {
+            if (ANDES_TASK_DIRECT_DISPATCH(task)) {
 
                 uint64_t n_logical_tasks = task->n_threads_in_task;
                 uint32_t bs = task->block_size;

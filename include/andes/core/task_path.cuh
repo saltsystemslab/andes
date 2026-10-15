@@ -409,14 +409,11 @@ public:
             return shared_allocator.allocate(n_bytes);
         }
 
+        // Team-collective allocation (offset broadcast keeps the pointer shared-provable;
+        // see smem_allocator::allocate(n, team)).
         template<typename Group>
-        __device__ void* allocate(uint32_t n_bytes, Group& team) {
-            void* ptr = nullptr;
-            if (team.thread_rank() == 0) {
-                ptr = shared_allocator.allocate(n_bytes);
-            }
-            ptr = team.shfl(ptr, 0);
-            return ptr;
+        __device__ __forceinline__ void* allocate(uint32_t n_bytes, Group& team) {
+            return shared_allocator.allocate(n_bytes, team);
         }
 
         // Block-cooperative scratch as a pointer with a COMPILE-TIME offset off

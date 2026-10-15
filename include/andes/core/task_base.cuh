@@ -17,6 +17,35 @@
 #include <gpu_error/log.cuh>
 #include <andes/utils/smem_allocator.cuh>
 
+// ── Optimization ablation switches (paper ablation study) ────────────────────
+// Both default ON; with the defaults the generated code is unchanged. Build with
+// -DANDES_DEVIRT=0 and/or -DANDES_FAST_REDUCE=0 to measure each optimization.
+//
+// ANDES_DEVIRT       devirtualized dispatch: tasks expose a static run_direct
+//                    trampoline that the executor calls from a kernel specialised
+//                    on it (process_single_task_kernel), and CLOSE-ending chains
+//                    run through the vtable-free typed_run_kernel. 0 = every task
+//                    executes through the virtual GpuTaskBase::run() path.
+// ANDES_FAST_REDUCE  fused typed reduce: a chain ending in a fast-path REDUCE runs
+//                    as one typed_reduce_kernel (upstream TRANSFORM/FILTERs fused,
+//                    register -> warp -> block tree, one commit per block). 0 =
+//                    the reduce runs the generic per-task holder path (per-task
+//                    commit into the reducer).
+#ifndef ANDES_DEVIRT
+#define ANDES_DEVIRT 1
+#endif
+#ifndef ANDES_FAST_REDUCE
+#define ANDES_FAST_REDUCE 1
+#endif
+// Executor dispatch gate: may this task be launched as its own specialised kernel
+// (typed fast kernel or devirtualized run_direct kernel)? With ANDES_DEVIRT=0 only
+// the typed reduce kernel (governed by ANDES_FAST_REDUCE) keeps that path.
+#if ANDES_DEVIRT
+#define ANDES_TASK_DIRECT_DISPATCH(task) ((task)->run_direct != nullptr)
+#else
+#define ANDES_TASK_DIRECT_DISPATCH(task) ((task)->fast_reduce)
+#endif
+
 namespace andes {
 
 // Forward declaration

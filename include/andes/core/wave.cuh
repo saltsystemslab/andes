@@ -24,8 +24,12 @@
 #include <andes/utils/global_allocator.cuh>
 #include <andes/core/submission_handle.cuh>
 #include <cooperative_groups.h>
+#include <andes/utils/andes_assert.cuh>
 
 namespace andes {
+
+// Defined in core/task.cuh; complete wherever a wave functor is instantiated.
+template<uint32_t BS> struct LightBlockTeam;
 
 struct ReducerMetadataBase;
 
@@ -110,6 +114,26 @@ struct WaveContext {
     // Sub-block tile of N threads partitioned off this task's block team.
     // Users who want cooperative tiles within a block call this with the
     // tile width they need — N must be a power-of-2 divisor of block_size.
+    // Opt-in lightweight whole-block team (see andes::LightBlockTeam in
+    // core/task.cuh): sync()/shfl() lower to __syncthreads() + a shared-memory
+    // broadcast instead of the cooperative_groups tiled_partition<BS> path, whose
+    // multi-warp tile barrier is materially slower for BS>32 on sync-heavy tasks
+    // (and more so on Blackwell). Mirrors LightCtx/TaskPathContext::
+    // get_full_block_team. Spans the WHOLE CUDA block, so it is only correct when
+    // the executor packs exactly one task per block (ExecutorBlockSize == BS);
+    // ExpectBS must equal the wave's .block<N>() (compile error otherwise) and the
+    // one-task-per-block condition is checked at run time.
+    template<uint32_t ExpectBS>
+    __device__ LightBlockTeam<BlockSize> get_full_block_team() const {
+        static_assert(ExpectBS == BlockSize,
+            "get_full_block_team<N>(): N must equal the wave's active block_size "
+            "(the .block<N>() applied to this wave).");
+        andes_assert(blockDim.x == BlockSize,
+            "get_full_block_team<", BlockSize, ">() in a wave requires one task per CUDA block "
+            "(ExecutorBlockSize == block size); blockDim.x=", blockDim.x, "\n");
+        return LightBlockTeam<BlockSize>{};
+    }
+
     template<uint32_t N>
     __device__ auto get_tile_team() const {
         if constexpr (BlockSize > 1) {
@@ -123,14 +147,11 @@ struct WaveContext {
         return shared_allocator.allocate(n_bytes);
     }
 
+    // Team-collective allocation (offset broadcast keeps the pointer shared-provable;
+    // see smem_allocator::allocate(n, team)).
     template<typename Group>
-    __device__ void* allocate(uint32_t n_bytes, Group& team) {
-        void* ptr = nullptr;
-        if (team.thread_rank() == 0) {
-            ptr = shared_allocator.allocate(n_bytes);
-        }
-        ptr = team.shfl(ptr, 0);
-        return ptr;
+    __device__ __forceinline__ void* allocate(uint32_t n_bytes, Group& team) {
+        return shared_allocator.allocate(n_bytes, team);
     }
 };
 

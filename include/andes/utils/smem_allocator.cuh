@@ -257,6 +257,25 @@ namespace andes {
 
     }
 
+    // Team-collective allocation: one thread of `team` reserves n_bytes, every
+    // member gets the same pointer. Broadcasts the integer OFFSET, not the
+    // pointer, and re-derives shared_base() + offset on each thread, for the same
+    // reason the allocator stores an offset (see class note): a pointer VALUE
+    // sent through team.shfl() loses nvcc's shared provenance, so every
+    // load/store/atomic through it lowered to generic LD/ST/ATOM (measured: zero
+    // LDS/ATOMS in the SpGEMM typed kernels, and generic tile traffic in the
+    // Cholesky waves). shared_base() + integer stays shared-provable once inlined
+    // into the caller, so the team's smem traffic lowers to LDS/STS/ATOMS.
+    template<typename Group>
+    __device__ __forceinline__ void* allocate(uint32_t n_bytes, Group& team){
+      uint32_t off = 0u;
+      if (team.thread_rank() == 0) {
+        off = static_cast<uint32_t>(static_cast<uint8_t*>(allocate(n_bytes)) - shared_base());
+      }
+      off = team.shfl(off, 0);
+      return shared_base() + off;
+    }
+
   };
 
 }

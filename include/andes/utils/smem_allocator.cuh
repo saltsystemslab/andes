@@ -80,16 +80,28 @@ namespace andes {
   // failed to generate stubs for submit_with_future_kernel). One shared
   // out-of-line copy avoids that while still giving a clear device-side error.
   //
-  // [[noreturn]]: the function always __trap()s (aborts the context). Telling
-  // the compiler it never returns lets it treat every call site as a control-
-  // flow terminator, so the caller needs NO ABI stack frame or caller-saved
-  // register discipline around the (cold) failure call. Without this, the mere
-  // presence of the call gives smem_scratch/allocate callers a STACK frame
-  // (measured STACK:40 on the SSB block-close kernel) that constrains register
-  // allocation across the hot loop — part of the wrapper-vs-raw gap in
-  // andes_database/TYPED_RUN_KERNEL_OPT.md (Lever 2). __builtin_unreachable()
-  // after __trap() keeps nvcc from warning that a [[noreturn]] fn falls through.
-  [[noreturn]] __device__ __noinline__ inline void smem_allocate_failed(uint32_t n_bytes,
+  // ANDES_SMEM_FAIL_NORETURN (default 0) selects how the reporter terminates:
+  //   0: ordinary call ending in __trap().
+  //   1: [[noreturn]] + device_trap() (__trap(); __builtin_unreachable()), so
+  //      every call site is a control-flow terminator and callers need no ABI
+  //      stack frame / caller-saved discipline around the cold call. That
+  //      dropped the SSB block-close kernel 32->24 registers (STACK:40 gone;
+  //      andes_database/TYPED_RUN_KERNEL_OPT.md, Lever 2) ...
+  // ... but it is NOT free: on sm_120 it made prime_sieve_recurse 3.7x slower
+  // (largest case 8.8 -> 32.3 ms, d4067), the same slowdown fcd9f67's inlined
+  // reporter caused. Bisected to 13f0c4c and isolated to this one attribute
+  // (andes_assert / global_allocator / alloc_tracker device_trap sites are
+  // neutral). Default 0 keeps the hot allocate() paths fast; build with
+  // -DANDES_SMEM_FAIL_NORETURN=1 for kernels that measure better with it.
+#ifndef ANDES_SMEM_FAIL_NORETURN
+#define ANDES_SMEM_FAIL_NORETURN 0
+#endif
+#if ANDES_SMEM_FAIL_NORETURN
+#define ANDES_SMEM_FAIL_ATTR [[noreturn]]
+#else
+#define ANDES_SMEM_FAIL_ATTR
+#endif
+  ANDES_SMEM_FAIL_ATTR __device__ __noinline__ inline void smem_allocate_failed(uint32_t n_bytes,
                                                            uint32_t n_bytes_adjusted,
                                                            uint32_t capacity) {
       printf("[andes] ctx.allocate FAILED: requested %u bytes (16B-aligned: %u) "
@@ -98,7 +110,11 @@ namespace andes {
              "Builder::smem_bytes(N) or generate_on_device(..., N). If a for_each "
              "lambda allocates from smem, also mark it .may_smem_alloc().\n",
              n_bytes, n_bytes_adjusted, capacity, n_bytes_adjusted + 16u);
+#if ANDES_SMEM_FAIL_NORETURN
       device_trap();
+#else
+      __trap();
+#endif
   }
 
   struct smem_allocator {

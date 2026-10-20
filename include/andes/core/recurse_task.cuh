@@ -49,7 +49,11 @@ struct RecurseTask : GpuTaskBase {
     }
 
     __device__ static bool run_trampoline(GpuTaskBase* base, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id) {
-        return static_cast<RecurseTask*>(base)->run(allocator, round, tid, block_id);
+        // Virtual call through the base (as before: run() is virtual). Naming
+        // the concrete run() here would force its instantiation inside the
+        // previous stage's, nesting every stage of a Flows chain (O(chain length)
+        // template depth); through the base it is instantiated via the vtable.
+        return base->run(allocator, round, tid, block_id);
     }
 
     __device__ bool run(smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) override {

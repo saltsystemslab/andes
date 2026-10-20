@@ -9,6 +9,7 @@
 
 #ifndef andes_TASK_CUH
 #include <andes/utils/andes_assert.cuh>
+#include <andes/utils/pack_element.cuh>
 #define andes_TASK_CUH
 
 #include <cuda.h>
@@ -85,21 +86,16 @@ struct ExtractCudaTupleTypes;
  */
 template<operator_type Op, typename HolderChain, size_t StartIdx, size_t NumHolders>
 struct FindOperationIndex {
-    template<size_t Idx>
-    static constexpr size_t find() {
-        if constexpr (Idx >= NumHolders) {
-            return NumHolders;
-        } else {
-            using h = typename HolderChain::template holder_at<Idx>;
-            if constexpr (h::operation == Op) {
-                return Idx;
-            } else {
-                return find<Idx + 1>();
-            }
-        }
+    // constexpr loop over the holders' operations: O(1) instantiation depth
+    // (the previous find<Idx>() recursed once per holder).
+    template<size_t... I>
+    static constexpr size_t scan(std::index_sequence<I...>) {
+        constexpr operator_type ops[] = {HolderChain::template holder_at<I>::operation..., operator_type{}};
+        for (size_t k = StartIdx; k < NumHolders; ++k)
+            if (ops[k] == Op) return k;
+        return NumHolders;
     }
-    
-    static constexpr size_t value = find<StartIdx>();
+    static constexpr size_t value = scan(std::make_index_sequence<NumHolders>{});
 };
 
 /// Convenience alias for finding AGGREGATE operations
@@ -1563,7 +1559,11 @@ struct FlowTask : public GpuTaskBase {
 
     /// Static trampoline that casts to concrete type and calls run() directly (no vtable)
     __device__ static bool run_trampoline(GpuTaskBase* base, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id) {
-        return static_cast<FlowTask*>(base)->run(allocator, round, tid, block_id);
+        // Virtual call through the base (as before: run() is virtual). Naming
+        // the concrete run() here would force its instantiation inside the
+        // previous stage's, nesting every stage of a Flows chain (O(chain length)
+        // template depth); through the base it is instantiated via the vtable.
+        return base->run(allocator, round, tid, block_id);
     }
 
     // Eligibility for the typed_run_kernel CLOSE-ending fast path. Last
@@ -2010,7 +2010,7 @@ private:
         if constexpr (Index >= sizeof...(Args)) {
             return true;  // All args checked
         } else {
-            using ArgType = typename std::tuple_element<Index, std::tuple<Args...>>::type;
+            using ArgType = andes::pack_element_t<Index, Args...>;
             auto& arg = args.template get<Index>();
 
             // A DeviceFuture arg counts as resolved if it's ready (real
@@ -2031,7 +2031,7 @@ private:
         if constexpr (Index >= sizeof...(Args)) {
             return false;
         } else {
-            using ArgType = typename std::tuple_element<Index, std::tuple<Args...>>::type;
+            using ArgType = andes::pack_element_t<Index, Args...>;
             auto& arg = args.template get<Index>();
             if constexpr (is_device_future_ptr<ArgType>::value) {
                 if (arg != nullptr && arg->was_skipped) {

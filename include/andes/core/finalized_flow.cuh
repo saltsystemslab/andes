@@ -11,6 +11,7 @@
 #ifndef andes_FINALIZED_FLOW_CUH
 #define andes_FINALIZED_FLOW_CUH
 
+#include <andes/utils/longchain_meta.cuh>
 #include <memory>
 #include <cuda_runtime.h>
 #include <andes/core/flow.cuh>
@@ -717,8 +718,63 @@ struct ComputeIntermediateResult {
     using type = typename ComputeIntermediateResultImpl<Context, Holder::operation, Holder, Args...>::type;
 };
 
+// One TraceFlowTypes step for a single holder (same per-holder logic as the
+// legacy recursion below); the chain is walked by lc::chunked_fold_t.
+template<typename Context, typename... Args>
+struct TFTState { using context = Context; using result = CudaTuple<Args...>; };
+
+template<typename State, typename Holder>
+struct TFTStep;
+
+template<typename Context, typename... Args, typename FirstHolder>
+struct TFTStep<TFTState<Context, Args...>, FirstHolder> {
+    static constexpr bool is_carry = FirstHolder::operation == operator_type::CARRY;
+    static constexpr bool is_readd = FirstHolder::operation == operator_type::READD;
+    template<typename C, typename = void>
+    struct GetContextCarried { using type = CudaTuple<>; };
+    template<typename C>
+    struct GetContextCarried<C, std::void_t<typename C::carried_type>> { using type = typename C::carried_type; };
+    using ctx_carried = typename GetContextCarried<std::remove_reference_t<Context>>::type;
+    template<typename H, typename = void>
+    struct CarryExtract { using type = ctx_carried; };
+    template<typename H>
+    struct CarryExtract<H, std::enable_if_t<H::operation == operator_type::CARRY>> {
+        using nested = typename H::template result_type_with_args<std::remove_reference_t<Context>, Args...>;
+        using type = std::decay_t<decltype(std::declval<nested>().template get<0>())>;
+    };
+    using next_carried = std::conditional_t<is_carry, typename CarryExtract<FirstHolder>::type,
+                         std::conditional_t<is_readd, CudaTuple<>, ctx_carried>>;
+    struct NextContext : DummyContext { using carried_type = next_carried; };
+    using NormalResult = typename ComputeIntermediateResult<std::remove_reference_t<Context>, FirstHolder, Args...>::type;
+    using ReaddResult = typename ConcatTuples<CudaTuple<Args...>, ctx_carried>::type;
+    using IntermediateResult = std::conditional_t<is_readd, ReaddResult, NormalResult>;
+    template<typename T> struct to_state;
+    template<typename... Ns> struct to_state<CudaTuple<Ns...>> { using type = TFTState<NextContext, Ns...>; };
+    using type = typename to_state<IntermediateResult>::type;
+};
+
+template<typename Context, typename FlowType, typename... Args>
+struct TraceFlowTypesLegacy;
+template<typename Context, typename ExecutorType, typename... Args>
+struct TraceFlowTypesLegacy<Context, flow<ExecutorType>, Args...> { using type = CudaTuple<Args...>; };
+template<typename Context, typename FlowType, typename ArgsTuple>
+struct TraceFlowTypesLegacyHelper;
+template<typename Context, typename FlowType, typename... A>
+struct TraceFlowTypesLegacyHelper<Context, FlowType, std::tuple<A...>> {
+    using type = typename TraceFlowTypesLegacy<Context, FlowType, A...>::type;
+};
+
 template<typename Context, typename ExecutorType, typename FirstHolder, typename... RestHolders, typename... Args>
 struct TraceFlowTypes<Context, flow<ExecutorType, FirstHolder, RestHolders...>, Args...> {
+    using type = typename lc::chunked_fold_t<TFTStep, TFTState<Context, Args...>, FirstHolder, RestHolders...>::result;
+#ifdef ANDES_LONGCHAIN_EQUIV_CHECK
+    static_assert(std::is_same_v<type, typename TraceFlowTypesLegacy<Context, flow<ExecutorType, FirstHolder, RestHolders...>, Args...>::type>,
+                  "TraceFlowTypes mismatch");
+#endif
+};
+
+template<typename Context, typename ExecutorType, typename FirstHolder, typename... RestHolders, typename... Args>
+struct TraceFlowTypesLegacy<Context, flow<ExecutorType, FirstHolder, RestHolders...>, Args...> {
     // All helper members are public on purpose. They USED to be `private:`
     // for hygiene, but with NVCC 12.8 that triggered a two-phase-lookup
     // bug: if a TU first instantiates a flow that pulls TraceFlowTypes
@@ -765,7 +821,7 @@ struct TraceFlowTypes<Context, flow<ExecutorType, FirstHolder, RestHolders...>, 
 
     using NextArgsTuple = typename ExtractCudaTupleTypes<IntermediateResult>::tuple_type;
 
-    using type = typename TraceFlowTypesHelper<NextContext, flow<ExecutorType, RestHolders...>, NextArgsTuple>::type;
+    using type = typename TraceFlowTypesLegacyHelper<NextContext, flow<ExecutorType, RestHolders...>, NextArgsTuple>::type;
 };
 
 // Helper to unpack std::tuple into Args...

@@ -10,6 +10,8 @@
 
 #ifndef andes_TASK_PATH_CUH
 #include <andes/utils/andes_assert.cuh>
+#include <andes/utils/pack_element.cuh>
+#include <array>
 #define andes_TASK_PATH_CUH
 
 #include <andes/core/task_path_base.cuh>
@@ -78,11 +80,11 @@ struct ComputeTaskNDims {
         };
         
         using FusedTuple = typename ExtractTypes<FusedGroupsType>::tuple_type;
-        using PrevGroup = typename std::tuple_element<Idx - 1, FusedTuple>::type;
+        using PrevGroup = typename andes::tuple_pack_element<Idx - 1, FusedTuple>::type;
         
         using PrevTuple = typename ExtractTypes<PrevGroup>::tuple_type;
         static constexpr size_t last_idx = PrevGroup::size() - 1;
-        using LastHolder = typename std::tuple_element<last_idx, PrevTuple>::type;
+        using LastHolder = typename andes::tuple_pack_element<last_idx, PrevTuple>::type;
         
         static constexpr uint32_t value = 
             (LastHolder::operation == operator_type::FOR_EACH) 
@@ -92,6 +94,22 @@ struct ComputeTaskNDims {
     
     static constexpr uint32_t value = Helper<TaskIndex>::value;
 };
+
+// ---- Flow segment table ---------------------------------------------------
+// Long Flows chains are split into segments of ANDES_FLOW_SEGMENT fused groups.
+// Within a segment, a stage creates the next stage directly (as before). At a
+// segment boundary, it calls a typed creator through this per-(TaskPath,
+// InitialArgsTuple) table instead of naming the next stage's creator. nvcc's
+// front end instantiates referenced device functions eagerly, so a direct
+// reference chain nests one level per stage and hits the instantiation-depth
+// limit; through the table the nesting is bounded by the segment length, and
+// ptxas only sees one indirect target per segment. The root task creation fills
+// the table (one pack expansion over the segment starts).
+#ifndef ANDES_FLOW_SEGMENT
+#define ANDES_FLOW_SEGMENT 8
+#endif
+template<typename TP, typename IAT>
+__device__ void* andes_flow_segment_table[TP::segment_count > 0 ? TP::segment_count : 1];
 
 // Anonymous namespace: gives each TU a unique kernel symbol so
 // compute-sanitizer doesn't flag "Duplicate entry kernels".
@@ -285,6 +303,10 @@ public:
         // Type pairs for injected chain - used for carried_type lookup per fused group
         using injected_holder_chain = typename ConvertTupleToHolderChain<injected_chain_type>::type;
         using injected_type_pairs = typename DetermineOriginalArguments<injected_holder_chain, DummyContext, 0, InitialArgsTuple>::type;
+#ifdef ANDES_LONGCHAIN_EQUIV_CHECK
+        static_assert(std::is_same_v<flow_type_pairs, typename DetermineOriginalArgumentsLegacy<original_holder_chain_type, DummyContext, 0, InitialArgsTuple>::type>, "DetermineOriginalArguments mismatch (original chain)");
+        static_assert(std::is_same_v<injected_type_pairs, typename DetermineOriginalArgumentsLegacy<injected_holder_chain, DummyContext, 0, InitialArgsTuple>::type>, "DetermineOriginalArguments mismatch (injected chain)");
+#endif
     };
 
 private:
@@ -1200,55 +1222,38 @@ public:
     // Map fused group index to starting holder index in injected chain.
     // Public so handlers in task.cuh (e.g. FILTER cleanup) can locate the
     // current holder's position in the full injected chain.
+    // Prefix sums of the fused group sizes: group G starts at holder
+    // group_start[G] of the injected chain (group_start[num_groups] = total).
+    // A constexpr loop, so O(1) instantiation depth in the number of groups
+    // (the previous Impl<Idx + 1, ...> walk recursed once per group).
+    template<typename T> struct FusedGroupStarts;
+    template<typename... Gs> struct FusedGroupStarts<CudaTuple<Gs...>> {
+        static constexpr size_t n = sizeof...(Gs);
+        static constexpr std::array<size_t, n + 1> start = [] {
+            std::array<size_t, n + 1> a{};
+            constexpr size_t sz[] = {std::decay_t<Gs>::size()..., 0};
+            for (size_t k = 0; k < n; ++k) a[k + 1] = a[k] + sz[k];
+            return a;
+        }();
+    };
+    using group_starts = FusedGroupStarts<fused_groups_type>;
+
     template<size_t GroupIdx>
     struct GetInjectedStartIndex {
-        template<size_t Idx, size_t HolderIdx, typename = void>
-        struct Impl { static constexpr size_t value = HolderIdx; };
-
-        template<size_t Idx, size_t HolderIdx>
-        struct Impl<Idx, HolderIdx, std::enable_if_t<(Idx < GroupIdx)>> {
-            using group = std::decay_t<decltype(std::declval<fused_groups_type>().template get<Idx>())>;
-            static constexpr size_t value = Impl<Idx + 1, HolderIdx + group::size()>::value;
-        };
-
-        static constexpr size_t value = Impl<0, 0>::value;
+        static constexpr size_t value = group_starts::start[GroupIdx < group_starts::n ? GroupIdx : group_starts::n];
     };
 
-    // Inverse of GetInjectedStartIndex: given a holder index in the
-    // injected chain, find the fused group that contains it.
-    //
-    // Used by the static-fanout fused-dispatch path (task #83): the
-    // outermost FOR_EACH spawn site computes the group containing
-    // DETERMINISTIC_AGGREGATE and uses it as the createNextTask jump
-    // target, bypassing every intermediate FOR_EACH spawn.
-    //
-    // Walks groups linearly: group K covers holder range
-    //   [GetInjectedStartIndex<K>::value, GetInjectedStartIndex<K+1>::value)
-    // Returns the first K where HolderIdx falls in that range. If
-    // HolderIdx exceeds every group's range, returns
-    // fused_groups_type::size() (out-of-bounds sentinel — caller should
-    // detect and treat as "no such group").
+    // Inverse of GetInjectedStartIndex: the fused group whose holder range
+    // [start[K], start[K+1]) contains HolderIdx, or fused_groups_type::size()
+    // if none (out-of-bounds sentinel — caller should treat as "no such group").
     template<size_t HolderIdx>
     struct GetGroupContainingHolder {
-        template<size_t GroupIdx, typename = void>
-        struct Impl {
-            static constexpr size_t group_start =
-                GetInjectedStartIndex<GroupIdx>::value;
-            static constexpr size_t group_end =
-                GetInjectedStartIndex<GroupIdx + 1>::value;
-            static constexpr size_t value =
-                (HolderIdx >= group_start && HolderIdx < group_end)
-                    ? GroupIdx
-                    : Impl<GroupIdx + 1>::value;
-        };
-
-        // Sentinel: hit end-of-groups without finding HolderIdx.
-        template<typename Dummy>
-        struct Impl<fused_groups_type::size(), Dummy> {
-            static constexpr size_t value = fused_groups_type::size();
-        };
-
-        static constexpr size_t value = Impl<0>::value;
+        static constexpr size_t find() {
+            for (size_t k = 0; k < group_starts::n; ++k)
+                if (HolderIdx >= group_starts::start[k] && HolderIdx < group_starts::start[k + 1]) return k;
+            return fused_groups_type::size();
+        }
+        static constexpr size_t value = find();
     };
 
 public:
@@ -1306,9 +1311,68 @@ public:
     }
 
     // Generic: create task with N_DIMS dimensions (N_DIMS deduced from dims argument)
+    // ---- segment table support (see andes_flow_segment_table) ----
+    static constexpr size_t flow_segment = ANDES_FLOW_SEGMENT;
+    static constexpr size_t segment_count = (fused_groups_type::size() + flow_segment - 1) / flow_segment;
+
+    // Predicted creator signature for group G: input args from the chain's
+    // type pairs, dims from the previous group's FOR_EACH (if any).
+    template<size_t G, typename IAT>
+    struct SegmentEntry {
+        using args = typename GetInputTypesAt<typename WithInitialArgs<IAT>::injected_type_pairs,
+                                              GetInjectedStartIndex<G>::value>::type;
+        static constexpr uint32_t ndims = ComputeTaskNDims<fused_groups_type, G>::value;
+    };
+    template<size_t G, typename IAT, typename... Ts>
+    __device__ static GpuTaskBase* segment_creator(TaskPath* self, ArgPack<Ts...> a, DIMS<SegmentEntry<G, IAT>::ndims> d,
+                                                   ReducerMetadataBase* r, void* f, void* c, ReducerMetadataBase* pr,
+                                                   bool first, void** out) {
+        return self->template createNextTask_direct<G, IAT>(a, d, r, f, c, pr, first, out);
+    }
+    template<size_t G, typename IAT, typename T> struct CreatorPtr;
+    template<size_t G, typename IAT, typename... Ts>
+    struct CreatorPtr<G, IAT, CudaTuple<Ts...>> {
+        using fn_t = GpuTaskBase* (*)(TaskPath*, ArgPack<Ts...>, DIMS<SegmentEntry<G, IAT>::ndims>,
+                                      ReducerMetadataBase*, void*, void*, ReducerMetadataBase*, bool, void**);
+        __device__ static void* get() { return (void*)&segment_creator<G, IAT, Ts...>; }
+    };
+    template<typename IAT, size_t S>
+    __device__ static void fill_segment_entry() {
+        if constexpr (S > 0)
+            andes_flow_segment_table<TaskPath, IAT>[S] =
+                CreatorPtr<S * flow_segment, IAT, typename SegmentEntry<S * flow_segment, IAT>::args>::get();
+    }
+    template<typename IAT, size_t... S>
+    __device__ static void fill_segment_table(std::index_sequence<S...>) {
+        (fill_segment_entry<IAT, S>(), ...);   // ONE flat pack expansion over the segment starts
+    }
+
+    // Dispatcher: segment-boundary groups go through the table when the call's
+    // argument/dims types match the prediction (else the direct path, as before).
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
     __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
+        if constexpr (Index != 0 && Index % flow_segment == 0) {
+            using E = SegmentEntry<Index, InitialArgsTuple>;
+            if constexpr (std::is_same_v<typename E::args, CudaTuple<OutputArgs...>> && N_DIMS == E::ndims) {
+                using fn_t = typename CreatorPtr<Index, InitialArgsTuple, typename E::args>::fn_t;
+                auto fn = reinterpret_cast<fn_t>(andes_flow_segment_table<TaskPath, InitialArgsTuple>[Index / flow_segment]);
+                return fn(this, output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
+            } else {
+#ifdef ANDES_SEGMENT_STRICT
+                static_assert(Index == ~size_t(0), "flow segment boundary: argument/dims type prediction mismatch");
+#endif
+                return createNextTask_direct<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
+            }
+        } else {
+            return createNextTask_direct<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
+        }
+    }
+
+    template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
+    __device__ GpuTaskBase* createNextTask_direct(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
+        if constexpr (Index == 0 && segment_count > 1)
+            fill_segment_table<InitialArgsTuple>(std::make_index_sequence<segment_count>{});
 
         auto current_fused_group = fused_groups.template get<Index>();
         auto holder_chain = HolderChain(current_fused_group);
@@ -1351,6 +1415,8 @@ public:
     template<size_t GroupIndex, uint32_t N_DIMS = 1, typename... Args>
     __device__ GpuTaskBase* getNextTask(ArgPack<Args...> input_args, DIMS<N_DIMS> dims, bool is_first) {
         static_assert(GroupIndex < fused_groups.size(), "Group index out of bounds");
+        if constexpr (GroupIndex == 0 && segment_count > 1)
+            fill_segment_table<CudaTuple<Args...>>(std::make_index_sequence<segment_count>{});
         
         auto current_fused_group = fused_groups.template get<GroupIndex>();
         auto holder_chain = HolderChain(current_fused_group);

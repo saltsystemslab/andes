@@ -11,6 +11,7 @@
 #define andes_TUPLE_CUH
 
 #include <cuda.h>
+#include <andes/utils/pack_element.cuh>
 #include <cuda_runtime_api.h>
 
 #include <type_traits>
@@ -101,7 +102,7 @@ struct TupleImpl<std::index_sequence<Is...>, Ts...> : TupleLeaf<Is, Ts>... {
   template <size_t I>
   __host__ __device__ auto& get() {
     return TupleLeaf<
-        I, typename std::tuple_element<I, std::tuple<Ts...>>::type>::get();
+        I, andes::pack_element_t<I, Ts...>>::get();
   }
 
   /**
@@ -112,7 +113,7 @@ struct TupleImpl<std::index_sequence<Is...>, Ts...> : TupleLeaf<Is, Ts>... {
   template <size_t I>
   __host__ __device__ const auto& get() const {
     return TupleLeaf<
-        I, typename std::tuple_element<I, std::tuple<Ts...>>::type>::get();
+        I, andes::pack_element_t<I, Ts...>>::get();
   }
 
   /**
@@ -123,7 +124,7 @@ struct TupleImpl<std::index_sequence<Is...>, Ts...> : TupleLeaf<Is, Ts>... {
    */
   template <size_t I, typename T>
   __host__ __device__ void set(const T& val) {
-    TupleLeaf<I, typename std::tuple_element<I, std::tuple<Ts...>>::type>::set(
+    TupleLeaf<I, andes::pack_element_t<I, Ts...>>::set(
         val);
   }
 };
@@ -177,7 +178,7 @@ struct CudaTuple : TupleImpl<std::index_sequence_for<Ts...>, Ts...> {
   template<typename... OtherTypes,
            typename = typename std::enable_if<
                sizeof...(Ts) == sizeof...(OtherTypes) &&
-               std::conjunction<std::is_convertible<OtherTypes, Ts>...>::value
+               andes::all_convertible<andes::type_list<OtherTypes...>, andes::type_list<Ts...>>::value
            >::type>
   __host__ __device__ CudaTuple(const CudaTuple<OtherTypes...>& other) 
     : Base(convert_helper(other, std::index_sequence_for<Ts...>{})) {
@@ -240,7 +241,7 @@ struct CudaTuple : TupleImpl<std::index_sequence_for<Ts...>, Ts...> {
   template <size_t Index, typename... OtherTypes>
   __host__ __device__ void convert_from(const CudaTuple<OtherTypes...>& other) {
     if constexpr (Index < sizeof...(Ts)) {
-      this->template get<Index>() = static_cast<typename std::tuple_element<Index, std::tuple<Ts...>>::type>(
+      this->template get<Index>() = static_cast<andes::pack_element_t<Index, Ts...>>(
           other.template get<Index>()
       );
       convert_from<Index + 1>(other);

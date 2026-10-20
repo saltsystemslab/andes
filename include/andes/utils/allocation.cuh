@@ -3,6 +3,7 @@
 #define ANDES_ALLOCATION
 
 #include <cuda.h>
+#include <andes/utils/pack_element.cuh>
 #include <cuda_runtime_api.h>
 
 #include <type_traits>
@@ -53,18 +54,18 @@ struct TupleImpl<std::index_sequence<Is...>, Ts...> : TupleLeaf<Is, Ts>... {
   template <size_t I>
   __host__ __device__ auto& get() {
     return TupleLeaf<
-        I, typename std::tuple_element<I, std::tuple<Ts...>>::type>::get();
+        I, andes::pack_element_t<I, Ts...>>::get();
   }
 
   template <size_t I>
   __host__ __device__ const auto& get() const {
     return TupleLeaf<
-        I, typename std::tuple_element<I, std::tuple<Ts...>>::type>::get();
+        I, andes::pack_element_t<I, Ts...>>::get();
   }
 
   template <size_t I, typename T>
   __host__ __device__ void set(const T& val) {
-    TupleLeaf<I, typename std::tuple_element<I, std::tuple<Ts...>>::type>::set(
+    TupleLeaf<I, andes::pack_element_t<I, Ts...>>::set(
         val);
   }
 };

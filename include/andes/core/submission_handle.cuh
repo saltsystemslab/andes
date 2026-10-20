@@ -11,6 +11,7 @@
 #define ANDES_SUBMISSION_HANDLE_CUH
 
 #include <memory>
+#include <andes/utils/pack_element.cuh>
 #include <optional>
 #include <tuple>
 #include <cuda_runtime.h>
@@ -296,7 +297,7 @@ public:
         if constexpr (sizeof...(ResultTypes) == 0) {
             return fetch_if_resolved();
         } else if constexpr (sizeof...(ResultTypes) == 1) {
-            using T = std::tuple_element_t<0, std::tuple<ResultTypes...>>;
+            using T = andes::pack_element_t<0, ResultTypes...>;
             if (!fetch_if_resolved()) return std::optional<T>{};
             return std::optional<T>{cached_result->template get<0>()};
         } else {

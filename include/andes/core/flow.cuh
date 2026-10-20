@@ -432,6 +432,8 @@
 #define andes_FLOW_CUH
 
 #include <andes/utils/arg_pack.cuh>
+#include <andes/utils/pack_element.cuh>
+#include <array>
 #include <andes/utils/tuple.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/smem_allocator.cuh>
@@ -3419,7 +3421,7 @@ public:
             "================================================================================\n");
         // Check if last holder is a subflow
         if constexpr (sizeof...(Holders) > 0) {
-            using LastHolder = typename std::tuple_element<sizeof...(Holders) - 1, std::tuple<Holders...>>::type;
+            using LastHolder = andes::pack_element_t<sizeof...(Holders) - 1, Holders...>;
             if constexpr (LastHolder::operation == operator_type::SUBFLOW) {
                 // Add a passthrough transform after the subflow
                 auto flow_with_passthrough = this->transform(PassthroughTransform{});
@@ -3460,9 +3462,9 @@ constexpr size_t get_fusable_group_size() {
     if constexpr (Index >= sizeof...(Holders)) {
         return 0;
     } else {
-        using current_type = std::tuple_element_t<Index, std::tuple<Holders...>>;
+        using current_type = andes::pack_element_t<Index, Holders...>;
         if constexpr (current_type::fusable && (Index + 1 < sizeof...(Holders))) {
-            using next_type = std::tuple_element_t<Index + 1, std::tuple<Holders...>>;
+            using next_type = andes::pack_element_t<Index + 1, Holders...>;
             // Check if can fuse with next (both fusable + matching block/tile)
             if constexpr (CanFuse<current_type, next_type>::value) {
                 return 1 + get_fusable_group_size<Index + 1, Holders...>();
@@ -3488,9 +3490,82 @@ __host__ __device__ auto fusion(CudaTuple<Holders...> chain) {
 }
 
 // Implementation helper
+// Fusion plan: group start/size for every fused group, computed by a constexpr
+// loop that applies exactly the legacy rules (membership as in
+// collect_fusable_impl, advance as in get_fusable_group_size). The groups are
+// then built by one index expansion, so instantiation depth is O(1) in the
+// chain length (the legacy recursive builders below remain for the
+// ANDES_LONGCHAIN_EQUIV_CHECK equivalence check).
+template<typename... Holders>
+struct FusionPlan {
+    static constexpr size_t N = sizeof...(Holders);
+    template<size_t I> static constexpr bool can_fuse_next() {
+        if constexpr (I + 1 < N) return CanFuse<andes::pack_element_t<I, Holders...>, andes::pack_element_t<I + 1, Holders...>>::value;
+        else return false;
+    }
+    template<size_t I> static constexpr bool sizes_match_next() {
+        if constexpr (I + 1 < N) return SizesMatch<andes::pack_element_t<I, Holders...>, andes::pack_element_t<I + 1, Holders...>>::value;
+        else return false;
+    }
+    struct plan_t { std::array<size_t, N + 1> start{}; std::array<size_t, N + 1> size{}; size_t count = 0; };
+    template<size_t... I>
+    static constexpr plan_t make(std::index_sequence<I...>) {
+        constexpr bool fus[] = {andes::pack_element_t<I, Holders...>::fusable..., false};
+        constexpr bool wc[]  = {(andes::pack_element_t<I, Holders...>::operation == operator_type::WHILE_CONDITION)..., false};
+        constexpr bool cf[]  = {can_fuse_next<I>()..., false};
+        constexpr bool sm[]  = {sizes_match_next<I>()..., false};
+        auto advance = [&](size_t j) -> size_t {          // == get_fusable_group_size<j>()
+            size_t cnt = 0;
+            while (true) {
+                if (j >= N) return cnt;
+                if (fus[j] && j + 1 < N) {
+                    if (cf[j]) { ++cnt; ++j; continue; }
+                    if (!fus[j + 1] && !wc[j + 1] && sm[j]) return cnt + 2;
+                    return cnt + 1;
+                }
+                return cnt + 1;
+            }
+        };
+        auto members = [&](size_t j) -> size_t {          // == size of collect_fusable_group<j>()
+            size_t sz = 1;
+            while (fus[j] && j + 1 < N) {
+                if (wc[j + 1]) return sz;
+                if (cf[j]) { ++sz; ++j; continue; }
+                if (!fus[j + 1] && sm[j]) return sz + 1;
+                return sz;
+            }
+            return sz;
+        };
+        plan_t p{};
+        size_t i = 0;
+        while (i < N) {
+            size_t sz = fus[i] ? members(i) : 1, adv = fus[i] ? advance(i) : 1;
+            p.start[p.count] = i; p.size[p.count] = sz; ++p.count;
+            i += adv;
+        }
+        return p;
+    }
+    static constexpr plan_t plan = make(std::index_sequence_for<Holders...>{});
+
+    template<size_t G, size_t... J>
+    __host__ __device__ static auto group(const CudaTuple<Holders...>& chain, std::index_sequence<J...>) {
+        return CudaTuple<andes::pack_element_t<plan.start[G] + J, Holders...>...>(chain.template get<plan.start[G] + J>()...);
+    }
+    template<size_t... G>
+    __host__ __device__ static auto build(const CudaTuple<Holders...>& chain, std::index_sequence<G...>) {
+        return CudaTuple<decltype(group<G>(chain, std::make_index_sequence<plan.size[G]>{}))...>(
+            group<G>(chain, std::make_index_sequence<plan.size[G]>{})...);
+    }
+};
+
 template<typename... Holders, size_t... Is>
 __host__ __device__ auto fusion_impl(CudaTuple<Holders...> chain, std::index_sequence<Is...>) {
-    return build_fusion_groups<0>(chain, CudaTuple<>{});
+    using P = FusionPlan<Holders...>;
+#ifdef ANDES_LONGCHAIN_EQUIV_CHECK
+    static_assert(std::is_same_v<decltype(P::build(chain, std::make_index_sequence<P::plan.count>{})),
+                                 decltype(build_fusion_groups<0>(chain, CudaTuple<>{}))>, "fusion grouping mismatch");
+#endif
+    return P::build(chain, std::make_index_sequence<P::plan.count>{});
 }
 
 // Recursive fusion group builder
@@ -3504,7 +3579,7 @@ __host__ __device__ auto build_fusion_groups(CudaTuple<Holders...> chain, CudaTu
         ANDES_DEBUG_PRINT("  -> End of chain, returning %lu groups\n", sizeof...(Groups));
         return groups;
     } else {
-        using current_type = std::tuple_element_t<Index, std::tuple<Holders...>>;
+        using current_type = andes::pack_element_t<Index, Holders...>;
         
         ANDES_DEBUG_PRINT("  -> Current holder: fusable=%d, block=%u\n",
                (int)current_type::fusable, current_type::block_size);

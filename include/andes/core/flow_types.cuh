@@ -19,7 +19,7 @@
 /*
  * COMPILE-TIME OPTIMIZATIONS APPLIED:
  * 
- * 1. Caching Layer: DetermineOriginalArguments uses a cached entry point to ensure
+ * 1. Caching Layer: DetermineOriginalArgumentsLegacy uses a cached entry point to ensure
  *    single instantiation per unique (HolderChain, InitialArgs) pair
  * 
  * 2. Reduced Nesting: Flattened nested helper structs (ExtractArgs instead of nested ComputeOutput)
@@ -31,11 +31,13 @@
  * 4. Constexpr Where Possible: FindOperationIndex uses constexpr functions instead of
  *    recursive template specialization
  * 
- * 5. Linear Type Computation: DetermineOriginalArguments computes all input/output types
+ * 5. Linear Type Computation: DetermineOriginalArgumentsLegacy computes all input/output types
  *    in O(n) single pass, replacing the O(n²) TraceToStepWithContext system
  */
 
 #include <andes/utils/tuple.cuh>
+#include <andes/utils/pack_element.cuh>
+#include <andes/utils/longchain_meta.cuh>
 #include <andes/utils/local_vector.cuh>
 #include <andes/utils/concurrent_vector.cuh>
 #include <andes/utils/aggregate_hash_table.cuh>
@@ -103,7 +105,7 @@ template<typename... Holders>
 struct HolderChain;
 
 template<typename HolderChain, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
-struct DetermineOriginalArgumentsHelper;
+struct DetermineOriginalArgumentsHelperLegacy;
 
 // Forward declare nested helpers
 template<typename Holder, typename InputArgs>
@@ -160,33 +162,33 @@ struct TypePair {
 // Compute input and output types for all holders in the original flow
 // Returns a CudaTuple of TypePairs, one for each holder
 template<typename HolderChainType, typename Context, size_t CurrentIndex, typename CurrentArgs, bool Done, typename... AccumulatedPairs>
-struct DetermineOriginalArgumentsImpl;
+struct DetermineOriginalArgumentsImplLegacy;
 
 // Base case: done
 template<typename HolderChainType, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
-struct DetermineOriginalArgumentsImpl<HolderChainType, Context, CurrentIndex, CurrentArgs, true, AccumulatedPairs...> {
+struct DetermineOriginalArgumentsImplLegacy<HolderChainType, Context, CurrentIndex, CurrentArgs, true, AccumulatedPairs...> {
     using type = CudaTuple<AccumulatedPairs...>;
 };
 
 // Recursive case: not done
 template<typename HolderChainType, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
-struct DetermineOriginalArgumentsImpl<HolderChainType, Context, CurrentIndex, CurrentArgs, false, AccumulatedPairs...> {
-    using type = typename DetermineOriginalArgumentsHelper<HolderChainType, Context, CurrentIndex, CurrentArgs, AccumulatedPairs...>::type;
+struct DetermineOriginalArgumentsImplLegacy<HolderChainType, Context, CurrentIndex, CurrentArgs, false, AccumulatedPairs...> {
+    using type = typename DetermineOriginalArgumentsHelperLegacy<HolderChainType, Context, CurrentIndex, CurrentArgs, AccumulatedPairs...>::type;
 };
 
 // Internal implementation (uncached)
 template<typename HolderChainType, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
-struct DetermineOriginalArgumentsUncached {
+struct DetermineOriginalArgumentsUncachedLegacy {
     static constexpr size_t num_holders = HolderChainType::num_holders;
     static constexpr bool done = (CurrentIndex >= num_holders);
     
-    using type = typename DetermineOriginalArgumentsImpl<HolderChainType, Context, CurrentIndex, CurrentArgs, done, AccumulatedPairs...>::type;
+    using type = typename DetermineOriginalArgumentsImplLegacy<HolderChainType, Context, CurrentIndex, CurrentArgs, done, AccumulatedPairs...>::type;
 };
 
 // Cached entry point - ensures single instantiation per unique (HolderChainType, InitialArgs) pair
 template<typename HolderChainType, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
-struct DetermineOriginalArguments {
-    using type = typename DetermineOriginalArgumentsUncached<HolderChainType, Context, CurrentIndex, CurrentArgs, AccumulatedPairs...>::type;
+struct DetermineOriginalArgumentsLegacy {
+    using type = typename DetermineOriginalArgumentsUncachedLegacy<HolderChainType, Context, CurrentIndex, CurrentArgs, AccumulatedPairs...>::type;
 };
 
 // Helper to ensure result is wrapped in CudaTuple
@@ -519,7 +521,7 @@ struct ComputeHolderOutput<carry_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
 };
 
-// Specialization for READD: placeholder (real output computed in DetermineOriginalArgumentsHelper)
+// Specialization for READD: placeholder (real output computed in DetermineOriginalArgumentsHelperLegacy)
 template<uint32_t BlockSize, typename Context, typename... Args>
 struct ComputeHolderOutput<readd_holder<BlockSize>, Context, Args...> {
     using type = CudaTuple<Args...>;
@@ -707,7 +709,7 @@ struct ConcatTuples<CudaTuple<Ts1...>, CudaTuple<Ts2...>> {
 // Helper to process current holder (optimized - reduced nesting)
 // Tracks carried_type through the chain via Context
 template<typename HolderChain, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
-struct DetermineOriginalArgumentsHelper {
+struct DetermineOriginalArgumentsHelperLegacy {
     using current_holder = typename HolderChain::template holder_at<CurrentIndex>;
     
     static constexpr bool is_carry = current_holder::operation == operator_type::CARRY;
@@ -736,7 +738,7 @@ struct DetermineOriginalArgumentsHelper {
     
     using current_pair = TypePair<CurrentArgs, output_type, typename Context::carried_type>;
     
-    using type = typename DetermineOriginalArguments<HolderChain, NextContext, CurrentIndex + 1, output_type, AccumulatedPairs..., current_pair>::type;
+    using type = typename DetermineOriginalArgumentsLegacy<HolderChain, NextContext, CurrentIndex + 1, output_type, AccumulatedPairs..., current_pair>::type;
 };
 
 // Helper to extract input types for a specific index
@@ -745,7 +747,7 @@ struct GetInputTypesAt;
 
 template<typename... Pairs, size_t Index>
 struct GetInputTypesAt<CudaTuple<Pairs...>, Index> {
-    using pair = typename std::tuple_element<Index, std::tuple<Pairs...>>::type;
+    using pair = andes::pack_element_t<Index, Pairs...>;
     using type = typename pair::input;
 };
 
@@ -755,7 +757,7 @@ struct GetOutputTypesAt;
 
 template<typename... Pairs, size_t Index>
 struct GetOutputTypesAt<CudaTuple<Pairs...>, Index> {
-    using pair = typename std::tuple_element<Index, std::tuple<Pairs...>>::type;
+    using pair = andes::pack_element_t<Index, Pairs...>;
     using type = typename pair::output;
 };
 
@@ -765,8 +767,110 @@ struct GetCarriedTypeAt;
 
 template<typename... Pairs, size_t Index>
 struct GetCarriedTypeAt<CudaTuple<Pairs...>, Index> {
-    using pair = typename std::tuple_element<Index, std::tuple<Pairs...>>::type;
+    using pair = andes::pack_element_t<Index, Pairs...>;
     using type = typename pair::carried;
+};
+
+
+// ---------------------------------------------------------------------------
+// DetermineOriginalArguments: input/output TypePair for every holder of a chain.
+// The per-holder step is exactly DetermineOriginalArgumentsHelperLegacy's (output
+// type, CARRY/READD carried-type tracking), but the chain is walked as a chunked
+// left fold (lc::chunked_fold_t) instead of one nested instantiation per holder,
+// so arbitrarily long chains stay within the compiler's depth limits.
+// ---------------------------------------------------------------------------
+template<typename Context, typename CurrentArgs, typename... Pairs>
+struct DOAState {
+    using context = Context;
+    using args = CurrentArgs;
+    using pairs = CudaTuple<Pairs...>;
+};
+
+template<typename Context, typename Carried>
+struct DOANextContext : Context {
+    using carried_type = Carried;
+};
+
+template<typename State, typename Holder>
+struct DOAStep;
+
+template<typename Context, typename CurrentArgs, typename... Pairs, typename current_holder>
+struct DOAStep<DOAState<Context, CurrentArgs, Pairs...>, current_holder> {
+    static constexpr bool is_carry = current_holder::operation == operator_type::CARRY;
+    static constexpr bool is_readd = current_holder::operation == operator_type::READD;
+
+    using normal_output = typename ExtractArgs<CurrentArgs>::template apply<current_holder, Context>;
+    using readd_output = typename ConcatTuples<CurrentArgs, typename Context::carried_type>::type;
+    using output_type = std::conditional_t<is_readd, readd_output, normal_output>;
+
+    template<typename Holder, typename Args, typename = void>
+    struct GetCarryExtract { using type = typename Context::carried_type; };
+
+    template<typename L, bool A, size_t S, uint32_t BS, typename... As>
+    struct GetCarryExtract<lambda_holder<L, operator_type::CARRY, A, S, BS>, CudaTuple<As...>> {
+        using type = typename ExtractCarriedFromCarryHolder<L, A, S, BS, Context, As...>::type;
+    };
+
+    using next_carried = std::conditional_t<is_carry, typename GetCarryExtract<current_holder, CurrentArgs>::type,
+                         std::conditional_t<is_readd, CudaTuple<>, typename Context::carried_type>>;
+
+    using current_pair = TypePair<CurrentArgs, output_type, typename Context::carried_type>;
+    using type = DOAState<DOANextContext<Context, next_carried>, output_type, Pairs..., current_pair>;
+};
+
+// Constant-size fold state (context + current args). The pair list is NOT
+// accumulated through the fold (a growing pack makes N intermediate types of
+// size 1..N, O(N^2) template storage): the state at chunk boundaries is
+// memoized (recursion depth N / kFoldChunk), the state at any index is reached
+// by folding <= kFoldChunk steps from its boundary, and the pairs are built once.
+template<typename Context, typename CurrentArgs>
+struct DOAPos { using context = Context; using args = CurrentArgs; };
+
+template<typename Pos, typename Holder>
+struct DOAPosStep {
+    using full = DOAStep<DOAState<typename Pos::context, typename Pos::args>, Holder>;
+    using type = DOAPos<typename full::type::context, typename full::type::args>;
+};
+
+template<typename HolderChainType, typename Context, size_t CurrentIndex, typename CurrentArgs, typename... AccumulatedPairs>
+struct DetermineOriginalArguments {
+private:
+    template<typename HC> struct run;
+    template<typename... Hs> struct run<HolderChain<Hs...>> {
+        static constexpr size_t N = sizeof...(Hs);
+        static constexpr size_t B = CurrentIndex < N ? CurrentIndex : N;
+        static constexpr size_t C = lc::kFoldChunk;
+        template<size_t K> struct Boundary;
+        template<size_t K> struct BoundaryBase { using type = DOAPos<Context, CurrentArgs>; };
+        // state just before holder (B + K) for chunk-aligned K
+        template<size_t K> struct BoundarySel { using type = typename std::conditional_t<(K == 0), BoundaryBase<K>, Boundary<K>>::type; };
+        // chunk boundaries: k = m*C, memoized, depth k / C
+        template<size_t K> struct Boundary {
+            template<typename L> struct fold;
+            template<typename... Rs> struct fold<lc::list<Rs...>> {
+                using type = typename lc::fold_flat<DOAPosStep, typename BoundarySel<K - C>::type, Rs...>::type;
+            };
+            using type = typename fold<lc::slice_t<B + K - C, C, Hs...>>::type;
+        };
+        template<size_t K> struct At {
+            static constexpr size_t base = (K / C) * C;
+            template<typename L> struct fold;
+            template<typename... Rs> struct fold<lc::list<Rs...>> {
+                using type = typename lc::fold_flat<DOAPosStep, typename BoundarySel<base>::type, Rs...>::type;
+            };
+            using type = typename fold<lc::slice_t<B + base, K - base, Hs...>>::type;
+        };
+        template<size_t K> struct PairAt {
+            using pos = typename At<K>::type;
+            using type = typename DOAStep<DOAState<typename pos::context, typename pos::args>,
+                                          andes::pack_element_t<B + K, Hs...>>::current_pair;
+        };
+        template<size_t... K>
+        static CudaTuple<AccumulatedPairs..., typename PairAt<K>::type...> build(std::index_sequence<K...>);
+        using type = decltype(build(std::make_index_sequence<N - B>{}));
+    };
+public:
+    using type = typename run<HolderChainType>::type;
 };
 
 } // namespace andes

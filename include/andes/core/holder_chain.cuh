@@ -12,6 +12,7 @@
 #define ANDES_HOLDER_CHAIN_CUH
 
 #include <andes/utils/tuple.cuh>
+#include <andes/utils/pack_element.cuh>
 #include <tuple>
 
 namespace andes {
@@ -55,7 +56,7 @@ struct HolderChain {
      * @tparam Index Position in the chain (0-based)
      */
     template<size_t Index>
-    using holder_at = std::tuple_element_t<Index, std::tuple<Holders...>>;
+    using holder_at = andes::pack_element_t<Index, Holders...>;
     
     /**
      * @brief Construct a HolderChain from a tuple of holders

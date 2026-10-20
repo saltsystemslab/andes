@@ -11,6 +11,7 @@
 #define andes_ARG_PACK_CUH
 
 #include <cuda.h>
+#include <andes/utils/pack_element.cuh>
 #include <cuda_runtime_api.h>
 
 #include <type_traits>
@@ -157,14 +158,14 @@ struct ArgPackImpl<std::index_sequence<Is...>, Args...>
    */
   template <std::size_t I>
   __host__ __device__ auto& get() {
-    using RawT = typename std::tuple_element<I, std::tuple<Args...>>::type;
+    using RawT = andes::pack_element_t<I, Args...>;
     using StoredT = std::decay_t<RawT>;
     return static_cast<ArgHolder<I, StoredT>&>(*this).value;
   }
 
   template <std::size_t I>
   __host__ __device__ const auto& get() const {
-    using RawT = typename std::tuple_element<I, std::tuple<Args...>>::type;
+    using RawT = andes::pack_element_t<I, Args...>;
     using StoredT = std::decay_t<RawT>;
     return static_cast<const ArgHolder<I, StoredT>&>(*this).value;
   }
@@ -174,7 +175,7 @@ struct ArgPackImpl<std::index_sequence<Is...>, Args...>
    */
   template <std::size_t I>
   __host__ __device__ const auto& get_raw() const {
-    using RawT = typename std::tuple_element<I, std::tuple<Args...>>::type;
+    using RawT = andes::pack_element_t<I, Args...>;
     using StoredT = std::decay_t<RawT>;
     return static_cast<const ArgHolder<I, StoredT>&>(*this).value;
   }
@@ -184,7 +185,7 @@ struct ArgPackImpl<std::index_sequence<Is...>, Args...>
    */
   template <std::size_t I, typename U>
   __host__ __device__ void set(U&& value) {
-    using RawT = typename std::tuple_element<I, std::tuple<Args...>>::type;
+    using RawT = andes::pack_element_t<I, Args...>;
     using StoredT = std::decay_t<RawT>;
     static_cast<ArgHolder<I, StoredT>&>(*this).value = std::forward<U>(value);
   }
@@ -226,7 +227,7 @@ struct ArgPackImpl<std::index_sequence<Is...>, Args...>
  private:
   template <std::size_t I>
   __device__ bool is_arg_ready() const {
-    using RawT = typename std::tuple_element<I, std::tuple<Args...>>::type;
+    using RawT = andes::pack_element_t<I, Args...>;
     using StoredT = std::decay_t<RawT>;
     const auto& val = static_cast<const ArgHolder<I, StoredT>&>(*this).value;
     return resolve_ready(val);
@@ -390,7 +391,7 @@ struct ArgPack : ArgPackImpl<std::index_sequence_for<Args...>, Args...> {
   // Constrained variadic constructor - disabled for ArgPack types
   template <typename... Us, 
             typename = std::enable_if_t<sizeof...(Us) == sizeof...(Args) && 
-                                       !(sizeof...(Us) == 1 && std::is_same_v<std::decay_t<std::tuple_element_t<0, std::tuple<Us...>>>, ArgPack>)>>
+                                       !(sizeof...(Us) == 1 && std::is_same_v<std::decay_t<andes::pack_element_t<0, Us...>>, ArgPack>)>>
   __host__ __device__ ArgPack(Us&&... args) : Base(std::forward<Us>(args)...) {}
 
   /**

@@ -11,6 +11,9 @@
 #define ANDES_METADATA_SEGMENTS_CUH
 
 #include <andes/core/flow.cuh>
+#include <andes/utils/pack_element.cuh>
+#include <andes/utils/longchain_meta.cuh>
+#include <array>
 #include <andes/core/task.cuh>
 #include <andes/utils/tuple.cuh>
 
@@ -32,11 +35,53 @@ namespace andes {
 template<typename... Holders>
 struct SegmentChain;
 
+/// Segments close after every holder that needs metadata (REDUCE,
+/// DETERMINISTIC_REDUCE, AGGREGATE, DETERMINISTIC_AGGREGATE, AGGREGATE_BY_KEY,
+/// CLOSE, SET_TABLE_SIZE); a trailing open segment is kept. Segment bounds are
+/// computed by a constexpr loop and the segments built by index expansion, so
+/// instantiation depth is O(1) in the chain length (the previous head/tail
+/// recursion is kept as SegmentChainLegacy for the equivalence check).
+template<typename... Hs>
+struct SegmentChain {
+private:
+    static constexpr std::size_t N = sizeof...(Hs);
+    template<typename H>
+    static constexpr bool ends_segment() {
+        return H::operation == operator_type::REDUCE ||
+               H::operation == operator_type::DETERMINISTIC_REDUCE ||
+               H::operation == operator_type::AGGREGATE ||
+               H::operation == operator_type::DETERMINISTIC_AGGREGATE ||
+               H::operation == operator_type::AGGREGATE_BY_KEY ||
+               H::operation == operator_type::CLOSE ||
+               H::operation == operator_type::SET_TABLE_SIZE;
+    }
+    struct plan_t { std::array<std::size_t, N + 1> start{}; std::size_t count = 0; };
+    static constexpr plan_t plan = [] {
+        plan_t p{};
+        constexpr bool e[] = {ends_segment<Hs>()..., false};
+        for (std::size_t i = 0; i < N; ++i)
+            if (e[i] || i + 1 == N) { p.start[p.count + 1] = i + 1; ++p.count; }
+        return p;
+    }();
+    template<std::size_t S, std::size_t... J>
+    static HolderChain<andes::pack_element_t<plan.start[S] + J, Hs...>...> seg(std::index_sequence<J...>);
+    template<std::size_t S>
+    using seg_t = decltype(seg<S>(std::make_index_sequence<plan.start[S + 1] - plan.start[S]>{}));
+    template<std::size_t... S>
+    static HolderChain<seg_t<S>...> all(std::index_sequence<S...>);
+public:
+    using type = decltype(all(std::make_index_sequence<plan.count>{}));
+    static constexpr std::size_t count = plan.count;
+};
+
+template<typename... Holders>
+struct SegmentChainLegacy;
+
 /**
  * @brief Base case: empty chain has no segments
  */
 template<>
-struct SegmentChain<> {
+struct SegmentChainLegacy<> {
     using type = HolderChain<>;  ///< No segments
     static constexpr size_t count = 0;  ///< Zero segments
 };
@@ -47,7 +92,7 @@ struct SegmentChain<> {
  * @tparam H Holder type
  */
 template<typename H>
-struct SegmentChain<H> {
+struct SegmentChainLegacy<H> {
     using type = HolderChain<HolderChain<H>>;  ///< One segment with one holder
     static constexpr size_t count = 1;  ///< One segment
 };
@@ -60,7 +105,7 @@ struct SegmentChain<H> {
  * @tparam Rest Remaining holders
  */
 template<typename H1, typename H2, typename... Rest>
-struct SegmentChain<H1, H2, Rest...> {
+struct SegmentChainLegacy<H1, H2, Rest...> {
 private:
     /// Check if H1 ends a segment (REDUCE, DETERMINISTIC_REDUCE, AGGREGATE,
     /// DETERMINISTIC_AGGREGATE, AGGREGATE_BY_KEY, CLOSE, or SET_TABLE_SIZE)
@@ -73,7 +118,7 @@ private:
         H1::operation == operator_type::CLOSE ||
         H1::operation == operator_type::SET_TABLE_SIZE;
     
-    using rest_segments = typename SegmentChain<H2, Rest...>::type;
+    using rest_segments = typename SegmentChainLegacy<H2, Rest...>::type;
     
     /// Prepend H1 as its own segment if it ends a segment
     template<typename RestSegs>
@@ -109,8 +154,8 @@ public:
     >;
     
     static constexpr size_t count = h1_needs_meta ? 
-        1 + SegmentChain<H2, Rest...>::count : 
-        SegmentChain<H2, Rest...>::count;
+        1 + SegmentChainLegacy<H2, Rest...>::count : 
+        SegmentChainLegacy<H2, Rest...>::count;
 };
 
 // Helper to get segment count
@@ -122,24 +167,34 @@ struct GetSegmentCount<HolderChain<Holders...>> {
     static constexpr size_t value = SegmentChain<Holders...>::count;
 };
 
-// Helper to flatten segments back into a single holder chain (optimized)
+// Flatten segments back into a single holder chain: O(1)-depth concatenation
+// (FlattenSegmentsLegacy below is the previous linear recursion).
 template<typename Segments>
 struct FlattenSegments;
 
+template<typename... Segs>
+struct FlattenSegments<HolderChain<Segs...>> {
+    using type = typename ConcatHolderChains<Segs...>::type;
+};
+
+// Helper to flatten segments back into a single holder chain (optimized)
+template<typename Segments>
+struct FlattenSegmentsLegacy;
+
 template<>
-struct FlattenSegments<HolderChain<>> {
+struct FlattenSegmentsLegacy<HolderChain<>> {
     using type = HolderChain<>;
 };
 
 // Single segment
 template<typename... Holders>
-struct FlattenSegments<HolderChain<HolderChain<Holders...>>> {
+struct FlattenSegmentsLegacy<HolderChain<HolderChain<Holders...>>> {
     using type = HolderChain<Holders...>;
 };
 
 // Multiple segments - use binary recursion for O(log n) depth
 template<typename Seg1, typename Seg2, typename... RestSegs>
-struct FlattenSegments<HolderChain<Seg1, Seg2, RestSegs...>> {
+struct FlattenSegmentsLegacy<HolderChain<Seg1, Seg2, RestSegs...>> {
 private:
     // Flatten first two segments
     template<typename S1, typename S2>
@@ -154,7 +209,7 @@ private:
     
 public:
     // Recurse with merged segment
-    using type = typename FlattenSegments<HolderChain<merged, RestSegs...>>::type;
+    using type = typename FlattenSegmentsLegacy<HolderChain<merged, RestSegs...>>::type;
 };
 
 // Forward declaration
@@ -390,7 +445,7 @@ private:
     // segment (can't occur when SegmentInfo::value is true).
     static constexpr uint32_t segment_block_size =
         (sizeof...(Holders) > 0)
-            ? std::decay_t<std::tuple_element_t<0, std::tuple<Holders...>>>::block_size
+            ? std::decay_t<andes::pack_element_t<0, Holders...>>::block_size
             : 1u;
 
     // Helper to update holders - returns type not instance
@@ -403,10 +458,10 @@ private:
             std::conditional_t<
                 Is == sizeof...(Holders) - 1,  // Is this the last holder?
                 typename UpdateHolderMetadataSlot<
-                    std::tuple_element_t<Is, std::tuple<Holders...>>,
+                    andes::pack_element_t<Is, Holders...>,
                     SlotIndex
                 >::type,
-                std::tuple_element_t<Is, std::tuple<Holders...>>  // Keep unchanged
+                andes::pack_element_t<Is, Holders...>  // Keep unchanged
             >...
         >;
     };
@@ -470,25 +525,60 @@ public:
     static constexpr size_t next_slot = SlotIndex + (SegmentInfo::value ? 1 : 0);
 };
 
-// Transform all segments to add BUILD_METADATA where needed with slot tracking and source indices
+// Transform all segments to add BUILD_METADATA where needed, with slot tracking
+// and source indices. Slots and source indices are prefix sums computed by a
+// constexpr loop; the transformed segments are concatenated in O(1) depth
+// (AddMetadataToSegmentsWithSlotsLegacy below is the previous recursion).
 template<typename Segments, size_t CurrentSlot = 0, size_t CurrentSourceIndex = 0>
 struct AddMetadataToSegmentsWithSlots;
 
+template<typename... Segs, size_t CurrentSlot, size_t CurrentSourceIndex>
+struct AddMetadataToSegmentsWithSlots<HolderChain<Segs...>, CurrentSlot, CurrentSourceIndex> {
+private:
+    static constexpr std::size_t n = sizeof...(Segs);
+    static constexpr std::array<std::size_t, n + 1> slot = [] {
+        std::array<std::size_t, n + 1> a{};
+        constexpr bool need[] = {SegmentNeedsMetadata<Segs>::value..., false};
+        a[0] = CurrentSlot;
+        for (std::size_t k = 0; k < n; ++k) a[k + 1] = a[k] + (need[k] ? 1 : 0);
+        return a;
+    }();
+    static constexpr std::array<std::size_t, n + 1> base = [] {
+        std::array<std::size_t, n + 1> a{};
+        constexpr std::size_t sz[] = {Segs::num_holders..., 0};
+        a[0] = CurrentSourceIndex;
+        for (std::size_t k = 0; k < n; ++k) a[k + 1] = a[k] + sz[k];
+        return a;
+    }();
+    template<std::size_t K>
+    using seg_with = AddMetadataToSegmentWithSlot<andes::pack_element_t<K, Segs...>, slot[K],
+                                                  base[K] + andes::pack_element_t<K, Segs...>::num_holders - 1>;
+    template<std::size_t... K>
+    static typename ConcatHolderChains<typename seg_with<K>::type...>::type build(std::index_sequence<K...>);
+public:
+    using type = decltype(build(std::make_index_sequence<n>{}));
+    static constexpr size_t total_slots = slot[n];
+};
+
+// Transform all segments to add BUILD_METADATA where needed with slot tracking and source indices
+template<typename Segments, size_t CurrentSlot = 0, size_t CurrentSourceIndex = 0>
+struct AddMetadataToSegmentsWithSlotsLegacy;
+
 template<size_t CurrentSlot, size_t CurrentSourceIndex>
-struct AddMetadataToSegmentsWithSlots<HolderChain<>, CurrentSlot, CurrentSourceIndex> {
+struct AddMetadataToSegmentsWithSlotsLegacy<HolderChain<>, CurrentSlot, CurrentSourceIndex> {
     using type = HolderChain<>;
     static constexpr size_t total_slots = CurrentSlot;
 };
 
 template<typename FirstSeg, typename... RestSegs, size_t CurrentSlot, size_t CurrentSourceIndex>
-struct AddMetadataToSegmentsWithSlots<HolderChain<FirstSeg, RestSegs...>, CurrentSlot, CurrentSourceIndex> {
+struct AddMetadataToSegmentsWithSlotsLegacy<HolderChain<FirstSeg, RestSegs...>, CurrentSlot, CurrentSourceIndex> {
 private:
     // The source index for this segment is the index of its last holder (REDUCE/AGGREGATE) in the original flow
     static constexpr size_t segment_size = FirstSeg::num_holders;
     static constexpr size_t source_index_for_segment = CurrentSourceIndex + segment_size - 1;
     
     using first_with_slot = AddMetadataToSegmentWithSlot<FirstSeg, CurrentSlot, source_index_for_segment>;
-    using rest_with_slots = AddMetadataToSegmentsWithSlots<HolderChain<RestSegs...>, first_with_slot::next_slot, CurrentSourceIndex + segment_size>;
+    using rest_with_slots = AddMetadataToSegmentsWithSlotsLegacy<HolderChain<RestSegs...>, first_with_slot::next_slot, CurrentSourceIndex + segment_size>;
     
     // Helper to concatenate two HolderChains
     template<typename HC1, typename HC2>
@@ -514,6 +604,13 @@ struct ApplyMetadataInjectionToTuple<CudaTuple<Holders...>> {
 private:
     using Segments = typename SegmentChain<Holders...>::type;
     using InjectedChain = typename AddMetadataToSegmentsWithSlots<Segments>::type;
+#ifdef ANDES_LONGCHAIN_EQUIV_CHECK
+    static_assert(std::is_same_v<Segments, typename SegmentChainLegacy<Holders...>::type>, "SegmentChain mismatch");
+    static_assert(SegmentChain<Holders...>::count == SegmentChainLegacy<Holders...>::count, "SegmentChain count mismatch");
+    static_assert(std::is_same_v<InjectedChain, typename AddMetadataToSegmentsWithSlotsLegacy<Segments>::type>, "AddMetadataToSegmentsWithSlots mismatch");
+    static_assert(AddMetadataToSegmentsWithSlots<Segments>::total_slots == AddMetadataToSegmentsWithSlotsLegacy<Segments>::total_slots, "total_slots mismatch");
+    static_assert(std::is_same_v<typename FlattenSegments<Segments>::type, typename FlattenSegmentsLegacy<Segments>::type>, "FlattenSegments mismatch");
+#endif
     
     // Count FOR_EACH operations (they need metadata slots too)
     static constexpr size_t count_for_each = ((Holders::operation == operator_type::FOR_EACH ? 1 : 0) + ...);
@@ -559,17 +656,7 @@ public:
 
 // Helper to get type at index
 template<size_t Idx, typename... Ts>
-struct TypeAt;
-
-template<size_t Idx, typename T, typename... Rest>
-struct TypeAt<Idx, T, Rest...> {
-    using type = typename TypeAt<Idx - 1, Rest...>::type;
-};
-
-template<typename T, typename... Rest>
-struct TypeAt<0, T, Rest...> {
-    using type = T;
-};
+struct TypeAt { using type = andes::pack_element_t<Idx, Ts...>; };   // O(1) depth (was linear recursion)
 
 // Helper to check if holder has DimsFunctor_t
 template<typename H, typename = void>

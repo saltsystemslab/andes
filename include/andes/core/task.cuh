@@ -1690,7 +1690,33 @@ struct FlowTask : public GpuTaskBase {
             }
             ANDES_STATS_INC(stats_cdp_launches);
 
-            if (next) executor->defer(next);
+            if (next) {
+#if ANDES_CLOSE_DIRECT_SUBMIT
+                // The holder-queue drain would submit `next` once ready() holds
+                // and no input is skipped. With no reducer, ready() depends only
+                // on DeviceFuture inputs, and resolved/skipped are monotonic —
+                // so if both already hold here, the drain's decision is fixed
+                // and parking `next` costs a whole extra round for nothing.
+                // Submitting to `round` makes it run next round, after this
+                // round's grid tree (incl. the close kernel writing close_dest)
+                // has completed — the same ordering every for_each child uses.
+                // reducer_ptr here is this stage's own CloseMetadata (built by
+                // the injected BUILD_METADATA of this TaskPath); only SUBFLOW /
+                // DEVICE_SUBFLOW ever raise pending_defers, and only on the
+                // running task's own reducer. With neither op anywhere in the
+                // path, pending_defers cannot rise after this point.
+                using lc_chain = typename ConvertTupleToHolderChain<
+                    typename std::remove_reference_t<TaskPathType>::injected_chain_type>::type;
+                constexpr bool path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                    return ((lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                             lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+                }(std::make_index_sequence<lc_chain::num_holders>{});
+                if (!path_has_subflow && next->ready() && !next->any_input_skipped())
+                    executor->submit(next, round);
+                else
+#endif
+                    executor->defer(next);
+            }
         }
         } // end if constexpr (has_executor)
     }
@@ -3691,6 +3717,33 @@ public:
 
                     andes_assert(ctx.executor != nullptr, "executor is null before submit in for_each! TaskIndex=", TaskIndex, " this=", (void*)this, " task_path_ptr=", (void*)task_path_ptr, "\n");
 
+#if ANDES_INLINE_SPAWN_LAUNCH
+                    // A typed child would be dispatched next round by the
+                    // controller's one-task path, i.e. launch_custom_kernel with
+                    // these exact arguments. Doing it now saves that round. The
+                    // kernel copies everything it needs (kargs by value), so the
+                    // task object is dead once the launch returns — the controller
+                    // path likewise frees it concurrently with the kernel. Only
+                    // plain spawns qualify: no det views / embedded storage.
+                    bool launched_inline = false;
+                    if constexpr (!has_downstream_det_reduce && !has_downstream_det_aggregate) {
+                        if (embedded_next_task_mem == nullptr && total_size != 0 &&
+                            next_task->fast_reduce && ANDES_TASK_DIRECT_DISPATCH(next_task) &&
+                            ctx.executor->try_take_inline_launch(ctx.round)) {
+                            using exec_t = std::remove_reference_t<decltype(*ctx.executor)>;
+                            uint32_t bs = next_task->block_size;
+                            uint32_t tpb = exec_t::ExecutorBlockSize / bs;
+                            if (tpb == 0) tpb = 1;
+                            uint64_t blocks_needed = (total_size + tpb - 1) / tpb;
+                            next_task->launch_custom_kernel((void*)ctx.executor, ctx.round, total_size,
+                                                            (uint32_t)blocks_needed, ctx.executor->smem_bytes);
+                            { auto* executor = ctx.executor; ANDES_STATS_INC(stats_cdp_launches); (void)executor; }
+                            andes::global_free(next_task);
+                            launched_inline = true;
+                        }
+                    }
+                    if (!launched_inline)
+#endif
                     // Submit the task to next round so it gets executed
                     ctx.executor->submit(next_task, ctx.round);
                     }  // end if (ctx.block_id == 0): spawn once per logical task

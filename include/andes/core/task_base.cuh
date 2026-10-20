@@ -44,6 +44,32 @@
 #ifndef ANDES_FUSION
 #define ANDES_FUSION 1
 #endif
+// Round-hop removal for chains of typed stages (see task.cuh):
+//   ANDES_CLOSE_DIRECT_SUBMIT — a typed CLOSE's continuation whose readiness is
+//     already decided (no reducer, every input resolved, none skipped) is
+//     submitted straight to the next round instead of parking in the holder
+//     queue for an extra drain round. Exactly the decision the drain would make.
+//   ANDES_INLINE_SPAWN_LAUNCH — a FOR_EACH whose spawned child is a typed
+//     (fast_reduce) task launches that child's kernel in the current round,
+//     exactly as the controller's one-task path would one round later.
+//     Bounded by ANDES_INLINE_SPAWN_BUDGET launches per round.
+#ifndef ANDES_CLOSE_DIRECT_SUBMIT
+#define ANDES_CLOSE_DIRECT_SUBMIT 1
+#endif
+#ifndef ANDES_INLINE_SPAWN_LAUNCH
+#define ANDES_INLINE_SPAWN_LAUNCH 1
+#endif
+#ifndef ANDES_INLINE_SPAWN_BUDGET
+#define ANDES_INLINE_SPAWN_BUDGET 32
+#endif
+//   ANDES_INLINE_CLEAN_MAX — the controller frees a drained queue of at most
+//     this many tasks itself (free each task, then reset the pool blocks — the
+//     same order clean_tasks_kernel -> reset_blocks_kernel enforce with a kernel
+//     boundary) instead of launching that two-kernel chain, which otherwise sits
+//     on every small round's critical path. 0 disables.
+#ifndef ANDES_INLINE_CLEAN_MAX
+#define ANDES_INLINE_CLEAN_MAX 1
+#endif
 // Executor dispatch gate: may this task be launched as its own specialised kernel
 // (typed fast kernel or devirtualized run_direct kernel)? With ANDES_DEVIRT=0 only
 // the typed reduce kernel (governed by ANDES_FAST_REDUCE) keeps that path.

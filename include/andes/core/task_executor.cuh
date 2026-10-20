@@ -5,6 +5,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <chrono>
+#include <andes/core/task_base.cuh>
 #include <andes/core/task_queue.cuh>
 #include <andes/core/multi_queue.cuh>
 #include <andes/core/submission_handle.cuh>
@@ -557,6 +558,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
     live_kernel_launches = 0;
     round_start_clock = clock64();
+    if (threadIdx.x == 0 && blockIdx.x == 0) executor->inline_launch_used[round % 3] = 0u;
 #ifdef ANDES_STATS
     round_task_count = 0;
 #endif
@@ -729,8 +731,28 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             if (free_grid > max_b) free_grid = max_b;
             if (free_grid == 0)    free_grid = 1;
 
+#if ANDES_INLINE_CLEAN_MAX > 0
+            if (n_tasks_in_queue <= ANDES_INLINE_CLEAN_MAX) {
+                // Same two phases as clean_tasks_kernel -> reset_blocks_kernel,
+                // sequenced by this one thread: every read_task() completes
+                // before any block_base is nulled. This queue was dispatched last
+                // round, so all of its kernels have finished.
+                for (uint64_t task_id = 0; task_id < n_tasks_in_queue; task_id++) {
+                    auto task = executor->get_reset_task(round, queue_id, task_id);
+                    andes_assert(task != nullptr, "inline clean: get_reset_task returned nullptr (round=", round,
+                                 ", queue_id=", queue_id, ", task_id=", task_id, ")\n");
+                    if (!task->is_embedded) andes::global_free(task);
+                }
+                __threadfence();
+                for (uint64_t block_id = 0; block_id < n_blocks; block_id++)
+                    executor->queue_reset_block(round, queue_id, block_id);
+                __threadfence();
+            } else
+#endif
+            {
             clean_tasks_kernel<Executor><<<free_grid, Executor::ExecutorBlockSize, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
             ANDES_STATS_INC(stats_cdp_launches);
+            }
 
         }
 
@@ -858,6 +880,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
                 executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
 
             } else {
+                for (int i = 0; i < 3; i++) executor->inline_launch_used[i] = Executor::INLINE_LAUNCH_CLOSED;
                 andes_assert(executor->verify_clean(), "Cleanup check failed to start\n");
             }
 
@@ -945,6 +968,17 @@ public:
     unsigned long long auto_floor_clock;
     unsigned int       auto_saturated;
     unsigned int       auto_round;
+
+    // Inline-launch budget (ANDES_INLINE_SPAWN_LAUNCH). A FOR_EACH whose child
+    // is a typed (fast_reduce) task may launch that child's kernel directly in
+    // the current round instead of queueing it for the next one. The budget
+    // bounds how many such device launches one round can issue (so a wide
+    // frontier of spawning tasks cannot flood the CDP pending-launch pool —
+    // anything past the budget takes the normal queued path). Slot round%3 is
+    // opened (zeroed) by the controller at the start of round `round` and every
+    // slot is closed outside launch_tasks, so spawns run outside the executor
+    // (e.g. inline Group 0 in submit_with_future_kernel) always queue.
+    unsigned int       inline_launch_used[3];
 
 #ifdef ANDES_STATS
     unsigned long long stats_cdp_launches;
@@ -1191,6 +1225,7 @@ public:
         }
 
         host_version->n_queues = ext_n_queues;
+        for (int i = 0; i < 3; i++) host_version->inline_launch_used[i] = INLINE_LAUNCH_CLOSED;
 
         host_version->smem_bytes = ext_smem_bytes;
 
@@ -1596,6 +1631,13 @@ public:
         uint64_t total_threads = (uint64_t)task->n_threads_in_task * task->block_size;
         queues[submission_queue].enqueue(task, total_threads);
 
+    }
+
+
+    static constexpr unsigned int INLINE_LAUNCH_CLOSED = 0x40000000u;
+
+    __device__ bool try_take_inline_launch(uint32_t round){
+        return atomicAdd(&inline_launch_used[round % 3], 1u) < (unsigned int)ANDES_INLINE_SPAWN_BUDGET;
     }
 
     //place into defer queue.

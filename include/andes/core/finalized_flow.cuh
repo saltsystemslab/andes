@@ -11,6 +11,7 @@
 #ifndef andes_FINALIZED_FLOW_CUH
 #define andes_FINALIZED_FLOW_CUH
 
+#include <andes/utils/flow_profile.cuh>
 #include <andes/utils/longchain_meta.cuh>
 #include <memory>
 #include <cuda_runtime.h>
@@ -845,6 +846,7 @@ __global__ void submit_with_future_kernel(
     ArgPackType initial_args,
     FutureType* future
 ) {
+    ANDES_FPROF_SUBMIT_SPAN();
     // Extract initial args types as CudaTuple, unwrapping DeviceFuture pointers
     using RawArgsTuple = typename ArgPackType::as_tuple_type;
     using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
@@ -1090,6 +1092,7 @@ public:
 private:
     template<typename... ResultTypes, typename... Args>
     auto submit_with_result_type_impl(Args&&... args) {
+        ANDES_FPROF_SUBMIT();
         // Store input handles in singleton to keep their device futures alive
         (store_if_handle(args), ...);
 
@@ -1291,6 +1294,7 @@ public:
     // Submit without future (fire-and-forget)
     template<typename... Args>
     void submit(Args... args) {
+        ANDES_FPROF_SUBMIT();
         (store_if_handle(args), ...);
 #ifdef ANDES_STATS
         andes::stats_detail::register_flow_groups_for_stats<FlowType, ExecutorType>();
@@ -1349,6 +1353,7 @@ public:
     // Submit with future for result retrieval
     template<typename... ResultTypes, typename... Args>
     SubmissionHandle<ResultTypes...> submit_with_result(Args... args) {
+        ANDES_FPROF_SUBMIT();
         SubmissionHandle<ResultTypes...> handle;
         auto initial_args = make_arg_pack(args...);
         static_assert(!TaskPathType::first_group_inline_safe ||

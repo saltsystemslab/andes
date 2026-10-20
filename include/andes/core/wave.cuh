@@ -16,6 +16,7 @@
 #ifndef ANDES_WAVE_CUH
 #define ANDES_WAVE_CUH
 
+#include <andes/utils/flow_profile.cuh>
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <andes/utils/arg_pack.cuh>
@@ -411,6 +412,7 @@ __global__ void wave_static_kernel(
     uint32_t n_blocks_launched,
     bool is_batch_tail
 ) {
+    ANDES_FPROF_SPAN(C_WAVE);
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], control->smem_bytes);
     constexpr uint32_t bs = BlockSize;
@@ -452,6 +454,7 @@ __global__ void wave_kernel(
     uint32_t n_logical_tasks,
     uint32_t n_blocks_launched
 ) {
+    ANDES_FPROF_SPAN(C_WAVE);
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], control->smem_bytes);
 

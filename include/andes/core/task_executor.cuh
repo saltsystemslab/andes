@@ -2,6 +2,7 @@
 #ifndef ANDES_TASK_EXECUTOR
 #define ANDES_TASK_EXECUTOR
 
+#include <andes/utils/flow_profile.cuh>
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <chrono>
@@ -90,6 +91,7 @@ namespace {
 // Handles task execution.
 template <typename Executor>
 __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t queue_threads_per_task, uint64_t n_tasks, uint32_t smem_bytes){
+    ANDES_FPROF_SPAN(C_PROC);
 
     //printf("Entering task processor\n");
 
@@ -164,6 +166,7 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
 //        __threadfence, which would race read-vs-null across blocks).
 template <typename Executor>
 __global__ void reset_blocks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t n_blocks){
+    ANDES_FPROF_SPAN(C_RESET);
 
     __threadfence();
 
@@ -180,6 +183,7 @@ __global__ void reset_blocks_kernel(Executor * executor, uint32_t round, uint32_
 //clear tasks - memory needs to be wiped before next kernel reset.
 template <typename Executor>
 __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t n_blocks, uint64_t n_tasks){
+    ANDES_FPROF_SPAN(C_CLEAN);
 
     __threadfence();
 
@@ -232,6 +236,7 @@ __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t
 // when end-of-chain and decrements parent_reducer) and frees the task.
 template <typename Executor>
 __global__ void close_holder_queue(Executor* executor, uint64_t n_tasks, uint64_t n_blocks, uint32_t round){
+    ANDES_FPROF_SPAN(C_HDRAIN);
     __threadfence();
     uint64_t tid = gpu_error::get_tid();
     if (tid >= n_tasks) return;
@@ -251,6 +256,7 @@ __global__ void close_holder_queue(Executor* executor, uint64_t n_tasks, uint64_
 
 template <typename Executor>
 __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t active_queue_n_blocks, uint32_t active_queue, uint32_t round){
+    ANDES_FPROF_SPAN(C_HDRAIN);
 
     __threadfence();
 
@@ -295,6 +301,7 @@ __global__ void swap_and_drain_holder_queues(Executor * executor, uint64_t activ
 // 3) defer to the next iteration of the holder (still pending).
 template <typename Executor>
 __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
+    ANDES_FPROF_SPAN(C_HDRAIN);
 
     __threadfence();
 
@@ -332,6 +339,7 @@ __global__ void drain_holder_queue(Executor * executor, uint64_t active_queue_n_
 
 template <typename Executor>
 __global__ void swap_and_drain_free_queues(Executor * executor, uint64_t active_queue_n_blocks, uint32_t active_queue, uint32_t round){
+    ANDES_FPROF_SPAN(C_FDRAIN);
 
     __threadfence();
 
@@ -375,6 +383,7 @@ __global__ void swap_and_drain_free_queues(Executor * executor, uint64_t active_
 // safely past R+1).
 template <typename Executor>
 __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_tasks, uint64_t active_queue_n_blocks, uint32_t round){
+    ANDES_FPROF_SPAN(C_FDRAIN);
 
     __threadfence();
 
@@ -432,6 +441,7 @@ __global__ void drain_free_queue(Executor * executor, uint64_t active_queue_n_ta
 template <typename Executor>
 __global__ void process_tasks_kernel_single(Executor* executor, uint32_t round, uint32_t queue_id,
                                              uint32_t smem_bytes, uint64_t task_id) {
+    ANDES_FPROF_SPAN(C_PROC);
     extern __shared__ uint32_t smem[];
     auto allocator = executor->init_allocator(&smem[0], smem_bytes);
     __threadfence();
@@ -469,6 +479,7 @@ __global__ void process_tasks_kernel_single(Executor* executor, uint32_t round, 
 // Task pointer passed directly to avoid queue re-derivation.
 template <typename Executor>
 __global__ void process_single_task_kernel(Executor * executor, GpuTaskBase* task, GpuTaskBase::run_fn_t run_fn, uint32_t round, uint64_t n_logical_tasks, uint32_t smem_bytes, uint32_t bs, uint32_t n_blocks_launched){
+    ANDES_FPROF_SPAN(C_PROC);
 
     extern __shared__ uint32_t smem[];
 
@@ -504,6 +515,7 @@ template <typename Executor>
 __global__ void dispatch_large_tasks_kernel(Executor* executor, uint32_t round, uint32_t queue_id,
                                              uint64_t task_offset, uint64_t total_tasks,
                                              uint64_t queue_threads_per_task) {
+    ANDES_FPROF_SPAN(C_DISP);
     if (threadIdx.x != 0) return;
 
     uint64_t batch_end = task_offset + ANDES_LARGE_TASK_DISPATCH_BATCH;
@@ -565,6 +577,13 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
     live_kernel_launches = 0;
     round_start_clock = clock64();
+#ifdef ANDES_FLOW_PROFILE
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        ::andes::fprof::cur_round = round; atomicMax(&::andes::fprof::max_round, round);
+        ::andes::fprof::ev(::andes::fprof::CTRL_BEG, round, 0, 0, ::andes::fprof::now());
+    }
+    __syncthreads();
+#endif
     if (threadIdx.x == 0 && blockIdx.x == 0) executor->inline_launch_used[round % 3] = 0u;
 #ifdef ANDES_STATS
     round_task_count = 0;
@@ -620,6 +639,9 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     if (task_type == 0){
 
         uint64_t n_tasks_in_round = executor->get_n_live_tasks(round, queue_id);
+#ifdef ANDES_FLOW_PROFILE
+        if (n_tasks_in_round) atomicAdd(&::andes::fprof::r_tasks[round % ::andes::fprof::RMAX], (unsigned long long)n_tasks_in_round);
+#endif
 
 #ifdef ANDES_STATS
         if (n_tasks_in_round > 0) {
@@ -842,7 +864,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         // perf flake was traced to tree-0 32 KB-class exhaustion despite
         // the global pool having headroom — fixed by the stride-1 Phase 3
         // change in e1d6257, which halved per-AggNode slot memory).
-        auto* alloc = andes::global_gallatin_singleton::instance();
+        auto* alloc = ANDES_STATS_SEGMENTS ? andes::global_gallatin_singleton::instance() : nullptr;
         if (alloc != nullptr) {
             uint64_t n_segs = alloc->table->num_segments;
             uint64_t active = 0;
@@ -866,6 +888,9 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     __syncthreads();
 #endif
 
+#ifdef ANDES_FLOW_PROFILE
+    if (tid == 0) ::andes::fprof::ev(::andes::fprof::CTRL_END, round, 0, 0, ::andes::fprof::now());
+#endif
     if (tid == 0){
 
         if (live_kernel_launches){
@@ -1257,6 +1282,9 @@ public:
             host_version->queues[i].populate_internally(ext_n_queues, tasks_per_queue, host_version->memory_pool);
         }
 
+#ifdef ANDES_FLOW_PROFILE
+        ::andes::fprof::init_once();
+#endif
         host_version->n_queues = ext_n_queues;
         for (int i = 0; i < 3; i++) host_version->inline_launch_used[i] = INLINE_LAUNCH_CLOSED;
 
@@ -1402,7 +1430,8 @@ public:
             // non-zero count, to keep output compact). Trees with no segments
             // assigned are skipped — common in flows that only stress a few
             // size classes.
-            printf("\n  Per-round gallatin segments by tree_id:\n");
+            if (!ANDES_STATS_SEGMENTS) printf("\n  (gallatin segment counts disabled: build with -DANDES_STATS_SEGMENTS=1)\n");
+            else printf("\n  Per-round gallatin segments by tree_id:\n");
             for (int t = 0; t < my_type::STATS_MAX_TREES; ++t) {
                 unsigned long long any = 0;
                 for (uint32_t i = 0; i < n_rounds; ++i) {
@@ -1676,7 +1705,11 @@ public:
     }
 
     //place into defer queue.
-    __device__ void defer(Task task){
+    __device__ void defer(Task task, const char* fp_file = __builtin_FILE(), int fp_line = __builtin_LINE()){
+#ifdef ANDES_FLOW_PROFILE
+        if (::andes::fprof::in_launch()) { ::andes::fprof::count(::andes::fprof::K_DEFER); ::andes::fprof::site_add(::andes::fprof::defer_sites, fp_file, fp_line, 0); }
+#endif
+        (void)fp_file; (void)fp_line;
 
         holder_queue.enqueue_to_active_queue(task);
 
@@ -1773,9 +1806,16 @@ public:
     //for now, implicitly blocking
     //launching in 0 is always safe and fun.
     __host__ void launch_tasks(){
+#ifdef ANDES_FLOW_PROFILE
+        ::andes::fprof::init_once();
+        auto _fp_t0 = std::chrono::steady_clock::now();
+#endif
         executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
 
         cudaDeviceSynchronize();
+#ifdef ANDES_FLOW_PROFILE
+        double _fp_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - _fp_t0).count();
+#endif
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
             printf("Executor launch error: %s\n", cudaGetErrorString(err));
@@ -1791,8 +1831,11 @@ public:
         ActiveHandleManager::instance().clear();
 
 #ifdef ANDES_STATS
-        print_stats(this);
+        if (!::andes::fprof::quiet()) print_stats(this);
         reset_stats(this);
+#endif
+#ifdef ANDES_FLOW_PROFILE
+        ::andes::fprof::after_launch(_fp_us);
 #endif
     }
 

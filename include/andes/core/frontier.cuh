@@ -22,6 +22,7 @@
 #ifndef ANDES_FRONTIER_CUH
 #define ANDES_FRONTIER_CUH
 
+#include <andes/utils/flow_profile.cuh>
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <andes/utils/arg_pack.cuh>
@@ -246,6 +247,7 @@ __global__ void frontier_controller(
     Lambda func,
     FrontierControlBlock<ArgPackType>* control
 ) {
+    ANDES_FPROF_SPAN(C_FRONT);
     uint32_t active = control->active;
     uint32_t next_idx = active ^ 1;
 
@@ -297,6 +299,7 @@ __global__ void frontier_kernel(
     FrontierControlBlock<ArgPackType>* control,
     uint32_t n_entries
 ) {
+    ANDES_FPROF_SPAN(C_FRONT);
     extern __shared__ uint32_t smem[];
     auto allocator = smem_allocator(&smem[0], control->smem_bytes);
 

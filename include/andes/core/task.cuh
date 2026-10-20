@@ -8,6 +8,7 @@
  */
 
 #ifndef andes_TASK_CUH
+#include <andes/utils/flow_profile.cuh>
 #include <andes/utils/andes_assert.cuh>
 #include <andes/utils/pack_element.cuh>
 #define andes_TASK_CUH
@@ -1266,6 +1267,7 @@ __global__ void __launch_bounds__(KArgs::block_size == 1u ? ExecutorType::Execut
 __global__ void
 #endif
 typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
+    ANDES_FPROF_SPAN(C_TYPED);
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, ExecutorType>;
 
@@ -1328,6 +1330,7 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
 // mapping (close-forward still "logical task 0, rank 0 wins").
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
+    ANDES_FPROF_SPAN(C_TYPED);
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, ExecutorType>;
 
@@ -1357,6 +1360,7 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
 
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, uint32_t n_blocks_launched) {
+    ANDES_FPROF_SPAN(C_TYPED);
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t N_HOLDERS = HCT::num_holders;
     using reducer_wrapper_type = typename HCT::template holder_at<N_HOLDERS - 1>::lambda_type;
@@ -1689,6 +1693,7 @@ struct FlowTask : public GpuTaskBase {
 #endif
             }
             ANDES_STATS_INC(stats_cdp_launches);
+            ANDES_FPROF_COUNT(K_TYPED_LAUNCH);
 
             if (next) {
 #if ANDES_CLOSE_DIRECT_SUBMIT
@@ -1712,7 +1717,7 @@ struct FlowTask : public GpuTaskBase {
                              lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
                 }(std::make_index_sequence<lc_chain::num_holders>{});
                 if (!path_has_subflow && next->ready() && !next->any_input_skipped())
-                    executor->submit(next, round);
+                    { executor->submit(next, round); ANDES_FPROF_COUNT(K_DIRECT_SUBMIT); }
                 else
 #endif
                     executor->defer(next);
@@ -3739,7 +3744,7 @@ public:
                                                             (uint32_t)blocks_needed, ctx.executor->smem_bytes);
                             { auto* executor = ctx.executor; ANDES_STATS_INC(stats_cdp_launches); (void)executor; }
                             andes::global_free(next_task);
-                            launched_inline = true;
+                            launched_inline = true; ANDES_FPROF_COUNT(K_INLINE_LAUNCH);
                         }
                     }
                     if (!launched_inline)

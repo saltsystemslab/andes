@@ -32,6 +32,7 @@
 // Canonical [[noreturn]] device trap — used by the poison/tracker abort paths
 // below (both the buddy and gallatin branches). Included before the #ifdef split
 // so it's visible regardless of allocator backend.
+#include <andes/utils/flow_profile.cuh>
 #include <andes/utils/device_trap.cuh>
 
 #ifdef ANDES_USE_BUDDY_ALLOCATOR
@@ -579,7 +580,14 @@ __device__ inline void* global_malloc(uint64_t num_bytes,
 #ifdef ANDES_POISON
   void* p = _andes_poison_malloc_on(global_gallatin_singleton::instance(), num_bytes);
 #else
+#ifdef ANDES_FLOW_PROFILE
+  bool _fp_s = ::andes::fprof::in_submit(); bool _fp = _fp_s || ::andes::fprof::single_round(); unsigned long long _fp_t0 = _fp ? ::andes::fprof::now() : 0;
+#endif
   void* p = _andes_raw_malloc(num_bytes);
+#ifdef ANDES_FLOW_PROFILE
+  if (_fp) { unsigned long long _dt = ::andes::fprof::now() - _fp_t0; uint32_t _r = ::andes::fprof::rr() % ::andes::fprof::RMAX;
+    atomicAdd(&::andes::fprof::r_mal_ns[_r], _dt); atomicAdd(&::andes::fprof::r_mal_n[_r], 1ULL); ::andes::fprof::site_add(::andes::fprof::malloc_sites, file, line, _dt); if (_fp_s) { atomicAdd(&::andes::fprof::sub_mal_ns, _dt); atomicAdd(&::andes::fprof::sub_mal_n, 1ULL); } }
+#endif
 #endif
 #ifdef ANDES_TRACK_ALLOCS
   track_alloc(p, num_bytes, file, line);
@@ -607,7 +615,14 @@ __device__ inline void global_free(void* ptr,
 #ifdef ANDES_POISON
   _andes_poison_free_on(global_gallatin_singleton::instance(), ptr);
 #else
+#ifdef ANDES_FLOW_PROFILE
+  bool _fp_s = ::andes::fprof::in_submit(); bool _fp = _fp_s || ::andes::fprof::single_round(); unsigned long long _fp_t0 = _fp ? ::andes::fprof::now() : 0;
+#endif
   _andes_raw_free(ptr);
+#ifdef ANDES_FLOW_PROFILE
+  if (_fp) { unsigned long long _dt = ::andes::fprof::now() - _fp_t0; uint32_t _r = ::andes::fprof::rr() % ::andes::fprof::RMAX;
+    atomicAdd(&::andes::fprof::r_free_ns[_r], _dt); atomicAdd(&::andes::fprof::r_free_n[_r], 1ULL); }
+#endif
 #endif
 }
 

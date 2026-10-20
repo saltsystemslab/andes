@@ -13,7 +13,14 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
-#include <gpu_error/log.cuh>
+// gpu_error/log.cuh is NOT included: Andes never uses the device log, and its
+// non-template host helpers instantiate ~12k PTX lines of log-vector kernels
+// in every translation unit. Include only what Andes uses from that chain.
+#include <gallatin/allocators/alloc_utils.cuh>
+#include <gallatin/allocators/global_allocator.cuh>
+#include <gpu_error/global_alloc_singleton.cuh>
+#include <gpu_error/gpu_singleton.cuh>
+#include <string>
 #include <andes/utils/andes_assert.cuh>
 #include <andes/utils/device_trap.cuh>
 

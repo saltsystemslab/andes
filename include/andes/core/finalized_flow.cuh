@@ -1019,6 +1019,7 @@ template<typename FlowType, typename ExecutorType, uint32_t DeclaredSmem>
 class FinalizedFlowWithResult {
     FlowType flow;
     ExecutorType* executor;
+    TaskPath<FlowType, ExecutorType>* d_task_path;
 
 public:
     using flow_type = FlowType;
@@ -1028,7 +1029,15 @@ public:
     using task_path_type = TaskPath<FlowType, ExecutorType, DeclaredSmem>;
     using fused_groups_type = typename task_path_type::fused_groups_type;
     
-    FinalizedFlowWithResult(FlowType f, ExecutorType* exec) : flow(f), executor(exec) {}
+    // The device TaskPath is built once here (outside any timed region) and
+    // reused by every submit, like FinalizedFlow's. It is immutable after
+    // construction (per-submission state — args, output future — travels with
+    // the submit kernel), so concurrent submissions before one launch_tasks()
+    // share it safely. Host-built TaskPaths are not in the framework registry,
+    // so a later finalize()'s drain cannot free it.
+    FinalizedFlowWithResult(FlowType f, ExecutorType* exec)
+        : flow(f), executor(exec),
+          d_task_path(TaskPath<FlowType, ExecutorType>::copy_to_device(flow)) {}
 
     /// Wrap this finalized flow with a cudaEvent timer. The returned object
     /// has its own `.submit(...)` that records the start event, delegates to
@@ -1044,6 +1053,9 @@ public:
     __host__ auto create_device_taskpath() {
         return task_path_type::copy_to_device(flow);
     }
+
+    // The TaskPath built at construction (reused by every submit).
+    __host__ TaskPath<FlowType, ExecutorType>* device_taskpath() const { return d_task_path; }
     
     // Submit with future for result retrieval - deduces result types from actual arguments
     template<typename... Args>
@@ -1081,9 +1093,9 @@ private:
         // Store input handles in singleton to keep their device futures alive
         (store_if_handle(args), ...);
 
-        // Copy flow to device (without FinishFuture - we'll pass future directly)
+        // Device TaskPath built once at finalize() (see constructor).
         using FinalTaskPathType = TaskPath<FlowType, ExecutorType>;
-        FinalTaskPathType* d_final_path = FinalTaskPathType::copy_to_device(flow);
+        FinalTaskPathType* d_final_path = d_task_path;
 
         // Create handle for output
         SubmissionHandle<ResultTypes...> handle;
@@ -1115,7 +1127,9 @@ private:
             initial_args,
             handle.get_device_future()
         );
-        cudaDeviceSynchronize();
+        // No cudaDeviceSynchronize: like FinalizedFlow::submit, the seed kernel
+        // and launch_tasks()' controller are ordered on the default stream, and
+        // reading the result (handle.get()) synchronizes on its own.
 
         return handle;
     }

@@ -122,7 +122,12 @@ __global__ void allocate_and_construct_taskpath_kernel(TaskPathType** out_ptr, I
         void* mem = andes::global_malloc(sizeof(TaskPathType));
         if (mem != nullptr) {
             *out_ptr = new(mem) TaskPathType(injected);
-            andes::register_framework_alloc(mem);
+            // Not registered with the framework registry: host-built TaskPaths
+            // belong to their FinalizedFlow*/parent and must survive later
+            // finalize()s (copy_to_device drains the registry, which would free
+            // every earlier flow's TaskPath while it is still in use). They live
+            // until the allocator is torn down. Runtime (device-side) TaskPaths
+            // and futures stay registered and are reclaimed by the drain.
         } else {
             *out_ptr = nullptr;
         }
@@ -1090,7 +1095,7 @@ private:
             if constexpr (requires { holder.subflow; }) {
                 // Original subflow_holder - transform it
                 auto finalized = holder.subflow.finalize_with_result();
-                auto* taskpath_ptr = finalized.create_device_taskpath();
+                auto* taskpath_ptr = finalized.device_taskpath();   // built once by finalize_with_result()
                 using TaskPathType = std::remove_pointer_t<decltype(taskpath_ptr)>;
                 return subflow_holder_with_taskpath<TaskPathType>{taskpath_ptr};
             } else {

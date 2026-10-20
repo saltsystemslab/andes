@@ -1202,6 +1202,32 @@ public:
     /// Entry point for the fluent builder: `Executor::builder().max_threads_per_task(1024)....build()`.
     __host__ static Builder builder() { return Builder{}; }
 
+    // Force-load the executor's kernels at build time. Under CUDA lazy module
+    // loading (the default since 12.x) each kernel is loaded on its first launch,
+    // so the first launch_tasks() otherwise pays ~0.6 ms of module loading on the
+    // critical path (measured d4067: submit -> controller gap). Querying a
+    // kernel's attributes loads it. (Typed kernels and the submit kernel are
+    // templated on the submit arguments, so they cannot be named here.)
+    // ANDES_NO_PRELOAD=1 keeps the old (lazy) behaviour.
+    __host__ static void preload_kernels() {
+        const char* off = getenv("ANDES_NO_PRELOAD");
+        if (off && *off && *off != '0') return;
+        cudaFuncAttributes a;
+        cudaFuncGetAttributes(&a, executor_main_kernel<my_type, Task>);
+        cudaFuncGetAttributes(&a, process_tasks_kernel<my_type>);
+        cudaFuncGetAttributes(&a, process_tasks_kernel_single<my_type>);
+        cudaFuncGetAttributes(&a, process_single_task_kernel<my_type>);
+        cudaFuncGetAttributes(&a, dispatch_large_tasks_kernel<my_type>);
+        cudaFuncGetAttributes(&a, clean_tasks_kernel<my_type>);
+        cudaFuncGetAttributes(&a, reset_blocks_kernel<my_type>);
+        cudaFuncGetAttributes(&a, drain_holder_queue<my_type>);
+        cudaFuncGetAttributes(&a, swap_and_drain_holder_queues<my_type>);
+        cudaFuncGetAttributes(&a, close_holder_queue<my_type>);
+        cudaFuncGetAttributes(&a, drain_free_queue<my_type>);
+        cudaFuncGetAttributes(&a, swap_and_drain_free_queues<my_type>);
+        cudaGetLastError();   // a missing instantiation must not poison later error checks
+    }
+
     __host__ static my_type * generate_on_device(uint32_t ext_n_queues, uint32_t tasks_per_queue, uint64_t blocks_in_pool, uint64_t slots_per_block, uint32_t ext_smem_bytes = EXECUTOR_SMEM_SIZE_DEFAULT){
 
         // Guard: the device allocator must be initialized before an executor is
@@ -1294,6 +1320,8 @@ public:
         host_version->free_queue.populate_internally(tasks_per_queue, host_version->memory_pool);
 
         auto* device_version = gpu_error::move_to_device(host_version);
+
+        preload_kernels();
         scoped_runtime::register_executor(device_version);
         return device_version;
 

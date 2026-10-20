@@ -335,16 +335,22 @@ __host__ inline void free_global_allocator();
 // -------------------------------------------------------------------------
 // Raw allocator pass-through.
 // -------------------------------------------------------------------------
-__device__ inline void* _andes_raw_malloc(uint64_t num_bytes){
+// Out of line (within this translation unit): the allocator is large and called
+// from many kernels; one compiled copy per TU instead of one inlined copy per
+// call site. Same-TU calls keep working under per-kernel register caps
+// (-maxrregcount / __launch_bounds__), unlike a separately compiled library;
+// static (internal linkage) so nvlink never merges copies built under different
+// register limits across translation units.
+static __device__ __noinline__ void* _andes_raw_malloc(uint64_t num_bytes){
   return global_gallatin_singleton::instance()->malloc(num_bytes);
 }
-__device__ inline void _andes_raw_free(void* ptr){
+static __device__ __noinline__ void _andes_raw_free(void* ptr){
   global_gallatin_singleton::instance()->free(ptr);
 }
-__device__ inline void* _andes_raw_malloc_host(uint64_t num_bytes){
+static __device__ __noinline__ void* _andes_raw_malloc_host(uint64_t num_bytes){
   return global_host_gallatin_singleton::instance()->malloc(num_bytes);
 }
-__device__ inline void _andes_raw_free_host(void* ptr){
+static __device__ __noinline__ void _andes_raw_free_host(void* ptr){
   global_host_gallatin_singleton::instance()->free(ptr);
 }
 

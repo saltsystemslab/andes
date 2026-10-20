@@ -72,6 +72,11 @@ template<typename S> struct is_wave_sync<WaveSyncSelector<S>> : std::true_type {
 template<typename T> struct is_wave_static : std::false_type {};
 template<typename S> struct is_wave_static<WaveStaticSelector<S>> : std::true_type {};
 
+// How many waves one parent pre-queues per batch. 32 == one warp, so the
+// strided enqueue that preserves execution order (see wave_issue_batch) stays
+// within a single warp; going wider races two warps and scrambles the order.
+static constexpr int WAVE_BATCH = 32;
+
 template<typename ArgPackType>
 struct WaveControlBlock {
     ArgPackType args;
@@ -87,6 +92,14 @@ struct WaveControlBlock {
     uint32_t smem_bytes;
     uint32_t max_blocks;
     bool is_batch_tail;  // true = last wave in a static batch, should re-batch
+
+    // Per-batch schedule, filled by the enqueuer's lane 0 (sequential selector
+    // eval) and read by all 32 lanes (parallel launch issue). Global (not smem)
+    // so a large ArgPack doesn't pressure the functor's shared budget. Only the
+    // serial re-batcher touches these, so no cross-wave contention.
+    ArgPackType sched_args[WAVE_BATCH];
+    uint32_t sched_n[WAVE_BATCH];
+    uint32_t sched_nb[WAVE_BATCH];
 };
 
 template<uint32_t BlockSize, typename ArgPackType>
@@ -177,6 +190,149 @@ __global__ void wave_kernel(
     uint32_t n_logical_tasks,
     uint32_t n_blocks_launched
 );
+
+/// Forward declaration (mutually recursive with wave_issue_batch)
+template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void wave_static_kernel(
+    Lambda func, Selector selector,
+    WaveControlBlock<ArgPackType>* control,
+    ArgPackType args,
+    uint32_t n_logical_tasks,
+    uint32_t n_blocks_launched,
+    bool is_batch_tail
+);
+
+/// Terminal handling shared by the chain (wave_handle_selector) and batch
+/// (wave_issue_batch) paths: hand `final_args` to the flow continuation, or —
+/// if the wave is terminal — resolve the inherited future and release the
+/// parent reducer. Mirrors what FlowTask::run does for any terminal operator.
+template<typename ArgPackType, typename Lambda, uint32_t BlockSize, uint32_t ExecBlockSize,
+         typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__device__ void wave_finalize(WaveControlBlock<ArgPackType>* control, ArgPackType final_args) {
+    auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
+    auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
+    if constexpr (ContinuationIndex < TaskPathType::task_count) {
+        auto* next = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+            final_args,
+            reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
+            control->future_ptr, control->carry_ptr,
+            reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
+        if (next != nullptr) exec->submit(next, 0);
+    } else {
+        if (control->future_ptr != nullptr) {
+            using FutureT = typename ArgPackToDeviceFuture<ArgPackType>::type;
+            auto* future = reinterpret_cast<FutureT*>(control->future_ptr);
+            future->set(argpack_to_tuple(final_args));
+        }
+        if (control->parent_reducer_ptr != nullptr) {
+            atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
+                control->parent_reducer_ptr)->pending_defers, 1);
+        }
+    }
+}
+
+// Enqueue toggle: 1 = 32-lane strided warp issue (fast, relies on warp issuing
+// its launches in lane order — empirically exact for one warp on sm_90/sm_120);
+// 0 = single-thread issue (spec-safe, ~6.5x slower enqueue). Overridable.
+#ifndef ANDES_WAVE_STRIDED_ENQUEUE
+#define ANDES_WAVE_STRIDED_ENQUEUE 1
+#endif
+
+/// Batch-issue the next (up to WAVE_BATCH) data-independent waves of a light/
+/// static selector. Called by block 0 of the finishing wave. Lane 0 evaluates
+/// the (sequential) selector to precompute each round's args + grid size into
+/// the control block; then all 32 lanes issue their round onto
+/// cudaStreamTailLaunch. A single warp issues in lane order, so the tail-launch
+/// stream executes the rounds in schedule order (dependency-preserving) while
+/// paying the launch cost in parallel. The last round of a full batch carries
+/// is_batch_tail=true and re-batches when it runs; a batch that hits selector
+/// termination finalizes here and frees the control block.
+template<typename Lambda, typename Selector, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__device__ void wave_issue_batch(
+    Lambda& func, Selector& selector,
+    WaveControlBlock<ArgPackType>* control,
+    ArgPackType start_args
+) {
+    // Callers gate whether to re-batch (wave_kernel: control->is_batch_tail;
+    // wave_static_kernel: its is_batch_tail param); here we only need warp 0.
+    if (blockIdx.x != 0 || threadIdx.x >= 32) return;
+
+    constexpr uint32_t bs = BlockSize;
+    uint32_t tpb = ExecBlockSize / bs;
+    if (tpb == 0) tpb = 1;
+    const unsigned FULL = 0xffffffffu;
+    int lane = threadIdx.x;
+
+    // Phase 1 (lane 0): sequential selector eval -> per-round schedule. term_args
+    // is the arg state AFTER the terminating selector call, which is exactly what
+    // the chain path (wave_handle_selector) hands the continuation on terminate.
+    int count = 0;
+    int terminated = 0;
+    ArgPackType term_args = start_args;
+    if (lane == 0) {
+        ArgPackType a = start_args;
+        int b = 0;
+        for (; b < WAVE_BATCH; b++) {
+            auto& real_sel = unwrap_selector(selector);
+            uint32_t next_n = a.apply_mut(real_sel);
+            if (next_n == 0) { terminated = 1; term_args = a; break; }
+            control->sched_args[b] = a;
+            control->sched_n[b] = next_n;
+            uint64_t bn = ((uint64_t)next_n + tpb - 1) / tpb;
+            control->sched_nb[b] = bn < control->max_blocks ? (uint32_t)bn : control->max_blocks;
+        }
+        count = b;
+    }
+    // Make lane 0's schedule writes visible to the whole warp, then broadcast
+    // the loop-control scalars.
+    __threadfence_block();
+    count = __shfl_sync(FULL, count, 0);
+    terminated = __shfl_sync(FULL, terminated, 0);
+    __syncwarp(FULL);
+
+#if ANDES_WAVE_STRIDED_ENQUEUE
+    // Phase 2 (all lanes): lane t issues round t. One warp -> issue order == lane
+    // order == schedule order, so the tail-launch stream runs them in order.
+    if (lane < count) {
+        bool is_last = (!terminated) && (lane == count - 1);
+        wave_static_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                           TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+            <<<control->sched_nb[lane], ExecBlockSize, control->smem_bytes,
+               cudaStreamTailLaunch>>>(
+                func, selector, control,
+                control->sched_args[lane], control->sched_n[lane],
+                control->sched_nb[lane], is_last);
+    }
+#else
+    if (lane == 0) {
+        for (int b = 0; b < count; b++) {
+            bool is_last = (!terminated) && (b == count - 1);
+            wave_static_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                               TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+                <<<control->sched_nb[b], ExecBlockSize, control->smem_bytes,
+                   cudaStreamTailLaunch>>>(
+                    func, selector, control,
+                    control->sched_args[b], control->sched_n[b],
+                    control->sched_nb[b], is_last);
+        }
+    }
+#endif
+
+    if (lane == 0 && terminated) {
+        // Hand the continuation the post-terminating args, matching the chain
+        // path (wave_handle_selector) exactly.
+        wave_finalize<ArgPackType, Lambda, BlockSize, ExecBlockSize,
+                      TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+            control, term_args);
+        control->is_batch_tail = false;
+        andes::global_free(control);
+    }
+}
 
 /// Helper: run selector and handle relaunch or termination
 template<typename Selector, typename ArgPackType,
@@ -277,52 +433,13 @@ __global__ void wave_static_kernel(
         __syncthreads();
     }
 
-    if (is_batch_tail && blockIdx.x == 0 && threadIdx.x == 0) {
-        control->args = args;
-        auto batch_args = args;
-        constexpr int MAX_BATCH = 64;
-        bool terminated = false;
-        for (int b = 0; b < MAX_BATCH; b++) {
-            auto& real_sel = unwrap_selector(selector);
-            uint32_t next_n = batch_args.apply_mut(real_sel);
-            if (next_n == 0) {
-                auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
-                auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
-                if constexpr (ContinuationIndex < TaskPathType::task_count) {
-                    auto* nt = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
-                        args, reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
-                        control->future_ptr, control->carry_ptr,
-                        reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
-                    if (nt) exec->submit(nt, 0);
-                } else {
-                    // Terminal wave — resolve inherited future before decrement.
-                    if (control->future_ptr != nullptr) {
-                        using FutureT = typename ArgPackToDeviceFuture<ArgPackType>::type;
-                        auto* future = reinterpret_cast<FutureT*>(control->future_ptr);
-                        future->set(argpack_to_tuple(args));
-                    }
-                    if (control->parent_reducer_ptr)
-                        atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
-                }
-                terminated = true;
-                break;
-            }
-            uint32_t tpb2 = ExecBlockSize / bs;
-            if (tpb2 == 0) tpb2 = 1;
-            uint64_t bn = ((uint64_t)next_n + tpb2 - 1) / tpb2;
-            uint32_t nb = bn < control->max_blocks ? (uint32_t)bn : control->max_blocks;
-            bool last = (b == MAX_BATCH - 1);
-            // Explicit template args required — the kernel has 9 template
-            // parameters, only Lambda/Selector/ArgPackType are deducible
-            // from the call arguments. Mirrors the explicit list at line 181
-            // for wave_kernel.
-            wave_static_kernel<Lambda, Selector, BlockSize, ArgPackType,
-                               ExecBlockSize, TaskPathType, ExecutorType,
-                               ContinuationIndex, InitialArgsTuple>
-                <<<nb, ExecBlockSize, control->smem_bytes, cudaStreamTailLaunch>>>(
-                    func, selector, control, batch_args, next_n, nb, last);
-        }
-        if (terminated) andes::global_free(control);
+    // This round is the re-batcher for its batch: pre-queue the next batch of
+    // waves (strided warp issue), resuming the selector from this round's args.
+    if (is_batch_tail) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) control->args = args;
+        wave_issue_batch<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                         TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+            func, selector, control, args);
     }
 }
 
@@ -363,63 +480,10 @@ __global__ void wave_kernel(
         __syncthreads();
     }
 
-    if constexpr (is_wave_static<Selector>::value) {
-        // Static: batch tail spawns next waves with args baked into kernel params
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            if (control->is_batch_tail) {
-                auto batch_args = control->args;
-                constexpr int MAX_BATCH = 64;
-                bool terminated = false;
-                for (int b = 0; b < MAX_BATCH; b++) {
-                    auto& real_sel = unwrap_selector(selector);
-                    uint32_t next_n = batch_args.apply_mut(real_sel);
-                    if (next_n == 0) {
-                        auto* tp = reinterpret_cast<TaskPathType*>(control->task_path);
-                        auto* exec = reinterpret_cast<ExecutorType*>(control->executor);
-                        if constexpr (ContinuationIndex < TaskPathType::task_count) {
-                            auto* nt = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
-                                control->args,
-                                reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
-                                control->future_ptr, control->carry_ptr,
-                                reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
-                            if (nt) exec->submit(nt, 0);
-                        } else {
-                            // Terminal wave — resolve inherited future before decrement.
-                            if (control->future_ptr != nullptr) {
-                                using FutureT = typename ArgPackToDeviceFuture<ArgPackType>::type;
-                                auto* future = reinterpret_cast<FutureT*>(control->future_ptr);
-                                future->set(argpack_to_tuple(control->args));
-                            }
-                            if (control->parent_reducer_ptr)
-                                atomicSub(&reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr)->pending_defers, 1);
-                        }
-                        terminated = true;
-                        break;
-                    }
-
-                    constexpr uint32_t bs = BlockSize;
-                    uint32_t tpb = ExecBlockSize / bs;
-                    if (tpb == 0) tpb = 1;
-                    uint64_t bn = ((uint64_t)next_n + tpb - 1) / tpb;
-                    uint32_t nb = bn < control->max_blocks ? (uint32_t)bn : control->max_blocks;
-
-                    // Last in batch gets is_batch_tail=true via control
-                    // All batched waves share the same control block pointer
-                    // but read their own args from kernel params
-                    bool is_last = (b == MAX_BATCH - 1);
-                    wave_static_kernel<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
-                                       TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
-                        <<<nb, ExecBlockSize, control->smem_bytes,
-                           cudaStreamTailLaunch>>>(func, selector, control, batch_args, next_n, nb, is_last);
-                }
-                if (terminated) {
-                    control->is_batch_tail = false;
-                    andes::global_free(control);
-                }
-            }
-        }
-    } else if constexpr (is_wave_sync<Selector>::value) {
-        // Sync mode: last block runs selector after threadfence
+    if constexpr (is_wave_sync<Selector>::value) {
+        // Sync mode: selector reads this phase's global output, so it must run
+        // AFTER the whole grid completes (last block, post-threadfence) and the
+        // schedule is data-dependent — chain one wave at a time.
         __threadfence();
         __shared__ bool is_last_block;
         if (threadIdx.x == 0) {
@@ -434,11 +498,16 @@ __global__ void wave_kernel(
                 func, selector, control, n_blocks_launched);
         }
     } else {
-        // Light/static mode: block 0 thread 0 runs selector, no sync
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            wave_handle_selector<Selector, ArgPackType, Lambda, BlockSize, ExecBlockSize,
-                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
-                func, selector, control, n_blocks_launched);
+        // Light or static selector: it only reads args (never this phase's
+        // output), so the whole schedule is data-independent and can be
+        // BATCH-issued (pre-queued tail launches) instead of chained one wave at
+        // a time — pre-queued grids hand off ~7x faster than a self-relaunch
+        // chain. Transparent: a light selector gets batching just by being light
+        // (wave_static() is now only an explicit alias). block 0 issues.
+        if (control->is_batch_tail) {
+            wave_issue_batch<Lambda, Selector, BlockSize, ArgPackType, ExecBlockSize,
+                             TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                func, selector, control, control->args);
         }
     }
 }

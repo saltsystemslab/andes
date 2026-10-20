@@ -137,48 +137,76 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
 
 }
 
+// Queue cleanup runs in TWO phases so its occupancy is independent of
+// slots_per_block:
+//
+//   clean_tasks_kernel   (phase 1) — frees every task in a drained queue. Its
+//        grid is sized off n_tasks (capped at max_blocks(), grid-strided),
+//        exactly like process_tasks_kernel. The old design launched
+//        n_tasks/slots_per_block blocks (one per pool-block), so a large
+//        slots_per_block collapsed the grid — e.g. 6.3M tasks at 16384 slots
+//        = 385 blocks on ~188 SMs — leaving the GPU badly under-occupied and
+//        making cleanup the dominant per-round cost (~2x overall).
+//   reset_blocks_kernel  (phase 2) — nulls each pool-block's block_base and
+//        marks it UNALLOCATED; O(n_blocks) work. Tail-launched from phase 1 so
+//        it runs only AFTER every free completes: reset_block() nulls
+//        block_base[b], which get_reset_task()->read_task() reads to locate a
+//        task, so all reads must finish first. The kernel boundary is the
+//        device-wide barrier that ordering needs (a single kernel could only
+//        __threadfence, which would race read-vs-null across blocks).
+template <typename Executor>
+__global__ void reset_blocks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t n_blocks){
+
+    __threadfence();
+
+    for (uint64_t block_id = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         block_id < n_blocks;
+         block_id += (uint64_t)gridDim.x * blockDim.x){
+        executor->queue_reset_block(round, queue_id, block_id);
+    }
+
+    __threadfence();
+
+}
+
 //clear tasks - memory needs to be wiped before next kernel reset.
 template <typename Executor>
 __global__ void clean_tasks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t n_blocks, uint64_t n_tasks){
 
     __threadfence();
 
-    uint64_t block_id = blockIdx.x;
+    // Phase 1: free every task, grid-strided over the flat task range so all
+    // gridDim.x*blockDim.x threads participate regardless of slots_per_block.
+    for (uint64_t task_id = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         task_id < n_tasks;
+         task_id += (uint64_t)gridDim.x * blockDim.x){
 
-    andes_assert(block_id < n_blocks, "Assigning block ID ", block_id, " when only ", n_blocks, " worker blocks exist\n");
+        auto task = executor->get_reset_task(round, queue_id, task_id);
 
-    uint32_t local_tid = threadIdx.x;
+        andes_assert(task != nullptr,
+                     "clean_tasks_kernel: get_reset_task returned nullptr (round=", round,
+                     ", queue_id=", queue_id, ", task_id=", task_id,
+                     "/", n_tasks, "); queue likely corrupted\n");
 
-    uint32_t slots_per_block = executor->slots_per_block();
-    for (uint32_t i = local_tid; i < slots_per_block; i+= blockDim.x){
-
-        uint64_t task_id = block_id*slots_per_block+i;
-
-        if (task_id < n_tasks){
-
-            auto task = executor->get_reset_task(round, queue_id, task_id);
-
-            andes_assert(task != nullptr,
-                         "clean_tasks_kernel: get_reset_task returned nullptr (round=", round,
-                         ", queue_id=", queue_id, ", task_id=", task_id,
-                         "/", n_tasks, "); queue likely corrupted\n");
-
-            // Embedded tasks live inside a larger combined allocation (e.g.
-            // Phase 3 AggNode block); the AggNode's free path reclaims the
-            // whole block, so don't free the task pointer here.
-            if (!task->is_embedded) andes::global_free(task);
-
-        }
+        // Embedded tasks live inside a larger combined allocation (e.g.
+        // Phase 3 AggNode block); the AggNode's free path reclaims the
+        // whole block, so don't free the task pointer here.
+        if (!task->is_embedded) andes::global_free(task);
 
     }
 
-    //ensure kernel closure.
-    __syncthreads();
+    __threadfence();
 
-    if (local_tid == 0){
-        executor->queue_reset_block(round, queue_id, block_id);
+    // Phase 2: after this grid completes (all frees done + visible), reset the
+    // per-block queue metadata. One thread tail-launches it so the launch waits
+    // for the whole free grid before any block_base is nulled.
+    if (blockIdx.x == 0 && threadIdx.x == 0){
+        uint32_t max_b       = executor->max_blocks();
+        uint64_t reset_grid  = (n_blocks + Executor::ExecutorBlockSize - 1) / Executor::ExecutorBlockSize;
+        if (reset_grid > max_b) reset_grid = max_b;
+        if (reset_grid == 0)    reset_grid = 1;
+        reset_blocks_kernel<Executor><<<reset_grid, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, round, queue_id, n_blocks);
     }
-    
 
     __threadfence();
 
@@ -522,16 +550,23 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     __threadfence();
 
     __shared__ int live_kernel_launches;
+    __shared__ long long round_start_clock;   // always-on: auto-coarsening knee detection
 #ifdef ANDES_STATS
     __shared__ unsigned long long round_task_count;
-    __shared__ long long round_start_clock;
 #endif
 
     live_kernel_launches = 0;
+    round_start_clock = clock64();
 #ifdef ANDES_STATS
     round_task_count = 0;
-    round_start_clock = clock64();
 #endif
+
+    // Reset auto-coarsening knee state at the start of each run (round 0).
+    if (round == 0 && threadIdx.x == 0 && blockIdx.x == 0) {
+        executor->auto_floor_clock = ~0ULL;
+        executor->auto_saturated   = 0;
+        executor->auto_round       = 0;
+    }
 
 #ifdef ANDES_PHASE3_TIMING
     // Log one timestamp + cumulative alloc count per round, from thread 0
@@ -684,9 +719,19 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
             uint64_t n_blocks = (n_tasks_in_queue-1)/executor->slots_per_block()+1;
 
-            clean_tasks_kernel<Executor><<<n_blocks, Executor::ExecutorBlockSize, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
+            // Size the FREE grid off the task count (capped at max_blocks(),
+            // grid-strided) — NOT off n_blocks (= n_tasks/slots_per_block),
+            // which under-occupied the GPU for large slots_per_block.
+            // clean_tasks_kernel tail-launches the O(n_blocks) metadata reset
+            // once all frees complete.
+            uint32_t max_b     = executor->max_blocks();
+            uint64_t free_grid = (n_tasks_in_queue + Executor::ExecutorBlockSize - 1) / Executor::ExecutorBlockSize;
+            if (free_grid > max_b) free_grid = max_b;
+            if (free_grid == 0)    free_grid = 1;
+
+            clean_tasks_kernel<Executor><<<free_grid, Executor::ExecutorBlockSize, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
             ANDES_STATS_INC(stats_cdp_launches);
- 
+
         }
 
 
@@ -731,6 +776,30 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     __syncthreads();
     //children must be done.
     //__threadfence();
+
+    // ── Auto-coarsening knee detection (always-on, tid 0) ──────────────────
+    // FRONTIER GATE: only latch when the live frontier reaches ~one GPU wave —
+    // otherwise a compute-heavy body (rounds exceed the dispatch floor from round
+    // 0 regardless of frontier, e.g. karatsuba) false-saturates and serializes
+    // huge work on one thread. Spawn-bound recurses grow past one wave, so the
+    // gate lets them through while blocking the compute-heavy misfire.
+    if (tid == 0) {
+        unsigned long long rc       = (unsigned long long)(clock64() - round_start_clock);
+        unsigned long long floor    = executor->auto_floor_clock;
+        unsigned int       r        = executor->auto_round;
+        unsigned long long frontier = executor->get_n_live_tasks(round, 0);
+        unsigned long long min_wave = (unsigned long long)executor->num_sms * Executor::ExecutorBlockSize;
+        constexpr unsigned int WARMUP = 3;
+        if (!executor->auto_saturated) {
+            if (r >= WARMUP && floor != ~0ULL && rc > floor + (floor >> 3) && frontier >= min_wave) {
+                executor->auto_saturated = 1;         // knee passed + a full wave of work -> fold from here
+            } else if (rc < floor) {
+                executor->auto_floor_clock = rc;      // track the flat floor (running min)
+            }
+        }
+        executor->auto_round = r + 1;
+    }
+    __syncthreads();
 
 #ifdef ANDES_STATS
     if (tid == 0) {
@@ -863,6 +932,19 @@ public:
     uint32_t smem_bytes;
 
     uint32_t num_sms;
+    // Max resident threads per SM (device property). Used by the frontier
+    // .saturate() auto-knee: one "GPU wave" of tasks = num_sms × this (FULL
+    // occupancy), not one block/SM. Defaults to 2048 if the query is skipped.
+    uint32_t max_threads_per_sm = 2048;
+
+    // Runtime knee-detected auto-coarsening (Lever B, no knob) — see the main
+    // andes repo for the full rationale. Grows the recurse frontier while
+    // per-round clocks sit on the flat dispatch floor, latches once a round
+    // rises above it; recurse->reduce nodes with .saturate() then fold. Reset
+    // per run at round 0.
+    unsigned long long auto_floor_clock;
+    unsigned int       auto_saturated;
+    unsigned int       auto_round;
 
 #ifdef ANDES_STATS
     unsigned long long stats_cdp_launches;
@@ -1147,6 +1229,9 @@ public:
         int sm_count = 0;
         cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
         host_version->num_sms = (uint32_t)sm_count;
+        int max_tpsm = 0;
+        cudaDeviceGetAttribute(&max_tpsm, cudaDevAttrMaxThreadsPerMultiProcessor, device);
+        host_version->max_threads_per_sm = (max_tpsm > 0) ? (uint32_t)max_tpsm : 2048u;
 
 #ifdef ANDES_STATS
         host_version->stats_cdp_launches = 0;

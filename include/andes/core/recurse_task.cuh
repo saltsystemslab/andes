@@ -73,11 +73,14 @@ struct RecurseTask : GpuTaskBase {
         // manual functor (no reduce, e.g. karatsuba) that reads ctx.recurse_
         // frontier to decide when to run its subtree locally.
         ctx.recurse_saturate = saturate;
-        if (saturate != 0) ctx.recurse_frontier = executor->get_n_live_tasks(round, 0);
+        if (saturate == 0xFFFFFFFFu)  ctx.auto_saturated   = (executor->auto_saturated != 0);  // .saturate() auto knee
+        else if (saturate != 0)       ctx.recurse_frontier = executor->get_n_live_tasks(round, 0);  // manual W
         using _RRI_run = typename std::decay_t<decltype(ctx)>::_RRI;
-        if constexpr (_RRI_run::has_reduce)
-            if (saturate != 0)
+        if constexpr (_RRI_run::has_reduce) {
+            bool _may_fold = (saturate == 0xFFFFFFFFu) ? ctx.auto_saturated : (saturate != 0);
+            if (_may_fold)
                 ctx._fold_acc = andes::fold_identity<typename _RRI_run::R, typename _RRI_run::E>();
+        }
 
         auto result = args.apply_with_context(func, ctx);
 

@@ -56,7 +56,12 @@ function(split_compile_wrapper)
         endif()
     endforeach()
 
-    set(_script "${CMAKE_SOURCE_DIR}/scripts/wrap_test_sections.py")
+    # Anchor to the dir of the file DEFINING this function (andes/cmake/) so the
+    # script resolves to andes/scripts/ in BOTH standalone and subproject builds.
+    # CMAKE_SOURCE_DIR is the top-level project, which is andes_benchmarks/ when
+    # andes is add_subdirectory'd — that pointed at a nonexistent
+    # andes_benchmarks/scripts/wrap_test_sections.py and broke reconfigure.
+    set(_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../scripts/wrap_test_sections.py")
     if(NOT EXISTS "${_script}")
         message(FATAL_ERROR "split_compile_wrapper: missing ${_script}")
     endif()

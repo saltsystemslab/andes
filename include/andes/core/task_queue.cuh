@@ -210,6 +210,64 @@ public:
     }
 
 
+    // Batched enqueue for spawn bundling (Lever C). Reserves `n` contiguous
+    // slots with a SINGLE atomicAdd on n_tasks (vs n atomicAdds for n add_task
+    // calls — the measured spawn bottleneck), then writes each task using the
+    // EXACT same block allocate/publish/READY handshake as add_task, so the
+    // block-state machine (READY marker, reset/reuse) stays identical to the
+    // per-task path. One caller thread; block slot-0 owner allocates+publishes,
+    // others spin on READY (no cycle: allocation has no back-dependency).
+    __device__ void add_tasks_batch(Task * tasks, uint32_t n){
+        if (n == 0) return;
+        uint64_t base = atomicAdd((unsigned long long int *)&n_tasks, (unsigned long long int)n);
+        andes_assert((base + (uint64_t)n - 1) / memory_pool->slots_per_block < memory_pool->size,
+            "Queue overflow in add_tasks_batch: last block ",
+            (base + (uint64_t)n - 1) / memory_pool->slots_per_block, " >= pool size ",
+            memory_pool->size, " (base=", base, ", n=", n, ")\n");
+
+        for (uint32_t i = 0; i < n; i++){
+            uint64_t pos = base + (uint64_t)i;
+            uint32_t block = pos / memory_pool->slots_per_block;
+            uint32_t slot  = pos % memory_pool->slots_per_block;
+
+            // Fast path: block already READY (mirrors add_task).
+            if (gpu_error::load_acquire((const uint32_t*)&block_state[block]) == READY) {
+                Task * buf = reinterpret_cast<Task*>(
+                    gpu_error::load_acquire((const uint64_t*)&block_base[block]));
+                andes_assert(buf != nullptr, "bad task buffer (batch fast)\n");
+                buf[slot] = tasks[i];
+                continue;
+            }
+
+            // Slot-0 owner allocates + publishes the block.
+            if (slot == 0 &&
+                atomicCAS((uint32_t*)&block_state[block], UNALLOCATED, ALLOCATING) == UNALLOCATED) {
+                Task* task_buffer;
+                if constexpr(uses_mempool){
+                    task_buffer = memory_pool->allocate_from_pool();
+                } else {
+                    task_buffer = (Task *) andes::global_malloc(sizeof(Task)*memory_pool->slots_per_block);
+                }
+                andes_assert(task_buffer != nullptr, "Task buffer is nullptr (batch)\n");
+                uint64_t old = atomicCAS((unsigned long long int *)&block_base[block], 0ULL,
+                                         (unsigned long long int)task_buffer);
+                __threadfence();
+                andes_assert(old == 0, "Overwrite set block (batch)\n");
+                atomicExch((uint32_t*)&block_state[block], READY);
+            }
+
+            while (atomicAdd((uint32_t*)&block_state[block], 0) != READY) {
+                __nanosleep(64);
+            }
+            __threadfence();
+            Task * buf = reinterpret_cast<Task*>(
+                atomicAdd((unsigned long long int *)&block_base[block], 0ULL));
+            andes_assert(buf != nullptr, "bad task buffer (batch)\n");
+            buf[slot] = tasks[i];
+        }
+        __threadfence();
+    }
+
     __device__ void add_bulk_tasks(Task * tasks, uint64_t incoming_n_tasks){
 
         uint64_t my_task_position = atomicAdd((unsigned long long int *)&n_tasks, (unsigned long long int)incoming_n_tasks);

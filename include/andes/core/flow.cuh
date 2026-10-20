@@ -441,6 +441,12 @@
 #include <andes/operations/reducer_wrapper.cuh>
 #include <andes/core/holder_chain.cuh>
 
+// Ablation switch (see core/task_base.cuh): ANDES_FUSION=0 makes every operator
+// non-fusable, so each holder becomes its own single-holder group / task.
+#ifndef ANDES_FUSION
+#define ANDES_FUSION 1
+#endif
+
 /// Trace print for fusion-group construction. Opt-in even under
 /// ANDES_DEBUG, because build_fusion_groups / collect_fusable_impl run
 /// inside every flow construction — at 10+ prints per call, a
@@ -633,7 +639,7 @@ template<auto func, const operator_type op, const bool can_fuse>
 struct function_holder {
     using function_type = decltype(func);
     static constexpr operator_type operation = op;
-    static constexpr bool fusable = can_fuse;
+    static constexpr bool fusable = can_fuse && (ANDES_FUSION != 0);
     static constexpr auto function = func;
     
     // No data members - completely stateless!
@@ -669,7 +675,7 @@ struct function_holder {
 template<metadata_type MetaType, size_t SlotIndex, size_t SourceIndex, typename ReducerType = void, uint32_t BlockSize = 1, bool GuaranteedFirst = false>
 struct metadata_builder_holder {
     static constexpr operator_type operation = operator_type::BUILD_METADATA;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr metadata_type meta_type = MetaType;
     static constexpr size_t slot_index = SlotIndex;
     static constexpr size_t source_index = SourceIndex;  // Index in original flow
@@ -706,7 +712,7 @@ struct metadata_builder_holder {
 template<typename ReducerType, uint32_t BlockSize = 1>
 struct extract_reducer_result_holder {
     static constexpr operator_type operation = operator_type::EXTRACT_REDUCER_RESULT;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr uint32_t block_size = BlockSize;
 
 
@@ -781,7 +787,7 @@ struct extract_reducer_result_holder {
 template<uint32_t BlockSize = 1>
 struct extract_aggregate_result_holder {
     static constexpr operator_type operation = operator_type::EXTRACT_AGGREGATE_RESULT;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr uint32_t block_size = BlockSize;
 
     constexpr extract_aggregate_result_holder() = default;
@@ -791,7 +797,7 @@ struct extract_aggregate_result_holder {
 template<uint32_t BlockSize = 1>
 struct aggregate_passthrough_holder {
     static constexpr operator_type operation = operator_type::AGGREGATE_PASSTHROUGH;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr uint32_t block_size = BlockSize;
 
 
@@ -833,7 +839,7 @@ struct close_holder {
 template<uint32_t BlockSize = 1>
 struct close_passthrough_holder {
     static constexpr operator_type operation = operator_type::CLOSE_PASSTHROUGH;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr uint32_t block_size = BlockSize;
 
 
@@ -894,7 +900,7 @@ struct readd_holder {
 };
 
 // Holder for FRONTIER — stores the recurse functor and a capacity functor
-template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize = 1>
+template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize = 1, uint32_t Saturate = 0, uint32_t Grain = 1>
 struct frontier_holder {
     static constexpr operator_type operation = operator_type::FRONTIER;
     static constexpr bool fusable = false;
@@ -904,6 +910,16 @@ struct frontier_holder {
     static constexpr uint32_t min_block = 0;
     static constexpr uint32_t max_block = 0;
     static constexpr bool is_tunable = false;
+    // Undersaturation coarsening width (mirrors lambda_holder::saturate, but the
+    // frontier comparison is INVERTED — coarsen when a round's width is BELOW W,
+    // not above). 0 = off; 0xFFFFFFFF = auto (width < one GPU wave). Set via
+    // .saturate<W>() / .saturate(). Fold-safety is the user's assertion.
+    static constexpr uint32_t saturate = Saturate;
+    // Board batching: each frontier thread processes `grain` contiguous entries,
+    // so the controller launches grain× fewer blocks (amortizes per-entry
+    // dispatch, matching a hand-rolled wavefront's GRAIN). 1 = one entry/thread.
+    // Set via .grain<G>(). Applies to the block_size==1 path.
+    static constexpr uint32_t grain = Grain;
 
     using lambda_type = Lambda;
     using capacity_functor_type = CapacityFunctor;
@@ -1246,7 +1262,7 @@ __host__ __device__ auto op(F func) {
 template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0, bool TiedToPrev = false, uint32_t Saturate = 0, uint32_t MinSaturate = 0, uint32_t MaxSaturate = 0>
 struct lambda_holder {
     static constexpr operator_type operation = op;
-    static constexpr bool fusable = can_fuse;
+    static constexpr bool fusable = can_fuse && (ANDES_FUSION != 0);
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
     using context_tag = task_path_context_tag;
@@ -1636,7 +1652,7 @@ struct lambda_holder {
 // more.
 struct unwrap_present_holder {
     static constexpr operator_type operation = operator_type::UNWRAP_PRESENT;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
     using context_tag = task_path_context_tag;
@@ -1677,7 +1693,7 @@ struct unwrap_present_holder {
 template <typename DefaultType>
 struct unwrap_or_holder {
     static constexpr operator_type operation = operator_type::UNWRAP_OR;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
     using context_tag = task_path_context_tag;
@@ -1723,7 +1739,7 @@ struct unwrap_or_holder {
 template <template <typename> class MTmpl>
 struct wrap_in_holder {
     static constexpr operator_type operation = operator_type::WRAP_IN;
-    static constexpr bool fusable = true;
+    static constexpr bool fusable = (ANDES_FUSION != 0);
     static constexpr size_t metadata_slot = (size_t)-1;
     static constexpr uint32_t block_size = 1;
     using context_tag = task_path_context_tag;
@@ -3014,6 +3030,19 @@ public:
         return modify_last_holder_saturate<W, 0, 0>();
     }
 
+    /// Auto-coarsen with NO width to tune: fold at the executor's runtime-
+    /// detected saturation knee (per-round clocks rise above the flat dispatch
+    /// floor). This is the size-independent, knob-free coarsening. It is opt-in
+    /// per flow (not the silent default) because coarsening a body whose result
+    /// depends on distinct per-node execution context — e.g. ctx.get_task_id() —
+    /// is unsafe: a folded subtree has no per-node id. Calling .saturate()
+    /// asserts the recurse body is fold-safe (pure recurrence). 0xFFFFFFFF =
+    /// the "auto" sentinel width.
+    __host__ __device__ auto saturate() {
+        static_assert(sizeof...(Holders) > 0, "Cannot set saturate on empty flow");
+        return modify_last_holder_saturate<0xFFFFFFFFu, 0, 0>();
+    }
+
     /// Mark the recurse saturation width tunable over [Min,Max]; the autotune
     /// driver sweeps it as a second axis alongside block size.
     template<uint32_t Min, uint32_t Max>
@@ -3021,6 +3050,18 @@ public:
         static_assert(sizeof...(Holders) > 0, "Cannot set saturate_range on empty flow");
         static_assert(Min > 0 && Max >= Min, "saturate_range requires 0 < Min <= Max");
         return modify_last_holder_saturate<Min, Min, Max>();
+    }
+
+    /// Board batching for the FRONTIER operator: each frontier thread processes
+    /// G contiguous entries, so the controller launches G× fewer blocks. This
+    /// amortizes per-entry dispatch on the wide BFS rounds — the frontier analog
+    /// of a hand-rolled wavefront's GRAIN. Pairs well with .saturate() (fatter,
+    /// cheaper BFS prefix before the DFS switch). Applies to block_size==1.
+    template<uint32_t G>
+    __host__ __device__ auto grain() {
+        static_assert(sizeof...(Holders) > 0, "Cannot set grain on empty flow");
+        static_assert(G > 0, "grain must be >= 1");
+        return modify_last_holder_grain<G>();
     }
 
 private:
@@ -3042,13 +3083,20 @@ private:
     // ── Saturate (Lever B) — mirrors the block-size modify path ────────────
     template<uint32_t W, uint32_t MinW, uint32_t MaxW, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_saturate(H holder) {
-        // Saturate only applies to the RECURSE holder; rebuild it preserving all
-        // other params (incl. block size), set the saturate triple. Every other
+        // Saturate applies to the RECURSE holder (Lever B fold) or the FRONTIER
+        // holder (undersaturation local-expansion); rebuild it preserving all
+        // other params (incl. block size), set the saturate width. Every other
         // holder passes through untouched.
         if constexpr (Idx == LastIdx && H::operation == operator_type::RECURSE) {
             return lambda_holder<decltype(holder.lambda), H::operation, H::fusable,
                 H::metadata_slot, H::block_size, H::min_block, H::max_block, H::is_tied,
                 W, MinW, MaxW>(holder.lambda);
+        } else if constexpr (Idx == LastIdx && H::operation == operator_type::FRONTIER) {
+            // Frontier reuses the same .saturate<W>() / .saturate() surface. Only
+            // W is carried (the undersaturation width / auto sentinel); MinW/MaxW
+            // (recurse autotune range) don't apply to frontier. Preserve grain.
+            return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type,
+                H::block_size, W, H::grain>(holder.lambda, holder.capacity_func);
         } else {
             return holder;
         }
@@ -3066,12 +3114,39 @@ private:
     __host__ __device__ auto modify_last_holder_saturate() {
         return modify_last_impl_saturate<W, MinW, MaxW>(std::index_sequence_for<Holders...>{});
     }
-    
+
+    // ── Grain (frontier board batching) — mirrors the saturate modify path ──
+    template<uint32_t G, size_t Idx, size_t LastIdx, typename H>
+    __host__ __device__ auto modify_holder_grain(H holder) {
+        // Grain applies only to the FRONTIER holder; rebuild it preserving all
+        // other params (block size, saturate), set grain. Everything else passes
+        // through untouched.
+        if constexpr (Idx == LastIdx && H::operation == operator_type::FRONTIER) {
+            return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type,
+                H::block_size, H::saturate, G>(holder.lambda, holder.capacity_func);
+        } else {
+            return holder;
+        }
+    }
+
+    template<uint32_t G, size_t... Is>
+    __host__ __device__ auto modify_last_impl_grain(std::index_sequence<Is...>) {
+        constexpr size_t last_idx = sizeof...(Holders) - 1;
+        return flow<ExecutorType, decltype(modify_holder_grain<G, Is, last_idx>(holders.template get<Is>()))...>(
+            executor, modify_holder_grain<G, Is, last_idx>(holders.template get<Is>())...
+        );
+    }
+
+    template<uint32_t G>
+    __host__ __device__ auto modify_last_holder_grain() {
+        return modify_last_impl_grain<G>(std::index_sequence_for<Holders...>{});
+    }
+
     template<uint32_t NewBlockSize, size_t Idx, size_t LastIdx, typename H>
     __host__ __device__ auto modify_holder_block(H holder) {
         if constexpr (Idx == LastIdx) {
             if constexpr (H::operation == operator_type::FRONTIER) {
-                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, NewBlockSize>(holder.lambda, holder.capacity_func);
+                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, NewBlockSize, H::saturate, H::grain>(holder.lambda, holder.capacity_func);
             } else if constexpr (H::operation == operator_type::WAVE) {
                 return wave_holder<typename H::lambda_type, typename H::selector_type, NewBlockSize>(holder.lambda, holder.selector);
             } else if constexpr (H::operation == operator_type::FOR_EACH) {
@@ -3128,7 +3203,7 @@ private:
             }
             if constexpr (H::operation == operator_type::FRONTIER) {
                 constexpr uint32_t resolved = Min;
-                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, resolved>(holder.lambda, holder.capacity_func);
+                return frontier_holder<typename H::lambda_type, typename H::capacity_functor_type, resolved, H::saturate, H::grain>(holder.lambda, holder.capacity_func);
             } else if constexpr (H::operation == operator_type::WAVE) {
                 constexpr uint32_t resolved = Min;
                 return wave_holder<typename H::lambda_type, typename H::selector_type, resolved>(holder.lambda, holder.selector);

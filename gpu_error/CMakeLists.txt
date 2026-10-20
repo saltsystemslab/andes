@@ -51,7 +51,7 @@ CPMAddPackage(
   GITHUB_REPOSITORY saltsystemslab/gallatin
   # Keep in sync with the top-level andes pin (CPM dedups by package name, so
   # whichever configures first wins — they must agree).
-  GIT_TAG origin/main
+  GIT_TAG f65a085414527c95c7197b724c90cb9740f105dc
 )
 
 ## Package Target

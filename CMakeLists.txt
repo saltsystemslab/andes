@@ -85,13 +85,13 @@ target_include_directories(andes INTERFACE
 CPMAddPackage(
   NAME gallatin
   GITHUB_REPOSITORY saltsystemslab/gallatin
-  GIT_TAG origin/main
+  GIT_TAG f65a085414527c95c7197b724c90cb9740f105dc  # gallatin main used for the paper runs
 )
 
 CPMAddPackage (
   NAME argparse
   GITHUB_REPOSITORY p-ranav/argparse
-  GIT_TAG origin/master
+  GIT_TAG d924b84eba1f0f0adf38b20b7b4829f6f65b6570  # argparse master (v3.2+2)
 )
 
 add_subdirectory(gpu_error)
@@ -106,6 +106,7 @@ target_link_libraries(andes INTERFACE gpu_error)
 target_link_libraries(andes INTERFACE gallatin)
 target_link_libraries(andes INTERFACE argparse)
 target_link_libraries(andes INTERFACE cudadevrt)
+
 
 # Namespaced alias so downstream FetchContent/add_subdirectory consumers can
 # link `andes::andes` — the `::` form also makes a typo'd target name fail

@@ -425,8 +425,8 @@ struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize>, Context, Ar
 };
 
 // Specialization for FRONTIER: same monadic treatment as WAVE.
-template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, typename Context, typename... Args>
-struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize>, Context, Args...> {
+template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, uint32_t Saturate, uint32_t Grain, typename Context, typename... Args>
+struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize, Saturate, Grain>, Context, Args...> {
     using OuterTuple = CudaTuple<Args...>;
     using PreUnwrap = typename SimpleUnwrapTuple<OuterTuple>::type;
     using MaybeUnwrapped = UnwrapSingleMonadic<PreUnwrap>;

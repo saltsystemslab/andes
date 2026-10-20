@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <andes/utils/global_allocator.cuh>
+#include <andes/utils/warp_atomic.cuh>
 #include <gpu_error/log.cuh>
 
 namespace andes {
@@ -166,7 +167,16 @@ struct ConcurrentVector {
     }
     
     __device__ uint64_t push_back(const T& item) {
+#ifdef ANDES_WARP_AGG_APPEND
+        // OpenCilk-reducer style: the warp coalesces its concurrent appends
+        // into ONE atomicAdd on size_, each lane getting a unique slot
+        // (base + intra-warp rank). Collapses up to 32 serialized atomics
+        // on the single size_ counter into one.
+        uint64_t my_index =
+            andes::warp_coalesced_atomic_add_u64((unsigned long long*)&size_, 1ULL);
+#else
         uint64_t my_index = atomicAdd((unsigned long long int*)&size_, 1ULL);
+#endif
 
         if (my_index >= max_items) return ~0ULL;
 

@@ -31,11 +31,18 @@
 //                    register -> warp -> block tree, one commit per block). 0 =
 //                    the reduce runs the generic per-task holder path (per-task
 //                    commit into the reducer).
+// ANDES_FUSION       operator fusion: adjacent fusable operators (transform/filter
+//                    with matching block sizes, plus a matching terminator such as
+//                    reduce/close) form ONE holder group = one task / kernel.
+//                    0 = no operator is fusable, so every operator is its own task.
 #ifndef ANDES_DEVIRT
 #define ANDES_DEVIRT 1
 #endif
 #ifndef ANDES_FAST_REDUCE
 #define ANDES_FAST_REDUCE 1
+#endif
+#ifndef ANDES_FUSION
+#define ANDES_FUSION 1
 #endif
 // Executor dispatch gate: may this task be launched as its own specialised kernel
 // (typed fast kernel or devirtualized run_direct kernel)? With ANDES_DEVIRT=0 only
@@ -50,6 +57,20 @@ namespace andes {
 
 // Forward declaration
 struct ReducerMetadataBase;
+
+// Header at the base of a spawn-bundle arena (Lever C — automatic spawn
+// bundling). When a recurse body spawns K children, they are carved from one
+// arena instead of K separate global_malloc calls; each child's
+// GpuTaskBase::bundle_head points here and `refcount` is set to the number of
+// siblings carved into the arena. The cleanup/drain free path decrements
+// refcount per sibling and the LAST one to be cleaned frees the whole arena
+// exactly once — no double-free (K frees of one block) and no use-after-free
+// (carving all completes in the spawn round, strictly before any cleanup
+// decrement a round later, so refcount is stable before the first decrement).
+// 16-byte aligned so tasks carved after it stay 16-byte aligned.
+struct alignas(16) BundleArenaHeader {
+    unsigned int refcount;
+};
 
 /**
  * @brief Base class for all GPU tasks with dynamic dispatch
@@ -74,6 +95,13 @@ struct GpuTaskBase {
   /// a no-op for embedded tasks; the host AggNode's free path reclaims the
   /// whole block.
   bool is_embedded = false;
+
+  /// Non-null when this task was carved from a shared spawn-bundle arena
+  /// (Lever C). Points at the arena's BundleArenaHeader. The free path
+  /// decrements the header's refcount and the last sibling frees the arena;
+  /// individual `global_free(task)` is skipped (the task lives inside the
+  /// arena). nullptr => stock per-task allocation, freed individually.
+  void* bundle_head = nullptr;
 
   /// Hyperreducer view this task writes its body value into. Type-erased
   /// (DetView<T>*) so non-templated GpuTaskBase can carry it. nullptr when

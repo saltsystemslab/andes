@@ -41,6 +41,17 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
 # ── GPU architecture detection ───────────────────────────────────────
+# evaluate_gpu_archs() lives in ../cmake/EvalGpuArchs.cmake. The parent scope
+# only include()s that module on the autodetect path (if(NOT GPU_ARCHS)), so it
+# is undefined whenever GPU_ARCHS was supplied explicitly (e.g. -DGPU_ARCHS=90
+# from trailhead's per-node arch). That made any (re)configure of this subdir
+# fail with 'Unknown CMake command "evaluate_gpu_archs"' — including the
+# CONFIGURE_DEPENDS reconfigure triggered when a new benchmark .cu is added to a
+# pre-existing build dir. Include the module directly (guarded) so the call
+# always resolves regardless of how GPU_ARCHS was set.
+if(NOT COMMAND evaluate_gpu_archs)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/EvalGpuArchs.cmake)
+endif()
 if(DEFINED CACHE{GTEST_GPU_ARCHS} AND NOT "$CACHE{GTEST_GPU_ARCHS}" STREQUAL "")
   set(GTEST_GPU_ARCHS "$CACHE{GTEST_GPU_ARCHS}")
 elseif(NOT DEFINED GTEST_GPU_ARCHS OR GTEST_GPU_ARCHS STREQUAL "")

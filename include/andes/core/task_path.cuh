@@ -369,6 +369,11 @@ public:
         // inline once recurse_frontier >= recurse_saturate (the GPU is saturated,
         // so more parallelism buys nothing — run the subtree locally instead).
         uint64_t recurse_frontier = 0;
+        // Runtime knee latch, read from the executor when NO manual .saturate<W>
+        // is set (recurse_saturate==0). The executor sets it once per-round clocks
+        // rise above the flat dispatch floor (auto-coarsening, no knob). Default
+        // coarsening for recurse->reduce with zero user input.
+        bool auto_saturated = false;
         // Per-tid hyperreducer subtask counter. ctx.subtask() increments this
         // and the downstream DETERMINISTIC_REDUCE op uses it to tell "no
         // subtasks" from "has subtasks — chain merge owes the subtree slot".
@@ -727,6 +732,20 @@ public:
 
     public:
 
+        // Rule 3 — first-class saturation signal for the no-reduce case. A
+        // recurse->reduce flow coarsens automatically (the fold in ctx.subtask),
+        // but a recurse WITHOUT a reducer (nothing to fold into, e.g. karatsuba)
+        // can read this to trigger ITS OWN serial base case once the GPU is
+        // saturated — the same runtime-knee signal, exposed to user code. True
+        // when .saturate() auto-knee has latched, or a manual .saturate<W>()'s
+        // frontier is reached. NOTE: coarsening only pays off for SPAWN-bound
+        // recursions; a compute-bound leaf (karatsuba's O(n^1.58)) gains little.
+        __device__ bool saturated() const {
+            return (recurse_saturate == 0xFFFFFFFFu) ? auto_saturated
+                 : (recurse_saturate != 0)           ? (recurse_frontier >= recurse_saturate)
+                 :                                      false;
+        }
+
         // Spawn a recursive subtask with a lambda and args
         // The subtask acts as the same chain position and enqueues the next group on completion
         template<typename F, typename... SubArgs>
@@ -744,7 +763,13 @@ public:
                 // recurse_saturate!=0 (a flow without .saturate<W>() never folds
                 // — byte-identical path).
                 if constexpr (_RRI::has_reduce && block_size == 1) {
-                    if (recurse_saturate != 0 && recurse_frontier >= recurse_saturate) {
+                    // recurse_saturate: 0xFFFFFFFF = .saturate() auto (fold on the
+                    // executor's runtime knee latch); 0 = off (no coarsening);
+                    // else = manual .saturate<W>() (fold at a fixed frontier width).
+                    bool _fold = (recurse_saturate == 0xFFFFFFFFu) ? auto_saturated
+                               : (recurse_saturate != 0)           ? (recurse_frontier >= recurse_saturate)
+                               :                                      false;
+                    if (_fold) {
                         _fold_acc = andes::fold_combine<typename _RRI::R, typename _RRI::E>(
                             _fold_acc,
                             andes::serial_eval<typename _RRI::E, typename _RRI::R>(func, sub_args...));
@@ -904,7 +929,13 @@ public:
 
             auto block_team = get_block_team();
 
-            LocalVector<T> * vector;
+            // The LocalVector header lives in shared memory. Broadcast its
+            // allocator OFFSET (not the pointer) and re-derive the pointer from
+            // shared_base() on every thread: a pointer value sent through
+            // shfl() loses nvcc's shared provenance, turning every header
+            // access/atomic into a generic LD/ST/ATOM (same fix as
+            // smem_allocator::allocate(n, team)).
+            uint32_t off = 0u;
 
             //first thread in the block
             if (block_id == 0){
@@ -915,13 +946,14 @@ public:
                 // capacity=0), forcing grow() to fire on the first push_back.
                 // Honouring the hint removes that branch from the hot path
                 // and gives gallatin a uniform size up front.
-                vector = new(mem) LocalVector<T>(default_capacity);
+                new(mem) LocalVector<T>(default_capacity);
+                off = static_cast<uint32_t>(static_cast<uint8_t*>(mem) - shared_allocator.shared_base());
 
             }
 
-            vector = block_team.shfl(vector, 0);
+            off = block_team.shfl(off, 0);
 
-            return vector;
+            return reinterpret_cast<LocalVector<T>*>(shared_allocator.shared_base() + off);
 
         }
         

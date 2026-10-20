@@ -2620,14 +2620,19 @@ public:
                         // holder's compile-time value at the first (top-level)
                         // invocation; ctx.subtask propagates it to every child.
                         rctx.recurse_saturate = std::decay_t<decltype(holder)>::saturate;
-                        // live recurse frontier this round (1 at the root); exposed
-                        // to manual no-reduce functors too, not just the auto-fold.
-                        if (rctx.recurse_saturate != 0)
+                        // 0xFFFFFFFF = .saturate() auto knee; else manual .saturate<W>
+                        // -> live frontier; 0 = off.
+                        if (rctx.recurse_saturate == 0xFFFFFFFFu)
+                            rctx.auto_saturated = (rctx.executor->auto_saturated != 0);
+                        else if (rctx.recurse_saturate != 0)
                             rctx.recurse_frontier = rctx.executor->get_n_live_tasks(rctx.round, 0);
                         using _RRI_disp = typename std::decay_t<decltype(rctx)>::_RRI;
-                        if constexpr (_RRI_disp::has_reduce)
-                            if (rctx.recurse_saturate != 0)
+                        if constexpr (_RRI_disp::has_reduce) {
+                            bool _may_fold = (rctx.recurse_saturate == 0xFFFFFFFFu) ? rctx.auto_saturated
+                                                                                   : (rctx.recurse_saturate != 0);
+                            if (_may_fold)
                                 rctx._fold_acc = andes::fold_identity<typename _RRI_disp::R, typename _RRI_disp::E>();
+                        }
                         auto r = apply_holder(holder, current_args, rctx);
                         // A node that folded carries its subtree value; fold it
                         // in and force the contribution (override kill_task).
@@ -2817,6 +2822,8 @@ public:
                                             decltype(holder.lambda),
                                             decltype(holder.capacity_func),
                                             HolderT_frontier::block_size,
+                                            HolderT_frontier::saturate,
+                                            HolderT_frontier::grain,
                                             TP, ET>(
                                 holder.lambda,
                                 holder.capacity_func,
@@ -2845,6 +2852,8 @@ public:
                                         decltype(holder.lambda),
                                         decltype(holder.capacity_func),
                                         HolderT_frontier::block_size,
+                                        HolderT_frontier::saturate,
+                                        HolderT_frontier::grain,
                                         TP, ET>(
                             holder.lambda,
                             holder.capacity_func,

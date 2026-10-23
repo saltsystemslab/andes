@@ -258,7 +258,19 @@ __host__ inline void destroy_framework_registry() {
 
 namespace andes {
 
-using global_allocator_type = gallatin::allocators::Gallatin<16ULL*1024*1024, 16ULL, 4096ULL>;
+// Gallatin geometry: <bytes per segment, smallest slice, largest slice>.
+// Requests up to ANDES_GALLATIN_MIN_BYTES * 4096 are served from slices (fast
+// under contention); larger ones take Gallatin's block path.
+#ifndef ANDES_GALLATIN_SEGMENT_BYTES
+#define ANDES_GALLATIN_SEGMENT_BYTES (16ULL*1024*1024)
+#endif
+#ifndef ANDES_GALLATIN_MIN_BYTES
+#define ANDES_GALLATIN_MIN_BYTES 16ULL
+#endif
+#ifndef ANDES_GALLATIN_MAX_BYTES
+#define ANDES_GALLATIN_MAX_BYTES 4096ULL
+#endif
+using global_allocator_type = gallatin::allocators::Gallatin<ANDES_GALLATIN_SEGMENT_BYTES, ANDES_GALLATIN_MIN_BYTES, ANDES_GALLATIN_MAX_BYTES>;
 
 using global_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;
 using global_host_gallatin_singleton = gpu_error::gpu_singleton<global_allocator_type*>;

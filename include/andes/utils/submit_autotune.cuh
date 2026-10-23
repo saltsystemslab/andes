@@ -37,35 +37,28 @@
 #ifndef ANDES_SUBMIT_AUTOTUNE_CUH
 #define ANDES_SUBMIT_AUTOTUNE_CUH
 
-#include <algorithm>
-#include <cctype>
-#include <chrono>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cxxabi.h>
-#include <dlfcn.h>
-#include <fstream>
-#include <functional>
-#include <future>
-#include <map>
-#include <mutex>
-#include <optional>
-#include <semaphore>
-#include <sstream>
 #include <string>
-#include <sys/stat.h>
-#include <thread>
-#include <atomic>
+#include <type_traits>
 #include <typeinfo>
-#include <unistd.h>   // getpid — PID-namespaced autotune temp files
 #include <utility>
 #include <vector>
-
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/flow_stats_registry.cuh>
+
+// ANDES_DISABLE_AUTOTUNE skips the JIT autotune driver entirely: .submit_autotune()
+// then runs a plain submit, and translation units do not parse the driver or
+// its <thread>/<future>/<fstream>/<sstream>/... includes (faster compiles once
+// a flow is tuned). Autotune stays enabled by default (the CMake option
+// ANDES_AUTOTUNE, ON, defines ANDES_AUTOTUNE). The holder-introspection helpers
+// below stay available either way (ANDES_STATS' flow report uses them).
+#if defined(ANDES_DISABLE_AUTOTUNE)
+#undef ANDES_AUTOTUNE
+#endif
 
 // Sentinels so this header parses cleanly when re-included by JIT variants.
 // AOT compile -D's these to real values.
@@ -96,37 +89,6 @@ struct AutotuneOpts {
 
 namespace autotune_detail {
 
-// Process-wide mutex guarding every .submit_autotune*() call. Held for the
-// duration of a sweep so concurrent autotune invocations from multiple host
-// threads serialize cleanly — they share /tmp/ paths, the gallatin singleton,
-// and the cache directory, none of which are designed for concurrent writers.
-inline std::mutex& autotune_mutex() {
-    static std::mutex m;
-    return m;
-}
-
-// Process-global, monotonically increasing variant id. The JIT .so paths,
-// dlopen handles, and exported symbols are all keyed on this id. Restarting it
-// per sweep meant a later sweep reused an earlier sweep's ids: dlopen dedups by
-// path (and nothing dlcloses the leaked handles), so the second sweep silently
-// got the FIRST sweep's stale kernel for those ids — wrong results, then a crash
-// on a signature mismatch. A global counter guarantees every variant across
-// every sweep in the process gets a unique id.
-inline int next_variant_id_global() {
-    static std::atomic<int> counter{0};
-    return counter.fetch_add(1, std::memory_order_relaxed);
-}
-
-// Resolve an opts field against an env var with a hardcoded fallback.
-inline int resolve_opt(int explicit_val, const char* env_var, int fallback) {
-    if (explicit_val >= 0) return explicit_val;
-    const char* s = std::getenv(env_var);
-    if (!s || !*s) return fallback;
-    char* end = nullptr;
-    long v = std::strtol(s, &end, 10);
-    return (end && end != s && v >= 0) ? (int)v : fallback;
-}
-
 // ─── String helpers ─────────────────────────────────────────────────────
 inline std::string demangle(const char* mangled) {
     int status = 0;
@@ -138,39 +100,6 @@ inline std::string demangle(const char* mangled) {
 template<typename T>
 inline std::string type_name() { return demangle(typeid(T).name()); }
 
-// Effective compile concurrency. Honors env-var overrides so we don't
-// oversubscribe inside a SLURM allocation (where hardware_concurrency()
-// reports the whole node, not the cpuset given to this job).
-//   ANDES_AUTOTUNE_JOBS=N   — explicit override (highest priority)
-//   SLURM_CPUS_PER_TASK     — set by sbatch/srun
-// Falls back to std::thread::hardware_concurrency() and clamps to ≥ 1.
-inline unsigned effective_compile_jobs() {
-    auto parse = [](const char* s) -> long {
-        if (!s || !*s) return 0;
-        char* end = nullptr;
-        long v = std::strtol(s, &end, 10);
-        return (end && end != s && v > 0) ? v : 0;
-    };
-    if (long v = parse(std::getenv("ANDES_AUTOTUNE_JOBS"))) return (unsigned)v;
-    if (long v = parse(std::getenv("SLURM_CPUS_PER_TASK"))) return (unsigned)v;
-    unsigned hc = std::thread::hardware_concurrency();
-    return hc ? hc : 1u;
-}
-
-// Accepts ';' (legacy sbatch path) or '|' (CMake auto-inject path) as
-// separators between -I paths.
-inline std::string includes_as_flags(const char* list) {
-    std::string out;
-    const char* p = list;
-    while (*p) {
-        const char* end = std::strpbrk(p, ";|");
-        size_t len = end ? size_t(end - p) : std::strlen(p);
-        if (len) { out += " -I"; out.append(p, len); }
-        if (!end) break;
-        p = end + 1;
-    }
-    return out;
-}
 
 // ─── Holder introspection ──────────────────────────────────────────────
 // One node per holder in the user's flow tree. Composite holders (subflow,
@@ -424,6 +353,107 @@ inline const char* method_for_op(int op_kind) {
 constexpr int kOpSubflow         = 12;
 constexpr int kOpWhileCondition  = 13;
 constexpr int kOpWhileBody       = 14;
+
+}  // namespace autotune_detail
+}  // namespace andes
+
+#if defined(ANDES_AUTOTUNE)
+// ─── JIT autotune driver (only when autotune is enabled) ───────────────────
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cxxabi.h>
+#include <dlfcn.h>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <semaphore>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <atomic>
+#include <typeinfo>
+#include <unistd.h>   // getpid — PID-namespaced autotune temp files
+#include <utility>
+#include <vector>
+
+
+namespace andes {
+namespace autotune_detail {
+
+// Process-wide mutex guarding every .submit_autotune*() call. Held for the
+// duration of a sweep so concurrent autotune invocations from multiple host
+// threads serialize cleanly — they share /tmp/ paths, the gallatin singleton,
+// and the cache directory, none of which are designed for concurrent writers.
+inline std::mutex& autotune_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+// Process-global, monotonically increasing variant id. The JIT .so paths,
+// dlopen handles, and exported symbols are all keyed on this id. Restarting it
+// per sweep meant a later sweep reused an earlier sweep's ids: dlopen dedups by
+// path (and nothing dlcloses the leaked handles), so the second sweep silently
+// got the FIRST sweep's stale kernel for those ids — wrong results, then a crash
+// on a signature mismatch. A global counter guarantees every variant across
+// every sweep in the process gets a unique id.
+inline int next_variant_id_global() {
+    static std::atomic<int> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Resolve an opts field against an env var with a hardcoded fallback.
+inline int resolve_opt(int explicit_val, const char* env_var, int fallback) {
+    if (explicit_val >= 0) return explicit_val;
+    const char* s = std::getenv(env_var);
+    if (!s || !*s) return fallback;
+    char* end = nullptr;
+    long v = std::strtol(s, &end, 10);
+    return (end && end != s && v >= 0) ? (int)v : fallback;
+}
+
+// Effective compile concurrency. Honors env-var overrides so we don't
+// oversubscribe inside a SLURM allocation (where hardware_concurrency()
+// reports the whole node, not the cpuset given to this job).
+//   ANDES_AUTOTUNE_JOBS=N   — explicit override (highest priority)
+//   SLURM_CPUS_PER_TASK     — set by sbatch/srun
+// Falls back to std::thread::hardware_concurrency() and clamps to ≥ 1.
+inline unsigned effective_compile_jobs() {
+    auto parse = [](const char* s) -> long {
+        if (!s || !*s) return 0;
+        char* end = nullptr;
+        long v = std::strtol(s, &end, 10);
+        return (end && end != s && v > 0) ? v : 0;
+    };
+    if (long v = parse(std::getenv("ANDES_AUTOTUNE_JOBS"))) return (unsigned)v;
+    if (long v = parse(std::getenv("SLURM_CPUS_PER_TASK"))) return (unsigned)v;
+    unsigned hc = std::thread::hardware_concurrency();
+    return hc ? hc : 1u;
+}
+
+// Accepts ';' (legacy sbatch path) or '|' (CMake auto-inject path) as
+// separators between -I paths.
+inline std::string includes_as_flags(const char* list) {
+    std::string out;
+    const char* p = list;
+    while (*p) {
+        const char* end = std::strpbrk(p, ";|");
+        size_t len = end ? size_t(end - p) : std::strlen(p);
+        if (len) { out += " -I"; out.append(p, len); }
+        if (!end) break;
+        p = end + 1;
+    }
+    return out;
+}
 
 using OverrideMap = std::map<std::vector<int>, int>;
 
@@ -1799,5 +1829,6 @@ inline ResultT run_sweep_linear(FlowInst const&                 flow_inst,
 
 }  // namespace autotune_detail
 }  // namespace andes
+#endif  // ANDES_AUTOTUNE
 
 #endif  // ANDES_SUBMIT_AUTOTUNE_CUH

@@ -595,7 +595,8 @@ __device__ inline void* global_malloc(uint64_t num_bytes,
 #ifdef ANDES_FLOW_PROFILE
   bool _fp_s = ::andes::fprof::in_submit(); bool _fp = _fp_s || ::andes::fprof::single_round(); unsigned long long _fp_t0 = _fp ? ::andes::fprof::now() : 0;
 #endif
-  void* p = _andes_raw_malloc(num_bytes);
+  void* p;
+  { ANDES_FPROF_TT(TT_MALLOC); p = _andes_raw_malloc(num_bytes); }
 #ifdef ANDES_FLOW_PROFILE
   if (_fp) { unsigned long long _dt = ::andes::fprof::now() - _fp_t0; uint32_t _r = ::andes::fprof::rr() % ::andes::fprof::RMAX;
     atomicAdd(&::andes::fprof::r_mal_ns[_r], _dt); atomicAdd(&::andes::fprof::r_mal_n[_r], 1ULL); ::andes::fprof::site_add(::andes::fprof::malloc_sites, file, line, _dt); if (_fp_s) { atomicAdd(&::andes::fprof::sub_mal_ns, _dt); atomicAdd(&::andes::fprof::sub_mal_n, 1ULL); } }
@@ -630,7 +631,7 @@ __device__ inline void global_free(void* ptr,
 #ifdef ANDES_FLOW_PROFILE
   bool _fp_s = ::andes::fprof::in_submit(); bool _fp = _fp_s || ::andes::fprof::single_round(); unsigned long long _fp_t0 = _fp ? ::andes::fprof::now() : 0;
 #endif
-  _andes_raw_free(ptr);
+  { ANDES_FPROF_TT(TT_FREE); _andes_raw_free(ptr); }
 #ifdef ANDES_FLOW_PROFILE
   if (_fp) { unsigned long long _dt = ::andes::fprof::now() - _fp_t0; uint32_t _r = ::andes::fprof::rr() % ::andes::fprof::RMAX;
     atomicAdd(&::andes::fprof::r_free_ns[_r], _dt); atomicAdd(&::andes::fprof::r_free_n[_r], 1ULL); }

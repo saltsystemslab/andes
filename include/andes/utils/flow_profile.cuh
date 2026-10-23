@@ -40,7 +40,10 @@ static constexpr uint32_t RMAX = 1u << 15;    // rounds tracked per launch
 static constexpr uint32_t NCLS = 11;
 static constexpr uint32_t NSITE = 128;
 enum : uint32_t { C_CTRL = 0, C_PROC, C_TYPED, C_DISP, C_CLEAN, C_RESET, C_HDRAIN, C_FDRAIN, C_WAVE, C_FRONT, C_OTHER };
-enum : uint32_t { CTRL_BEG = 1, CTRL_END = 2, KBEG = 30, KEND = 31, SUB_BEG = 40, SUB_END = 41 };
+enum : uint32_t { CTRL_BEG = 1, CTRL_END = 2, KBEG = 30, KEND = 31, SUB_BEG = 40, SUB_END = 41, CTRL_PH = 50 };
+// Controller phases (CTRL_PH aux = phase<<8 | queue_id, aux2 = item count):
+enum : uint32_t { PH_DISPATCH_BEG = 1, PH_DISPATCH_END = 2, PH_CLEAN_BEG = 3, PH_CLEAN_END = 4,
+                  PH_FREE_BEG = 5, PH_FREE_END = 6, PH_SYNC = 7, PH_RELAUNCH_BEG = 8, PH_RELAUNCH_END = 9 };
 enum : uint32_t { K_TYPED_LAUNCH = 0, K_INLINE_LAUNCH, K_DIRECT_SUBMIT, K_DEFER, K_NCOUNT };
 inline const char* cls_name(uint32_t c) {
     static const char* n[] = {"ctrl", "process", "typed", "dispatch", "clean", "reset", "hdrain", "fdrain", "wave", "frontier", "other"};
@@ -53,11 +56,26 @@ static __device__ unsigned int n_ev;
 static __device__ unsigned long long r_tasks[RMAX];
 static __device__ unsigned long long r_mal_ns[RMAX], r_mal_n[RMAX], r_free_ns[RMAX], r_free_n[RMAX];
 static __device__ unsigned long long counters[K_NCOUNT];
+// True per-round end times: EVERY block's thread 0 records its exit (the sampled
+// timeline alone can miss straggler blocks of an imbalanced grid).
+static __device__ unsigned long long r_work_end[RMAX], r_any_end[RMAX];
 static __device__ Site defer_sites[NSITE], malloc_sites[NSITE];
 static __device__ uint32_t cur_round = 0xFFFFFFFFu;   // set by the controller each round; closed outside launch_tasks
 static __device__ unsigned int max_round;
 static __device__ uint32_t submit_active;            // inside submit_with_future_kernel (before launch_tasks)
 static __device__ unsigned long long sub_mal_ns, sub_mal_n;
+
+// ANDES_STATS_TASKTIME (diagnostic; implies ANDES_STATS_EXACT_END): per-round
+// duration statistics of every task run(), allocator call and queue add_task,
+// to tell user-code imbalance from allocator / enqueue contention.
+#if defined(ANDES_STATS_TASKTIME) && !defined(ANDES_STATS_EXACT_END)
+#define ANDES_STATS_EXACT_END 1
+#endif
+enum : uint32_t { TT_RUN = 0, TT_MALLOC, TT_FREE, TT_ADD, TT_ADDSLOW, TT_NK };
+static constexpr uint32_t TT_RMAX = 1024, TT_NB = 16;   // histogram bucket b: [2^b, 2^(b+1)) x 256 ns
+#ifdef ANDES_STATS_TASKTIME
+static __device__ unsigned long long tt_ns[TT_NK][TT_RMAX], tt_n[TT_NK][TT_RMAX], tt_max[TT_NK][TT_RMAX], tt_hist[TT_NK][TT_RMAX][TT_NB];
+#endif
 
 __device__ __forceinline__ unsigned long long now() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 __device__ __forceinline__ uint32_t rr() { return *(volatile uint32_t*)&cur_round; }
@@ -70,6 +88,15 @@ __device__ __forceinline__ void ev(uint32_t code, uint32_t round, uint32_t aux, 
     unsigned int i = atomicAdd(&n_ev, 1u);
     if (i < CAP) { evs[i].t = t; evs[i].code = code; evs[i].round = round; evs[i].aux = aux; evs[i].aux2 = aux2; }
 }
+#ifdef ANDES_STATS_TASKTIME
+__device__ __forceinline__ void tt_add(uint32_t k, unsigned long long dt) {
+    uint32_t r = rr(); if (r == 0xFFFFFFFFu) return; r %= TT_RMAX;
+    atomicAdd(&tt_ns[k][r], dt); atomicAdd(&tt_n[k][r], 1ULL); atomicMax(&tt_max[k][r], dt);
+    unsigned long long q = dt >> 8; uint32_t b = 0; while (q > 1 && b + 1 < TT_NB) { q >>= 1; ++b; }
+    atomicAdd(&tt_hist[k][r][b], 1ULL);
+}
+struct TTScope { uint32_t k; unsigned long long t0; __device__ TTScope(uint32_t kk) : k(kk), t0(now()) {} __device__ ~TTScope() { tt_add(k, now() - t0); } };
+#endif
 __device__ __forceinline__ void count(uint32_t k) { if (in_launch()) atomicAdd(&counters[k], 1ULL); }
 __device__ __forceinline__ void site_add(Site* tab, const char* file, int line, unsigned long long ns) {
     const char* b = file; for (const char* p = file; *p; ++p) if (*p == '/') b = p + 1;
@@ -90,7 +117,23 @@ struct Span {
         on(r != 0xFFFFFFFFu && threadIdx.x == 0 && ((blockIdx.x & 31u) == 0 || blockIdx.x + 32 >= gridDim.x)) {
         if (on) ev(KBEG, r, cls, blockIdx.x, now());
     }
-    __device__ ~Span() { if (on) ev(KEND, r, cls, blockIdx.x, now()); }
+    __device__ ~Span() {
+#ifdef ANDES_STATS_EXACT_END
+        // Diagnostic mode: every thread records its exit, so intra-block
+        // stragglers (long-running warps after thread 0 is done) are counted.
+        if (r != 0xFFFFFFFFu && threadIdx.x != 0) {
+            unsigned long long t = now();
+            atomicMax(&r_any_end[r % RMAX], t);
+            if (cls == C_PROC || cls == C_TYPED || cls == C_DISP || cls == C_WAVE || cls == C_FRONT) atomicMax(&r_work_end[r % RMAX], t);
+        }
+#endif
+        if (r != 0xFFFFFFFFu && threadIdx.x == 0) {
+            unsigned long long t = now();
+            atomicMax(&r_any_end[r % RMAX], t);
+            if (cls == C_PROC || cls == C_TYPED || cls == C_DISP || cls == C_WAVE || cls == C_FRONT) atomicMax(&r_work_end[r % RMAX], t);
+            if (on) ev(KEND, r, cls, blockIdx.x, t);
+        }
+    }
 };
 
 // Submit kernel span (runs before launch_tasks; seeds the flow, often running
@@ -127,12 +170,18 @@ inline void reset_device(uint32_t nr) {
     cudaMemcpyToSymbol(r_tasks, z.data(), nr * 8); cudaMemcpyToSymbol(r_mal_ns, z.data(), nr * 8);
     cudaMemcpyToSymbol(r_mal_n, z.data(), nr * 8); cudaMemcpyToSymbol(r_free_ns, z.data(), nr * 8);
     cudaMemcpyToSymbol(r_free_n, z.data(), nr * 8);
+    cudaMemcpyToSymbol(r_work_end, z.data(), nr * 8); cudaMemcpyToSymbol(r_any_end, z.data(), nr * 8);
     static std::vector<unsigned char> zs(sizeof(Site) * NSITE, 0);
     cudaMemcpyToSymbol(defer_sites, zs.data(), zs.size()); cudaMemcpyToSymbol(malloc_sites, zs.data(), zs.size());
     unsigned long long zc[K_NCOUNT] = {}; cudaMemcpyToSymbol(counters, zc, sizeof(zc));
     unsigned long long z0 = 0; cudaMemcpyToSymbol(sub_mal_ns, &z0, 8); cudaMemcpyToSymbol(sub_mal_n, &z0, 8);
     unsigned int u0 = 0; cudaMemcpyToSymbol(n_ev, &u0, 4); cudaMemcpyToSymbol(max_round, &u0, 4);
     uint32_t closed = 0xFFFFFFFFu; cudaMemcpyToSymbol(cur_round, &closed, 4);
+#ifdef ANDES_STATS_TASKTIME
+    { static std::vector<unsigned char> zt(sizeof(unsigned long long) * TT_NK * TT_RMAX * TT_NB, 0);
+      cudaMemcpyToSymbol(tt_ns, zt.data(), 8 * TT_NK * TT_RMAX); cudaMemcpyToSymbol(tt_n, zt.data(), 8 * TT_NK * TT_RMAX);
+      cudaMemcpyToSymbol(tt_max, zt.data(), 8 * TT_NK * TT_RMAX); cudaMemcpyToSymbol(tt_hist, zt.data(), zt.size()); }
+#endif
 }
 inline void report();
 inline void init_once() {
@@ -161,10 +210,11 @@ inline void after_launch(double launch_us) {
     if (nev > CAP) { L.ring_overflow = 1; nev = CAP; }
     uint32_t nr = std::min<uint32_t>(mr + 1, RMAX);
     std::vector<Ev> e(nev); if (nev) cudaMemcpyFromSymbol(e.data(), evs, nev * sizeof(Ev));
-    std::vector<unsigned long long> rt(nr), mn(nr), mc(nr), fn(nr), fc(nr);
+    std::vector<unsigned long long> rt(nr), mn(nr), mc(nr), fn(nr), fc(nr), we(nr), ae(nr);
     cudaMemcpyFromSymbol(rt.data(), r_tasks, nr * 8); cudaMemcpyFromSymbol(mn.data(), r_mal_ns, nr * 8);
     cudaMemcpyFromSymbol(mc.data(), r_mal_n, nr * 8); cudaMemcpyFromSymbol(fn.data(), r_free_ns, nr * 8);
     cudaMemcpyFromSymbol(fc.data(), r_free_n, nr * 8);
+    cudaMemcpyFromSymbol(we.data(), r_work_end, nr * 8); cudaMemcpyFromSymbol(ae.data(), r_any_end, nr * 8);
     std::vector<Site> ds(NSITE), ms(NSITE);
     cudaMemcpyFromSymbol(ds.data(), defer_sites, sizeof(Site) * NSITE); cudaMemcpyFromSymbol(ms.data(), malloc_sites, sizeof(Site) * NSITE);
     unsigned long long cnt[K_NCOUNT]; cudaMemcpyFromSymbol(cnt, counters, sizeof(cnt));
@@ -227,7 +277,21 @@ inline void after_launch(double launch_us) {
             unsigned long long t0 = cbeg.empty() ? 0 : cbeg.front().first;
             fprintf(f, "L,%llu,%.2f,%.2f,%llu,%u,%u\n", total().launches, launch_us, L.host_submit_us, L.submits, nr, nev);
             for (auto& x : e) fprintf(f, "E,%llu,%.3f,%u,%u,%u,%u\n", total().launches, ((long long)(x.t - t0)) / 1e3, x.code, x.round, x.aux, x.aux2);
-            for (uint32_t r = 0; r < nr; ++r) fprintf(f, "R,%llu,%u,%llu,%.3f,%llu,%.3f,%llu\n", total().launches, r, rt[r], mn[r] / 1e3, mc[r], fn[r] / 1e3, fc[r]);
+            auto relt = [&](unsigned long long t) { return t ? ((long long)(t - t0)) / 1e3 : -1.0; };
+#ifdef ANDES_STATS_TASKTIME
+            {
+                std::vector<unsigned long long> a(TT_NK * TT_RMAX), b(TT_NK * TT_RMAX), c(TT_NK * TT_RMAX), h((size_t)TT_NK * TT_RMAX * TT_NB);
+                cudaMemcpyFromSymbol(a.data(), tt_ns, 8 * a.size()); cudaMemcpyFromSymbol(b.data(), tt_n, 8 * b.size());
+                cudaMemcpyFromSymbol(c.data(), tt_max, 8 * c.size()); cudaMemcpyFromSymbol(h.data(), tt_hist, 8 * h.size());
+                for (uint32_t k = 0; k < TT_NK; ++k) for (uint32_t r = 0; r < std::min(nr, TT_RMAX); ++r) {
+                    size_t i = (size_t)k * TT_RMAX + r; if (!b[i]) continue;
+                    fprintf(f, "T,%llu,%u,%u,%llu,%.3f,%.3f", total().launches, r, k, b[i], a[i] / 1e3 / b[i], c[i] / 1e3);
+                    for (uint32_t q = 0; q < TT_NB; ++q) fprintf(f, ",%llu", h[i * TT_NB + q]);
+                    fprintf(f, "\n");
+                }
+            }
+#endif
+            for (uint32_t r = 0; r < nr; ++r) fprintf(f, "R,%llu,%u,%llu,%.3f,%llu,%.3f,%llu,%.3f,%.3f\n", total().launches, r, rt[r], mn[r] / 1e3, mc[r], fn[r] / 1e3, fc[r], relt(we[r]), relt(ae[r]));
             fclose(f);
         }
     }
@@ -307,13 +371,23 @@ inline void report() {
 }}  // namespace andes::fprof
 
 #define ANDES_FPROF_SPAN(cls) ::andes::fprof::Span _andes_fprof_span(::andes::fprof::cls)
+#ifdef ANDES_STATS_TASKTIME
+#define ANDES_FPROF_TT(K) ::andes::fprof::TTScope _andes_fprof_tt_##K(::andes::fprof::K)
+#else
+#define ANDES_FPROF_TT(K) ((void)0)
+#endif
 #define ANDES_FPROF_COUNT(k) ::andes::fprof::count(::andes::fprof::k)
+// Controller phase marker (uses the enclosing `round`).
+#define ANDES_FPROF_PH(PH, Q, N) ::andes::fprof::ev(::andes::fprof::CTRL_PH, round, (::andes::fprof::PH << 8) | ((uint32_t)(Q) & 0xffu), \
+    (uint32_t)((unsigned long long)(N) > 0xffffffffull ? 0xffffffffu : (unsigned long long)(N)), ::andes::fprof::now())
 #define ANDES_FPROF_SUBMIT() ::andes::fprof::SubmitTimer _andes_fprof_submit
 #define ANDES_FPROF_SUBMIT_SPAN() ::andes::fprof::SubmitSpan _andes_fprof_submit_span
 #else
 #define ANDES_FPROF_SUBMIT() ((void)0)
 #define ANDES_FPROF_SUBMIT_SPAN() ((void)0)
 #define ANDES_FPROF_SPAN(cls) ((void)0)
+#define ANDES_FPROF_TT(K) ((void)0)
 #define ANDES_FPROF_COUNT(k) ((void)0)
+#define ANDES_FPROF_PH(PH, Q, N) ((void)0)
 #endif
 #endif

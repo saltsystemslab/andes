@@ -137,7 +137,7 @@ __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32
     // printf("Kernel thread tid=%llu, internal_tid=%llu -> logical_tid=%llu, block_id=%llu\n",
     //        tid, internal_tid, logical_tid, block_id);
 
-    task->run(allocator, round, logical_tid, block_id);
+    { ANDES_FPROF_TT(TT_RUN); task->run(allocator, round, logical_tid, block_id); }
     
     // Don't free here - will be freed in cleanup phase
     
@@ -463,7 +463,7 @@ __global__ void process_tasks_kernel_single(Executor* executor, uint32_t round, 
 
         uint64_t lt = base + local_task;
         if (lt < n_logical_tasks && threadIdx.x < tasks_per_block * bs) {
-            task->run(allocator, round, lt, block_rank);
+            ANDES_FPROF_TT(TT_RUN); task->run(allocator, round, lt, block_rank);
         }
 
         __syncthreads();
@@ -641,6 +641,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         uint64_t n_tasks_in_round = executor->get_n_live_tasks(round, queue_id);
 #ifdef ANDES_FLOW_PROFILE
         if (n_tasks_in_round) atomicAdd(&::andes::fprof::r_tasks[round % ::andes::fprof::RMAX], (unsigned long long)n_tasks_in_round);
+        if (n_tasks_in_round) ANDES_FPROF_PH(PH_DISPATCH_BEG, queue_id, n_tasks_in_round);
 #endif
 
 #ifdef ANDES_STATS
@@ -739,6 +740,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
         }
 
+        if (n_tasks_in_round) ANDES_FPROF_PH(PH_DISPATCH_END, queue_id, n_tasks_in_round);
 
     } else if (task_type == 1) {
 
@@ -747,6 +749,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         uint64_t n_tasks_in_queue = executor->reset_queue(round, queue_id);
 
         if (n_tasks_in_queue != 0){
+            ANDES_FPROF_PH(PH_CLEAN_BEG, queue_id, n_tasks_in_queue);
 
             uint64_t n_blocks = (n_tasks_in_queue-1)/executor->slots_per_block()+1;
 
@@ -782,6 +785,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             clean_tasks_kernel<Executor><<<free_grid, Executor::ExecutorBlockSize, 0, cudaStreamFireAndForget>>>(executor, round, queue_id, n_blocks, n_tasks_in_queue);
             ANDES_STATS_INC(stats_cdp_launches);
             }
+            ANDES_FPROF_PH(PH_CLEAN_END, queue_id, n_tasks_in_queue);
 
         }
 
@@ -793,6 +797,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         uint64_t deferred_frees = executor->get_deferred_frees_count();
 
         if (deferred_frees != 0){
+            ANDES_FPROF_PH(PH_FREE_BEG, 0, deferred_frees);
 
 #ifdef ANDES_STATS
             // Track drain volume per-round + total. Replaces a per-round
@@ -817,6 +822,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             // accidentally. Now that the swap launch lives next to the
             // drain launch in parent's tail stream, no race window.
             swap_and_drain_free_queues<Executor><<<(n_deferred_blocks-1)/Executor::ExecutorBlockSize+1, Executor::ExecutorBlockSize, 0, cudaStreamTailLaunch>>>(executor, n_deferred_blocks, prev_active_queue, round);
+            ANDES_FPROF_PH(PH_FREE_END, 0, deferred_frees);
 
 
         }
@@ -825,6 +831,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     }
 
     __syncthreads();
+    if (tid == 0) ANDES_FPROF_PH(PH_SYNC, 0, 0);
     //children must be done.
     //__threadfence();
 
@@ -895,7 +902,9 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
         if (live_kernel_launches){
             //relaunch!
+            ANDES_FPROF_PH(PH_RELAUNCH_BEG, 0, 0);
             executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
+            ANDES_FPROF_PH(PH_RELAUNCH_END, 0, 0);
         } else {
             //global cleanup (if there is any.)
 

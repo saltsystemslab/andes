@@ -247,7 +247,7 @@ __global__ void frontier_controller(
     Lambda func,
     FrontierControlBlock<ArgPackType>* control
 ) {
-    ANDES_FPROF_SPAN(C_FRONT);
+    ANDES_FPROF_SPAN(C_CTRL);   // profiled as framework (controller), not frontier work
     uint32_t active = control->active;
     uint32_t next_idx = active ^ 1;
 

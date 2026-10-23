@@ -1276,10 +1276,24 @@ public:
 
         my_type * host_version = gpu_error::get_host_version();
 
+        gpu_error::device_alloc_failed() = false;
         host_version->memory_pool = andesMemPool<Task>::generate_on_device(blocks_in_pool, slots_per_block);
 
         for (uint i = 0; i < 3; i++){
             host_version->queues[i].populate_internally(ext_n_queues, tasks_per_queue, host_version->memory_pool);
+        }
+
+        // An out-of-memory pool/queue allocation otherwise leaves the executor
+        // pointing at unallocated memory: every launch then fails silently and
+        // results surface only as "Future not ready" at get().
+        if (gpu_error::device_alloc_failed()) {
+            fprintf(stderr,
+                "[andes] ERROR: Executor build ran out of device memory "
+                "(pool_blocks=%llu x slots_per_block=%llu, %u queues x %u tasks). "
+                "Shrink the executor or the scoped_runtime heap, or lower cudaLimitStackSize.\n",
+                (unsigned long long)blocks_in_pool, (unsigned long long)slots_per_block,
+                ext_n_queues, tasks_per_queue);
+            return nullptr;
         }
 
 #ifdef ANDES_FLOW_PROFILE

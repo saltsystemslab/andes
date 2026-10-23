@@ -2,8 +2,14 @@
 #define GPU_ERROR_TRANSFER_CUH
 
 #include <cuda_runtime.h>
+#include <cstdio>
 
 namespace gpu_error {
+
+// Sticky record of a failed device allocation made through these helpers.
+// Builders (e.g. the Andes executor) check it so an out-of-memory build
+// fails loudly instead of returning an object holding a dangling pointer.
+__host__ inline bool& device_alloc_failed() { static bool failed = false; return failed; }
 
 // Constructor wrapper to deduce type from assignment
 template<typename SizeType>
@@ -36,8 +42,17 @@ struct device_constructor {
     
     template<typename T>
     __host__ operator T*() {
-        T* device_ptr;
-        cudaMalloc(&device_ptr, sizeof(T) * size_param);
+        T* device_ptr = nullptr;
+        cudaError_t err = cudaMalloc(&device_ptr, sizeof(T) * size_param);
+        if (err != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            cudaGetLastError();
+            cudaMemGetInfo(&free_b, &total_b);
+            fprintf(stderr, "[gpu_error] device allocation of %.2f GB failed (%s); %.2f GB of %.2f GB free\n",
+                    (double)(sizeof(T) * size_param) / 1e9, cudaGetErrorString(err), free_b / 1e9, total_b / 1e9);
+            device_alloc_failed() = true;
+            return nullptr;
+        }
         cudaMemset(device_ptr, 0, sizeof(T) * size_param);
         return device_ptr;
     }

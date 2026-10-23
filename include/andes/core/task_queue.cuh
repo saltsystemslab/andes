@@ -125,6 +125,91 @@ public:
     }
 
     __device__ void add_task(Task my_task){
+        ANDES_FPROF_TT(TT_ADD);
+#ifndef ANDES_LEGACY_ADDTASK_PATH
+        add_task_warp_coop(my_task);
+    }
+
+    // Warp-cooperative enqueue (default). The fast path is the legacy one —
+    // per-thread slot reservation, and a lane whose pool block is already
+    // READY writes and leaves. Only lanes that miss (block not yet published)
+    // cooperate, regrouped by (queue, block) (dynamic coalescing via __activemask /
+    // __match_any):
+    //   * the block's slot-0 owner, if it is one of them, allocates and
+    //     publishes BEFORE the group's __syncwarp;
+    //   * then ONE lane per block polls READY (same atomic RMW poll +
+    //     __nanosleep as the legacy path) and broadcasts the buffer.
+    // No lane spins on work owed by a lane of its own warp that is still in
+    // this call, and a block that waits on another warp's owner gets one
+    // poller per warp instead of up to 32 RMWs on its state word.
+    // ANDES_LEGACY_ADDTASK_PATH restores the per-thread path below.
+    __device__ void add_task_warp_coop(Task my_task){
+        uint64_t pos = atomicAdd((unsigned long long*)&n_tasks, 1ULL);
+        uint32_t block = pos / memory_pool->slots_per_block;
+        uint32_t slot  = pos % memory_pool->slots_per_block;
+
+        andes_assert(block < memory_pool->size,
+            "Queue overflow in add_task: block ", block, " >= pool size ", memory_pool->size,
+            " (n_tasks=", pos, ", slots_per_block=", memory_pool->slots_per_block,
+            "). Increase pool_capacity or tasks_per_queue.\n");
+
+        if (gpu_error::load_acquire((const uint32_t*)&block_state[block]) == READY) {
+            Task * my_task_buffer = reinterpret_cast<Task*>(
+                gpu_error::load_acquire((const uint64_t*)&block_base[block]));
+            andes_assert(my_task_buffer != nullptr, "bad task buffer\n");
+            my_task_buffer[slot] = my_task;
+            return;
+        }
+
+        add_task_slow_coop(my_task, block, slot);
+    }
+
+    // Slow path of add_task_warp_coop, kept OUT OF LINE: add_task is inlined
+    // into every FlowTask instantiation, and inlining this body there grew
+    // the generic task code ~35-40% (radix_tree SASS 66.8K -> 74.1K
+    // instructions, ~2% slower on d4067 although the path is cold there).
+    __device__ __noinline__ void add_task_slow_coop(Task my_task, uint32_t block, uint32_t slot){
+        ANDES_FPROF_TT(TT_ADDSLOW);
+        const uint32_t waiting = __activemask();
+        uint32_t lane; asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane));
+        // Key on the block's state word: unique per (queue, block). Lanes of one
+        // warp may be enqueuing into DIFFERENT queues whose block indices match.
+        const uint32_t bpeers = __match_any_sync(waiting, (unsigned long long)(uintptr_t)&block_state[block]);
+
+        if (slot == 0 &&
+            atomicCAS((uint32_t*)&block_state[block], UNALLOCATED, ALLOCATING) == UNALLOCATED) {
+            Task* task_buffer;
+            if constexpr(uses_mempool){
+                task_buffer = memory_pool->allocate_from_pool();
+            } else {
+                task_buffer = (Task *) andes::global_malloc(sizeof(Task)*memory_pool->slots_per_block);
+            }
+            andes_assert(task_buffer != nullptr, "Task buffer is nullptr");
+            uint64_t old = atomicCAS((unsigned long long int *)&block_base[block], 0ULL, (unsigned long long int)task_buffer);
+            __threadfence();
+            andes_assert(old == 0, "Overwrite set block\n");
+            atomicExch((uint32_t*)&block_state[block], READY);
+        }
+        __syncwarp(bpeers);   // an in-group owner has published before anyone polls
+
+        const uint32_t bleader = __ffs(bpeers) - 1u;
+        unsigned long long buf = 0;
+        if (lane == bleader) {
+            while (atomicAdd((uint32_t*)&block_state[block], 0) != READY) {
+                __nanosleep(64);
+            }
+            __threadfence();
+            buf = atomicAdd((unsigned long long int *)&block_base[block], 0ULL);
+        }
+        buf = __shfl_sync(bpeers, buf, bleader);
+        Task * my_task_buffer = reinterpret_cast<Task*>(buf);
+        andes_assert(my_task_buffer != nullptr, "bad task buffer\n");
+        my_task_buffer[slot] = my_task;
+    }
+
+    // Legacy per-thread enqueue (ANDES_LEGACY_ADDTASK_PATH).
+    __device__ void add_task_per_thread(Task my_task){
+#endif
 
         uint64_t pos = atomicAdd((unsigned long long*)&n_tasks, 1ULL);
         uint32_t block = pos / memory_pool->slots_per_block;
@@ -170,6 +255,8 @@ public:
         }
 #endif
 
+        // Slow path: this task's pool block is not published yet.
+        ANDES_FPROF_TT(TT_ADDSLOW);
         // Try to become the allocator for this block
         if (slot == 0 &&
             atomicCAS((uint32_t*)&block_state[block], UNALLOCATED, ALLOCATING) == UNALLOCATED) {

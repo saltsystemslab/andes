@@ -58,9 +58,8 @@
 #define ANDES_LARGE_TASK_DISPATCH_BATCH 16
 #endif
 
-#ifndef ANDES_REDUCE_USE_TREE
-#define ANDES_REDUCE_USE_TREE 1
-#endif
+// ANDES_REDUCE_USE_TREE: default lives in core/task_base.cuh (it is tested by
+// typed_reduce_kernel in core/task.cuh, which is preprocessed before this file).
 
 // Persistent-grid block budget for big single-task / fast-reduce kernels:
 // max_blocks() = num_sms * ANDES_REDUCE_BLOCKS_PER_SM. capped_blocks =

@@ -1377,6 +1377,9 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     extern __shared__ uint32_t smem[];
 #if ANDES_REDUCE_USE_TREE
     value_type* reduce_buf = reinterpret_cast<value_type*>(smem);
+    // Mode 3 needs only the accumulator + ticket here, but keeps the full
+    // blockDim-sized scratch: shrinking it (32 B or 128 B) made skewed tricount
+    // ~5% slower on d4067 (scheduling / L1-smem split), at no gain elsewhere.
     uint32_t reduce_smem_used = blockDim.x * sizeof(value_type);
     reduce_smem_used = ((reduce_smem_used - 1) / 16 + 1) * 16;
     auto allocator = smem_allocator((uint32_t*)((char*)smem + reduce_smem_used), executor->smem_bytes);
@@ -1384,6 +1387,19 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     auto allocator = smem_allocator(&smem[0], executor->smem_bytes);
 #endif
     auto local_args = kargs.args;
+#if ANDES_REDUCE_USE_TREE == 3
+    // block_acc_init: per-block shared accumulator + warp ticket for the
+    // barrier-free combine at the end. One barrier here, at kernel start,
+    // where every warp is still in lockstep.
+    constexpr uint32_t ticket_off = ((sizeof(value_type) + 15) / 16) * 16;   // after the accumulator
+    if constexpr (BS == 1 || BS >= 32) {   // multi-warp blocks only; sub-warp blocks commit directly
+        if (threadIdx.x == 0) {
+            reduce_buf[0] = reducer_wrapper_type::default_value();
+            *reinterpret_cast<unsigned int*>(reinterpret_cast<char*>(reduce_buf) + ticket_off) = 0u;
+        }
+        __syncthreads();
+    }
+#endif
 #ifdef ANDES_STATS
     unsigned long long _andes_t0 = clock64();
 #endif
@@ -1467,6 +1483,44 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     auto warp = cooperative_groups::tiled_partition<tile_width>(cooperative_groups::this_thread_block());
     val = cooperative_groups::reduce(warp, val, combine);
 
+#if ANDES_REDUCE_USE_TREE == 2
+    // Warp-level only: each tile leader commits its tile's partial (no block
+    // barrier, no smem stage). 32x fewer commits than per-thread, while a long
+    // or skewed warp never waits for the rest of its block.
+    if (warp.thread_rank() == 0) {
+        using reducer_type = std::decay_t<reducer_wrapper_type>;
+        auto* meta = static_cast<ReducerMetadata<reducer_type>*>(kargs.reducer_ptr);
+        reducer_wrapper_type::commit(&meta->reducer.accumulator, val);
+    }
+#elif ANDES_REDUCE_USE_TREE == 3
+    // Barrier-free block combine: each warp leader commits its partial into a
+    // per-block shared accumulator (the reducer's own atomic commit, on a
+    // shared address), then takes a ticket; the LAST warp of the block commits
+    // the block total globally. One global commit per block (like the tree)
+    // and no warp ever waits for a slower warp (like warp-only).
+    using reducer_type = std::decay_t<reducer_wrapper_type>;
+    auto* meta = static_cast<ReducerMetadata<reducer_type>*>(kargs.reducer_ptr);
+    if constexpr (tile_width < 32) {
+        if (warp.thread_rank() == 0) reducer_wrapper_type::commit(&meta->reducer.accumulator, val);
+    } else {
+        // reduce_buf[0] = block accumulator, ticket right after it (16-byte
+        // aligned); both initialised before the loop (block_acc_init above).
+        unsigned int* ticket = reinterpret_cast<unsigned int*>(reinterpret_cast<char*>(reduce_buf) + ticket_off);
+        if (warp.thread_rank() == 0) {
+            reducer_wrapper_type::commit(&reduce_buf[0], val);
+            __threadfence_block();
+            unsigned int t = atomicAdd(ticket, 1u);
+            if (t == blockDim.x / 32 - 1) {
+                // The fence orders this read after every warp's commit into
+                // reduce_buf[0] (and is a compiler barrier). No volatile copy:
+                // value_type may be a class type without a volatile copy ctor.
+                __threadfence_block();
+                value_type total = reduce_buf[0];
+                reducer_wrapper_type::commit(&meta->reducer.accumulator, total);
+            }
+        }
+    }
+#else
     if constexpr (tile_width < 32) {
         if (warp.thread_rank() == 0) reduce_buf[0] = val;
     } else {
@@ -1485,6 +1539,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
         auto* meta = static_cast<ReducerMetadata<reducer_type>*>(kargs.reducer_ptr);
         reducer_wrapper_type::commit(&meta->reducer.accumulator, reduce_buf[0]);
     }
+#endif  // ANDES_REDUCE_USE_TREE == 2
 #else
     if (block_rank == 0) {
         using reducer_type = std::decay_t<reducer_wrapper_type>;

@@ -77,6 +77,22 @@
 #ifndef ANDES_INLINE_CLEAN_MAX
 #define ANDES_INLINE_CLEAN_MAX 1
 #endif
+// ANDES_REDUCE_USE_TREE — how typed_reduce_kernel combines partials:
+//   0 = one commit per logical task (same-address atomic per element)
+//   1 = warp shuffle + smem stage + __syncthreads, one commit per block
+//   2 = warp shuffle, one commit per warp (no block barrier)
+//   3 = warp shuffle, warps fold into a per-block smem accumulator with the
+//       reducer's own commit, the LAST warp (ticket) commits globally: one
+//       global commit per block and no warp waits for a slower one (default;
+//       d4067: flat 16M reduce 7.3 -> 0.21 ms, skewed tricount unchanged,
+//       where mode 1 cost +5%).
+//   Defined HERE, not in task_executor.cuh: task.cuh tests it with #if before
+//   task_executor.cuh is preprocessed (andes.cuh includes flow.cuh first), so a
+//   default there silently evaluated as 0 and every typed reduce did one
+//   same-address atomic per element.
+#ifndef ANDES_REDUCE_USE_TREE
+#define ANDES_REDUCE_USE_TREE 3
+#endif
 // Executor dispatch gate: may this task be launched as its own specialised kernel
 // (typed fast kernel or devirtualized run_direct kernel)? With ANDES_DEVIRT=0 only
 // the typed reduce kernel (governed by ANDES_FAST_REDUCE) keeps that path.

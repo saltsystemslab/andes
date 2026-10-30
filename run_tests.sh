@@ -108,6 +108,7 @@ TEST_TARGETS=(
     "deterministic_aggregate_tests"
     "deterministic_reduce_stability_tests"
     "typed_kernel_chain_tests"
+    "scan_sort_tests"
     "agg_phase3_unit_tests"
     "agg_tree_node_unit_tests"
     # New coverage added in this pass.

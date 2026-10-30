@@ -120,6 +120,7 @@ using RecursiveExecutor = Executor<GpuTaskBase*>;
 
 // Wrapper to launch executor from host
 void launch_executor(TestExecutor* executor, uint32_t round) {
+    executor->flush_pending_seeds();   // submit() may defer its seed to launch_tasks()
     executor_main_kernel<TestExecutor, GpuTaskBase*><<<1, 128>>>(executor, round);
 }
 

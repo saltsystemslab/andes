@@ -12,6 +12,8 @@
 #define andes_FINALIZED_FLOW_CUH
 
 #include <andes/utils/flow_profile.cuh>
+#include <andes/utils/pdl.cuh>
+#include <andes/utils/lazy_seed.cuh>
 #include <andes/utils/longchain_meta.cuh>
 #include <memory>
 #include <cuda_runtime.h>
@@ -838,15 +840,37 @@ struct TraceFlowTypesHelper<Context, FlowType, std::tuple<Args...>> {
 template<typename Context, typename FlowType, typename ArgsTuple>
 using TraceFlowTypesWithTuple = TraceFlowTypesHelper<Context, FlowType, ArgsTuple>;
 
-// Kernel to submit initial task with future
+// Seed task of an inline-safe first group: it is created, run inline and dropped
+// inside one submit_with_future_kernel, so it can live in a reusable per-type
+// device buffer instead of a Gallatin malloc + free (ANDES_SEED_IN_PLACE). A busy
+// flag covers overlapping submits (e.g. per-thread default streams): the loser
+// takes the heap path.
+#ifndef ANDES_SEED_IN_PLACE
+#define ANDES_SEED_IN_PLACE 1
+#endif
+template<typename TaskPathType, typename InitialArgsTuple, typename ArgPackType> struct SeedTaskType;
+template<typename TaskPathType, typename InitialArgsTuple, typename... Ts>
+struct SeedTaskType<TaskPathType, InitialArgsTuple, ArgPack<Ts...>> {
+    // exactly what createNextTaskInPlace<0, InitialArgsTuple>(..., DIMS<1>, ...) constructs
+    using type = typename TaskPathType::template InPlaceTaskType<0, InitialArgsTuple, 1, Ts...>::type;
+};
+// Keyed by size (rounded to 64 B), NOT by task type: the host-side registration
+// stub of a __device__ variable template must name its template arguments, and a
+// FlowTask type can contain extended-lambda closure types it cannot name. Flows
+// whose seed tasks round to the same size share one buffer (busy flag).
+template<size_t Bytes> struct alignas(64) SeedTaskStorage { unsigned char bytes[Bytes]; };
+template<size_t Bytes> __device__ SeedTaskStorage<Bytes> andes_seed_task_buf;
+template<size_t Bytes> __device__ unsigned int andes_seed_task_busy = 0u;
+template<typename T> constexpr size_t seed_task_bytes() { return (sizeof(T) + 63) & ~size_t(63); }
+
+// Body of the seed (submit) kernel: build the seed task and run / queue Group 0.
 template<typename TaskPathType, typename ExecutorType, typename ArgPackType, typename FutureType>
-__global__ void submit_with_future_kernel(
+__device__ __forceinline__ void submit_seed_body(
     TaskPathType* task_path,
     ExecutorType* executor,
     ArgPackType initial_args,
     FutureType* future
 ) {
-    ANDES_FPROF_SUBMIT_SPAN();
     // Extract initial args types as CudaTuple, unwrapping DeviceFuture pointers
     using RawArgsTuple = typename ArgPackType::as_tuple_type;
     using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
@@ -855,6 +879,7 @@ __global__ void submit_with_future_kernel(
     // Group 0 inline. This kernel is launched <<<1, N>>> where N ==
     // first_group_block_size when the first group is inline-safe (else 1).
     __shared__ GpuTaskBase* s_first_task;
+    __shared__ unsigned int s_seed_in_place;
     if (threadIdx.x == 0) {
         task_path->set_executor(executor, 2);
 
@@ -867,7 +892,22 @@ __global__ void submit_with_future_kernel(
         // handled by ActiveHandleManager::finalize_all() at the end of
         // Executor::launch_tasks: it sets was_skipped=true on any future the
         // kernel left at !ready, only after the kernel has had its chance.
-        s_first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
+        GpuTaskBase* seed = nullptr;
+        s_seed_in_place = 0u;
+#if ANDES_SEED_IN_PLACE
+        if constexpr (TaskPathType::first_group_inline_safe) {
+            using seed_t = typename SeedTaskType<TaskPathType, InitialArgsTuple, ArgPackType>::type;
+            if (atomicCAS(&andes_seed_task_busy<seed_task_bytes<seed_t>()>, 0u, 1u) == 0u) {
+                seed = task_path->template createNextTaskInPlace<0, InitialArgsTuple>(
+                    (void*)andes_seed_task_buf<seed_task_bytes<seed_t>()>.bytes, initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
+                s_seed_in_place = 1u;
+            }
+        }
+#endif
+        if (seed == nullptr)
+            seed = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
+        s_first_task = seed;
+        ANDES_CTRL_STAMP(2);
     }
     __syncthreads();
 
@@ -899,8 +939,29 @@ __global__ void submit_with_future_kernel(
             smem_allocator inline_alloc(smem_allocator_null);
             first_task->run(inline_alloc, 2, /*logical_tid=*/0, /*block_id=*/threadIdx.x);
             __syncthreads();
-            if (threadIdx.x == 0) andes::global_free(first_task);
+            if (threadIdx.x == 0) {
+                ANDES_CTRL_STAMP(3);
+#if ANDES_SEED_IN_PLACE
+                if (s_seed_in_place) {
+                    using seed_t = typename SeedTaskType<TaskPathType, InitialArgsTuple, ArgPackType>::type;
+                    __threadfence();
+                    atomicExch(&andes_seed_task_busy<seed_task_bytes<seed_t>()>, 0u);   // buffer free for the next submit
+                } else
+#endif
+                andes::global_free(first_task);
+                ANDES_CTRL_STAMP(4);
+            }
         } else if (threadIdx.x == 0) {
+#if ANDES_SEED_IN_PLACE
+            if (s_seed_in_place) {
+                // Parked for the holder-queue drain: it outlives this kernel, so
+                // rebuild it on the heap and hand the buffer back.
+                using seed_t = typename SeedTaskType<TaskPathType, InitialArgsTuple, ArgPackType>::type;
+                first_task = task_path->template createNextTask<0, InitialArgsTuple>(initial_args, DIMS<1>(1), nullptr, (void*)future, nullptr, nullptr, true);
+                __threadfence();
+                atomicExch(&andes_seed_task_busy<seed_task_bytes<seed_t>()>, 0u);
+            }
+#endif
             executor->defer(first_task);
         }
     } else if (threadIdx.x == 0) {
@@ -910,6 +971,66 @@ __global__ void submit_with_future_kernel(
             executor->defer(first_task);
         }
     }
+}
+
+// Kernel to submit initial task with future. run_mode (ANDES_LAZY_SEED, see
+// utils/lazy_seed.cuh): 0 = plain seed; 1/2 = the last seed of a launch_tasks(),
+// which drives the run itself (2: earlier seeds ran, so the controller must start).
+template<typename TaskPathType, typename ExecutorType, typename ArgPackType, typename FutureType>
+__global__ void submit_with_future_kernel(
+    TaskPathType* task_path,
+    ExecutorType* executor,
+    ArgPackType initial_args,
+    FutureType* future,
+    unsigned int run_mode
+) {
+    ANDES_FPROF_SUBMIT_SPAN();
+    if (threadIdx.x == 0) ANDES_CTRL_STAMP(0);
+    // PDL (utils/pdl.cuh): let a programmatically-launched dependent (the next
+    // seed, or the round-0 controller) start launching now -- it still waits for
+    // this kernel's completion -- and, if this seed was itself launched that way,
+    // wait for the previous seed before touching any state.
+    // A run-mode seed is the last launch before wait() and tail-launches the
+    // controller itself: it must NOT trigger dependents -- that tail-launched round 0
+    // would then wait (griddepcontrol.wait) on this very grid, which cannot complete
+    // before its tail launch does.
+#ifndef ANDES_LAZY_TRIGGER_ALWAYS
+    if (run_mode == 0u)
+#endif
+        ANDES_PDL_TRIGGER();
+    ANDES_PDL_WAIT();
+    if (threadIdx.x == 0) ANDES_CTRL_STAMP(1);
+    if (threadIdx.x == 0) ANDES_DBG_EV(6, run_mode);
+#if ANDES_LAZY_SEED
+    if (run_mode) {
+        if (threadIdx.x == 0) executor->seed_run_begin();
+        __syncthreads();
+    }
+#endif
+    submit_seed_body<TaskPathType, ExecutorType, ArgPackType, FutureType>(task_path, executor, initial_args, future);
+#if ANDES_LAZY_SEED
+    if (run_mode) {
+        __syncthreads();
+        if (threadIdx.x == 0) executor->seed_run_end(run_mode == 2u);
+    }
+#else
+    (void)run_mode;
+#endif
+}
+
+/// Launch a seed kernel (programmatically dependent on a preceding seed, see utils/pdl.cuh).
+template<typename TP, typename EX, typename AP, typename FT>
+inline void launch_seed_kernel(TP* task_path, EX* executor, AP initial_args, FT* future, uint32_t threads) {
+#if ANDES_LAZY_SEED
+    // Deferred to launch_tasks() (utils/lazy_seed.cuh); the args are captured by value.
+    lazy_seed::pending(executor).push_back([=](unsigned int mode) {
+        pdl::launch(submit_with_future_kernel<TP, EX, AP, FT>, dim3(1), dim3(threads), task_path, executor, initial_args, future, mode);
+        pdl::last_launch_was_seed() = (mode == 0u);   // a run-mode seed launches children: no PDL after it
+    });
+#else
+    pdl::launch(submit_with_future_kernel<TP, EX, AP, FT>, dim3(1), dim3(threads), task_path, executor, initial_args, future, 0u);
+    pdl::last_launch_was_seed() = true;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,12 +1245,7 @@ private:
         constexpr uint32_t kInlineThreads =
             FinalTaskPathType::first_group_inline_safe
                 ? FinalTaskPathType::first_group_block_size : 1u;
-        submit_with_future_kernel<<<1, kInlineThreads>>>(
-            d_final_path,
-            executor,
-            initial_args,
-            handle.get_device_future()
-        );
+        launch_seed_kernel(d_final_path, executor, initial_args, handle.get_device_future(), kInlineThreads);
         // No cudaDeviceSynchronize: like FinalizedFlow::submit, the seed kernel
         // and launch_tasks()' controller are ordered on the default stream, and
         // reading the result (handle.get()) synchronizes on its own.
@@ -1307,12 +1423,7 @@ public:
         constexpr uint32_t kInlineThreads =
             TaskPathType::first_group_inline_safe
                 ? TaskPathType::first_group_block_size : 1u;
-        submit_with_future_kernel<<<1, kInlineThreads>>>(
-            device_task_path.get(),
-            executor,
-            initial_args,
-            (DeviceFuture<>*)nullptr
-        );
+        launch_seed_kernel(device_task_path.get(), executor, initial_args, (DeviceFuture<>*)nullptr, kInlineThreads);
         // No cudaDeviceSynchronize here: this kernel and launch_tasks'
         // executor_main_kernel both run on the default stream, so the seed
         // enqueue is ordered before the executor reads the queues, and
@@ -1363,12 +1474,7 @@ public:
         constexpr uint32_t kInlineThreads =
             TaskPathType::first_group_inline_safe
                 ? TaskPathType::first_group_block_size : 1u;
-        submit_with_future_kernel<<<1, kInlineThreads>>>(
-            device_task_path.get(),
-            executor,
-            initial_args,
-            handle.get_device_future()
-        );
+        launch_seed_kernel(device_task_path.get(), executor, initial_args, handle.get_device_future(), kInlineThreads);
         cudaDeviceSynchronize();
         
         return handle;

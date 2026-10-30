@@ -7,6 +7,8 @@
 #include <cuda_runtime_api.h>
 #include <chrono>
 #include <andes/core/task_base.cuh>
+#include <andes/utils/pdl.cuh>
+#include <andes/utils/lazy_seed.cuh>
 #include <andes/core/task_queue.cuh>
 #include <andes/core/multi_queue.cuh>
 #include <andes/core/submission_handle.cuh>
@@ -90,6 +92,7 @@ namespace {
 // Handles task execution.
 template <typename Executor>
 __global__ void process_tasks_kernel(Executor * executor, uint32_t round, uint32_t queue_id, uint64_t queue_threads_per_task, uint64_t n_tasks, uint32_t smem_bytes){
+    ANDES_KOCC(8);
     ANDES_FPROF_SPAN(C_PROC);
 
     //printf("Entering task processor\n");
@@ -478,6 +481,7 @@ __global__ void process_tasks_kernel_single(Executor* executor, uint32_t round, 
 // Task pointer passed directly to avoid queue re-derivation.
 template <typename Executor>
 __global__ void process_single_task_kernel(Executor * executor, GpuTaskBase* task, GpuTaskBase::run_fn_t run_fn, uint32_t round, uint64_t n_logical_tasks, uint32_t smem_bytes, uint32_t bs, uint32_t n_blocks_launched){
+    ANDES_KOCC(9);
     ANDES_FPROF_SPAN(C_PROC);
 
     extern __shared__ uint32_t smem[];
@@ -566,16 +570,37 @@ __global__ void dispatch_large_tasks_kernel(Executor* executor, uint32_t round, 
 template <typename Executor, typename Task>
 __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
+#if ANDES_PDL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Round 0 is host-launched with programmatic stream serialization (see
+    // launch_tasks): it may start while the preceding submit kernel still runs.
+    // griddepcontrol.wait blocks until that kernel has completed and its writes
+    // are visible -- the same guarantee ordinary stream order gives, minus the
+    // launch latency. (A no-op when the launch was not programmatic.)
+    if (round == 0 && threadIdx.x == 0 && blockIdx.x == 0) ANDES_CTRL_STAMP(8);
+    if (round == 0) ANDES_PDL_WAIT();
+#endif
+    if (round == 0 && threadIdx.x == 0 && blockIdx.x == 0) ANDES_CTRL_STAMP(9);
+    if (threadIdx.x == 0 && blockIdx.x == 0) ANDES_DBG_EV(1, round);
     __threadfence();
 
     __shared__ int live_kernel_launches;
     __shared__ long long round_start_clock;   // always-on: auto-coarsening knee detection
+#if ANDES_ELIDE_FINAL_ROUND
+    __shared__ unsigned long long round_n_tasks;   // tasks dispatched this round (all queues)
+    __shared__ int typed_launch_queue;              // queue whose single task this controller launched itself
+    __shared__ int next_nonempty;                   // some queue already holds work for the next round
+#endif
 #ifdef ANDES_STATS
     __shared__ unsigned long long round_task_count;
 #endif
 
     live_kernel_launches = 0;
     round_start_clock = clock64();
+#if ANDES_ELIDE_FINAL_ROUND
+    round_n_tasks = 0;
+    typed_launch_queue = -1;
+    next_nonempty = 0;
+#endif
 #ifdef ANDES_FLOW_PROFILE
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         ::andes::fprof::cur_round = round; atomicMax(&::andes::fprof::max_round, round);
@@ -648,6 +673,9 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
             atomicAdd(&round_task_count, (unsigned long long)n_tasks_in_round);
         }
 #endif
+#if ANDES_ELIDE_FINAL_ROUND
+        if (n_tasks_in_round > 0) atomicAdd(&round_n_tasks, (unsigned long long)n_tasks_in_round);
+#endif
 
         if (n_tasks_in_round == 1 && my_queue_threads_per_task > Executor::ExecutorBlockSize && ANDES_ONE_TASK_KERNEL){
 
@@ -664,9 +692,14 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
                 if (task->fast_reduce) {
                     uint32_t launch_smem = executor->smem_bytes;
+                    if (round == 0) ANDES_CTRL_STAMP(10);
                     task->launch_custom_kernel((void*)executor, round, n_logical_tasks, (uint32_t)total_blocks_needed, launch_smem);
+                    if (round == 0) ANDES_CTRL_STAMP(11);
                     ANDES_STATS_INC(stats_cdp_launches);
                     live_kernel_launches = 1;
+#if ANDES_ELIDE_FINAL_ROUND
+                    typed_launch_queue = (int)queue_id;
+#endif
                 } else {
                     uint32_t max_b = executor->max_blocks();
                     uint64_t n_blocks = total_blocks_needed < max_b ? total_blocks_needed : max_b;
@@ -740,6 +773,7 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
         }
 
         if (n_tasks_in_round) ANDES_FPROF_PH(PH_DISPATCH_END, queue_id, n_tasks_in_round);
+        if (n_tasks_in_round) ANDES_DBG_EV(2, ((unsigned long long)round << 40) | ((unsigned long long)queue_id << 32) | (n_tasks_in_round & 0xffffffffull));
 
     } else if (task_type == 1) {
 
@@ -831,6 +865,14 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 
     __syncthreads();
     if (tid == 0) ANDES_FPROF_PH(PH_SYNC, 0, 0);
+    if (tid == 0 && round == 0) ANDES_CTRL_STAMP(18);
+#if ANDES_ELIDE_FINAL_ROUND
+    // Final-round elision input, one queue per thread (all submits of this round are
+    // done: they happen synchronously in the dispatch above, before the barrier).
+    if (round_n_tasks == 1 && typed_launch_queue >= 0 && tid < executor->n_queues &&
+        executor->queue_has_next_round_work(round, (uint32_t)tid))
+        next_nonempty = 1;
+#endif
     //children must be done.
     //__threadfence();
 
@@ -897,17 +939,52 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
 #ifdef ANDES_FLOW_PROFILE
     if (tid == 0) ::andes::fprof::ev(::andes::fprof::CTRL_END, round, 0, 0, ::andes::fprof::now());
 #endif
+#if ANDES_ELIDE_FINAL_ROUND
+    // Final-round elision. If this round's only task was a typed (fast_reduce)
+    // task whose kernel this controller launched itself, nothing can enqueue
+    // work any more: typed kernels never submit or defer (any continuation is
+    // created synchronously by launch_custom_kernel, above, and would be visible
+    // in the queues now). If the next round's queues, the holder queue and the
+    // free queue are all empty, round+1 would only free this task and find
+    // nothing -- so free it here (the kernel holds no reference to the task
+    // object: KernelArgs are copied by value, as on the inline-spawn path) and
+    // end the run now instead of paying a whole controller round.
+    if (tid == 0 && round == 0) ANDES_CTRL_STAMP(19);
+    if (tid == 0 && gridDim.x == 1 && live_kernel_launches && round_n_tasks == 1 && typed_launch_queue >= 0 &&
+        !next_nonempty && executor->deferred_queues_empty()) {
+        if (round == 0) ANDES_CTRL_STAMP(12);
+        const uint32_t q = (uint32_t)typed_launch_queue;
+        const uint64_t n_done = executor->reset_queue(round + 1, q);      // the queue dispatched this round
+        for (uint64_t task_id = 0; task_id < n_done; task_id++) {
+            auto task = executor->get_reset_task(round + 1, q, task_id);
+            andes_assert(task != nullptr, "final-round elision: get_reset_task returned nullptr\n");
+            if (!task->is_embedded) andes::global_free(task);
+        }
+        __threadfence();
+        if (n_done != 0) {
+            const uint64_t n_blocks = (n_done - 1) / executor->slots_per_block() + 1;
+            for (uint64_t block_id = 0; block_id < n_blocks; block_id++) executor->queue_reset_block(round + 1, q, block_id);
+        }
+        __threadfence();
+        if (round == 0) ANDES_CTRL_STAMP(13);
+        live_kernel_launches = 0;    // -> the termination branch below
+    }
+#endif
     if (tid == 0){
 
         if (live_kernel_launches){
             //relaunch!
             ANDES_FPROF_PH(PH_RELAUNCH_BEG, 0, 0);
+            if (round == 0) ANDES_CTRL_STAMP(22);
+            ANDES_DBG_EV(3, round);
             executor_main_kernel<Executor, Task><<<(executor->n_queues*2-1)/256+1,256, 0, cudaStreamTailLaunch>>>(executor, round+1);
             ANDES_FPROF_PH(PH_RELAUNCH_END, 0, 0);
+            if (round == 0) ANDES_CTRL_STAMP(23);
         } else {
             //global cleanup (if there is any.)
 
             uint64_t deferred_tasks = executor->get_deferred_tasks_count();
+            ANDES_DBG_EV(4, ((unsigned long long)round << 32) | (deferred_tasks & 0xffffffffull));
 
             if (deferred_tasks != 0){
 
@@ -1019,6 +1096,11 @@ public:
     // slot is closed outside launch_tasks, so spawns run outside the executor
     // (e.g. inline Group 0 in submit_with_future_kernel) always queue.
     unsigned int       inline_launch_used[3];
+    // ANDES_LAZY_SEED: set while a run-mode seed drives the run (seed_run_begin/end);
+    // any submit/defer/defer_free meanwhile sets seed_run_queued, so the seed knows
+    // whether the round-0 controller is needed at all.
+    unsigned int       seed_run_active;
+    unsigned int       seed_run_queued;
 
 #ifdef ANDES_STATS
     unsigned long long stats_cdp_launches;
@@ -1309,6 +1391,8 @@ public:
 #endif
         host_version->n_queues = ext_n_queues;
         for (int i = 0; i < 3; i++) host_version->inline_launch_used[i] = INLINE_LAUNCH_CLOSED;
+        host_version->seed_run_active = 0u;
+        host_version->seed_run_queued = 0u;
 
         host_version->smem_bytes = ext_smem_bytes;
 
@@ -1385,6 +1469,9 @@ public:
     }
 
     __host__ static void free_on_device(my_type * device_version){
+#if ANDES_LAZY_SEED
+        lazy_seed::pending(device_version).clear();   // seeds never launched die with the executor
+#endif
 
         my_type * host_version = gpu_error::move_to_host(device_version);
 
@@ -1716,8 +1803,40 @@ public:
         // Account for block_size when selecting queue
         uint64_t total_threads = (uint64_t)task->n_threads_in_task * task->block_size;
         queues[submission_queue].enqueue(task, total_threads);
+        note_seed_run_queued();
 
     }
+
+#if ANDES_LAZY_SEED
+    __device__ __forceinline__ void note_seed_run_queued() {
+        if (*reinterpret_cast<volatile unsigned int*>(&seed_run_active)) seed_run_queued = 1u;
+    }
+    /// Run-mode seed (one thread, before Group 0 runs): open round 2's inline-launch
+    /// slot -- the seed runs Group 0 as round 2, whose submits land in round 0's queue.
+    __device__ void seed_run_begin() {
+        seed_run_queued = 0u;
+        seed_run_active = 1u;
+#ifndef ANDES_LAZY_NO_INLINE
+        inline_launch_used[2] = 0u;
+#endif
+        __threadfence();
+    }
+    /// Run-mode seed (one thread, after Group 0): start the round-0 controller if any
+    /// work was queued/deferred (or `force`), else end the run with this grid tree.
+    /// A tail launch runs after this grid tree, incl. an inline-launched typed child.
+    __device__ void seed_run_end(bool force) {
+        __threadfence();
+        seed_run_active = 0u;
+        ANDES_DBG_EV(5, ((unsigned long long)force << 40) | ((unsigned long long)*reinterpret_cast<volatile unsigned int*>(&seed_run_queued) << 32) | (holder_queue.get_active_n_tasks() & 0xffffffffull));
+        if (force || *reinterpret_cast<volatile unsigned int*>(&seed_run_queued)) {
+            executor_main_kernel<my_type, Task><<<1, 128, 0, cudaStreamTailLaunch>>>(this, 0u);
+        } else {
+            for (int i = 0; i < 3; i++) inline_launch_used[i] = INLINE_LAUNCH_CLOSED;
+        }
+    }
+#else
+    __device__ __forceinline__ void note_seed_run_queued() {}
+#endif
 
 
     static constexpr unsigned int INLINE_LAUNCH_CLOSED = 0x40000000u;
@@ -1734,6 +1853,7 @@ public:
         (void)fp_file; (void)fp_line;
 
         holder_queue.enqueue_to_active_queue(task);
+        note_seed_run_queued();
 
     }  
 
@@ -1762,7 +1882,23 @@ public:
         uint64_t encoded = reinterpret_cast<uint64_t>(allocation)
                          | static_cast<uint64_t>(rounds_remaining);
         free_queue.enqueue_to_active_queue(reinterpret_cast<Task>(encoded));
+        note_seed_run_queued();
 
+    }
+
+    // True when nothing is queued for round+1 and no deferred task or free is
+    // pending (see the final-round elision in executor_main_kernel).
+    __device__ bool queue_has_next_round_work(uint32_t round, uint32_t q){
+        return queues[round % 3].get_queue_n_tasks(q) != 0;
+    }
+    __device__ bool deferred_queues_empty(){
+        return holder_queue.get_active_n_tasks() == 0 && free_queue.get_active_n_tasks() == 0;
+    }
+    __device__ bool next_round_is_empty(uint32_t round){
+        for (uint32_t q = 0; q < n_queues; q++) {
+            if (queues[round % 3].get_queue_n_tasks(q) != 0) return false;
+        }
+        return holder_queue.get_active_n_tasks() == 0 && free_queue.get_active_n_tasks() == 0;
     }
 
     __device__ uint64_t get_deferred_tasks_count(){
@@ -1788,6 +1924,7 @@ public:
         uint32_t submission_queue = round % 3;
 
         queues[submission_queue].submit_bulk(allocator);
+        note_seed_run_queued();
 
     }
 
@@ -1827,16 +1964,64 @@ public:
 
     //for now, implicitly blocking
     //launching in 0 is always safe and fun.
+    /// Run all submitted work to completion (= launch_tasks_async(); wait();).
     __host__ void launch_tasks(){
+        launch_tasks_async();
+        wait();
+    }
+
+#ifdef ANDES_FLOW_PROFILE
+    static std::chrono::steady_clock::time_point& fprof_launch_t0() { static std::chrono::steady_clock::time_point t; return t; }
+#endif
+    /// Start running the submitted work without blocking the host. Consecutive
+    /// submit()/launch_tasks_async() calls queue on the default stream (each run's
+    /// seeds start after the previous run's whole grid tree); call wait() before
+    /// reading results.
+    __host__ void launch_tasks_async(){
 #ifdef ANDES_FLOW_PROFILE
         ::andes::fprof::init_once();
         auto _fp_t0 = std::chrono::steady_clock::now();
 #endif
-        executor_main_kernel<my_type, Task><<<1,128>>>(this, 0);
+#if ANDES_LAZY_SEED
+        // Seeds deferred by submit() (utils/lazy_seed.cuh): issue them in order; the
+        // last one drives the run (and starts the controller only when needed).
+        auto& pend = lazy_seed::pending(this);
+        if (!pend.empty()) {
+            for (size_t i = 0; i + 1 < pend.size(); ++i) pend[i](0u);
+            pend.back()(pend.size() > 1 ? 2u : 1u);
+            pend.clear();
+            pdl::last_launch_was_seed() = false;
+#ifdef ANDES_FLOW_PROFILE
+            fprof_launch_t0() = _fp_t0;
+#endif
+            return;
+        }
+#endif
+        // Round 0 is programmatically dependent on a preceding seed kernel (see
+        // utils/pdl.cuh): its launch overlaps the seed; it waits before reading state.
+        pdl::launch(executor_main_kernel<my_type, Task>, dim3(1), dim3(128), this, 0u);
+        pdl::last_launch_was_seed() = false;
+#ifdef ANDES_FLOW_PROFILE
+        fprof_launch_t0() = _fp_t0;      // host static: the executor object itself lives in device memory
+#endif
+    }
 
+    /// Issue seeds that submit() deferred (ANDES_LAZY_SEED) as plain seed kernels,
+    /// for code that drives executor_main_kernel itself instead of launch_tasks().
+    __host__ void flush_pending_seeds(){
+#if ANDES_LAZY_SEED
+        auto& pend = lazy_seed::pending(this);
+        for (auto& f : pend) f(0u);
+        pend.clear();
+#endif
+    }
+
+    /// Blocks until the run started by launch_tasks_async() has drained, then
+    /// finalizes result handles (get()/try_get() are valid after this returns).
+    __host__ void wait(){
         cudaDeviceSynchronize();
 #ifdef ANDES_FLOW_PROFILE
-        double _fp_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - _fp_t0).count();
+        double _fp_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fprof_launch_t0()).count();
 #endif
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {

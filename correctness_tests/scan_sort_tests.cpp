@@ -1,0 +1,91 @@
+#include <gtest/gtest.h>
+#include <cstdint>
+#include "static_test_lib/scan_sort_wrapper.h"
+
+// Correctness of the .scan(reducer) and .sort() operators against a host
+// reference (serial exclusive scan / std::sort). Each wrapper returns the
+// number of mismatching output elements (0 = PASS, -1 = CUDA/setup error).
+
+// ============================================================================
+// .scan()
+// ============================================================================
+
+class ScanTests : public ::testing::TestWithParam<uint64_t> {
+protected:
+    void SetUp() override {}
+    void TearDown() override {}
+};
+
+TEST_P(ScanTests, SumU32) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_scan_sum_u32(n), 0) << "exclusive sum<u32> scan mismatch at n=" << n;
+}
+
+TEST_P(ScanTests, FilteredSumU32) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_scan_filtered_sum_u32(n), 0)
+        << "filter(odd) -> sum<u32> scan: kept elements must get the sum of kept "
+           "predecessors and filtered elements must stay untouched (n=" << n << ")";
+}
+
+TEST_P(ScanTests, MaxU32) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_scan_max_u32(n), 0) << "exclusive max<u32> scan mismatch at n=" << n;
+}
+
+TEST_P(ScanTests, SumU64) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_scan_sum_u64(n), 0) << "exclusive sum<u64> scan mismatch at n=" << n;
+}
+
+// Tile-boundary sizes (256 / 4096) plus a large multi-tile look-back case.
+INSTANTIATE_TEST_SUITE_P(Sizes, ScanTests,
+    ::testing::Values(1ull, 7ull, 255ull, 256ull, 4095ull, 4096ull, 4097ull,
+                                100000ull, (1ull << 20) + 3ull));
+
+// ============================================================================
+// .sort()
+// ============================================================================
+
+class SortTests : public ::testing::TestWithParam<uint64_t> {
+protected:
+    void SetUp() override {}
+    void TearDown() override {}
+};
+
+TEST_P(SortTests, U32) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_u32(n), 0) << "unsigned sort mismatch vs std::sort at n=" << n;
+}
+
+TEST_P(SortTests, U32LowEntropy) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_u32_low_entropy(n), 0) << "unsigned (key & 7) sort mismatch at n=" << n;
+}
+
+TEST_P(SortTests, I32) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_i32(n), 0) << "int sort (negatives) mismatch vs std::sort at n=" << n;
+}
+
+TEST_P(SortTests, F32) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_f32(n), 0) << "float sort mismatch (bitwise) vs std::sort at n=" << n;
+}
+
+TEST_P(SortTests, FilteredU32) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_filtered_u32(n), 0)
+        << "filter(odd) -> sort: out[0, n_odd) must be the sorted odd keys and the "
+           "rest untouched (n=" << n << ")";
+}
+
+// 5120 is the single-kernel / multi-pass boundary.
+INSTANTIATE_TEST_SUITE_P(Sizes, SortTests,
+    ::testing::Values(1ull, 2ull, 255ull, 5120ull, 5121ull, 20000ull,
+                                (1ull << 20) + 7ull));
+
+int main(int argc, char **argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

@@ -1292,16 +1292,30 @@ public:
     // `next_task_size<Index, InitialArgsTuple, OutputArgs..., N_DIMS>()`
     // bytes. The task is constructed with `is_embedded=true` so the executor's
     // per-task `global_free` path skips it.
+    // Concrete FlowTask type createNextTaskInPlace<Index, InitialArgsTuple> builds
+    // for these output args / dims (callers size in-place buffers with it).
+    template<size_t Index, typename InitialArgsTuple, uint32_t N_DIMS, typename... OutputArgs>
+    struct InPlaceTaskType {
+        using FG = std::decay_t<decltype(std::declval<fused_groups_type>().template get<Index>())>;
+        using HC = decltype(HolderChain(std::declval<FG>()));
+        static constexpr uint32_t BlockSize = std::decay_t<decltype(std::declval<HC>().holders.template get<0>())>::block_size;
+        using type = FlowTask<TaskPath, Index, HC, N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
+    };
+
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
     __device__ GpuTaskBase* createNextTaskInPlace(void* mem, ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
+        // Same side effect as createNextTask_direct<0>: a seed task fills the
+        // segment-boundary creator table later createNextTask calls jump through.
+        if constexpr (Index == 0 && segment_count > 1)
+            fill_segment_table<InitialArgsTuple>(std::make_index_sequence<segment_count>{});
 
         auto current_fused_group = fused_groups.template get<Index>();
         auto holder_chain = HolderChain(current_fused_group);
 
-        constexpr uint32_t BlockSize = std::decay_t<decltype(holder_chain.holders.template get<0>())>::block_size;
-
-        using task_type = FlowTask<TaskPath, Index, decltype(holder_chain), N_DIMS, BlockSize, InitialArgsTuple, OutputArgs...>;
+        using task_type = typename InPlaceTaskType<Index, InitialArgsTuple, N_DIMS, OutputArgs...>::type;
+        static_assert(std::is_same_v<typename task_type::holder_chain_type_alias, decltype(holder_chain)>,
+                      "InPlaceTaskType must match the chain built here");
 
         auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
         task->reducer_ptr = reducer;

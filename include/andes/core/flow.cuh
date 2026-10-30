@@ -522,7 +522,10 @@ enum class operator_type {
   FRONTIER,                      ///< Double-buffered frontier operation (bypasses executor rounds)
   UNWRAP_PRESENT,                ///< Exit a monadic chain: drops empties, hands through value_type
   UNWRAP_OR,                     ///< Exit a monadic chain: replaces empties with a stored default
-  WRAP_IN                        ///< Enter a monadic chain: wraps each value via M::pure()
+  WRAP_IN,                       ///< Enter a monadic chain: wraps each value via M::pure()
+  SCAN,                          ///< Prefix scan: downstream receives (exclusive_prefix, value)
+  SORT,                          ///< Stable key sort: downstream receives (sorted_position, key)
+  REDUCE_BY_KEY                  ///< Hash reduce by key: downstream receives (key, reduced_value) per distinct key
 };
 
 /**
@@ -592,6 +595,9 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::UNWRAP_PRESENT: return "UNWRAP_PRESENT";
         case operator_type::UNWRAP_OR: return "UNWRAP_OR";
         case operator_type::WRAP_IN: return "WRAP_IN";
+        case operator_type::SCAN: return "SCAN";
+        case operator_type::SORT: return "SORT";
+        case operator_type::REDUCE_BY_KEY: return "REDUCE_BY_KEY";
         default: return "UNKNOWN";
     }
 }
@@ -1253,6 +1259,9 @@ template<typename F>
 __host__ __device__ auto op(F func) {
     return op_builder<F>(func);
 }
+
+/// Tag payload of a SORT holder (the operator has no user functor).
+struct sort_spec {};
 
 // Lambda holder that defers function pointer creation until argument types are known
 // Lambda holder that stores lambda instance for device compatibility
@@ -2481,6 +2490,123 @@ public:
                 auto new_holders = tuple_cat(holders, make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
+        }
+    }
+
+    /**
+     * @brief Exclusive prefix scan over the logical tasks of the enclosing for_each.
+     *
+     * Each task's value (the output of the ops before `.scan()`) is combined in
+     * logical-task order; the ops after `.scan()` receive `(exclusive_prefix, value)`
+     * (an inclusive scan is `combine(exclusive_prefix, value)`). Filtered-out tasks
+     * contribute the identity and skip the downstream ops. Takes the same reducers
+     * as `.reduce()` (only identity / combine are used). Runs as one single-pass
+     * kernel (decoupled look-back). v1: block size 1, scan group must end in close().
+     *
+     * ```cpp
+     * flow(ex).for_each([] __device__ (auto&, uint32_t* in, uint32_t* out, int n) { return DIMS<1>(n); })
+     *   .transform([] __device__ (auto& c, uint32_t* in, uint32_t* out, int) { return in[c.get_task_id()]; })
+     *   .scan(andes::sum_reducer<uint32_t>())
+     *   .transform([=] __device__ (auto& c, uint32_t excl, uint32_t v) { out[c.get_task_id()] = excl; return wrap(); })
+     *   .close();
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto scan(F func) {
+        if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
+            auto wrapped = ReducerWrapper<F>{};
+            auto holder = lambda_holder<decltype(wrapped), operator_type::SCAN, true>(wrapped);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        } else {
+            static_assert(::andes::is_andes_reducer_v<F>,
+                "argument to .scan(...) must be an Andes reducer (e.g. andes::sum_reducer<T>(), "
+                "make_reducer(...), or a struct with static identity/combine/commit)");
+            auto holder = lambda_holder<F, operator_type::SCAN, true>(func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        }
+    }
+
+    /**
+     * @brief Stable ascending sort of the logical tasks of the enclosing for_each by key.
+     *
+     * The ops before `.sort()` produce one 32-bit key per task (unsigned int, int or
+     * float), or a `(key, value)` pair with a 4-byte trivially copyable value; the ops
+     * after it run once per surviving key with `(sorted_position, key)` or
+     * `(sorted_position, key, value)`, and `ctx.get_task_id()` there is the sorted
+     * position. Equal keys keep logical-task order; filtered-out tasks are dropped. LSD radix sort (8-bit digits,
+     * onesweep passes); a single kernel when the input fits one tile. v1: block size 1,
+     * the sort group must end in close().
+     *
+     * ```cpp
+     * flow(ex).for_each([] __device__ (auto&, const float* in, float* out, int n) { return DIMS<1>(n); })
+     *   .transform([] __device__ (auto& c, const float* in, float* out, int) { return in[c.get_task_id()]; })
+     *   .sort()
+     *   .transform([=] __device__ (auto&, uint64_t pos, float k) { out[pos] = k; return wrap(); })
+     *   .close();
+     * ```
+     */
+    /**
+     * @brief Reduce values by key over the logical tasks of the enclosing for_each.
+     *
+     * The op before `.reduce_by_key()` produces a `(key, value)` pair per task (32-bit
+     * key: unsigned int, int or float, compared by bits); values with equal keys are
+     * folded with the reducer (the same reducers as `.reduce()`). The ops after it run
+     * once per distinct key with `(key, reduced_value)`; `ctx.get_task_id()` there is
+     * a dense index in [0, #distinct keys), in unspecified order. Filtered-out tasks
+     * contribute nothing. Hash aggregation with per-block shared-memory
+     * pre-aggregation. v1: block size 1, the group must end in close().
+     *
+     * ```cpp
+     * flow(ex).for_each([] __device__ (auto&, const uint32_t* k, const float* v, int n) { return DIMS<1>(n); })
+     *   .transform([] __device__ (auto& c, const uint32_t* k, const float* v, int) {
+     *       return wrap(k[c.get_task_id()], v[c.get_task_id()]); })
+     *   .reduce_by_key(andes::sum_reducer<float>())
+     *   .transform([=] __device__ (auto& c, uint32_t key, float sum) { ok[c.get_task_id()] = key; ov[c.get_task_id()] = sum; return wrap(); })
+     *   .close();
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto reduce_by_key(F func) {
+        if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
+            auto wrapped = ReducerWrapper<F>{};
+            auto holder = lambda_holder<decltype(wrapped), operator_type::REDUCE_BY_KEY, true>(wrapped);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        } else {
+            static_assert(::andes::is_andes_reducer_v<F>,
+                "argument to .reduce_by_key(...) must be an Andes reducer (e.g. andes::sum_reducer<T>(), "
+                "make_reducer(...), or a struct with static identity/combine/commit)");
+            auto holder = lambda_holder<F, operator_type::REDUCE_BY_KEY, true>(func);
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        }
+    }
+
+    __host__ __device__ auto sort() {
+        auto holder = lambda_holder<sort_spec, operator_type::SORT, true>(sort_spec{});
+        if constexpr (sizeof...(Holders) == 0) {
+            return flow<ExecutorType, decltype(holder)>(executor, holder);
+        } else {
+            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
 

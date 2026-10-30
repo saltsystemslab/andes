@@ -292,6 +292,14 @@ ConfigureTestExecutable(typed_kernel_chain_tests
     ${WRAPPER_DIR}/typed_kernel_chain_wrapper.cu
     ${GALLATIN_SRC})
 
+# .scan(reducer) / .sort() operators: exclusive prefix scan and stable key sort
+# over the logical tasks of a for_each, checked against host references.
+ConfigureTestExecutable(scan_sort_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/scan_sort_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/scan_sort_wrapper.cu
+    ${GALLATIN_SRC})
+
 # Native .load() operator + load_object / load_buffer helpers, plus the
 # block>1 inline first-group fast path the close fusion relies on.
 ConfigureTestExecutable(load_tests
@@ -513,6 +521,7 @@ gtest_discover_tests(traceflow_access_tests)
 gtest_discover_tests(lambda_diagnostics_tests)
 gtest_discover_tests(lambda_coverage_tests)
 gtest_discover_tests(typed_kernel_chain_tests)
+gtest_discover_tests(scan_sort_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -543,6 +552,7 @@ add_dependencies(all_tests
     agg_phase3_unit_tests
     agg_tree_node_unit_tests
     typed_kernel_chain_tests
+    scan_sort_tests
     close_tests
     load_tests
     local_vector_tests

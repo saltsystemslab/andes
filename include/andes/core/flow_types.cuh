@@ -298,6 +298,30 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::FILTER, IsAsync,
     using type = CudaTuple<Args...>;
 };
 
+// Specialization for SCAN: downstream receives (exclusive_prefix, value), both of
+// the reducer's value_type.
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::SCAN, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    using value_type = typename Lambda::value_type;
+    using type = CudaTuple<value_type, value_type>;
+};
+
+// Specialization for REDUCE_BY_KEY: downstream receives (key, reduced_value).
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::REDUCE_BY_KEY, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    static_assert(sizeof...(Args) == 2, ".reduce_by_key() expects the preceding op to produce a (key, value) pair");
+    using key_type = std::decay_t<::andes::pack_element_t<0, Args...>>;
+    using type = CudaTuple<key_type, typename Lambda::value_type>;
+};
+
+// Specialization for SORT: downstream receives (sorted_position, key[, value]).
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::SORT, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    static_assert(sizeof...(Args) == 1 || sizeof...(Args) == 2,
+                  ".sort() expects the preceding op to produce a key or a (key, value) pair");
+    using type = CudaTuple<uint64_t, std::decay_t<Args>...>;   // (sorted_position, key[, value])
+};
+
 // Specialization for RECURSE.
 //
 // Two concerns merge here:

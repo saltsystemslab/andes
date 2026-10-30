@@ -568,6 +568,22 @@ __device__ void free_consumed_device_futures(ArgPack<ArgTypes...>& args) {
     free_consumed_device_futures_impl(args, std::make_index_sequence<sizeof...(ArgTypes)>{});
 }
 
+// True iff an ArgPack carries a DeviceFuture pointer (its consumer must free it).
+// Per-size storage for a for_each child that is launched inline (typed kernel): the
+// object lives only for the launch_custom_kernel call (the kernel copies its args by
+// value), so it is built in place here instead of on the heap. Busy flag per size;
+// a second concurrent inline spawn of the same size falls back to the heap.
+template<size_t Bytes> struct alignas(64) InlineTaskStorage { unsigned char bytes[Bytes]; };
+template<size_t Bytes> __device__ InlineTaskStorage<Bytes> andes_inline_task_buf;
+template<size_t Bytes> __device__ unsigned int andes_inline_task_busy = 0u;
+template<typename TP, size_t I, typename IAT, typename Dims, typename AP> struct InlineChildType;
+template<typename TP, size_t I, typename IAT, uint32_t N, typename... Xs>
+struct InlineChildType<TP, I, IAT, DIMS<N>, ArgPack<Xs...>> { using type = typename TP::template InPlaceTaskType<I, IAT, N, Xs...>::type; };
+
+template<typename T> struct argpack_has_device_future : std::false_type {};
+template<typename... Ts> struct argpack_has_device_future<ArgPack<Ts...>>
+    : std::bool_constant<(is_device_future_ptr<std::decay_t<Ts>>::value || ...)> {};
+
 // Allocate + zero-init + register a flow-managed DeviceFuture of a concrete
 // type. Centralizes the malloc/memset/register sequence that the SUBFLOW and
 // WHILE_BODY handlers (and any future result producer) would otherwise
@@ -1215,13 +1231,16 @@ __device__ __forceinline__ void run_typed_close_task(
         // Filter-aware [T, F, ..., CLOSE]: the first ALIVE task across the grid
         // wins the forward via CloseMetadata::try_finalize()'s atomicCAS. Filtered
         // tasks never reach the write, matching the slow path's first-surviving
-        // semantics.
+        // semantics. Only the lowest wanting lane of each warp tries the CAS: a
+        // per-element try_finalize on one address cost ~1 ms at 64M tasks.
         bool alive = true;
         auto result = run_holder_chain_filtered<0, run_count>(
             kargs.holder_chain, ctx, local_args, alive);
-        if (alive) {
-            if constexpr (last_is_close) {
-                if (block_rank == 0 && close_dest != nullptr) {
+        if constexpr (last_is_close) {
+            const bool want = alive && block_rank == 0 && close_dest != nullptr;
+            const unsigned want_mask = __ballot_sync(__activemask(), want);
+            if (want && (threadIdx.x & 31u) == (unsigned)(__ffs(want_mask) - 1)) {
+                {
                     using args_t   = std::decay_t<decltype(local_args)>;
                     using close_output =
                         typename CloseOutputType<0, run_count, HCT, args_t>::type;
@@ -1267,7 +1286,12 @@ __global__ void __launch_bounds__(KArgs::block_size == 1u ? ExecutorType::Execut
 __global__ void
 #endif
 typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
+    ANDES_KOCC(0);
     ANDES_FPROF_SPAN(C_TYPED);
+#ifdef ANDES_CTRL_TRACE
+    if (blockIdx.x == 0 && threadIdx.x == 0) ANDES_CTRL_STAMP(20);
+    struct _CtEnd { __device__ ~_CtEnd() { if (blockIdx.x == 0 && threadIdx.x == 0) ANDES_CTRL_STAMP(21); } } _ct_end;
+#endif
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, ExecutorType>;
 
@@ -1330,6 +1354,7 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
 // mapping (close-forward still "logical task 0, rank 0 wins").
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, void* close_dest) {
+    ANDES_KOCC(1);
     ANDES_FPROF_SPAN(C_TYPED);
     constexpr uint32_t BS = KArgs::block_size;
     using LCtx = LightCtx<BS, ExecutorType>;
@@ -1360,6 +1385,7 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
 
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, uint32_t n_blocks_launched) {
+    ANDES_KOCC(2);
     ANDES_FPROF_SPAN(C_TYPED);
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t N_HOLDERS = HCT::num_holders;
@@ -1563,6 +1589,2132 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
 #endif
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SCAN: single-pass decoupled look-back prefix scan over a [T|F]* SCAN [T|F]* CLOSE
+// group (one typed kernel). Each logical task produces a value with the holders
+// before the SCAN; the group receives (exclusive_prefix, value) for the holders
+// after it. Filtered-out tasks contribute identity and skip the downstream.
+//
+// Tiles of block_size * IPT logical tasks take DYNAMIC tile ids (atomic counter),
+// so every tile a block waits on is already running (no forward-progress hazard).
+// Each tile publishes its aggregate, looks back over predecessors (waiting only on
+// OTHER blocks' flags), then publishes its inclusive prefix. Flags are 64-bit words
+// tagged with a per-launch value, so the scratch needs no clearing pass.
+// ─────────────────────────────────────────────────────────────────────────────
+struct ScanScratchHeader {
+    unsigned int tile_ctr;        // dynamic tile id dispenser
+    unsigned int exit_ctr;        // last exiting block releases the scratch
+    unsigned long long tag;       // per-launch flag tag (low 2 bits clear)
+    uint32_t n_tiles;
+    uint32_t cached;              // 1 = andes_scan_cache buffer (release lock), 0 = private (free)
+};
+static __device__ unsigned long long andes_scan_launch_seq = 0;
+// Reusable scan scratch: one cached buffer (grown on demand) claimed with a lock
+// word; a scan that finds it busy (concurrent scans) uses a private allocation.
+struct ScanScratchCache { void* ptr; unsigned long long bytes; unsigned int busy; unsigned int packed; };
+static __device__ ScanScratchCache andes_scan_cache = {nullptr, 0ull, 0u, 0u};
+
+#ifndef ANDES_SCAN_LB_PER_LANE
+#define ANDES_SCAN_LB_PER_LANE 1     // predecessors per look-back lane per step (window = 32 x this; >1 measured no better)
+#endif
+// CUB's sm_90 scan look-back timing (fixed_delay_constructor_t<648, 1245>): for large
+// grids, wait ~one L2 write latency before the first poll and back off between polls,
+// so waiting warps do not compete with the tiles still streaming. Small grids spin.
+#ifndef ANDES_SCAN_LB_FIRST_NS
+#define ANDES_SCAN_LB_FIRST_NS 1245
+#endif
+#ifndef ANDES_SCAN_LB_RETRY_NS
+#define ANDES_SCAN_LB_RETRY_NS 648
+#endif
+#ifndef ANDES_SCAN_LB_GRID_MIN
+#define ANDES_SCAN_LB_GRID_MIN 500
+#endif
+#ifndef ANDES_LB_SLEEP_AFTER
+#define ANDES_LB_SLEEP_AFTER 2       // failed look-back polls before __nanosleep back-off (huge = pure spin)
+#endif
+#ifndef ANDES_SCAN_ITEMS_4B
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define ANDES_SCAN_ITEMS_4B 16   // sm_100+: 24 items -> 105 regs (2 blocks/SM); 16 -> 78 regs, faster at every size (sm_120)
+#else
+#define ANDES_SCAN_ITEMS_4B 24
+#endif
+#endif
+template<typename T>
+__host__ __device__ constexpr uint32_t scan_items_per_thread() {
+    return sizeof(T) >= 16 ? 4u : (sizeof(T) >= 8 ? 8u : (uint32_t)ANDES_SCAN_ITEMS_4B);   // tile buffer ~16 KB at 256 threads
+}
+__host__ __device__ inline uint64_t scan_align16(uint64_t x) { return (x + 15) & ~uint64_t(15); }
+
+template<typename T>
+__device__ __forceinline__ T scan_load_cg(const T* p) {
+    // L2-coherent read of a value another SM published (bypass L1).
+    static_assert(sizeof(T) % 4 == 0, "scan value_type size must be a multiple of 4 bytes");
+    T out;
+    const volatile uint32_t* src = reinterpret_cast<const volatile uint32_t*>(p);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(&out);
+#pragma unroll
+    for (uint32_t k = 0; k < sizeof(T) / 4; ++k) dst[k] = src[k];
+    return out;
+}
+
+// 4-byte scan values are packed into the 64-bit status word with the flag.
+template<typename T>
+__host__ __device__ constexpr bool scan_packed_status() { return sizeof(T) == 4 && std::is_trivially_copyable_v<T>; }
+template<typename T>
+__device__ __forceinline__ uint32_t scan_bits32(const T& v) {
+    if constexpr (sizeof(T) == 4) { uint32_t u; memcpy(&u, &v, 4); return u; } else { return 0u; }
+}
+template<typename T>
+__device__ __forceinline__ T scan_from_bits32(uint32_t u) {
+    T v{};
+    if constexpr (sizeof(T) == 4) memcpy(&v, &u, 4);
+    return v;
+}
+
+// Shared tile index with one pad word per 32 elements: blocked (t*IPT+k) and
+// striped (j*BT+t) accesses both spread across the 32 banks.
+__host__ __device__ __forceinline__ uint32_t scan_pad(uint32_t i) { return i + (i >> 5); }
+
+__device__ __forceinline__ void scan_store_release(unsigned long long* p, unsigned long long v) {
+    // Release store: the value written before it is visible to any acquirer of the flag.
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
+
+/// Locate the (single) SCAN holder of a group; num_holders if absent.
+template<typename HCT>
+constexpr size_t scan_holder_index() {
+    return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        size_t idx = HCT::num_holders;
+        ((HCT::template holder_at<Is>::operation == operator_type::SCAN && idx == HCT::num_holders ? (idx = Is) : 0), ...);
+        return idx;
+    }(std::make_index_sequence<HCT::num_holders>{});
+}
+
+/// Eligibility: last holder CLOSE, exactly one SCAN, every other middle holder TRANSFORM/FILTER.
+template<typename HCT>
+constexpr bool chain_is_scan_close() {
+    if constexpr (HCT::num_holders < 2) {
+        return false;
+    } else if constexpr (HCT::template holder_at<HCT::num_holders - 1>::operation != operator_type::CLOSE) {
+        return false;
+    } else {
+        return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+            constexpr size_t n_scan = ((HCT::template holder_at<Is>::operation == operator_type::SCAN ? 1 : 0) + ... + 0);
+            return n_scan == 1 &&
+                   ((HCT::template holder_at<Is>::operation == operator_type::SCAN ||
+                     is_typed_kernel_middle_op(HCT::template holder_at<Is>::operation)) && ...);
+        }(std::make_index_sequence<HCT::num_holders - 1>{});
+    }
+}
+
+// -DANDES_SCAN_DIAG: per-phase cycles of typed_scan_kernel summed over blocks
+// (thread 0's view): [0] produce, [1] block scan, [2] look-back, [3] downstream+close, [4] blocks.
+#ifdef ANDES_SCAN_DIAG
+static __device__ unsigned long long andes_scan_diag[5];
+#define ANDES_SCAN_DIAG_MARK(k) do { if (threadIdx.x == 0) { const long long _n = clock64(); atomicAdd(&andes_scan_diag[k], (unsigned long long)(_n - _scan_t)); _scan_t = _n; } } while (0)
+#else
+#define ANDES_SCAN_DIAG_MARK(k) ((void)0)
+#endif
+// No __launch_bounds__: capping registers fails to link (ptxas: entry "with max
+// regcount of 64 calls function FlowTask..." that needs more) -- same constraint
+// as every typed kernel that calls into non-inlined framework code.
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks,
+                                  void* close_dest, ScanScratchHeader* scr, uint32_t user_smem) {
+    ANDES_KOCC(3);
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t N_HOLDERS = HCT::num_holders;
+    constexpr size_t S = scan_holder_index<HCT>();
+    constexpr size_t run_count = N_HOLDERS - 1;                       // last holder is CLOSE
+    using reducer_t = typename HCT::template holder_at<S>::lambda_type;
+    using T = typename reducer_t::value_type;
+    constexpr uint32_t IPT = scan_items_per_thread<T>();
+    constexpr uint32_t BS = KArgs::block_size;
+    static_assert(BS == 1, ".scan() currently supports block size 1 only");
+    using LCtx = LightCtx<BS, ExecutorType>;
+    namespace cg = cooperative_groups;
+
+    const uint32_t BT = blockDim.x;
+    const uint32_t TILE = BT * IPT;
+    const uint32_t t = threadIdx.x, lane = t & 31u, warp_id = t >> 5, n_warps = BT >> 5;
+
+    extern __shared__ uint32_t smem[];
+    T* tilebuf = reinterpret_cast<T*>(smem);                          // TILE values (16B-aligned region)
+    const uint32_t tile_bytes = (uint32_t)scan_align16((uint64_t)scan_pad(TILE) * sizeof(T));
+    auto allocator = smem_allocator((uint32_t*)((char*)smem + tile_bytes), user_smem);
+    __shared__ unsigned int s_tile;
+    __shared__ T s_warp[32];
+    __shared__ T s_prefix;
+    __shared__ T s_thread_prefix[ExecutorType::ExecutorBlockSize];   // per-thread chunk offsets (blockDim == ExecutorBlockSize)
+
+    unsigned long long* flags = reinterpret_cast<unsigned long long*>(reinterpret_cast<char*>(scr) + scan_align16(sizeof(ScanScratchHeader)));
+    const uint32_t n_tiles = scr->n_tiles;
+    T* agg  = reinterpret_cast<T*>(reinterpret_cast<char*>(flags) + scan_align16((uint64_t)n_tiles * 8));
+    T* incl = reinterpret_cast<T*>(reinterpret_cast<char*>(agg) + scan_align16((uint64_t)n_tiles * sizeof(T)));
+    const unsigned long long tag = scr->tag;
+
+#ifdef ANDES_SCAN_DIAG
+    long long _scan_t = clock64();
+    if (t == 0) atomicAdd(&andes_scan_diag[4], 1ull);
+#endif
+    if (t == 0) s_tile = atomicAdd(&scr->tile_ctr, 1u);
+    __syncthreads();
+    const uint32_t tile = s_tile;
+    const uint64_t base = (uint64_t)tile * TILE;
+    auto local_args = kargs.args;
+    auto combine = [](T a, T b) { return reducer_t::combine(a, b); };
+
+    // 1. produce: striped logical tasks base + j*BT + t (coalesced user access)
+    T v[IPT];
+    uint32_t alive_mask = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < IPT; ++j) {
+        const uint64_t lt = base + (uint64_t)j * BT + t;
+        T val = reducer_t::default_value();
+        if (lt < n_logical_tasks) {
+            LCtx ctx{allocator, executor, lt, 0};
+            bool alive = true;
+            if constexpr (S == 0) {
+                val = (T)local_args.template get<0>();
+            } else {
+                auto r = run_holder_chain_filtered<0, S>(kargs.holder_chain, ctx, local_args, alive);
+                using R = std::decay_t<decltype(r)>;
+                if (alive) {
+                    if constexpr (is_arg_pack_v<R> || is_cuda_tuple<R>::value) val = (T)r.template get<0>();
+                    else val = (T)r;
+                }
+            }
+            if (alive) alive_mask |= (1u << j);
+            else val = reducer_t::default_value();
+        }
+        v[j] = val;
+        tilebuf[scan_pad(j * BT + t)] = val;
+    }
+    __syncthreads();
+    ANDES_SCAN_DIAG_MARK(0);
+
+    // 2. block scan in tile order: each thread scans a blocked chunk, then warps/blocks
+    // In-place chunk scan: tilebuf[scan_pad(t*IPT+k)] becomes the chunk-local exclusive
+    // prefix (no per-thread IPT-sized array -> fewer registers, more resident blocks).
+    T acc = reducer_t::default_value();
+#pragma unroll
+    for (uint32_t k = 0; k < IPT; ++k) { const T x = tilebuf[scan_pad(t * IPT + k)]; tilebuf[scan_pad(t * IPT + k)] = acc; acc = combine(acc, x); }
+    auto warp = cg::tiled_partition<32>(cg::this_thread_block());
+    T inc = cg::inclusive_scan(warp, acc, combine);
+    T excl_in_warp = warp.shfl_up(inc, 1);
+    if (lane == 0) excl_in_warp = reducer_t::default_value();
+    if (lane == 31) s_warp[warp_id] = inc;
+    __syncthreads();
+    if (warp_id == 0) {
+        T w = (lane < n_warps) ? s_warp[lane] : reducer_t::default_value();
+        T winc = cg::inclusive_scan(warp, w, combine);
+        T wexc = warp.shfl_up(winc, 1);
+        if (lane == 0) wexc = reducer_t::default_value();
+        if (lane < n_warps) s_warp[lane] = wexc;                      // exclusive warp prefixes
+        if (lane == n_warps - 1) s_prefix = winc;                     // block total (temporarily)
+    }
+    __syncthreads();
+    const T block_total = s_prefix;
+    // Per-thread chunk offsets: element idx's tile-local exclusive prefix is
+    // combine(s_thread_prefix[idx / IPT], tilebuf[idx]) -- no second pass over the tile.
+    s_thread_prefix[t] = combine(s_warp[warp_id], excl_in_warp);
+    __syncthreads();
+    ANDES_SCAN_DIAG_MARK(1);
+
+    // 3. decoupled look-back (warp 0); waits only on other blocks' flags.
+    //    4-byte values ride in the flag word ([epoch:30][flag:2][value:32]): one
+    //    relaxed load per poll. Wider values keep a tagged flag word plus a value
+    //    array (acquire poll, then the value).
+    if (warp_id == 0) {
+        T excl = reducer_t::default_value();
+        constexpr bool packed = scan_packed_status<T>();
+        auto publish = [&](uint32_t idx, unsigned long long fl, T v) {
+            if constexpr (packed) {
+                // value rides in the word: nothing else to order, so no release fence
+                // (a gpu-scope release drains this thread's memory traffic first)
+                const unsigned long long w = (tag << 34) | (fl << 32) | (unsigned long long)scan_bits32(v);
+                asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(&flags[idx]), "l"(w) : "memory");
+            } else {
+                if (fl == 2ull) incl[idx] = v; else agg[idx] = v;
+                scan_store_release(&flags[idx], tag | fl);
+            }
+        };
+        if (tile == 0) {
+            if (lane == 0) publish(0, 2ull, block_total);
+        } else {
+            if (lane == 0) publish(tile, 1ull, block_total);         // aggregate first
+            // Each lane inspects LBW consecutive predecessors per step (independent
+            // loads in flight), so one L2 round trip covers 32*LBW tiles: the
+            // inclusive-prefix frontier is what bounds throughput.
+            constexpr uint32_t LBW = ANDES_SCAN_LB_PER_LANE;
+            long long pred_base = (long long)tile - 1;
+            bool done = false;
+            const bool big_grid = gridDim.x >= ANDES_SCAN_LB_GRID_MIN;
+            if (big_grid) __nanosleep(ANDES_SCAN_LB_FIRST_NS);
+            while (!done) {
+                // lane covers tiles pred_base - lane*LBW - j, j = 0 (nearest) .. LBW-1
+                unsigned long long fw[LBW];
+                bool ready[LBW];
+#pragma unroll
+                for (uint32_t j = 0; j < LBW; ++j) { fw[j] = 0ull; ready[j] = false; }
+                unsigned spins = 0, ns = 32;
+                while (true) {
+                    bool all = true;
+#pragma unroll
+                    for (uint32_t j = 0; j < LBW; ++j) {
+                        if (ready[j]) continue;
+                        const long long pred = pred_base - (long long)(lane * LBW + j);
+                        if (pred < 0) { ready[j] = true; fw[j] = ~0ull; continue; }   // virtual identity prefix
+                        // Polls a word ONLY ever written by another block (tile `pred`'s
+                        // warp 0), never by a lane of this warp: not the intra-warp
+                        // owner/waiter pattern that needs RMW polling (RMW polls serialize
+                        // every waiting tile on hot L2 lines, ~3x slower).
+                        unsigned long long f;
+                        if constexpr (packed) {
+                            asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(f) : "l"(&flags[pred]) : "memory");
+                            ready[j] = (f >> 34) == tag && ((f >> 32) & 3ull) != 0ull;
+                        } else {
+                            asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(f) : "l"(&flags[pred]) : "memory");
+                            ready[j] = (f & ~3ull) == tag && (f & 3ull) != 0ull;
+                        }
+                        fw[j] = f;
+                        all = all && ready[j];
+                    }
+                    if (all) break;
+                    (void)spins; (void)ns;
+                    if (big_grid) __nanosleep(ANDES_SCAN_LB_RETRY_NS); else __threadfence_block();
+                }
+                // lane-local fold, nearest entry first: stop at the nearest full prefix
+                T lv = reducer_t::default_value();
+                bool lane_incl = false;
+#pragma unroll
+                for (uint32_t j = 0; j < LBW; ++j) {
+                    if (lane_incl) continue;
+                    const long long pred = pred_base - (long long)(lane * LBW + j);
+                    uint32_t flag; T val;
+                    if (pred < 0) { flag = 2; val = reducer_t::default_value(); }
+                    else if constexpr (packed) { flag = (uint32_t)((fw[j] >> 32) & 3ull); val = scan_from_bits32<T>((uint32_t)fw[j]); }
+                    else { flag = (uint32_t)(fw[j] & 3ull); val = (flag == 2) ? scan_load_cg(&incl[pred]) : scan_load_cg(&agg[pred]); }
+                    lv = combine(val, lv);                                 // entry j is EARLIER than entries < j
+                    lane_incl = (flag == 2u);
+                }
+                const unsigned pref = __ballot_sync(0xffffffffu, lane_incl);
+                const int stop = pref ? (__ffs(pref) - 1) : 31;          // nearest lane holding a full prefix
+                // Order-preserving shuffle tree over lanes stop .. 0 (higher lane = earlier tiles).
+                T x = (lane <= (uint32_t)stop) ? lv : reducer_t::default_value();
+#pragma unroll
+                for (uint32_t o = 1; o < 32; o <<= 1) {
+                    const T y = warp.shfl_down(x, o);
+                    if (lane + o < 32) x = combine(y, x);
+                }
+                excl = combine(warp.shfl(x, 0), excl);
+                done = (pref != 0);
+                pred_base -= 32 * (long long)LBW;
+            }
+            if (lane == 0) publish(tile, 2ull, combine(excl, block_total));
+        }
+        if (lane == 0) s_prefix = excl;
+    }
+    __syncthreads();
+    ANDES_SCAN_DIAG_MARK(2);
+    const T tile_prefix = s_prefix;
+
+    // 4. downstream with (exclusive_prefix, value), then the close forward.
+    //    Close forwards ONE surviving task's result. Electing it per block (lowest
+    //    surviving index, shared atomicMin) keeps the global try_finalize CAS to at
+    //    most one per block instead of one per element (64M CAS at 64M elements).
+    using args_t = std::decay_t<decltype(local_args)>;
+    using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
+    __shared__ unsigned int s_win;
+    if (t == 0) s_win = 0xffffffffu;
+    __syncthreads();
+    bool have_first = false;
+    unsigned int first_idx = 0xffffffffu;
+    close_output first_result{};
+#pragma unroll
+    for (uint32_t j = 0; j < IPT; ++j) {
+        const uint64_t lt = base + (uint64_t)j * BT + t;
+        if (lt < n_logical_tasks && (alive_mask & (1u << j))) {
+            const uint32_t idx = j * BT + t;
+            const T excl_j = combine(tile_prefix, combine(s_thread_prefix[idx / IPT], tilebuf[scan_pad(idx)]));
+            LCtx ctx{allocator, executor, lt, 0};
+            bool alive = true;
+            auto post_args = make_arg_pack(excl_j, v[j]);
+            auto result = run_holder_chain_filtered<S + 1, run_count>(kargs.holder_chain, ctx, post_args, alive);
+            if (alive && !have_first) {
+                have_first = true; first_idx = j * BT + t;
+                using Rr = std::decay_t<decltype(result)>;
+                if constexpr (is_arg_pack_v<Rr>) first_result = result;
+                else first_result = tuple_to_argpack(result);
+            }
+        }
+    }
+    if (close_dest != nullptr) {
+        if (have_first) atomicMin(&s_win, first_idx);
+        __syncthreads();
+        if (have_first && first_idx == s_win) {
+            auto* meta = static_cast<CloseMetadata<close_output>*>(kargs.reducer_ptr);
+            if (meta != nullptr && meta->try_finalize())
+                *static_cast<close_output*>(close_dest) = first_result;
+        }
+    }
+
+    // 5. the last block to finish frees the scratch (every look-back is done by then)
+    __syncthreads();
+    ANDES_SCAN_DIAG_MARK(3);
+    if (t == 0) {
+        __threadfence();
+        if (atomicAdd(&scr->exit_ctr, 1u) == n_tiles - 1) {
+            if (scr->cached) atomicExch(&andes_scan_cache.busy, 0u);   // hand the cache back
+            else andes::global_free(scr);
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SORT: stable LSD radix sort (8-bit digits, 4 passes) of a [T|F]* SORT [T|F]* CLOSE
+// group. Each logical task produces one 32-bit key (uint32 / int32 / float) with the
+// holders before the SORT; the holders after it run once per surviving key, in any
+// order, with (sorted_position, key) -- ctx.get_task_id() is the sorted position.
+// Filtered-out tasks are dropped. Stable: equal keys keep logical-task order.
+//
+// n <= one tile: a single block produces, sorts in shared memory and runs the
+// downstream (one kernel). Larger n: a produce kernel runs the upstream holders once,
+// materializes keys and builds all four digit histograms; its last block scans them and
+// tail-launches the four onesweep passes (dynamic tile ids, warp match_any ranking,
+// per-digit decoupled look-back over epoch-tagged status words that only ever wait on
+// OTHER blocks). The last pass runs the downstream holders on the sorted keys directly.
+// ─────────────────────────────────────────────────────────────────────────────
+#ifndef ANDES_SORT_IPT
+#define ANDES_SORT_IPT 20
+#endif
+#ifndef ANDES_SORT_LB_SPINS
+#define ANDES_SORT_LB_SPINS ANDES_LB_SLEEP_AFTER   // look-back polls before backing off
+#endif
+#ifndef ANDES_SORT_LB_MAXNS
+#define ANDES_SORT_LB_MAXNS 512      // back-off cap (ns), doubling from 32
+#endif
+#ifndef ANDES_SORT_LB_ACQUIRE
+#define ANDES_SORT_LB_ACQUIRE 0      // 1 = acquire polls (the count rides in the flag word, so relaxed is enough)
+#endif
+#ifndef ANDES_SORT_HIST_IPT
+#define ANDES_SORT_HIST_IPT 8       // produce/histogram items per thread per tile (CUB: 8)
+#endif
+#ifndef ANDES_SORT_HIST_PARTS
+#define ANDES_SORT_HIST_PARTS 1     // private histogram copies per block (CUB uses 8; on sm_120 the 32 KB smem cost more than the contention saved)
+#endif
+#ifndef ANDES_SORT_FUSED
+#define ANDES_SORT_FUSED 1          // n > one tile: produce + 4 passes + downstream in ONE persistent grid
+#endif
+#ifndef ANDES_SORT_FUSED_MAX_TILES_PER_SM
+// The fused grid carries user code of both ends (96 regs on sm_120 -> 2 blocks/SM vs 3 for
+// the standalone passes), so past a few waves the multi-kernel path wins; crossover measured
+// at ~7 tiles/SM on d4067 (6.3M keys: fused -18 us, 8.4M: +22 us).
+#define ANDES_SORT_FUSED_MAX_TILES_PER_SM 7
+#endif
+#ifndef ANDES_SORT_FUSED_BPS
+#define ANDES_SORT_FUSED_BPS 4      // fused grid = SMs x this (blocks that do not fit just find no work)
+#endif
+#ifndef ANDES_SORT_EARLY_LAUNCH
+#define ANDES_SORT_EARLY_LAUNCH 1   // unfiltered sorts: issue the pass tail launches at produce start
+#endif
+// No __launch_bounds__ on the pass kernels: a DEVICE-launched grid whose kernel declares
+// a max block size below 1024 gets a shared-memory config for ONE block per SM once its
+// static smem is large (measured on sm_120: __launch_bounds__(256[,N]) + 23.5 KB -> 1
+// block/SM vs 4 unbounded; host launches are unaffected). Passes were ~1.6x slower.
+// An optional register cap goes through __maxnreg__ instead (0 = none).
+#ifndef ANDES_SORT_PASS_MAXNREG
+#define ANDES_SORT_PASS_MAXNREG 0
+#endif
+#ifndef ANDES_SORT_PASS_MAXNREG_KV
+#define ANDES_SORT_PASS_MAXNREG_KV ANDES_SORT_PASS_MAXNREG
+#endif
+constexpr uint32_t sort_bt = 256;   // one thread per digit in the look-back / digit scans
+constexpr uint32_t sort_radix = 256;
+constexpr uint32_t sort_nw = sort_bt / 32;
+constexpr uint32_t sort_ipt = ANDES_SORT_IPT;
+constexpr uint32_t sort_tile = sort_bt * sort_ipt;
+constexpr uint32_t sort_sbuf = sort_tile > sort_nw * sort_radix ? sort_tile : sort_nw * sort_radix;
+static_assert(sort_ipt <= 32, "valid-item masks are 32-bit");
+
+/// Order-preserving map of a key to uint32 (and back).
+template<typename K> struct sort_key_traits { static constexpr bool supported = false; };
+template<> struct sort_key_traits<unsigned int> {
+    static constexpr bool supported = true;
+    __device__ static uint32_t to(unsigned int k) { return k; }
+    __device__ static unsigned int from(uint32_t u) { return u; }
+};
+template<> struct sort_key_traits<int> {
+    static constexpr bool supported = true;
+    __device__ static uint32_t to(int k) { return (uint32_t)k ^ 0x80000000u; }
+    __device__ static int from(uint32_t u) { return (int)(u ^ 0x80000000u); }
+};
+template<> struct sort_key_traits<float> {
+    static constexpr bool supported = true;
+    __device__ static uint32_t to(float k) { const uint32_t u = __float_as_uint(k); return u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u); }
+    __device__ static float from(uint32_t u) { return __uint_as_float(u ^ ((u >> 31) ? 0x80000000u : 0xffffffffu)); }
+};
+
+/// Locate the (single) SORT holder of a group; num_holders if absent.
+template<typename HCT>
+constexpr size_t sort_holder_index() {
+    return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        size_t idx = HCT::num_holders;
+        ((HCT::template holder_at<Is>::operation == operator_type::SORT && idx == HCT::num_holders ? (idx = Is) : 0), ...);
+        return idx;
+    }(std::make_index_sequence<HCT::num_holders>{});
+}
+/// Eligibility: last holder CLOSE, exactly one SORT, every other middle holder TRANSFORM/FILTER.
+template<typename HCT>
+constexpr bool chain_is_sort_close() {
+    if constexpr (HCT::num_holders < 2) {
+        return false;
+    } else if constexpr (HCT::template holder_at<HCT::num_holders - 1>::operation != operator_type::CLOSE) {
+        return false;
+    } else {
+        return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+            constexpr size_t n_sort = ((HCT::template holder_at<Is>::operation == operator_type::SORT ? 1 : 0) + ... + 0);
+            return n_sort == 1 &&
+                   ((HCT::template holder_at<Is>::operation == operator_type::SORT ||
+                     is_typed_kernel_middle_op(HCT::template holder_at<Is>::operation)) && ...);
+        }(std::make_index_sequence<HCT::num_holders - 1>{});
+    }
+}
+
+struct SortScratchHeader {
+    unsigned int exit_ctr[5];       // produce kernel, passes 0..3
+    unsigned int tile_ctr[4];       // dynamic tile ids per pass
+    uint32_t n;                     // logical tasks (keys produced)
+    uint32_t n_alive;               // keys that passed the upstream filters
+    uint32_t cached;                // 1 = andes_sort_cache buffer (release lock), 0 = private (free)
+    uint32_t zero_status;           // fresh memory: the produce kernel clears the status words
+    uint32_t epoch;                 // pass p tags its status words with epoch + p
+    uint32_t payload;               // 1 = a 4-byte value rides with each key (vals[2] present)
+    // fused single-grid path (ANDES_SORT_FUSED): [0] produce chunk dispenser, [1] chunks
+    // whose histogram is flushed, [2] digit offsets ready, [3..6] tiles done of passes 0..3,
+    // [7] blocks exited
+    unsigned int fz[8];
+};
+struct SortBufs { uint32_t* ghist; uint32_t* goff; uint32_t* mask; uint32_t* keys[2]; uint32_t* vals[2]; unsigned long long* status; };
+static __device__ unsigned int andes_sort_epoch = 0;
+static __device__ ScanScratchCache andes_sort_cache = {nullptr, 0ull, 0u};
+
+__host__ __device__ inline uint64_t sort_status_words(uint64_t n) { return ((n + sort_tile - 1) / sort_tile) * sort_radix; }
+__host__ __device__ inline uint64_t sort_scratch_bytes(uint64_t n, bool payload) {
+    return scan_align16(sizeof(SortScratchHeader)) + 2 * 4096 + scan_align16((n + 31) / 32 * 4) +
+           (payload ? 4 : 2) * scan_align16(n * 4) + sort_status_words(n) * 8;
+}
+__device__ inline SortBufs sort_bufs(SortScratchHeader* h) {
+    char* p = reinterpret_cast<char*>(h) + scan_align16(sizeof(SortScratchHeader));
+    const uint64_t n = h->n;
+    SortBufs b;
+    b.ghist = reinterpret_cast<uint32_t*>(p); p += 4096;
+    b.goff = reinterpret_cast<uint32_t*>(p); p += 4096;
+    b.mask = reinterpret_cast<uint32_t*>(p); p += scan_align16((n + 31) / 32 * 4);
+    b.keys[0] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
+    b.keys[1] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
+    b.vals[0] = b.vals[1] = nullptr;
+    if (h->payload) {
+        b.vals[0] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
+        b.vals[1] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
+    }
+    b.status = reinterpret_cast<unsigned long long*>(p);
+    return b;
+}
+__device__ inline void sort_release_scratch(SortScratchHeader* scr) {
+    if (scr->cached) atomicExch(&andes_sort_cache.busy, 0u);
+    else andes::global_free(scr);
+}
+/// One thread: take the shared sort scratch (or a private one if a concurrent sort holds
+/// it) for n keys, reset its counters, tag a fresh epoch and zero the digit histograms.
+__device__ inline SortScratchHeader* sort_scratch_acquire(uint64_t n, bool payload) {
+    const uint64_t bytes = sort_scratch_bytes(n, payload);
+    SortScratchHeader* scr = nullptr;
+    uint32_t cached = 0, fresh = 1;
+    if (atomicCAS(&andes_sort_cache.busy, 0u, 1u) == 0u) {     // own the cache
+        __threadfence();
+        if (andes_sort_cache.bytes < bytes) {                 // grow (rare: first / larger sort)
+#ifndef ANDES_SORT_DEBUG_NO_CACHE_FREE
+            if (andes_sort_cache.ptr) andes::global_free(andes_sort_cache.ptr);
+#endif
+            const unsigned long long cap = bytes + bytes / 4;
+            andes_sort_cache.ptr = andes::global_malloc(cap);
+            andes_sort_cache.bytes = andes_sort_cache.ptr ? cap : 0ull;
+        } else {
+            fresh = 0;
+        }
+        if (andes_sort_cache.ptr) { scr = static_cast<SortScratchHeader*>(andes_sort_cache.ptr); cached = 1; }
+        else atomicExch(&andes_sort_cache.busy, 0u);
+    }
+    if (!scr) { scr = static_cast<SortScratchHeader*>(andes::global_malloc(bytes)); fresh = 1; }
+    andes_assert(scr != nullptr, "sort: scratch allocation failed (", bytes, " bytes)\n");
+    for (int i = 0; i < 5; ++i) scr->exit_ctr[i] = 0;
+    for (int i = 0; i < 4; ++i) scr->tile_ctr[i] = 0;
+    for (int i = 0; i < 8; ++i) scr->fz[i] = 0;
+    scr->n = (uint32_t)n; scr->n_alive = 0; scr->cached = cached; scr->payload = payload ? 1u : 0u;
+    unsigned int ep = (atomicAdd(&andes_sort_epoch, 4u) + 4u) & 0x3ffffffcu;
+    if (ep == 0) { ep = 4; fresh = 1; }                       // tag wrapped: clear stale words
+    scr->epoch = ep; scr->zero_status = fresh;
+    uint4* gh = reinterpret_cast<uint4*>(reinterpret_cast<char*>(scr) + scan_align16(sizeof(SortScratchHeader)));
+    for (int i = 0; i < 256; ++i) gh[i] = make_uint4(0u, 0u, 0u, 0u);   // 4 x 256 digit counters
+    __threadfence();
+    return scr;
+}
+
+// -DANDES_SORT_DIAG: per-kernel [first block start, last block end] globaltimer spans
+// (k: 0 produce, 1..3 passes 0..2, 4 final pass, 5 single-block), for tuning only.
+#ifdef ANDES_SORT_DIAG
+static __device__ unsigned long long andes_sort_diag[12];
+__device__ __forceinline__ unsigned long long sort_diag_now() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+#define ANDES_SORT_DIAG_BEGIN(k) do { if (threadIdx.x == 0) atomicMin(&andes_sort_diag[2 * (k)], sort_diag_now()); } while (0)
+#define ANDES_SORT_DIAG_END(k) do { if (threadIdx.x == 0) atomicMax(&andes_sort_diag[2 * (k) + 1], sort_diag_now()); } while (0)
+// per-phase cycles summed over tiles of passes 0..2 (thread 0): [0] load+rank, [1] look-back, [2] stage, [3] scatter, [4] tiles
+static __device__ unsigned long long andes_sort_phase[5];
+#define ANDES_SORT_PH(k) do { if (threadIdx.x == 0 && p < 3) { const long long _n = clock64(); atomicAdd(&andes_sort_phase[k], (unsigned long long)(_n - _sort_t)); _sort_t = _n; } } while (0)
+#else
+#define ANDES_SORT_PH(k) ((void)0)
+#define ANDES_SORT_DIAG_BEGIN(k) ((void)0)
+#define ANDES_SORT_DIAG_END(k) ((void)0)
+#endif
+
+#ifdef ANDES_SORT_OCC
+// debug: max simultaneously resident blocks per SM of the sort pass kernels
+static __device__ unsigned int andes_sort_occ_cur[512], andes_sort_occ_max[512];
+__device__ __forceinline__ uint32_t sort_smid() { uint32_t r; asm volatile("mov.u32 %0, %%smid;" : "=r"(r)); return r; }
+#define ANDES_SORT_OCC_ENTER() do { if (threadIdx.x == 0) { const uint32_t _s = sort_smid() & 511u; atomicMax(&andes_sort_occ_max[_s], atomicAdd(&andes_sort_occ_cur[_s], 1u) + 1u); } } while (0)
+#define ANDES_SORT_OCC_EXIT() do { __syncthreads(); if (threadIdx.x == 0) atomicSub(&andes_sort_occ_cur[sort_smid() & 511u], 1u); } while (0)
+#else
+#define ANDES_SORT_OCC_ENTER() ((void)0)
+#define ANDES_SORT_OCC_EXIT() ((void)0)
+#endif
+/// Tile input load: COH = coherent L2 load (data written earlier in the same grid, fused
+/// path); otherwise a plain load (separate kernels: may take the read-only path).
+template<bool COH> __device__ __forceinline__ uint32_t sort_ld(const uint32_t* p) {
+    if constexpr (COH) return __ldcg(p); else return *p;
+}
+struct SortSmem {
+    uint32_t buf[sort_sbuf];        // warp digit histograms, then (aliased) the staged tile
+    uint32_t doff[sort_radix];      // tile-local start of each digit run
+    uint32_t gbase[sort_radix];     // global position of this tile's first key of each digit
+    uint32_t wsum[sort_nw];
+    uint32_t tile;
+    uint32_t tvalid;
+};
+
+/// doff[d] = tile-local exclusive start of digit d (block scan of the per-digit counts).
+__device__ __forceinline__ void sort_digit_offsets(uint32_t cnt, uint32_t* doff, uint32_t* wsum) {
+    const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
+    uint32_t x = cnt;
+#pragma unroll
+    for (uint32_t o = 1; o < 32; o <<= 1) { const uint32_t y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    if (lane == 31) wsum[w] = x;
+    __syncthreads();
+    uint32_t pre = 0;
+#pragma unroll
+    for (uint32_t ww = 0; ww < sort_nw; ++ww) if (ww < w) pre += wsum[ww];
+    doff[t] = pre + x - cnt;
+    __syncthreads();
+}
+/// Early-counts ranking (CUB onesweep's RADIX_RANK_MATCH_EARLY_COUNTS_ANY):
+///  1. per-warp digit histograms via fire-and-forget smem atomics (no dependency chain);
+///  2. per digit (thread t): counts -> warp-exclusive -> tile count; `publish(cnt)` runs
+///     here, BEFORE ranking, so successors' look-backs overlap this tile's ranking;
+///  3. tile-local digit starts (block scan) folded into every warp's row;
+///  4. ranks: per item, the digit group's leader does ONE returning atomicAdd on its
+///     warp-private counter -- no read-modify-write chain, no __syncwarp between items.
+///     Stable: a warp's row is only touched by that warp's leaders, in program order.
+/// On return rank[k] is the final tile-local position and doff[] the digit starts.
+template<bool ALL, typename Publish>
+__device__ __forceinline__ uint32_t sort_rank_early(const uint32_t (&key)[sort_ipt], uint32_t valid, uint32_t shift,
+                                                    uint32_t* buf, uint32_t* doff, uint32_t* wsum,
+                                                    uint32_t (&rank)[sort_ipt], Publish&& publish) {
+    const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
+    for (uint32_t i = t; i < sort_nw * sort_radix; i += sort_bt) buf[i] = 0;
+    __syncthreads();
+    uint32_t* wh = buf + w * sort_radix;
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k)
+        if (ALL || ((valid >> k) & 1u)) atomicAdd(&wh[(key[k] >> shift) & 255u], 1u);
+    __syncthreads();
+    uint32_t cnt = 0;
+#pragma unroll
+    for (uint32_t ww = 0; ww < sort_nw; ++ww) { const uint32_t c = buf[ww * sort_radix + t]; buf[ww * sort_radix + t] = cnt; cnt += c; }
+    publish(cnt);
+    sort_digit_offsets(cnt, doff, wsum);                         // ends with __syncthreads
+    const uint32_t start = doff[t];
+#pragma unroll
+    for (uint32_t ww = 0; ww < sort_nw; ++ww) buf[ww * sort_radix + t] += start;   // own column only
+    __syncthreads();
+    uint32_t lt; asm("mov.u32 %0, %%lanemask_lt;" : "=r"(lt));
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k) {
+        const bool v = ALL || ((valid >> k) & 1u);
+        const uint32_t d = (key[k] >> shift) & 255u;
+        const uint32_t peers = __match_any_sync(0xffffffffu, ALL ? d : (v ? d : (0x100u | lane)));
+        const int leader = __ffs(peers) - 1;                         // lowest lane: lane order inside the group
+        uint32_t old = 0;
+        if (v && lane == (uint32_t)leader) old = atomicAdd(&wh[d], __popc(peers));
+        old = __shfl_sync(0xffffffffu, old, leader);
+        rank[k] = old + __popc(peers & lt);
+#if ANDES_SORT_RANK_SYNCWARP
+        __syncwarp();
+#endif
+    }
+    return cnt;
+}
+
+/// One onesweep tile of pass P: take a tile id, load, rank, look back per digit, and
+/// stage the tile's keys in digit order in sm.buf. Returns the number of keys staged.
+/// MASKED: pass 0 of a filtered chain (dead keys are dropped). Full tiles of an
+/// unmasked pass take an all-valid path with no per-item checks.
+template<uint32_t P, bool MASKED, bool COH = false>
+__device__ __forceinline__ uint32_t sort_onesweep_tile(SortSmem& sm, uint32_t tile, const uint32_t* __restrict__ src, uint32_t n_in,
+                                                       const uint32_t* mask, const uint32_t* goff,
+                                                       unsigned long long* status, uint32_t epoch,
+                                                       uint32_t (&rank)[sort_ipt], uint32_t& valid) {
+    const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
+    constexpr uint32_t p = P;
+    constexpr uint32_t shift = 8u * P;
+#ifdef ANDES_SORT_DIAG
+    long long _sort_t = clock64();
+    if (t == 0 && p < 3) atomicAdd(&andes_sort_phase[4], 1ull);
+#endif
+    const uint32_t base = tile * sort_tile;                      // n < 2^32 (asserted at launch)
+    const uint32_t span = n_in - base < sort_tile ? n_in - base : sort_tile;
+#ifdef ANDES_SORT_FORCE_SLOW
+    const bool fast = false;                                     // debug: general path for every tile
+#else
+    const bool fast = !MASKED && span == sort_tile;              // block-uniform
+#endif
+    const uint32_t wbase = w * 32u * sort_ipt;
+    unsigned long long* my = &status[(uint64_t)tile * sort_radix + t];
+    const unsigned long long tagbits = (unsigned long long)(epoch & 0x3fffffffu) << 34;
+    // count rides in the status word: relaxed publish (a release fence per digit
+    // thread, 512 per tile, drains memory traffic for nothing)
+    auto publish_aggregate = [&](uint32_t c) {
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(my), "l"(tagbits | ((tile == 0 ? 2ull : 1ull) << 32) | c) : "memory");
+    };
+    uint32_t key[sort_ipt];
+    valid = 0;
+    uint32_t cnt;
+    if (fast) {
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) key[k] = sort_ld<COH>(&src[base + wbase + k * 32u + lane]);
+        valid = 0xffffffffu;
+        cnt = sort_rank_early<true>(key, valid, shift, sm.buf, sm.doff, sm.wsum, rank, publish_aggregate);
+    } else {
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) {
+            const uint32_t pos = wbase + k * 32u + lane;
+            key[k] = 0;
+            if (pos < span) {
+                const uint32_t g = base + pos;
+                key[k] = sort_ld<COH>(&src[g]);
+                if (!MASKED || ((sort_ld<COH>(&mask[g >> 5]) >> (g & 31u)) & 1u)) valid |= 1u << k;
+            }
+        }
+        cnt = sort_rank_early<false>(key, valid, shift, sm.buf, sm.doff, sm.wsum, rank, publish_aggregate);
+    }
+    if (t == sort_radix - 1) sm.tvalid = sm.doff[t] + cnt;
+    ANDES_SORT_PH(0);
+    uint32_t excl = 0;
+    if (tile != 0) {
+        // Warp-converged look-back: every lane polls its own digit, but the warp
+        // re-meets at __all_sync each round, so no lane can still be spinning when
+        // its warp arrives at the barrier below. (A free-running per-lane loop let
+        // diverged lanes lag past the block barriers on sm_90 -- racecheck caught
+        // warps reading gbase[d] before lane d had written it -- even with a
+        // __syncwarp after the loop.)
+        long long pred = (long long)tile - 1;
+        bool done = false;
+        unsigned spins = 0, ns = 32;
+        while (!__all_sync(0xffffffffu, done)) {
+            if (!done) {
+                unsigned long long s;
+                const unsigned long long* q = &status[(uint64_t)pred * sort_radix + t];
+#if ANDES_SORT_LB_ACQUIRE
+                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(s) : "l"(q) : "memory");
+#else
+                asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(s) : "l"(q) : "memory");
+#endif
+                if ((s >> 34) == (tagbits >> 34) && ((s >> 32) & 3ull) != 0ull) {
+                    excl += (uint32_t)s;
+                    if (((s >> 32) & 3ull) == 2ull) done = true;
+                    else { --pred; spins = 0; ns = 32; }
+                } else if (++spins > ANDES_SORT_LB_SPINS) {
+                    __nanosleep(ns); if (ns < ANDES_SORT_LB_MAXNS) ns <<= 1;
+                }
+            }
+        }
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(my), "l"(tagbits | (2ull << 32) | (excl + cnt)) : "memory");
+    }
+    sm.gbase[t] = sort_ld<COH>(&goff[t]) + excl;
+    __syncthreads();                                             // ranks done (buf free for staging), gbase visible
+    ANDES_SORT_PH(1);
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k) if (fast || ((valid >> k) & 1u)) sm.buf[rank[k]] = key[k];
+    __syncthreads();
+    ANDES_SORT_PH(2);
+    return sm.tvalid;
+}
+
+/// Value phase of a tile (payload sorts): after the keys left sm.buf, stage this
+/// thread's values at the keys' tile-local ranks, so value i of the staged tile pairs
+/// with key i. Loads come from the same (striped) positions the keys were loaded from.
+template<bool FAST, bool COH = false>
+__device__ __forceinline__ void sort_stage_values(SortSmem& sm, const uint32_t* __restrict__ srcv, uint32_t base,
+                                                  const uint32_t (&rank)[sort_ipt], uint32_t valid) {
+    const uint32_t lane = threadIdx.x & 31u, wbase = (threadIdx.x >> 5) * 32u * sort_ipt;
+    __syncthreads();                                              // staged keys consumed
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k)
+        if (FAST || ((valid >> k) & 1u)) sm.buf[rank[k]] = sort_ld<COH>(&srcv[base + wbase + k * 32u + lane]);
+    __syncthreads();
+}
+
+/// One tile of a middle pass 0..2 (no user code): keys[P&1] -> keys[(P+1)&1]; pass 0 of a
+/// filtered chain (MASKED) drops the dead keys. Caller has set sm.tile = tile (block-uniform).
+template<uint32_t P, bool MASKED, bool PAYLOAD, bool COH = false>
+__device__ __forceinline__ void sort_pass_tile(SortSmem& sm, const SortBufs& b, uint32_t tile, uint32_t n_in, uint32_t epoch) {
+    uint32_t rank[sort_ipt], valid;
+    const uint32_t staged = sort_onesweep_tile<P, MASKED, COH>(sm, tile, b.keys[P & 1], n_in, b.mask,
+                                                         b.goff + P * sort_radix, b.status, epoch, rank, valid);
+#ifdef ANDES_SORT_CHECK_STAGE
+    {   // debug: every staged key must sit inside its digit's run [doff[d], doff[d+1])
+        __shared__ unsigned int s_bad;
+        __shared__ unsigned int s_claim[sort_tile];
+        if (threadIdx.x == 0) s_bad = 0;
+        for (uint32_t i = threadIdx.x; i < sort_tile; i += sort_bt) s_claim[i] = 0;
+        __syncthreads();
+        {
+            const bool fs = !MASKED && staged == sort_tile;
+            for (uint32_t k = 0; k < sort_ipt; ++k)
+                if (((valid >> k) & 1u) || (fs && false)) {
+                    const uint32_t c = atomicAdd(&s_claim[rank[k] < sort_tile ? rank[k] : 0], 1u);
+                    if ((c != 0 || rank[k] >= staged) && atomicAdd(&s_bad, 1u) < 2u)
+                        printf("RANKBAD pass%u tile=%u blk=%u t=%u k=%u rank=%u claim=%u valid=%08x\n", P, sm.tile, blockIdx.x, threadIdx.x, k, rank[k], c, valid);
+                }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) s_bad = 0;
+        __syncthreads();
+        for (uint32_t i = threadIdx.x; i < staged; i += sort_bt) {
+            const uint32_t kk = sm.buf[i], d = (kk >> (8u * P)) & 255u;
+            const uint32_t lo = sm.doff[d], hi = d == 255 ? sm.tvalid : sm.doff[d + 1];
+            if (i < lo || i >= hi) {
+                if (atomicAdd(&s_bad, 1u) < 2u)
+                    printf("STAGEBAD pass%u tile=%u blk=%u i=%u key=%08x d=%u run=[%u,%u) staged=%u\n", P, sm.tile, blockIdx.x, i, kk, d, lo, hi, staged);
+            }
+        }
+        __syncthreads();
+    }
+#endif
+#ifdef ANDES_SORT_DIAG
+    const long long _sc_t = clock64();
+#endif
+    uint32_t* dst = b.keys[(P + 1) & 1];
+    constexpr uint32_t shift = 8u * P;
+    uint32_t dpos[PAYLOAD ? sort_ipt : 1];
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k) {
+        const uint32_t i = k * sort_bt + threadIdx.x;
+        if (i < staged) {
+            const uint32_t kk = sm.buf[i]; const uint32_t d = (kk >> shift) & 255u;
+            const uint32_t g = sm.gbase[d] + (i - sm.doff[d]);
+            dst[g] = kk;
+            if constexpr (PAYLOAD) dpos[k] = g;
+        }
+    }
+    if constexpr (PAYLOAD) {
+        const uint32_t base = sm.tile * sort_tile;
+        const bool fast = !MASKED && staged == sort_tile;
+        if (fast) sort_stage_values<true, COH>(sm, b.vals[P & 1], base, rank, valid);
+        else sort_stage_values<false, COH>(sm, b.vals[P & 1], base, rank, valid);
+        uint32_t* dstv = b.vals[(P + 1) & 1];
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) {
+            const uint32_t i = k * sort_bt + threadIdx.x;
+            if (i < staged) dstv[dpos[k]] = sm.buf[i];
+        }
+    }
+#ifdef ANDES_SORT_DIAG
+    __syncthreads();
+    if (threadIdx.x == 0) atomicAdd(&andes_sort_phase[3], (unsigned long long)(clock64() - _sc_t));
+#endif
+}
+
+/// Middle pass 0..2 as its own grid (one tile per block).
+template<typename ExecutorType, uint32_t P, bool MASKED, bool PAYLOAD>
+#if ANDES_SORT_PASS_MAXNREG
+__global__ void __maxnreg__(PAYLOAD ? ANDES_SORT_PASS_MAXNREG_KV : ANDES_SORT_PASS_MAXNREG) sort_pass_kernel(SortScratchHeader* scr) {
+#else
+__global__ void sort_pass_kernel(SortScratchHeader* scr) {
+#endif
+    ANDES_KOCC(11);
+    __shared__ SortSmem sm;
+    constexpr uint32_t p = P;
+    ANDES_SORT_DIAG_BEGIN(1 + p);
+    ANDES_SORT_OCC_ENTER();
+    const SortBufs b = sort_bufs(scr);
+    const uint32_t n_in = P == 0 ? scr->n : scr->n_alive;
+    if (threadIdx.x == 0) sm.tile = atomicAdd(&scr->tile_ctr[P], 1u);
+    __syncthreads();
+    sort_pass_tile<P, MASKED, PAYLOAD>(sm, b, sm.tile, n_in, scr->epoch + P);
+    ANDES_SORT_DIAG_END(1 + p);
+    ANDES_SORT_OCC_EXIT();
+}
+
+/// Close forward for the sort kernels: the lowest surviving sorted position in each block
+/// competes (one try_finalize per block).
+template<typename KArgs, typename CloseOutput>
+__device__ __forceinline__ void sort_close_forward(KArgs& kargs, void* close_dest, bool have_first, uint32_t first_idx,
+                                                   const CloseOutput& first_result, unsigned int* s_win) {
+    if (close_dest == nullptr) return;
+    if (have_first) atomicMin(s_win, first_idx);
+    __syncthreads();
+    if (have_first && first_idx == *s_win) {
+        auto* meta = static_cast<CloseMetadata<CloseOutput>*>(kargs.reducer_ptr);
+        if (meta != nullptr && meta->try_finalize()) *static_cast<CloseOutput*>(close_dest) = first_result;
+    }
+}
+
+/// Type of the upstream result of holders [0, S) (pure type computation, unevaluated).
+template<size_t S, typename HCT, typename LCtx, typename ArgsT>
+struct UpstreamResult {
+    using type = std::decay_t<decltype(run_holder_chain_filtered<0, S>(std::declval<HCT&>(), std::declval<LCtx&>(),
+                                                                      std::declval<ArgsT&>(), std::declval<bool&>()))>;
+};
+template<typename HCT, typename LCtx, typename ArgsT>
+struct UpstreamResult<0, HCT, LCtx, ArgsT> { using type = std::decay_t<ArgsT>; };
+template<typename R> struct upstream_arity { static constexpr size_t value = 1; };
+template<typename... Xs> struct upstream_arity<ArgPack<Xs...>> { static constexpr size_t value = sizeof...(Xs); };
+template<typename... Xs> struct upstream_arity<CudaTuple<Xs...>> { static constexpr size_t value = sizeof...(Xs); };
+template<typename R, size_t I, bool Tuple = (is_arg_pack_v<R> || is_cuda_tuple<R>::value)>
+struct upstream_elem { using type = R; };
+template<typename R, size_t I>
+struct upstream_elem<R, I, true> { using type = std::decay_t<decltype(std::declval<R&>().template get<I>())>; };
+template<typename T> struct type_identity_t_ { using type = T; };
+
+/// Upstream result of holders [0, S): one key, or (key, value) for a payload sort.
+struct sort_no_value {};
+template<typename HCT, size_t S, typename LCtx, typename ArgsT>
+struct SortKV {
+    using R = typename UpstreamResult<S, HCT, LCtx, ArgsT>::type;
+    static constexpr size_t n = upstream_arity<R>::value;
+    static_assert(n == 1 || n == 2, ".sort(): the op before it must produce a key or a (key, value) pair");
+    using key_type = typename upstream_elem<R, 0>::type;
+    using value_type = typename std::conditional_t<n == 2, upstream_elem<R, 1>, type_identity_t_<sort_no_value>>::type;
+    static constexpr bool has_value = (n == 2);
+    static_assert(sort_key_traits<key_type>::supported, ".sort() keys must be 32-bit: unsigned int, int or float");
+    static_assert(!has_value || (sizeof(value_type) == 4 && std::is_trivially_copyable_v<value_type>),
+                  ".sort() values must be 4-byte trivially copyable types");
+};
+template<typename V> __device__ __forceinline__ uint32_t sort_val_bits(const V& v) {
+    if constexpr (sizeof(V) == 4) { uint32_t u; memcpy(&u, &v, 4); return u; } else { return 0u; }
+}
+template<typename V> __device__ __forceinline__ V sort_val_from(uint32_t u) {
+    V v{};
+    if constexpr (sizeof(V) == 4) memcpy(&v, &u, 4);
+    return v;
+}
+
+/// Runs the upstream holders [0, S) for logical task lt; returns the mapped key and value bits.
+template<typename KArgs, typename LCtx, size_t S, typename ArgsT>
+__device__ __forceinline__ uint2 sort_produce_one(KArgs& kargs, LCtx& ctx, ArgsT& local_args, bool& alive) {
+    using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, ArgsT>;
+    using K = typename KV::key_type;
+    auto pack = [&](auto& r) -> uint2 {
+        using R = std::decay_t<decltype(r)>;
+        if constexpr (is_arg_pack_v<R> || is_cuda_tuple<R>::value) {
+            uint32_t vb = 0u;
+            if constexpr (KV::has_value) vb = sort_val_bits(r.template get<1>());
+            return make_uint2(sort_key_traits<K>::to(r.template get<0>()), vb);
+        } else {
+            return make_uint2(sort_key_traits<K>::to(r), 0u);
+        }
+    };
+    if constexpr (S == 0) {
+        return pack(local_args);
+    } else {
+        auto r = run_holder_chain_filtered<0, S>(kargs.holder_chain, ctx, local_args, alive);
+        return alive ? pack(r) : make_uint2(0u, 0u);
+    }
+}
+
+/// Runs the downstream holders on (pos, key[, value]) and tracks this thread's close candidate.
+template<typename KArgs, typename LCtx, size_t S, size_t RunCount, typename KV, typename CloseOutput>
+__device__ __forceinline__ void sort_downstream_one(KArgs& kargs, LCtx& ctx, uint64_t pos, uint32_t u, uint32_t vb,
+                                                    bool& have_first, uint32_t& first_idx, CloseOutput& first_result) {
+    using K = typename KV::key_type;
+    bool alive = true;
+    auto run = [&](auto post_args) {
+        auto result = run_holder_chain_filtered<S + 1, RunCount>(kargs.holder_chain, ctx, post_args, alive);
+        if (alive && !have_first) {
+            have_first = true; first_idx = (uint32_t)pos;
+            using Rr = std::decay_t<decltype(result)>;
+            if constexpr (is_arg_pack_v<Rr>) first_result = result;
+            else first_result = tuple_to_argpack(result);
+        }
+    };
+    if constexpr (KV::has_value) run(make_arg_pack(pos, sort_key_traits<K>::from(u), sort_val_from<typename KV::value_type>(vb)));
+    else run(make_arg_pack(pos, sort_key_traits<K>::from(u)));
+}
+
+/// n <= sort_tile: produce, sort and run the downstream in one block.
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_sort_small_kernel(KArgs kargs, ExecutorType* executor, uint64_t n, void* close_dest, uint32_t user_smem) {
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t S = sort_holder_index<HCT>();
+    constexpr size_t run_count = HCT::num_holders - 1;
+    using LCtx = LightCtx<1, ExecutorType>;
+    __shared__ SortSmem sm;
+    __shared__ unsigned int s_win;
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator((uint32_t*)smem, user_smem);
+    auto local_args = kargs.args;
+    using args_t = std::decay_t<decltype(local_args)>;
+    using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
+    constexpr bool PAYLOAD = KV::has_value;
+    using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
+    const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
+    const uint32_t wbase = w * 32u * sort_ipt;
+    if (t == 0) s_win = 0xffffffffu;
+    ANDES_SORT_DIAG_BEGIN(5);
+    uint32_t key[sort_ipt], rank[sort_ipt], valid = 0;
+    uint32_t val[PAYLOAD ? sort_ipt : 1];
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k) {
+        const uint32_t pos = wbase + k * 32u + lane;
+        key[k] = 0;
+        if constexpr (PAYLOAD) val[k] = 0;
+        if (pos < n) {
+            LCtx ctx{allocator, executor, pos, 0};
+            bool alive = true;
+            const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
+            key[k] = kv.x;
+            if constexpr (PAYLOAD) val[k] = kv.y;
+            if (alive) valid |= 1u << k;
+        }
+    }
+    uint32_t n_alive = 0;
+    for (uint32_t p = 0; p < 4; ++p) {
+        const uint32_t cnt = sort_rank_early<false>(key, valid, 8u * p, sm.buf, sm.doff, sm.wsum, rank, [](uint32_t) {});
+        if (t == sort_radix - 1) sm.tvalid = sm.doff[t] + cnt;
+        __syncthreads();
+        n_alive = sm.tvalid;
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) if ((valid >> k) & 1u) sm.buf[rank[k]] = key[k];
+        __syncthreads();
+        const uint32_t old_valid = valid;
+        valid = 0;
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) {
+            const uint32_t pos = wbase + k * 32u + lane;
+            key[k] = pos < n_alive ? sm.buf[pos] : 0u;
+            if (pos < n_alive) valid |= 1u << k;
+        }
+        __syncthreads();
+        if constexpr (PAYLOAD) {
+#pragma unroll
+            for (uint32_t k = 0; k < sort_ipt; ++k) if ((old_valid >> k) & 1u) sm.buf[rank[k]] = val[k];
+            __syncthreads();
+#pragma unroll
+            for (uint32_t k = 0; k < sort_ipt; ++k) {
+                const uint32_t pos = wbase + k * 32u + lane;
+                val[k] = pos < n_alive ? sm.buf[pos] : 0u;
+            }
+            __syncthreads();
+        }
+    }
+    bool have_first = false; uint32_t first_idx = 0xffffffffu; close_output first_result{};
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k) {
+        if ((valid >> k) & 1u) {
+            const uint32_t pos = wbase + k * 32u + lane;
+            LCtx ctx{allocator, executor, pos, 0};
+            uint32_t vb = 0u;
+            if constexpr (PAYLOAD) vb = val[k];
+            sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, key[k], vb, have_first, first_idx, first_result);
+        }
+    }
+    sort_close_forward(kargs, close_dest, have_first, first_idx, first_result, &s_win);
+    ANDES_SORT_DIAG_END(5);
+}
+
+/// Last pass (3): keys[1] sorted by the top digit, then the downstream holders on
+/// (sorted_position, key). The last block releases the scratch.
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_sort_final_kernel(KArgs kargs, ExecutorType* executor, SortScratchHeader* scr, void* close_dest, uint32_t user_smem) {
+    ANDES_KOCC(12);
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t S = sort_holder_index<HCT>();
+    constexpr size_t run_count = HCT::num_holders - 1;
+    using LCtx = LightCtx<1, ExecutorType>;
+    __shared__ SortSmem sm;
+    __shared__ unsigned int s_win;
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator((uint32_t*)smem, user_smem);
+    using args_t = std::decay_t<decltype(kargs.args)>;
+    using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
+    constexpr bool PAYLOAD = KV::has_value;
+    using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
+    if (threadIdx.x == 0) s_win = 0xffffffffu;
+    ANDES_SORT_DIAG_BEGIN(4);
+    const SortBufs b = sort_bufs(scr);
+    uint32_t rank[sort_ipt], valid;
+    if (threadIdx.x == 0) sm.tile = atomicAdd(&scr->tile_ctr[3], 1u);
+    __syncthreads();
+    const uint32_t staged = sort_onesweep_tile<3, false>(sm, sm.tile, b.keys[1], scr->n_alive, nullptr, b.goff + 3 * sort_radix,
+                                                         b.status, scr->epoch + 3, rank, valid);
+    uint32_t kreg[sort_ipt], vreg[PAYLOAD ? sort_ipt : 1];
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k) { const uint32_t i = k * sort_bt + threadIdx.x; kreg[k] = i < staged ? sm.buf[i] : 0u; }
+    if constexpr (PAYLOAD) {
+        const uint32_t base = sm.tile * sort_tile;
+        if (staged == sort_tile) sort_stage_values<true>(sm, b.vals[1], base, rank, valid);
+        else sort_stage_values<false>(sm, b.vals[1], base, rank, valid);
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) { const uint32_t i = k * sort_bt + threadIdx.x; vreg[k] = i < staged ? sm.buf[i] : 0u; }
+    }
+    bool have_first = false; uint32_t first_idx = 0xffffffffu; close_output first_result{};
+#pragma unroll
+    for (uint32_t k = 0; k < sort_ipt; ++k) {
+        const uint32_t i = k * sort_bt + threadIdx.x;
+        if (i < staged) {
+            const uint32_t kk = kreg[k]; const uint32_t d = kk >> 24;
+            const uint64_t pos = (uint64_t)sm.gbase[d] + (i - sm.doff[d]);
+            LCtx ctx{allocator, executor, pos, 0};
+            uint32_t vb = 0u;
+            if constexpr (PAYLOAD) vb = vreg[k];
+            sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, kk, vb, have_first, first_idx, first_result);
+        }
+    }
+    sort_close_forward(kargs, close_dest, have_first, first_idx, first_result, &s_win);
+    __syncthreads();
+    ANDES_SORT_DIAG_END(4);
+    if (threadIdx.x == 0) {
+        __threadfence();
+        if (atomicAdd(&scr->exit_ctr[4], 1u) == gridDim.x - 1) sort_release_scratch(scr);
+    }
+}
+
+/// Runs the upstream holders once per logical task, writes mapped keys + the alive mask,
+/// and accumulates all four digit histograms. The last block scans them and tail-launches
+/// the four passes (tail launches from one grid run in launch order, each after the last).
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n, SortScratchHeader* scr,
+                                          void* close_dest, uint32_t user_smem) {
+    ANDES_KOCC(13);
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t S = sort_holder_index<HCT>();
+    // a FILTER before the SORT can kill keys: only then is the alive mask needed
+    constexpr bool has_filter = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        return ((HCT::template holder_at<Is>::operation == operator_type::FILTER) || ... || false);
+    }(std::make_index_sequence<S>{});
+    using LCtx = LightCtx<1, ExecutorType>;
+    constexpr bool PAYLOAD = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, std::decay_t<decltype(kargs.args)>>::has_value;
+    // CUB-style private histogram copies: lane % PARTS picks the copy, so the 32 lanes
+    // of a warp hit at most 32/PARTS-way contended counters per bin
+    constexpr uint32_t PARTS = ANDES_SORT_HIST_PARTS;
+    __shared__ uint32_t s_hist[4 * sort_radix * PARTS];
+    __shared__ uint32_t s_wsum[sort_nw];
+    __shared__ unsigned int s_last;
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator((uint32_t*)smem, user_smem);
+    auto local_args = kargs.args;
+    const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
+    ANDES_SORT_DIAG_BEGIN(0);
+    const SortBufs b = sort_bufs(scr);
+    if constexpr (!has_filter && ANDES_SORT_EARLY_LAUNCH) {
+        // Unfiltered: every pass sorts all n keys, so the grids are known now. Issue the
+        // four tail launches up front -- their device-launch cost (~10 us each, serial in
+        // one thread) then overlaps this kernel instead of following its last block.
+        // They still run in order, after this whole grid (incl. the offset scan) exits.
+        if (blockIdx.x == 0 && t == 0) {
+            const uint32_t tiles = (uint32_t)((n + sort_tile - 1) / sort_tile);
+            sort_pass_kernel<ExecutorType, 0, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
+            sort_pass_kernel<ExecutorType, 1, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
+            sort_pass_kernel<ExecutorType, 2, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
+            typed_sort_final_kernel<KArgs, ExecutorType><<<tiles, sort_bt, user_smem, cudaStreamTailLaunch>>>(
+                kargs, executor, scr, close_dest, user_smem);
+        }
+    }
+    if (scr->zero_status) {
+        const uint64_t words = sort_status_words(n);
+        for (uint64_t i = (uint64_t)blockIdx.x * sort_bt + t; i < words; i += (uint64_t)gridDim.x * sort_bt) b.status[i] = 0ull;
+    }
+    for (uint32_t i = t; i < 4 * sort_radix * PARTS; i += sort_bt) s_hist[i] = 0;
+    __syncthreads();
+    const uint32_t part = lane % PARTS;
+    // HIPT items per thread per tile: all producers (and their loads) first, then the
+    // histogram atomics -- one element per iteration left every load exposed.
+    constexpr uint32_t HIPT = ANDES_SORT_HIST_IPT;
+    for (uint64_t base = (uint64_t)blockIdx.x * sort_bt * HIPT; base < n; base += (uint64_t)gridDim.x * sort_bt * HIPT) {
+        uint32_t u[HIPT];
+        uint32_t live = 0;
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k) {
+            const uint64_t lt = base + (uint64_t)k * sort_bt + t;     // warp-contiguous: one mask word per warp
+            bool alive = false;
+            u[k] = 0;
+            if (lt < n) {
+                LCtx ctx{allocator, executor, lt, 0};
+                alive = true;
+                const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
+                u[k] = kv.x;
+                b.keys[0][lt] = kv.x;
+                if constexpr (PAYLOAD) b.vals[0][lt] = kv.y;
+            }
+            if constexpr (has_filter) {
+                const unsigned am = __ballot_sync(0xffffffffu, alive);
+                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+            }
+            if (alive) live |= 1u << k;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k)
+            if ((live >> k) & 1u) {
+#pragma unroll
+                for (uint32_t p = 0; p < 4; ++p) atomicAdd(&s_hist[(p * sort_radix + ((u[k] >> (8u * p)) & 255u)) * PARTS + part], 1u);
+            }
+    }
+    __syncthreads();
+    for (uint32_t i = t; i < 4 * sort_radix; i += sort_bt) {
+        uint32_t c = 0;
+#pragma unroll
+        for (uint32_t q = 0; q < PARTS; ++q) c += s_hist[i * PARTS + q];
+        if (c) atomicAdd(&b.ghist[i], c);
+    }
+    __threadfence();
+    __syncthreads();
+    ANDES_SORT_DIAG_END(0);
+    if (t == 0) s_last = (atomicAdd(&scr->exit_ctr[0], 1u) == gridDim.x - 1) ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    // Last block: exclusive scan of each pass's histogram -> global digit offsets.
+    uint32_t total = 0;
+    for (uint32_t p = 0; p < 4; ++p) {
+        const uint32_t v = __ldcg(&b.ghist[p * sort_radix + t]);
+        uint32_t x = v;
+#pragma unroll
+        for (uint32_t o = 1; o < 32; o <<= 1) { const uint32_t y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) s_wsum[w] = x;
+        __syncthreads();
+        uint32_t pre = 0, all = 0;
+#pragma unroll
+        for (uint32_t ww = 0; ww < sort_nw; ++ww) { if (ww < w) pre += s_wsum[ww]; all += s_wsum[ww]; }
+        b.goff[p * sort_radix + t] = pre + x - v;
+        if (p == 0) total = all;
+        __syncthreads();
+    }
+    if (t == 0) {
+        scr->n_alive = total;
+        __threadfence();
+        if (!has_filter && ANDES_SORT_EARLY_LAUNCH) {
+            // passes already queued at kernel start
+        } else if (total == 0) {
+            sort_release_scratch(scr);                 // everything filtered: no downstream, no forward
+        } else {
+            const uint32_t tiles0 = (uint32_t)((n + sort_tile - 1) / sort_tile);
+            const uint32_t tiles = (uint32_t)(((uint64_t)total + sort_tile - 1) / sort_tile);
+            sort_pass_kernel<ExecutorType, 0, has_filter, PAYLOAD><<<tiles0, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
+            sort_pass_kernel<ExecutorType, 1, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
+            sort_pass_kernel<ExecutorType, 2, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
+            typed_sort_final_kernel<KArgs, ExecutorType><<<tiles, sort_bt, user_smem, cudaStreamTailLaunch>>>(
+                kargs, executor, scr, close_dest, user_smem);
+        }
+    }
+}
+
+
+// ── Fused sort: one persistent grid instead of produce + 4 tail-launched passes ─────────
+// Every device launch costs ~5 us of launch API inside the launching thread plus a grid
+// drain/start (~5-10 us), on the critical path of small/medium sorts. Here the phases are
+// separated by in-grid completion barriers instead. Deadlock-free for ANY grid size and
+// residency: all work (produce chunks, pass tiles) is claimed from atomic dispensers only by
+// running blocks, and each barrier waits for CLAIMED work to finish -- never for blocks to
+// arrive -- so a waiting block only ever waits on running blocks, and a block that starts
+// late finds the work gone and falls through. Data written earlier in the grid is read with
+// coherent (L2) loads (__ldcg) and published cooperative-groups style (fence + atomic,
+// acquire poll + fence).
+__device__ __forceinline__ void sort_fz_publish(unsigned int* c, unsigned int v) {
+    __syncthreads();
+    if (threadIdx.x == 0) { __threadfence(); atomicAdd(c, v); }
+}
+__device__ __forceinline__ void sort_fz_wait(const unsigned int* c, unsigned int target) {
+    if (threadIdx.x == 0) {
+        unsigned int v, ns = 32;
+        while (true) {
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(c) : "memory");
+            if (v >= target) break;
+            __nanosleep(ns); if (ns < 256) ns <<= 1;
+        }
+        __threadfence();
+    }
+    __syncthreads();
+}
+
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_sort_fused_kernel(KArgs kargs, ExecutorType* executor, uint64_t n, SortScratchHeader* scr,
+                                        void* close_dest, uint32_t user_smem) {
+    ANDES_KOCC(10);
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t S = sort_holder_index<HCT>();
+    constexpr size_t run_count = HCT::num_holders - 1;
+    constexpr bool has_filter = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        return ((HCT::template holder_at<Is>::operation == operator_type::FILTER) || ... || false);
+    }(std::make_index_sequence<S>{});
+    using LCtx = LightCtx<1, ExecutorType>;
+    using args_t = std::decay_t<decltype(kargs.args)>;
+    using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
+    constexpr bool PAYLOAD = KV::has_value;
+    using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
+    constexpr uint32_t PARTS = ANDES_SORT_HIST_PARTS;
+    constexpr uint32_t HIPT = ANDES_SORT_HIST_IPT;
+    constexpr uint32_t CHUNK = sort_bt * HIPT;
+    static_assert(4 * sort_radix * PARTS <= sort_sbuf, "fused sort: histograms alias the tile buffer");
+    __shared__ SortSmem sm;
+    __shared__ unsigned int s_next, s_win, s_last;
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator((uint32_t*)smem, user_smem);
+    auto local_args = kargs.args;
+    const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
+    const SortBufs b = sort_bufs(scr);
+    if (t == 0) s_win = 0xffffffffu;
+
+    // ---- phase 1: produce (dynamic chunks) + digit histograms -----------------------------
+    ANDES_SORT_DIAG_BEGIN(0);
+    uint32_t* s_hist = sm.buf;
+    for (uint32_t i = t; i < 4 * sort_radix * PARTS; i += sort_bt) s_hist[i] = 0;
+    const uint32_t part = lane % PARTS;
+    const uint32_t n_chunks = (uint32_t)((n + CHUNK - 1) / CHUNK);
+    const uint64_t status_words = scr->zero_status ? sort_status_words(n) : 0ull;
+    const uint64_t zper = (status_words + n_chunks - 1) / n_chunks;
+    uint32_t my_chunks = 0;
+    while (true) {
+        __syncthreads();                                         // s_next reuse + s_hist init visible
+        if (t == 0) s_next = atomicAdd(&scr->fz[0], 1u);
+        __syncthreads();
+        const uint32_t c = s_next;
+        if (c >= n_chunks) break;
+        ++my_chunks;
+        for (uint64_t i = (uint64_t)c * zper + t; i < (uint64_t)(c + 1) * zper && i < status_words; i += sort_bt) b.status[i] = 0ull;
+        const uint64_t base = (uint64_t)c * CHUNK;
+        uint32_t u[HIPT];
+        uint32_t live = 0;
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k) {
+            const uint64_t lt = base + (uint64_t)k * sort_bt + t;     // warp-contiguous: one mask word per warp
+            bool alive = false;
+            u[k] = 0;
+            if (lt < n) {
+                LCtx ctx{allocator, executor, lt, 0};
+                alive = true;
+                const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
+                u[k] = kv.x;
+                b.keys[0][lt] = kv.x;
+                if constexpr (PAYLOAD) b.vals[0][lt] = kv.y;
+            }
+            if constexpr (has_filter) {
+                const unsigned am = __ballot_sync(0xffffffffu, alive);
+                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+            }
+            if (alive) live |= 1u << k;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k)
+            if ((live >> k) & 1u) {
+#pragma unroll
+                for (uint32_t p = 0; p < 4; ++p) atomicAdd(&s_hist[(p * sort_radix + ((u[k] >> (8u * p)) & 255u)) * PARTS + part], 1u);
+            }
+    }
+    if (my_chunks) {
+        for (uint32_t i = t; i < 4 * sort_radix; i += sort_bt) {
+            uint32_t cnt = 0;
+#pragma unroll
+            for (uint32_t q = 0; q < PARTS; ++q) cnt += s_hist[i * PARTS + q];
+            if (cnt) atomicAdd(&b.ghist[i], cnt);
+        }
+        __threadfence();
+        __syncthreads();
+        if (t == 0) s_last = (atomicAdd(&scr->fz[1], my_chunks) + my_chunks == n_chunks) ? 1u : 0u;
+        __syncthreads();
+        ANDES_SORT_DIAG_END(0);
+        if (s_last) {                                            // the block that completed the histograms
+            __threadfence();
+            uint32_t total = 0;
+            for (uint32_t p = 0; p < 4; ++p) {
+                const uint32_t v = __ldcg(&b.ghist[p * sort_radix + t]);
+                uint32_t x = v;
+#pragma unroll
+                for (uint32_t o = 1; o < 32; o <<= 1) { const uint32_t y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+                if (lane == 31) sm.wsum[w] = x;
+                __syncthreads();
+                uint32_t pre = 0, all = 0;
+#pragma unroll
+                for (uint32_t ww = 0; ww < sort_nw; ++ww) { if (ww < w) pre += sm.wsum[ww]; all += sm.wsum[ww]; }
+                b.goff[p * sort_radix + t] = pre + x - v;
+                if (p == 0) total = all;
+                __syncthreads();
+            }
+            if (t == 0) scr->n_alive = total;
+            sort_fz_publish(&scr->fz[2], 1u);
+        }
+    }
+    sort_fz_wait(&scr->fz[2], 1u);                               // digit offsets + n_alive ready
+    const uint32_t n_alive = __ldcg(&scr->n_alive);
+    const uint32_t tiles0 = (uint32_t)((n + sort_tile - 1) / sort_tile);
+    const uint32_t tiles = (uint32_t)(((uint64_t)n_alive + sort_tile - 1) / sort_tile);
+
+    // ---- phase 2: passes 0..2 -----------------------------------------------------------
+    auto run_pass = [&](auto pc, uint32_t n_in, uint32_t ntiles) {
+        constexpr uint32_t P = decltype(pc)::value;
+        ANDES_SORT_DIAG_BEGIN(1 + P);
+        uint32_t done = 0;
+        while (true) {
+            __syncthreads();                                     // previous tile's smem reads done
+            if (t == 0) { s_next = atomicAdd(&scr->tile_ctr[P], 1u); sm.tile = s_next; }
+            __syncthreads();
+            const uint32_t tile = s_next;
+            if (tile >= ntiles) break;
+            sort_pass_tile<P, P == 0 && has_filter, PAYLOAD, true>(sm, b, tile, n_in, scr->epoch + P);
+            ++done;
+        }
+        if (done) sort_fz_publish(&scr->fz[3 + P], done);
+        ANDES_SORT_DIAG_END(1 + P);
+        sort_fz_wait(&scr->fz[3 + P], ntiles);                   // pass P fully scattered
+    };
+    run_pass(std::integral_constant<uint32_t, 0>{}, (uint32_t)n, tiles0);
+    run_pass(std::integral_constant<uint32_t, 1>{}, n_alive, tiles);
+    run_pass(std::integral_constant<uint32_t, 2>{}, n_alive, tiles);
+
+    // ---- phase 3: pass 3 + downstream ----------------------------------------------------
+    ANDES_SORT_DIAG_BEGIN(4);
+    bool have_first = false; uint32_t first_idx = 0xffffffffu; close_output first_result{};
+    while (true) {
+        __syncthreads();
+        if (t == 0) { s_next = atomicAdd(&scr->tile_ctr[3], 1u); sm.tile = s_next; }
+        __syncthreads();
+        const uint32_t tile = s_next;
+        if (tile >= tiles) break;
+        uint32_t rank[sort_ipt], valid;
+        const uint32_t staged = sort_onesweep_tile<3, false, true>(sm, tile, b.keys[1], n_alive, nullptr, b.goff + 3 * sort_radix,
+                                                             b.status, scr->epoch + 3, rank, valid);
+        uint32_t kreg[sort_ipt], vreg[PAYLOAD ? sort_ipt : 1];
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) { const uint32_t i = k * sort_bt + t; kreg[k] = i < staged ? sm.buf[i] : 0u; }
+        if constexpr (PAYLOAD) {
+            const uint32_t vbase = tile * sort_tile;
+            if (staged == sort_tile) sort_stage_values<true, true>(sm, b.vals[1], vbase, rank, valid);
+            else sort_stage_values<false, true>(sm, b.vals[1], vbase, rank, valid);
+#pragma unroll
+            for (uint32_t k = 0; k < sort_ipt; ++k) { const uint32_t i = k * sort_bt + t; vreg[k] = i < staged ? sm.buf[i] : 0u; }
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) {
+            const uint32_t i = k * sort_bt + t;
+            if (i < staged) {
+                const uint32_t kk = kreg[k]; const uint32_t d = kk >> 24;
+                const uint64_t pos = (uint64_t)sm.gbase[d] + (i - sm.doff[d]);
+                LCtx ctx{allocator, executor, pos, 0};
+                uint32_t vb = 0u;
+                if constexpr (PAYLOAD) vb = vreg[k];
+                sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, kk, vb, have_first, first_idx, first_result);
+            }
+        }
+    }
+    sort_close_forward(kargs, close_dest, have_first, first_idx, first_result, &s_win);
+    __syncthreads();
+    ANDES_SORT_DIAG_END(4);
+    if (t == 0) {
+        __threadfence();
+        if (atomicAdd(&scr->fz[7], 1u) == gridDim.x - 1) sort_release_scratch(scr);   // every block has passed every phase
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// REDUCE_BY_KEY: hash aggregation of a [T|F]* REDUCE_BY_KEY [T|F]* CLOSE group.
+// The holders before it produce (key, value) per logical task (32-bit key:
+// unsigned int / int / float, hashed by bits); values with equal keys are folded
+// with the reducer (identity / combine / atomic commit, as for .reduce()). The
+// holders after it run once per distinct key with (key, reduced_value);
+// ctx.get_task_id() there is a dense index in [0, #keys) in unspecified order.
+//
+//   produce : runs the upstream holders once; each block pre-aggregates its tile
+//             in a shared-memory table (bounded linear probing, the reducer's
+//             commit on shared memory) and spills what does not fit, then writes
+//             its M_b partial pairs into one contiguous span of a pair buffer.
+//   (last produce block) sizes the global table from M = sum M_b and tail-launches
+//   clear -> insert (commit the M pairs into the global table) -> compact+downstream.
+// Pre-aggregation makes repeated keys cost one global atomic per block, and sizing
+// from M (not n) keeps the table small when keys repeat.
+// ─────────────────────────────────────────────────────────────────────────────
+#ifndef ANDES_RBK_IPT
+#define ANDES_RBK_IPT 8              // items per thread of a produce tile (tile = 256 x this)
+#endif
+#ifndef ANDES_RBK_BLOCKS_PER_SM
+#define ANDES_RBK_BLOCKS_PER_SM 4    // persistent produce blocks per SM (each streams many tiles)
+#endif
+#ifndef ANDES_RBK_SORT
+#define ANDES_RBK_SORT 1             // high-cardinality input: sort the partial pairs instead of hashing them
+#endif
+#ifndef ANDES_RBK_SORT_MIN_DISTINCT
+#define ANDES_RBK_SORT_MIN_DISTINCT (1u << 22)   // estimated distinct keys at or above which the sort path is used
+#endif
+#ifndef ANDES_RBK_PASS_THROUGH
+#define ANDES_RBK_PASS_THROUGH 1     // a block whose smem table keeps overflowing stops pre-aggregating
+#endif
+#ifndef ANDES_RBK_SMEM_SLOTS
+#define ANDES_RBK_SMEM_SLOTS 2048    // per-block pre-aggregation table (power of two)
+#endif
+constexpr uint32_t rbk_bt = 256;
+constexpr uint32_t rbk_empty = 0xffffffffu;
+static_assert((ANDES_RBK_SMEM_SLOTS & (ANDES_RBK_SMEM_SLOTS - 1)) == 0, "ANDES_RBK_SMEM_SLOTS must be a power of two");
+// Wide values halve the tile and table so the produce kernel stays under 48 KB of static smem.
+template<typename V> __host__ __device__ constexpr uint32_t rbk_tile_for() { return rbk_bt * (sizeof(V) <= 4 ? ANDES_RBK_IPT : ANDES_RBK_IPT / 2); }
+template<typename V> __host__ __device__ constexpr uint32_t rbk_slots_for() { return sizeof(V) <= 4 ? ANDES_RBK_SMEM_SLOTS : ANDES_RBK_SMEM_SLOTS / 2; }
+
+/// Locate the (single) REDUCE_BY_KEY holder of a group; num_holders if absent.
+template<typename HCT>
+constexpr size_t rbk_holder_index() {
+    return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        size_t idx = HCT::num_holders;
+        ((HCT::template holder_at<Is>::operation == operator_type::REDUCE_BY_KEY && idx == HCT::num_holders ? (idx = Is) : 0), ...);
+        return idx;
+    }(std::make_index_sequence<HCT::num_holders>{});
+}
+/// Eligibility: last holder CLOSE, exactly one REDUCE_BY_KEY, every other middle holder TRANSFORM/FILTER.
+template<typename HCT>
+constexpr bool chain_is_rbk_close() {
+    if constexpr (HCT::num_holders < 2) {
+        return false;
+    } else if constexpr (HCT::template holder_at<HCT::num_holders - 1>::operation != operator_type::CLOSE) {
+        return false;
+    } else {
+        return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+            constexpr size_t n_rbk = ((HCT::template holder_at<Is>::operation == operator_type::REDUCE_BY_KEY ? 1 : 0) + ... + 0);
+            return n_rbk == 1 &&
+                   ((HCT::template holder_at<Is>::operation == operator_type::REDUCE_BY_KEY ||
+                     is_typed_kernel_middle_op(HCT::template holder_at<Is>::operation)) && ...);
+        }(std::make_index_sequence<HCT::num_holders - 1>{});
+    }
+}
+
+/// Upstream result of holders [0, S): (key, value).
+template<typename HCT, size_t S, typename LCtx, typename ArgsT>
+struct RbkKV {
+    using R = typename UpstreamResult<S, HCT, LCtx, ArgsT>::type;
+    using key_type = typename upstream_elem<R, 0>::type;
+    using in_value_type = typename upstream_elem<R, 1>::type;
+    static_assert(sizeof(key_type) == 4 && std::is_trivially_copyable_v<key_type>,
+                  ".reduce_by_key(): keys must be 32-bit (unsigned int, int or float)");
+};
+template<typename K> __device__ __forceinline__ uint32_t rbk_key_bits(const K& k) { uint32_t u; memcpy(&u, &k, 4); return u; }
+template<typename K> __device__ __forceinline__ K rbk_key_from(uint32_t u) { K k; memcpy(&k, &u, 4); return k; }
+__device__ __forceinline__ uint32_t rbk_hash(uint32_t k) {
+    k ^= k >> 16; k *= 0x7feb352du; k ^= k >> 15; k *= 0x846ca68bu; k ^= k >> 16; return k;
+}
+
+// -DANDES_RBK_DIAG: [first block start, last block end] globaltimer spans of the
+// reduce_by_key kernels (k: 0 produce, 1 clear, 2 insert, 3 compact) + M and cap.
+#ifdef ANDES_RBK_DIAG
+static __device__ unsigned long long andes_rbk_diag[10];
+#define ANDES_RBK_DIAG_BEGIN(k) do { if (threadIdx.x == 0) { unsigned long long _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); atomicMin(&andes_rbk_diag[2 * (k)], _t); } } while (0)
+#define ANDES_RBK_DIAG_END(k) do { if (threadIdx.x == 0) { unsigned long long _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); atomicMax(&andes_rbk_diag[2 * (k) + 1], _t); } } while (0)
+#else
+#define ANDES_RBK_DIAG_BEGIN(k) ((void)0)
+#define ANDES_RBK_DIAG_END(k) ((void)0)
+#endif
+
+struct RbkScratchHeader {
+    unsigned int m;                 // partial pairs written by the produce blocks
+    unsigned int exit_ctr[4];       // produce, clear, insert, compact
+    unsigned int out_ctr;           // dense output index dispenser
+    uint32_t n;                     // logical tasks
+    uint32_t cap;                   // global table slots (power of two), set by the last produce block
+    uint32_t cached;
+    uint32_t special_used;          // key bits 0xffffffff (the empty sentinel) live in a side slot
+    uint32_t table_private;         // 1 = the table is a private allocation (the shared one was busy)
+    uint32_t overflow;              // an insert found the table full (distinct keys > estimate): redo at 2M
+    uint32_t gen;                   // table generation: the compact of a superseded (overflowed) table exits
+    uint32_t redo_user_smem;        // overflow redo (rbk_redo_kernel): launch state stashed by the produce kernel
+    void* redo_executor;
+    void* redo_close_dest;
+    unsigned int hll[256];          // HyperLogLog registers of the keys (distinct-count estimate)
+};
+static __device__ ScanScratchCache andes_rbk_cache = {nullptr, 0ull, 0u, 0u};       // header + pair buffers
+static __device__ ScanScratchCache andes_rbk_table_cache = {nullptr, 0ull, 0u, 0u}; // global table
+template<typename V>
+struct RbkBufs { uint32_t* pk; V* pv; uint32_t* tk; V* tv; V* special; };
+template<typename V>
+__host__ __device__ inline uint64_t rbk_scratch_bytes(uint64_t n) {
+    return scan_align16(sizeof(RbkScratchHeader)) + scan_align16(sizeof(V)) + scan_align16(n * 4) + scan_align16(n * sizeof(V));
+}
+template<typename V>
+__host__ __device__ inline uint64_t rbk_table_bytes(uint64_t cap) { return scan_align16(cap * 4) + scan_align16(cap * sizeof(V)); }
+template<typename V>
+__device__ inline RbkBufs<V> rbk_bufs(RbkScratchHeader* h, void* table) {
+    char* p = reinterpret_cast<char*>(h) + scan_align16(sizeof(RbkScratchHeader));
+    RbkBufs<V> b;
+    b.special = reinterpret_cast<V*>(p); p += scan_align16(sizeof(V));
+    b.pk = reinterpret_cast<uint32_t*>(p); p += scan_align16((uint64_t)h->n * 4);
+    b.pv = reinterpret_cast<V*>(p);
+    char* q = static_cast<char*>(table);
+    b.tk = reinterpret_cast<uint32_t*>(q); q += scan_align16((uint64_t)h->cap * 4);
+    b.tv = reinterpret_cast<V*>(q);
+    return b;
+}
+__device__ inline void rbk_release(RbkScratchHeader* scr, void* table) {
+    if (scr->table_private) andes::global_free(table);
+    else atomicExch(&andes_rbk_table_cache.busy, 0u);
+    if (scr->cached) atomicExch(&andes_rbk_cache.busy, 0u);
+    else andes::global_free(scr);
+}
+
+/// Insert (k, v) into a linear-probing table of `mask+1` slots with the reducer's commit.
+/// Returns false only for a bounded table that ran out of probes (`max_probes`).
+template<typename Red, typename V>
+__device__ __forceinline__ bool rbk_insert(uint32_t* keys, V* vals, uint32_t mask, uint32_t k, V v, uint32_t max_probes,
+                                           unsigned int* new_keys = nullptr) {
+    uint32_t h = rbk_hash(k) & mask;
+    for (uint32_t probe = 0; probe < max_probes; ++probe) {
+        const uint32_t cur = keys[h];
+        if (cur == k) { Red::commit(&vals[h], v); return true; }
+        if (cur == rbk_empty) {
+            const uint32_t prev = atomicCAS(&keys[h], rbk_empty, k);
+            if (prev == rbk_empty && new_keys) atomicAdd(new_keys, 1u);
+            if (prev == rbk_empty || prev == k) { Red::commit(&vals[h], v); return true; }
+        }
+        h = (h + 1) & mask;
+    }
+    return false;
+}
+
+template<typename KArgs, typename ExecutorType> __global__ void typed_rbk_compact_kernel(KArgs, ExecutorType*, RbkScratchHeader*, void*, void*, uint32_t, uint32_t);
+
+// ── High-cardinality path (ANDES_RBK_SORT): when pre-aggregation leaves M partial pairs
+// (M ~ n: almost every key distinct), a hash table sized 2M misses cache on every
+// insert. Instead sort the M pairs by key (the .sort() passes, the pair index as the
+// 4-byte payload) and reduce each run of equal keys:
+//   seed (keys + index -> sort buffers, digit histograms; last block: offsets)
+//   -> 4 radix passes -> segreduce (run heads -> Red::combine over the run -> downstream).
+template<typename V>
+__device__ inline void rbk_pair_bufs(RbkScratchHeader* h, uint32_t*& pk, V*& pv) {
+    char* p = reinterpret_cast<char*>(h) + scan_align16(sizeof(RbkScratchHeader)) + scan_align16(sizeof(V));
+    pk = reinterpret_cast<uint32_t*>(p); p += scan_align16((uint64_t)h->n * 4);
+    pv = reinterpret_cast<V*>(p);
+}
+__device__ inline void rbk_release_scratch_only(RbkScratchHeader* scr) {
+    if (scr->cached) atomicExch(&andes_rbk_cache.busy, 0u);
+    else andes::global_free(scr);
+}
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_rbk_segreduce_kernel(KArgs kargs, ExecutorType* executor, RbkScratchHeader* scr, SortScratchHeader* sscr,
+                                           void* close_dest, uint32_t user_smem);
+
+template<typename KArgs, typename ExecutorType, typename V>
+__global__ void rbk_sort_seed_kernel(KArgs kargs, ExecutorType* executor, RbkScratchHeader* rscr, SortScratchHeader* sscr,
+                                     void* close_dest, uint32_t user_smem) {
+    ANDES_KOCC(15);
+    ANDES_RBK_DIAG_BEGIN(1);
+    __shared__ uint32_t s_hist[4 * sort_radix];
+    __shared__ uint32_t s_wsum[sort_nw];
+    __shared__ unsigned int s_last;
+    const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
+    uint32_t* pk; V* pv; rbk_pair_bufs<V>(rscr, pk, pv); (void)pv;
+    const SortBufs b = sort_bufs(sscr);
+    const uint32_t m = rscr->m;
+    if (sscr->zero_status) {
+        const uint64_t words = sort_status_words(m);
+        for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + t; i < words; i += (uint64_t)gridDim.x * blockDim.x) b.status[i] = 0ull;
+    }
+    for (uint32_t i = t; i < 4 * sort_radix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (uint32_t i = blockIdx.x * blockDim.x + t; i < m; i += gridDim.x * blockDim.x) {
+        const uint32_t k = pk[i];
+        b.keys[0][i] = k; b.vals[0][i] = i;
+#pragma unroll
+        for (uint32_t p = 0; p < 4; ++p) atomicAdd(&s_hist[p * sort_radix + ((k >> (8u * p)) & 255u)], 1u);
+    }
+    __syncthreads();
+    for (uint32_t i = t; i < 4 * sort_radix; i += blockDim.x) if (s_hist[i]) atomicAdd(&b.ghist[i], s_hist[i]);
+    __threadfence();
+    __syncthreads();
+    ANDES_RBK_DIAG_END(1);
+    if (t == 0) s_last = (atomicAdd(&sscr->exit_ctr[0], 1u) == gridDim.x - 1) ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    for (uint32_t p = 0; p < 4; ++p) {                         // exclusive digit offsets per pass
+        const uint32_t v = __ldcg(&b.ghist[p * sort_radix + t]);
+        uint32_t x = v;
+#pragma unroll
+        for (uint32_t o = 1; o < 32; o <<= 1) { const uint32_t y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) s_wsum[w] = x;
+        __syncthreads();
+        uint32_t pre = 0;
+#pragma unroll
+        for (uint32_t ww = 0; ww < sort_nw; ++ww) if (ww < w) pre += s_wsum[ww];
+        b.goff[p * sort_radix + t] = pre + x - v;
+        __syncthreads();
+    }
+    if (t == 0) {
+        sscr->n_alive = m;
+        __threadfence();
+        const uint32_t tiles = (m + sort_tile - 1) / sort_tile;
+        sort_pass_kernel<ExecutorType, 0, false, true><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(sscr);
+        sort_pass_kernel<ExecutorType, 1, false, true><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(sscr);
+        sort_pass_kernel<ExecutorType, 2, false, true><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(sscr);
+        sort_pass_kernel<ExecutorType, 3, false, true><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(sscr);
+        const uint32_t nsm = executor->num_sms;
+        const uint32_t want = (m + rbk_bt * 16u - 1) / (rbk_bt * 16u);
+        const uint32_t sblocks = want < nsm * 8u ? (want ? want : 1u) : nsm * 8u;
+        typed_rbk_segreduce_kernel<KArgs, ExecutorType><<<sblocks, rbk_bt, user_smem, cudaStreamTailLaunch>>>(
+            kargs, executor, rscr, sscr, close_dest, user_smem);
+    }
+}
+
+/// Runs of equal keys in the sorted pairs -> one (key, reduced value) each -> downstream.
+/// A run starts at i == 0 or where the key changes; its head thread folds the run with
+/// Red::combine (runs are short: pre-aggregation already merged repeats within a block).
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_rbk_segreduce_kernel(KArgs kargs, ExecutorType* executor, RbkScratchHeader* scr, SortScratchHeader* sscr,
+                                           void* close_dest, uint32_t user_smem) {
+    ANDES_KOCC(14);
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t S = rbk_holder_index<HCT>();
+    constexpr size_t run_count = HCT::num_holders - 1;
+    using Red = typename HCT::template holder_at<S>::lambda_type;
+    using V = typename Red::value_type;
+    using LCtx = LightCtx<1, ExecutorType>;
+    using args_t = std::decay_t<decltype(kargs.args)>;
+    using KV = RbkKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
+    using K = typename KV::key_type;
+    using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
+    __shared__ unsigned int s_win, s_last;
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator((uint32_t*)smem, user_smem);
+    uint32_t* pk; V* pv; rbk_pair_bufs<V>(scr, pk, pv); (void)pk;
+    const SortBufs b = sort_bufs(sscr);
+    const uint32_t* sk = b.keys[0];
+    const uint32_t* si = b.vals[0];
+    const uint32_t m = scr->m, lane = threadIdx.x & 31u;
+    if (threadIdx.x == 0) s_win = 0xffffffffu;
+    ANDES_RBK_DIAG_BEGIN(3);
+    __syncthreads();
+    bool have_first = false; uint32_t first_idx = 0xffffffffu; close_output first_result{};
+    auto downstream = [&](uint32_t idx, uint32_t kb, V v) {
+        LCtx ctx{allocator, executor, idx, 0};
+        bool alive = true;
+        auto post_args = make_arg_pack(rbk_key_from<K>(kb), v);
+        auto result = run_holder_chain_filtered<S + 1, run_count>(kargs.holder_chain, ctx, post_args, alive);
+        if (alive && !have_first) {
+            have_first = true; first_idx = idx;
+            using Rr = std::decay_t<decltype(result)>;
+            if constexpr (is_arg_pack_v<Rr>) first_result = result;
+            else first_result = tuple_to_argpack(result);
+        }
+    };
+    constexpr uint32_t CPT = 16, CHUNK = rbk_bt * CPT;
+    __shared__ uint32_t s_wsum[rbk_bt / 32];
+    __shared__ unsigned int s_cbase;
+    const uint32_t warp = threadIdx.x >> 5;
+    for (uint32_t cbase = blockIdx.x * CHUNK; cbase < m; cbase += gridDim.x * CHUNK) {
+        uint32_t head = 0, cnt = 0;
+#pragma unroll
+        for (uint32_t k = 0; k < CPT; ++k) {
+            const uint32_t i = cbase + k * rbk_bt + threadIdx.x;
+            if (i < m && (i == 0 || sk[i - 1] != sk[i])) { head |= 1u << k; ++cnt; }
+        }
+        uint32_t x = cnt;
+#pragma unroll
+        for (uint32_t o = 1; o < 32; o <<= 1) { const uint32_t y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) s_wsum[warp] = x;
+        __syncthreads();
+        uint32_t pre = 0, total = 0;
+#pragma unroll
+        for (uint32_t ww = 0; ww < rbk_bt / 32; ++ww) { if (ww < warp) pre += s_wsum[ww]; total += s_wsum[ww]; }
+        if (threadIdx.x == 0) s_cbase = total ? atomicAdd(&scr->out_ctr, total) : 0u;
+        __syncthreads();
+        uint32_t idx = s_cbase + pre + x - cnt;
+#pragma unroll 1
+        for (uint32_t k = 0; k < CPT; ++k) {
+            if ((head >> k) & 1u) {
+                const uint32_t i = cbase + k * rbk_bt + threadIdx.x;
+                const uint32_t kb = sk[i];
+                V v = pv[si[i]];
+                for (uint32_t j = i + 1; j < m && sk[j] == kb; ++j) v = Red::combine(v, pv[si[j]]);
+                downstream(idx++, kb, v);
+            }
+        }
+        __syncthreads();                                              // s_wsum / s_cbase reuse
+    }
+    sort_close_forward(kargs, close_dest, have_first, first_idx, first_result, &s_win);
+    __syncthreads();
+    ANDES_RBK_DIAG_END(3);
+    if (threadIdx.x == 0) {
+        __threadfence();
+        s_last = (atomicAdd(&scr->exit_ctr[3], 1u) == gridDim.x - 1) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_last && threadIdx.x == 0) { sort_release_scratch(sscr); rbk_release_scratch_only(scr); }
+}
+
+template<typename Red, typename V>
+__global__ void rbk_clear_kernel(RbkScratchHeader* scr, void* table) {
+    ANDES_KOCC(5);
+    ANDES_RBK_DIAG_BEGIN(1);
+    const RbkBufs<V> b = rbk_bufs<V>(scr, table);
+    const uint32_t cap = scr->cap;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < cap; i += gridDim.x * blockDim.x) { b.tk[i] = rbk_empty; b.tv[i] = Red::default_value(); }
+    if (blockIdx.x == 0 && threadIdx.x == 0) *b.special = Red::default_value();
+    __syncthreads(); ANDES_RBK_DIAG_END(1);
+}
+template<typename KArgs, typename V>
+__device__ inline KArgs* rbk_kargs_stash(RbkScratchHeader* h) {
+    return reinterpret_cast<KArgs*>(reinterpret_cast<char*>(h) + rbk_scratch_bytes<V>(h->n));
+}
+template<typename KArgs, typename ExecutorType, typename Red, typename V> __global__ void rbk_redo_kernel(RbkScratchHeader*, void*);
+
+/// Insert the M pairs into the global table. The table is sized from the distinct-key
+/// estimate; probing is bounded (generation 0) so an undersized table is detected fast
+/// (overflow) and rbk_redo_kernel rebuilds it at 2M slots. Launch-free on the normal
+/// path: the redo kernel takes only pointers (kargs are stashed in the scratch).
+template<typename KArgs, typename ExecutorType, typename Red, typename V>
+__global__ void rbk_insert_kernel(RbkScratchHeader* scr, void* table) {
+    ANDES_KOCC(6);
+    ANDES_RBK_DIAG_BEGIN(2);
+    const RbkBufs<V> b = rbk_bufs<V>(scr, table);
+    const uint32_t m = scr->m, mask = scr->cap - 1;
+    const uint32_t max_probes = scr->gen ? mask + 1u : (mask + 1u < 256u ? mask + 1u : 256u);
+    uint32_t iter = 0;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < m; i += gridDim.x * blockDim.x, ++iter) {
+        // being redone anyway: poll the flag only now and then (a per-element poll
+        // serializes this latency-bound loop on an L2 round trip)
+        if ((iter & 31u) == 31u && *reinterpret_cast<volatile uint32_t*>(&scr->overflow)) break;
+        const uint32_t k = b.pk[i];
+        if (k == rbk_empty) { Red::commit(b.special, b.pv[i]); scr->special_used = 1u; }
+        else if (!rbk_insert<Red>(b.tk, b.tv, mask, k, b.pv[i], max_probes)) { scr->overflow = 1u; break; }
+    }
+    __syncthreads(); ANDES_RBK_DIAG_END(2);
+    if (threadIdx.x != 0) return;
+    __threadfence();
+    if (atomicAdd(&scr->exit_ctr[2], 1u) != gridDim.x - 1) return;
+    __threadfence();
+    if (*reinterpret_cast<volatile uint32_t*>(&scr->overflow))
+        rbk_redo_kernel<KArgs, ExecutorType, Red, V><<<1, 1, 0, cudaStreamTailLaunch>>>(scr, table);
+}
+
+/// Overflow: retire the table, rebuild at 2M slots (unbounded probes) under a new
+/// generation; the compact queued for the old table sees the stale generation and exits.
+template<typename KArgs, typename ExecutorType, typename Red, typename V>
+__global__ void rbk_redo_kernel(RbkScratchHeader* scr, void* table) {
+    if (scr->table_private) andes::global_free(table);
+    else atomicExch(&andes_rbk_table_cache.busy, 0u);
+    const uint32_t m = scr->m;
+    uint32_t cap = 1024; while (cap < 2u * m && cap < 0x80000000u) cap <<= 1;
+    void* t2 = andes::global_malloc(rbk_table_bytes<V>(cap));
+    andes_assert(t2 != nullptr, ".reduce_by_key(): table allocation failed\n");
+    scr->cap = cap; scr->table_private = 1u; scr->overflow = 0u; scr->out_ctr = 0u; scr->special_used = 0u;
+    scr->exit_ctr[2] = 0u; scr->exit_ctr[3] = 0u;
+    const uint32_t gen = ++scr->gen;
+    __threadfence();
+    auto* executor = static_cast<ExecutorType*>(scr->redo_executor);
+    const KArgs kargs = *rbk_kargs_stash<KArgs, V>(scr);
+    const uint32_t nsm = executor->num_sms;
+    const uint32_t cblocks = (cap + rbk_bt - 1) / rbk_bt < nsm * 8u ? (cap + rbk_bt - 1) / rbk_bt : nsm * 8u;
+    const uint32_t iblocks = m == 0 ? 1u : ((m + rbk_bt - 1) / rbk_bt < nsm * 16u ? (m + rbk_bt - 1) / rbk_bt : nsm * 16u);
+    rbk_clear_kernel<Red, V><<<cblocks, rbk_bt, 0, cudaStreamTailLaunch>>>(scr, t2);
+    rbk_insert_kernel<KArgs, ExecutorType, Red, V><<<iblocks, rbk_bt, 0, cudaStreamTailLaunch>>>(scr, t2);
+    typed_rbk_compact_kernel<KArgs, ExecutorType><<<cblocks, rbk_bt, scr->redo_user_smem, cudaStreamTailLaunch>>>(
+        kargs, executor, scr, t2, scr->redo_close_dest, scr->redo_user_smem, gen);
+}
+
+/// Produce: upstream holders + shared-memory pre-aggregation. Blocks are persistent
+/// (~ANDES_RBK_BLOCKS_PER_SM per SM) and stream many tiles through one smem table, so a
+/// repeated key collapses across all of a block's tiles; the table is flushed (appended
+/// to the pair buffer) only when half full, plus once at the end. Keys that miss the
+/// bounded probe spill per tile. The sentinel key bits get their own smem accumulator.
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_rbk_produce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n, RbkScratchHeader* scr,
+                                         void* close_dest, uint32_t user_smem) {
+    ANDES_KOCC(4);
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t S = rbk_holder_index<HCT>();
+    using Red = typename HCT::template holder_at<S>::lambda_type;
+    using V = typename Red::value_type;
+    using LCtx = LightCtx<1, ExecutorType>;
+    using args_t = std::decay_t<decltype(kargs.args)>;
+    using KV = RbkKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
+    constexpr uint32_t rbk_tile = rbk_tile_for<V>(), rbk_slots = rbk_slots_for<V>(), IPT = rbk_tile / rbk_bt;
+    static_assert(rbk_tile >= rbk_slots, "the staging buffer must hold a full table flush");
+    __shared__ uint32_t s_key[rbk_slots];
+    __shared__ V s_val[rbk_slots];
+    __shared__ uint32_t s_out_key[rbk_tile];            // per-tile spills, and the table-flush staging
+    __shared__ V s_out_val[rbk_tile];
+    __shared__ V s_special;
+    __shared__ unsigned int s_nspill, s_nkeys, s_nout, s_base, s_last, s_special_used;
+    __shared__ unsigned int s_hll[256];                 // HyperLogLog registers of this block's keys
+    __shared__ unsigned int s_pass, s_newk;             // pass-through mode / new keys seen before the last flush
+    __shared__ float s_hsum[rbk_bt / 32];
+    __shared__ unsigned int s_hzero[rbk_bt / 32];
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator((uint32_t*)smem, user_smem);
+    auto local_args = kargs.args;
+    const uint32_t t = threadIdx.x;
+    ANDES_RBK_DIAG_BEGIN(0);
+    for (uint32_t i = t; i < rbk_slots; i += rbk_bt) { s_key[i] = rbk_empty; s_val[i] = Red::default_value(); }
+    for (uint32_t i = t; i < 256; i += rbk_bt) s_hll[i] = 0;
+    if (t == 0) { s_nspill = 0; s_nkeys = 0; s_nout = 0; s_special_used = 0; s_special = Red::default_value(); s_pass = 0; s_newk = 0; }
+    __syncthreads();
+    const RbkBufs<V> b = rbk_bufs<V>(scr, nullptr);
+    // block-uniform: append s_out[0, cnt) to one reserved span of the pair buffer
+    auto flush_out = [&](unsigned cnt) {
+        if (t == 0) s_base = cnt ? atomicAdd(&scr->m, cnt) : 0u;
+        __syncthreads();
+        for (uint32_t i = t; i < cnt; i += rbk_bt) { b.pk[s_base + i] = s_out_key[i]; b.pv[s_base + i] = s_out_val[i]; }
+        __syncthreads();
+    };
+    // block-uniform: move the occupied table slots to the staging buffer, append them, reset the table
+    auto flush_table = [&]() {
+        if (t == 0) s_nout = 0;
+        __syncthreads();
+        for (uint32_t i = t; i < rbk_slots; i += rbk_bt) {
+            if (s_key[i] != rbk_empty) {
+                const unsigned at = atomicAdd(&s_nout, 1u);
+                s_out_key[at] = s_key[i]; s_out_val[at] = s_val[i];
+                s_key[i] = rbk_empty; s_val[i] = Red::default_value();
+            }
+        }
+        __syncthreads();
+        const unsigned cnt = s_nout;
+        if (t == 0) { s_newk += s_nkeys; s_nkeys = 0; }
+        flush_out(cnt);
+    };
+    const uint64_t n_tiles = (n + rbk_tile - 1) / rbk_tile;
+    for (uint64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+        const uint64_t base = tile * rbk_tile;
+#pragma unroll 1
+        for (uint32_t j = 0; j < IPT; ++j) {
+            const uint64_t lt = base + (uint64_t)j * rbk_bt + t;      // striped: coalesced user access
+            if (lt >= n) continue;
+            LCtx ctx{allocator, executor, lt, 0};
+            bool alive = true;
+            uint32_t kb = 0; V v{};
+            if constexpr (S == 0) {
+                kb = rbk_key_bits(local_args.template get<0>()); v = (V)local_args.template get<1>();
+            } else {
+                auto r = run_holder_chain_filtered<0, S>(kargs.holder_chain, ctx, local_args, alive);
+                if (alive) { kb = rbk_key_bits(r.template get<0>()); v = (V)r.template get<1>(); }
+            }
+            if (!alive) continue;
+            {   // distinct-count sketch: register = top 8 hash bits, rank = leading zeros of the rest + 1
+                const uint32_t h = rbk_hash(kb);
+                atomicMax(&s_hll[h >> 24], (uint32_t)__clz((h << 8) | 0x80u) + 1u);
+            }
+            if (kb == rbk_empty) { Red::commit(&s_special, v); s_special_used = 1u; }      // sentinel bits
+            else if (s_pass || !rbk_insert<Red>(s_key, s_val, rbk_slots - 1, kb, v, 8u, &s_nkeys)) {
+                const unsigned at = atomicAdd(&s_nspill, 1u);                            // < rbk_tile
+                s_out_key[at] = kb; s_out_val[at] = v;
+            }
+        }
+        __syncthreads();
+        const unsigned ns = s_nspill;
+        if (ns) { flush_out(ns); if (t == 0) s_nspill = 0; __syncthreads(); }
+        if (!s_pass && s_nkeys > rbk_slots / 2) flush_table();
+#if ANDES_RBK_PASS_THROUGH
+        // Pre-aggregation that mostly meets new keys (> 3/4 of this block's first 4
+        // tiles) only adds probes and flush scans: from here every pair goes straight to
+        // the pair buffer. Hot keys (skew) or few distinct keys keep the table.
+        if (!s_pass && tile == blockIdx.x + 3ull * gridDim.x && 4ull * (s_newk + s_nkeys) > 3ull * 4ull * rbk_tile) {
+            flush_table();
+            if (t == 0) s_pass = 1u;
+            __syncthreads();
+        }
+#endif
+    }
+    flush_table();
+    if (s_special_used) {                                                  // block-uniform (smem flag)
+        if (t == 0) { s_out_key[0] = rbk_empty; s_out_val[0] = s_special; }
+        __syncthreads();
+        flush_out(1u);
+    }
+    for (uint32_t i = t; i < 256; i += rbk_bt) if (s_hll[i]) atomicMax(&scr->hll[i], s_hll[i]);
+    __threadfence();
+    __syncthreads();
+    ANDES_RBK_DIAG_END(0);
+    if (t == 0) s_last = (atomicAdd(&scr->exit_ctr[0], 1u) == gridDim.x - 1) ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    // Last block: HyperLogLog estimate of the distinct keys (256 registers, one per thread).
+    __threadfence();
+    float hsum; unsigned hzero;
+    {
+        const unsigned r = t < 256u ? __ldcg(&scr->hll[t]) : 0u;
+        float x = t < 256u ? __uint_as_float((127u - r) << 23) : 0.f;   // 2^-r
+        unsigned z = (t < 256u && r == 0u) ? 1u : 0u;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { x += __shfl_xor_sync(0xffffffffu, x, o); z += __shfl_xor_sync(0xffffffffu, z, o); }
+        if ((t & 31u) == 0) { s_hsum[t >> 5] = x; s_hzero[t >> 5] = z; }
+        __syncthreads();
+        hsum = 0.f; hzero = 0u;
+        for (uint32_t ww = 0; ww < rbk_bt / 32; ++ww) { hsum += s_hsum[ww]; hzero += s_hzero[ww]; }
+    }
+    if (t != 0) return;
+    float d_est = 0.7182f * 256.f * 256.f / hsum;
+    if (d_est <= 640.f && hzero != 0u) d_est = 256.f * logf(256.f / (float)hzero);   // small-range correction
+#ifdef ANDES_RBK_DEBUG_LOW_ESTIMATE
+    d_est *= (1.f / 64.f);                                    // debug: force the overflow fallback
+#endif
+    // Last block: size the global table from M, claim it, launch clear -> insert -> compact.
+    __threadfence();
+    const uint32_t m = atomicAdd(&scr->m, 0u);
+#if ANDES_RBK_SORT
+    if (m >= ANDES_RBK_SORT_MIN_DISTINCT && d_est >= (float)ANDES_RBK_SORT_MIN_DISTINCT) {   // high cardinality: sort the pairs
+        SortScratchHeader* sscr = sort_scratch_acquire(m, true);
+#ifdef ANDES_RBK_DIAG
+        andes_rbk_diag[8] = m; andes_rbk_diag[9] = 0;                  // cap 0 = sort path
+#endif
+        const uint32_t nsm = executor->num_sms;
+        const uint32_t want = (m + rbk_bt * 8u - 1) / (rbk_bt * 8u);
+        const uint32_t sblocks = want < nsm * 8u ? want : nsm * 8u;
+        rbk_sort_seed_kernel<KArgs, ExecutorType, V><<<sblocks, sort_bt, 0, cudaStreamTailLaunch>>>(
+            kargs, executor, scr, sscr, close_dest, user_smem);
+        return;
+    }
+#endif
+    // Size the table from the distinct estimate (2.5x headroom), not from M: with many
+    // repeats left after pre-aggregation (M ~ n, few distinct keys) a 2M-slot table
+    // misses cache on every insert. A low estimate is caught by the insert kernel
+    // (overflow) and redone at 2M slots by the compact kernel.
+    const uint64_t want_slots = (uint64_t)fminf(2.5f * d_est, 4294967295.f);
+    const uint64_t bound = 2ull * m;
+    const uint64_t target = want_slots < bound ? want_slots : bound;
+    uint32_t cap = 1024; while (cap < target && cap < 0x80000000u) cap <<= 1;
+    const uint64_t tbytes = rbk_table_bytes<V>(cap);
+    void* table = nullptr;
+    scr->table_private = 1u;
+    if (atomicCAS(&andes_rbk_table_cache.busy, 0u, 1u) == 0u) {          // own the cached table
+        __threadfence();
+        if (andes_rbk_table_cache.bytes < tbytes) {                       // grow (rare)
+            if (andes_rbk_table_cache.ptr) andes::global_free(andes_rbk_table_cache.ptr);
+            const unsigned long long cbytes = tbytes + tbytes / 4;
+            andes_rbk_table_cache.ptr = andes::global_malloc(cbytes);
+            andes_rbk_table_cache.bytes = andes_rbk_table_cache.ptr ? cbytes : 0ull;
+        }
+        if (andes_rbk_table_cache.ptr) { table = andes_rbk_table_cache.ptr; scr->table_private = 0u; }
+        else atomicExch(&andes_rbk_table_cache.busy, 0u);
+    }
+    if (!table) table = andes::global_malloc(tbytes);                    // concurrent reduce_by_key: private table
+    andes_assert(table != nullptr, ".reduce_by_key(): table allocation failed (", tbytes, " bytes)\n");
+    scr->cap = cap;
+#ifdef ANDES_RBK_DIAG
+    andes_rbk_diag[8] = m; andes_rbk_diag[9] = cap;
+#endif
+    __threadfence();
+    const uint32_t nsm = executor->num_sms;
+    const uint32_t cblocks = (cap + rbk_bt - 1) / rbk_bt < nsm * 8u ? (cap + rbk_bt - 1) / rbk_bt : nsm * 8u;
+    const uint32_t iblocks = m == 0 ? 1u : ((m + rbk_bt - 1) / rbk_bt < nsm * 16u ? (m + rbk_bt - 1) / rbk_bt : nsm * 16u);
+    rbk_clear_kernel<Red, V><<<cblocks, rbk_bt, 0, cudaStreamTailLaunch>>>(scr, table);
+    // stash the launch state for a possible overflow redo (rbk_redo_kernel)
+    memcpy((void*)rbk_kargs_stash<KArgs, V>(scr), (const void*)&kargs, sizeof(KArgs));
+    scr->redo_executor = executor; scr->redo_close_dest = close_dest; scr->redo_user_smem = user_smem;
+    __threadfence();
+    rbk_insert_kernel<KArgs, ExecutorType, Red, V><<<iblocks, rbk_bt, 0, cudaStreamTailLaunch>>>(scr, table);
+    typed_rbk_compact_kernel<KArgs, ExecutorType><<<cblocks, rbk_bt, user_smem, cudaStreamTailLaunch>>>(
+        kargs, executor, scr, table, close_dest, user_smem, 0u);
+}
+
+/// Compact the occupied slots and run the downstream holders on (key, reduced_value).
+/// The last block releases the scratch and the table.
+template<typename KArgs, typename ExecutorType>
+__global__ void typed_rbk_compact_kernel(KArgs kargs, ExecutorType* executor, RbkScratchHeader* scr, void* table,
+                                         void* close_dest, uint32_t user_smem, uint32_t gen) {
+    ANDES_KOCC(7);
+    ANDES_FPROF_SPAN(C_TYPED);
+    using HCT = typename KArgs::holder_chain_type_alias;
+    constexpr size_t S = rbk_holder_index<HCT>();
+    constexpr size_t run_count = HCT::num_holders - 1;
+    using Red = typename HCT::template holder_at<S>::lambda_type;
+    using V = typename Red::value_type;
+    using LCtx = LightCtx<1, ExecutorType>;
+    using args_t = std::decay_t<decltype(kargs.args)>;
+    using KV = RbkKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
+    using K = typename KV::key_type;
+    using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
+    __shared__ unsigned int s_win, s_last;
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator((uint32_t*)smem, user_smem);
+    if (gen != *reinterpret_cast<volatile uint32_t*>(&scr->gen)) return;   // this table overflowed: superseded
+    const RbkBufs<V> b = rbk_bufs<V>(scr, table);
+    const uint32_t cap = scr->cap, lane = threadIdx.x & 31u;
+    if (threadIdx.x == 0) s_win = 0xffffffffu;
+    ANDES_RBK_DIAG_BEGIN(3);
+    __syncthreads();
+    bool have_first = false; uint32_t first_idx = 0xffffffffu; close_output first_result{};
+    auto downstream = [&](uint32_t idx, uint32_t kb, V v) {
+        LCtx ctx{allocator, executor, idx, 0};
+        bool alive = true;
+        auto post_args = make_arg_pack(rbk_key_from<K>(kb), v);
+        auto result = run_holder_chain_filtered<S + 1, run_count>(kargs.holder_chain, ctx, post_args, alive);
+        if (alive && !have_first) {
+            have_first = true; first_idx = idx;
+            using Rr = std::decay_t<decltype(result)>;
+            if constexpr (is_arg_pack_v<Rr>) first_result = result;
+            else first_result = tuple_to_argpack(result);
+        }
+    };
+    // One output-index atomic per chunk of RBK_CHUNK slots: each thread counts its
+    // RBK_CPT slots, a block scan places them, thread 0 reserves the chunk's span.
+    constexpr uint32_t RBK_CPT = 16, RBK_CHUNK = rbk_bt * RBK_CPT;
+    __shared__ uint32_t s_wsum[rbk_bt / 32];
+    __shared__ unsigned int s_cbase;
+    const uint32_t warp = threadIdx.x >> 5;
+    for (uint32_t cbase = blockIdx.x * RBK_CHUNK; cbase < cap; cbase += gridDim.x * RBK_CHUNK) {
+        uint32_t occ = 0, cnt = 0;
+#pragma unroll
+        for (uint32_t k = 0; k < RBK_CPT; ++k) {
+            const uint32_t i = cbase + k * rbk_bt + threadIdx.x;
+            if (i < cap && b.tk[i] != rbk_empty) { occ |= 1u << k; ++cnt; }
+        }
+        uint32_t x = cnt;
+#pragma unroll
+        for (uint32_t o = 1; o < 32; o <<= 1) { const uint32_t y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) s_wsum[warp] = x;
+        __syncthreads();
+        uint32_t pre = 0, total = 0;
+#pragma unroll
+        for (uint32_t ww = 0; ww < rbk_bt / 32; ++ww) { if (ww < warp) pre += s_wsum[ww]; total += s_wsum[ww]; }
+        if (threadIdx.x == 0) s_cbase = total ? atomicAdd(&scr->out_ctr, total) : 0u;
+        __syncthreads();
+        uint32_t idx = s_cbase + pre + x - cnt;
+#pragma unroll
+        for (uint32_t k = 0; k < RBK_CPT; ++k) {
+            if ((occ >> k) & 1u) { const uint32_t i = cbase + k * rbk_bt + threadIdx.x; downstream(idx++, b.tk[i], b.tv[i]); }
+        }
+        __syncthreads();                                              // s_wsum / s_cbase reuse
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0 && scr->special_used)                 // key bits 0xffffffff
+        downstream(atomicAdd(&scr->out_ctr, 1u), rbk_empty, *b.special);
+    sort_close_forward(kargs, close_dest, have_first, first_idx, first_result, &s_win);
+    __syncthreads();
+    ANDES_RBK_DIAG_END(3);
+    if (threadIdx.x == 0) {
+        __threadfence();
+        s_last = (atomicAdd(&scr->exit_ctr[3], 1u) == gridDim.x - 1) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_last && threadIdx.x == 0) rbk_release(scr, table);
+}
+
 template<typename TaskPathType, size_t TaskIndex, typename HolderChainType, uint32_t N_DIMS, uint32_t BlockSize, typename InitialArgsTuple, typename... Args>
 struct FlowTask : public GpuTaskBase {
     static constexpr uint32_t block_size = BlockSize;
@@ -1595,6 +3747,42 @@ struct FlowTask : public GpuTaskBase {
     using carried_type = typename ComputeCarriedType<TaskPathType>::type;
     
     static constexpr bool has_fast_reduce = LastHolderIsFastReduce<HolderChainType>::value;
+    // [T|F]* SCAN [T|F]* CLOSE group -> one typed_scan_kernel launch.
+    static constexpr bool has_scan_close = chain_is_scan_close<HolderChainType>();
+    // [T|F]* SORT [T|F]* CLOSE group -> produce kernel + 4 tail-launched radix passes
+    // (one kernel when the input fits a tile).
+    static constexpr bool has_sort_close = chain_is_sort_close<HolderChainType>();
+    // [T|F]* REDUCE_BY_KEY [T|F]* CLOSE group -> produce + clear + insert + compact kernels.
+    static constexpr bool has_rbk_close = chain_is_rbk_close<HolderChainType>();
+    // The next group is the flow's last and holds only CLOSE_PASSTHROUGH (it just
+    // frees the close metadata), and no SUBFLOW / DEVICE_SUBFLOW is in the path.
+    static constexpr bool next_is_terminal_passthrough = [] {
+        using TP = std::remove_reference_t<TaskPathType>;
+        if constexpr (TaskIndex + 2 != TP::task_count) {
+            return false;
+        } else {
+            using FG = std::decay_t<decltype(std::declval<typename TP::fused_groups_type>().template get<TaskIndex + 1>())>;
+            using HC = decltype(HolderChain(std::declval<FG>()));
+            using lc_chain = typename ConvertTupleToHolderChain<typename TP::injected_chain_type>::type;
+            constexpr bool path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                         lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+            }(std::make_index_sequence<lc_chain::num_holders>{});
+            return !path_has_subflow && HC::num_holders == 1 &&
+                   HC::template holder_at<0>::operation == operator_type::CLOSE_PASSTHROUGH;
+        }
+    }();
+    // Runtime half of the tail elision: nothing downstream observes this flow's result.
+    template<typename CloseOutput>
+    __device__ bool can_elide_close_tail() const {
+        if constexpr (ANDES_CLOSE_ELIDE_TAIL && next_is_terminal_passthrough &&
+                      !argpack_has_device_future<CloseOutput>::value) {
+            return this->future_ptr == nullptr && this->parent_reducer_ptr == nullptr &&
+                   this->carry_ptr == nullptr;
+        } else {
+            return false;
+        }
+    }
     
     HolderChainType holder_chain;
     ArgPack<Args...> args;
@@ -1611,7 +3799,7 @@ struct FlowTask : public GpuTaskBase {
         // but not for FOR_EACH or other spawning operations
         // (Ablation: ANDES_FAST_REDUCE gates the typed reduce kernel, ANDES_DEVIRT
         // the vtable-free typed CLOSE kernel — see task_base.cuh.)
-        if constexpr ((has_fast_reduce && ANDES_FAST_REDUCE) || (has_close_ending && ANDES_DEVIRT)) {
+        if constexpr (typed_launchable) {
             fast_reduce = true;
         }
     }
@@ -1642,6 +3830,9 @@ struct FlowTask : public GpuTaskBase {
         }
         return false;
     }();
+    // This group runs as a typed kernel launched by launch_custom_kernel (fast_reduce).
+    static constexpr bool typed_launchable =
+        (has_fast_reduce && ANDES_FAST_REDUCE) || (has_close_ending && ANDES_DEVIRT) || has_scan_close || has_sort_close || has_rbk_close;
 
     /// CDP: launch a typed kernel from device code
     __device__ void launch_custom_kernel(void* executor_ptr, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) override {
@@ -1689,6 +3880,232 @@ struct FlowTask : public GpuTaskBase {
                     make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true);
                 if (next) executor->defer(next);
             }
+        } else if constexpr (has_scan_close) {
+            constexpr size_t S = scan_holder_index<HolderChainType>();
+            using scan_value_t = typename HolderChainType::template holder_at<S>::lambda_type::value_type;
+            constexpr size_t run_count = HolderChainType::num_holders - 1;
+            using close_output = typename CloseOutputType<0, run_count, HolderChainType, ArgPack<Args...>>::type;
+            void* close_dest = nullptr;
+            GpuTaskBase* next = nullptr;
+            const bool elide_tail = this->template can_elide_close_tail<close_output>();
+            if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
+                if (!elide_tail) {
+                    close_output default_args{};
+                    next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
+                        &close_dest);
+                }
+            }
+            constexpr uint32_t declared_smem = std::remove_reference_t<TaskPathType>::declared_smem;
+            const uint32_t eff_smem = (declared_smem == flow_smem_unset) ? smem_bytes : declared_smem;
+            constexpr uint32_t IPT = scan_items_per_thread<scan_value_t>();
+            const uint64_t tile = (uint64_t)block_sz * IPT;
+            const uint64_t n_tiles = (n_logical_tasks + tile - 1) / tile;
+            if (n_tiles > 0) {
+                const uint64_t bytes = scan_align16(sizeof(ScanScratchHeader)) + scan_align16(n_tiles * 8)
+                                     + 2 * scan_align16(n_tiles * sizeof(scan_value_t));
+                ScanScratchHeader* scr = nullptr;
+                uint32_t cached = 0;
+                bool fresh = true;
+                if (atomicCAS(&andes_scan_cache.busy, 0u, 1u) == 0u) {     // own the cache
+                    __threadfence();
+                    if (andes_scan_cache.bytes < bytes) {                 // grow (rare: first / larger scan)
+                        if (andes_scan_cache.ptr) andes::global_free(andes_scan_cache.ptr);
+                        unsigned long long cap = bytes < (1ull << 16) ? (1ull << 16) : bytes + bytes / 2;
+                        andes_scan_cache.ptr = andes::global_malloc(cap);
+                        andes_scan_cache.bytes = andes_scan_cache.ptr ? cap : 0ull;
+                    } else {
+                        fresh = false;
+                    }
+                    if (andes_scan_cache.ptr) {
+                        scr = static_cast<ScanScratchHeader*>(andes_scan_cache.ptr); cached = 1;
+                        // a wide-value scan leaves random 62-bit tags behind: clear before packed use
+                        if (scan_packed_status<scan_value_t>() && !andes_scan_cache.packed) fresh = true;
+                        andes_scan_cache.packed = scan_packed_status<scan_value_t>() ? 1u : 0u;
+                    }
+                    else atomicExch(&andes_scan_cache.busy, 0u);
+                }
+                if (!scr) { scr = static_cast<ScanScratchHeader*>(andes::global_malloc(bytes)); fresh = true; }
+                andes_assert(scr != nullptr, "scan: scratch allocation failed (", bytes, " bytes)\n");
+                scr->tile_ctr = 0; scr->exit_ctr = 0; scr->n_tiles = (uint32_t)n_tiles; scr->cached = cached;
+                if constexpr (scan_packed_status<scan_value_t>()) {
+                    // 30-bit per-launch epoch in the packed word. Fresh memory (and a
+                    // wrapped epoch) is cleared once so no stale word can match.
+                    unsigned long long e = (atomicAdd(&andes_scan_launch_seq, 1ull) + 1ull) & 0x3fffffffull;
+                    if (e == 0) { e = 1; fresh = true; }
+                    scr->tag = e;
+                    if (fresh) {
+                        unsigned long long* fl = reinterpret_cast<unsigned long long*>(reinterpret_cast<char*>(scr) + scan_align16(sizeof(ScanScratchHeader)));
+                        for (uint64_t i = 0; i < n_tiles; ++i) fl[i] = 0ull;
+                    }
+                } else {
+                    // splitmix64 of a launch counter: distinct per launch, and arbitrary stale
+                    // memory matches it with probability ~2^-62.
+                    unsigned long long z = atomicAdd(&andes_scan_launch_seq, 1ull) + 0x9E3779B97F4A7C15ull;
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; z ^= z >> 31;
+                    scr->tag = (z & ~3ull) | 4ull;
+                }
+                __threadfence();
+                const uint32_t total_smem = (uint32_t)scan_align16((uint64_t)scan_pad((uint32_t)tile) * sizeof(scan_value_t)) + eff_smem;
+                typed_scan_kernel<KArgs, executor_type><<<(uint32_t)n_tiles, block_sz, total_smem, cudaStreamFireAndForget>>>(
+                    kargs, executor, n_logical_tasks, close_dest, scr, eff_smem);
+                ANDES_STATS_INC(stats_cdp_launches);
+                ANDES_FPROF_COUNT(K_TYPED_LAUNCH);
+            }
+            if (next) {
+#if ANDES_CLOSE_DIRECT_SUBMIT
+                // Same rule as the typed CLOSE path: with no SUBFLOW / DEVICE_SUBFLOW
+                // in the path, readiness is already decided, so submit next round
+                // directly instead of parking for a holder-queue drain.
+                using lc_chain = typename ConvertTupleToHolderChain<
+                    typename std::remove_reference_t<TaskPathType>::injected_chain_type>::type;
+                constexpr bool path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                    return ((lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                             lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+                }(std::make_index_sequence<lc_chain::num_holders>{});
+                if (!path_has_subflow && next->ready() && !next->any_input_skipped())
+                    { executor->submit(next, round); ANDES_FPROF_COUNT(K_DIRECT_SUBMIT); }
+                else
+#endif
+                    executor->defer(next);
+            }
+            if (elide_tail && this->reducer_ptr != nullptr) {
+                // The kernel touches the close metadata only through close_dest,
+                // which is null here, so it can go now (the elided
+                // CLOSE_PASSTHROUGH would have freed exactly this).
+                andes::global_free(this->reducer_ptr);
+                this->reducer_ptr = nullptr;
+            }
+        } else if constexpr (has_rbk_close) {
+            constexpr size_t run_count = HolderChainType::num_holders - 1;
+            constexpr size_t S_ = rbk_holder_index<HolderChainType>();
+            using Red = typename HolderChainType::template holder_at<S_>::lambda_type;
+            using V = typename Red::value_type;
+            using close_output = typename CloseOutputType<0, run_count, HolderChainType, ArgPack<Args...>>::type;
+            void* close_dest = nullptr;
+            GpuTaskBase* next = nullptr;
+            const bool elide_tail = this->template can_elide_close_tail<close_output>();
+            if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
+                if (!elide_tail) {
+                    close_output default_args{};
+                    next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
+                        &close_dest);
+                }
+            }
+            constexpr uint32_t declared_smem = std::remove_reference_t<TaskPathType>::declared_smem;
+            const uint32_t eff_smem = (declared_smem == flow_smem_unset) ? smem_bytes : declared_smem;
+            andes_assert(n_logical_tasks < (1ull << 31), ".reduce_by_key(): at most 2^31-1 tasks\n");
+            if (n_logical_tasks > 0) {
+                const uint64_t bytes = rbk_scratch_bytes<V>(n_logical_tasks) + scan_align16(sizeof(KArgs));   // + kargs stash
+                RbkScratchHeader* scr = nullptr;
+                uint32_t cached = 0;
+                if (atomicCAS(&andes_rbk_cache.busy, 0u, 1u) == 0u) {     // own the cache
+                    __threadfence();
+                    if (andes_rbk_cache.bytes < bytes) {                  // grow (rare)
+                        if (andes_rbk_cache.ptr) andes::global_free(andes_rbk_cache.ptr);
+                        const unsigned long long cap = bytes + bytes / 4;
+                        andes_rbk_cache.ptr = andes::global_malloc(cap);
+                        andes_rbk_cache.bytes = andes_rbk_cache.ptr ? cap : 0ull;
+                    }
+                    if (andes_rbk_cache.ptr) { scr = static_cast<RbkScratchHeader*>(andes_rbk_cache.ptr); cached = 1; }
+                    else atomicExch(&andes_rbk_cache.busy, 0u);
+                }
+                if (!scr) scr = static_cast<RbkScratchHeader*>(andes::global_malloc(bytes));
+                andes_assert(scr != nullptr, ".reduce_by_key(): scratch allocation failed (", bytes, " bytes)\n");
+                scr->m = 0; for (int i = 0; i < 4; ++i) scr->exit_ctr[i] = 0; scr->out_ctr = 0;
+                scr->n = (uint32_t)n_logical_tasks; scr->cap = 0; scr->cached = cached; scr->special_used = 0; scr->table_private = 0;
+                scr->overflow = 0; scr->gen = 0;
+                for (int i = 0; i < 256; ++i) scr->hll[i] = 0;
+                __threadfence();
+                constexpr uint32_t tile = rbk_tile_for<V>();
+                const uint64_t n_tiles = (n_logical_tasks + tile - 1) / tile;
+                const uint64_t persist = (uint64_t)executor->num_sms * ANDES_RBK_BLOCKS_PER_SM;
+                const uint32_t blocks = (uint32_t)(n_tiles < persist ? n_tiles : persist);
+                typed_rbk_produce_kernel<KArgs, executor_type><<<blocks, rbk_bt, eff_smem, cudaStreamFireAndForget>>>(
+                    kargs, executor, n_logical_tasks, scr, close_dest, eff_smem);
+                ANDES_STATS_INC(stats_cdp_launches);
+                ANDES_FPROF_COUNT(K_TYPED_LAUNCH);
+            }
+            if (next) {
+#if ANDES_CLOSE_DIRECT_SUBMIT
+                using lc_chain = typename ConvertTupleToHolderChain<
+                    typename std::remove_reference_t<TaskPathType>::injected_chain_type>::type;
+                constexpr bool path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                    return ((lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                             lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+                }(std::make_index_sequence<lc_chain::num_holders>{});
+                if (!path_has_subflow && next->ready() && !next->any_input_skipped())
+                    { executor->submit(next, round); ANDES_FPROF_COUNT(K_DIRECT_SUBMIT); }
+                else
+#endif
+                    executor->defer(next);
+            }
+            if (elide_tail && this->reducer_ptr != nullptr) {
+                andes::global_free(this->reducer_ptr);
+                this->reducer_ptr = nullptr;
+            }
+        } else if constexpr (has_sort_close) {
+            constexpr size_t run_count = HolderChainType::num_holders - 1;
+            using close_output = typename CloseOutputType<0, run_count, HolderChainType, ArgPack<Args...>>::type;
+            void* close_dest = nullptr;
+            GpuTaskBase* next = nullptr;
+            const bool elide_tail = this->template can_elide_close_tail<close_output>();
+            if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
+                if (!elide_tail) {
+                    close_output default_args{};
+                    next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
+                        &close_dest);
+                }
+            }
+            constexpr uint32_t declared_smem = std::remove_reference_t<TaskPathType>::declared_smem;
+            const uint32_t eff_smem = (declared_smem == flow_smem_unset) ? smem_bytes : declared_smem;
+            andes_assert(n_logical_tasks < (1ull << 32), ".sort(): at most 2^32-1 keys\n");
+            if (n_logical_tasks > 0 && n_logical_tasks <= sort_tile) {
+                typed_sort_small_kernel<KArgs, executor_type><<<1, sort_bt, eff_smem, cudaStreamFireAndForget>>>(
+                    kargs, executor, n_logical_tasks, close_dest, eff_smem);
+                ANDES_STATS_INC(stats_cdp_launches);
+                ANDES_FPROF_COUNT(K_TYPED_LAUNCH);
+            } else if (n_logical_tasks > 0) {
+                constexpr size_t S_ = sort_holder_index<HolderChainType>();
+                constexpr bool payload = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S_, LightCtx<1, executor_type>,
+                                                std::decay_t<decltype(kargs.args)>>::has_value;
+                SortScratchHeader* scr = sort_scratch_acquire(n_logical_tasks, payload);
+                const uint64_t want = (n_logical_tasks + sort_bt * ANDES_SORT_HIST_IPT - 1) / (sort_bt * ANDES_SORT_HIST_IPT);
+                const uint64_t cap_blocks = (uint64_t)executor->num_sms * 16u;
+                const uint32_t blocks = (uint32_t)(want < cap_blocks ? want : cap_blocks);
+                const uint64_t work = (n_logical_tasks + sort_tile - 1) / sort_tile;
+                if (ANDES_SORT_FUSED && work <= (uint64_t)executor->num_sms * ANDES_SORT_FUSED_MAX_TILES_PER_SM) {
+                    const uint64_t fcap = (uint64_t)executor->num_sms * ANDES_SORT_FUSED_BPS;
+                    const uint32_t fblocks = (uint32_t)(work < fcap ? work : fcap);
+                    typed_sort_fused_kernel<KArgs, executor_type><<<fblocks, sort_bt, eff_smem, cudaStreamFireAndForget>>>(
+                        kargs, executor, n_logical_tasks, scr, close_dest, eff_smem);
+                } else {
+                    typed_sort_produce_kernel<KArgs, executor_type><<<blocks, sort_bt, eff_smem, cudaStreamFireAndForget>>>(
+                        kargs, executor, n_logical_tasks, scr, close_dest, eff_smem);
+                }
+                ANDES_STATS_INC(stats_cdp_launches);
+                ANDES_FPROF_COUNT(K_TYPED_LAUNCH);
+            }
+            if (next) {
+#if ANDES_CLOSE_DIRECT_SUBMIT
+                using lc_chain = typename ConvertTupleToHolderChain<
+                    typename std::remove_reference_t<TaskPathType>::injected_chain_type>::type;
+                constexpr bool path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                    return ((lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                             lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+                }(std::make_index_sequence<lc_chain::num_holders>{});
+                if (!path_has_subflow && next->ready() && !next->any_input_skipped())
+                    { executor->submit(next, round); ANDES_FPROF_COUNT(K_DIRECT_SUBMIT); }
+                else
+#endif
+                    executor->defer(next);
+            }
+            if (elide_tail && this->reducer_ptr != nullptr) {
+                andes::global_free(this->reducer_ptr);
+                this->reducer_ptr = nullptr;
+            }
         } else if constexpr (has_close_ending) {
             // Compute the output type of holders before the final CLOSE
             constexpr size_t run_count = HolderChainType::num_holders - 1;
@@ -1697,11 +4114,14 @@ struct FlowTask : public GpuTaskBase {
             // Pre-create continuation task with correct arg shape; kernel fills in the values
             void* close_dest = nullptr;
             GpuTaskBase* next = nullptr;
+            const bool elide_tail = this->template can_elide_close_tail<close_output>();
             if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
-                close_output default_args{};
-                next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                    default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
-                    &close_dest);
+                if (!elide_tail) {
+                    close_output default_args{};
+                    next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
+                        &close_dest);
+                }
             }
 
             uint32_t capped_blocks = n_blocks < executor->max_blocks() ? n_blocks : executor->max_blocks();
@@ -1740,8 +4160,10 @@ struct FlowTask : public GpuTaskBase {
 #endif
                 }
             } else {
+                ANDES_CTRL_STAMP(16);
                 typed_run_kernel<KArgs, executor_type><<<capped_blocks, block_sz, eff_smem, cudaStreamFireAndForget>>>(
                     kargs, executor, n_logical_tasks, close_dest);
+                ANDES_CTRL_STAMP(17);
 #ifdef ANDES_STATS
                 executor->stats_record_typed_kernel(executor_type::TYPED_KIND_CLOSE_GRIDSTRIDE,
                     &typed_run_kernel<KArgs, executor_type>, block_sz, eff_smem);
@@ -1776,6 +4198,13 @@ struct FlowTask : public GpuTaskBase {
                 else
 #endif
                     executor->defer(next);
+            }
+            if (elide_tail && this->reducer_ptr != nullptr) {
+                // The kernel touches the close metadata only through close_dest,
+                // which is null here, so it can go now (the elided
+                // CLOSE_PASSTHROUGH would have freed exactly this).
+                andes::global_free(this->reducer_ptr);
+                this->reducer_ptr = nullptr;
             }
         }
         } // end if constexpr (has_executor)
@@ -1916,6 +4345,19 @@ public:
             andes_assert(task_path_ptr != nullptr, "task_path_ptr is null at run() entry! TaskIndex=", TaskIndex, " this=", (uint64_t)this, "\n");
             // Full mode with TaskPath and executor
             auto ctx = task_path_ptr->make_context(this, allocator, round, tid, block_id);
+            if constexpr (has_scan_close || has_sort_close || has_rbk_close) {
+                // A scan group dispatched on the generic path (small N / multi-task
+                // round): logical task 0 launches the single-pass scan kernel over
+                // all n_threads_in_task tasks; nobody runs the chain here.
+                if (tid == 0 && block_id == 0) {
+                    using executor_type = std::remove_reference_t<decltype(*ctx.executor)>;
+                    uint32_t bs = executor_type::ExecutorBlockSize;
+                    uint64_t blocks = (this->n_threads_in_task + bs - 1) / bs;
+                    this->launch_custom_kernel((void*)ctx.executor, round, this->n_threads_in_task,
+                                               (uint32_t)(blocks ? blocks : 1), ctx.executor->smem_bytes);
+                }
+                return false;
+            } else {
             
             // Execute the chain
             auto results = execute_chain<0>(args, ctx);
@@ -2023,6 +4465,7 @@ public:
 
             //printf("FlowTask::run() END: round=%u, tid=%llu\n", round, tid);
             return ctx.filter_passed;
+            }  // end !has_scan_close
         }
     }
     
@@ -3731,6 +6174,43 @@ public:
                     // computed cooperatively above, so block>1 for_each lambdas
                     // still see all their threads.
                     if (ctx.block_id == 0) {
+                    bool launched_inline_in_place = false;
+#if ANDES_INLINE_SPAWN_LAUNCH
+                    // Statically typed-launchable child: build it in place (no heap
+                    // object at all) when this spawn gets an inline-launch slot.
+                    if constexpr (!has_downstream_det_reduce && !has_downstream_det_aggregate &&
+                                  requires { typename std::remove_reference_t<TaskPathType>::template InPlaceTaskType<TaskIndex + 1, InitialArgsTuple, 1>; }) {
+                        using child_t = typename InlineChildType<std::remove_reference_t<TaskPathType>, TaskIndex + 1, InitialArgsTuple,
+                                                                 std::decay_t<decltype(dims)>, std::decay_t<decltype(current_args)>>::type;
+                        if constexpr (child_t::typed_launchable) {
+                            constexpr size_t B = (sizeof(child_t) + 63) & ~size_t(63);
+                            if (embedded_next_task_mem == nullptr && total_size != 0 &&
+                                atomicCAS(&andes_inline_task_busy<B>, 0u, 1u) == 0u) {
+                                if (ctx.executor->try_take_inline_launch(ctx.round)) {
+                                    GpuTaskBase* child = task_path_ptr->template createNextTaskInPlace<TaskIndex + 1, InitialArgsTuple>(
+                                        (void*)andes_inline_task_buf<B>.bytes, current_args, dims,
+                                        ctx.current_task->reducer_ptr, ctx.current_task->future_ptr,
+                                        ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
+                                    child->n_threads_in_task = total_size;
+                                    __threadfence();
+                                    using exec_t = std::remove_reference_t<decltype(*ctx.executor)>;
+                                    uint32_t bs = child->block_size;
+                                    uint32_t tpb = exec_t::ExecutorBlockSize / bs;
+                                    if (tpb == 0) tpb = 1;
+                                    const uint64_t blocks_needed = (total_size + tpb - 1) / tpb;
+                                    child->launch_custom_kernel((void*)ctx.executor, ctx.round, total_size,
+                                                                (uint32_t)blocks_needed, ctx.executor->smem_bytes);
+                                    { auto* executor = ctx.executor; ANDES_STATS_INC(stats_cdp_launches); (void)executor; }
+                                    ANDES_FPROF_COUNT(K_INLINE_LAUNCH);
+                                    launched_inline_in_place = true;
+                                }
+                                __threadfence();
+                                atomicExch(&andes_inline_task_busy<B>, 0u);
+                            }
+                        }
+                    }
+#endif
+                    if (!launched_inline_in_place) {
                     // Create next task with the dims (N_DIMS deduced from dims).
                     // If embedded_next_task_mem != nullptr, the Phase 3 spawn
                     // above carved its task out of the AggNode block — use
@@ -3806,6 +6286,7 @@ public:
 #endif
                     // Submit the task to next round so it gets executed
                     ctx.executor->submit(next_task, ctx.round);
+                    }  // end if (!launched_inline_in_place)
                     }  // end if (ctx.block_id == 0): spawn once per logical task
 
                 }
@@ -4041,11 +6522,43 @@ public:
                     // Close stores the input args directly (identity)
                     using close_stored_type = close_input_args;
                     
-                    // Allocate CloseMetadata
-                    void* close_meta_mem = andes::global_malloc(sizeof(CloseMetadata<close_stored_type>));
-                    auto* close_meta = new(close_meta_mem) CloseMetadata<close_stored_type>();
-                    close_meta->guaranteed_first = holder.guaranteed_first;
-                    ctx.current_task->reducer_ptr = close_meta;
+                    // No-consumer close (decided at compile time + three null checks): this is
+                    // the flow's LAST close, the final group is a lone CLOSE_PASSTHROUGH (whose
+                    // only job is freeing this metadata), no SUBFLOW is in the path and the
+                    // result carries no DeviceFuture. With no result future / carry / parent
+                    // reducer on the task, nothing ever reads the close's result -- so build no
+                    // metadata at all; the close paths (typed and generic) treat a null
+                    // metadata as "no continuation".
+                    using TP_ = std::remove_reference_t<TaskPathType>;
+                    constexpr bool close_has_no_consumer = [] {
+                        if constexpr (!ANDES_CLOSE_ELIDE_TAIL || argpack_has_device_future<close_stored_type>::value) {
+                            return false;
+                        } else {
+                            using lc_chain = typename ConvertTupleToHolderChain<typename TP_::injected_chain_type>::type;
+                            using orig_chain = typename ConvertTupleToHolderChain<typename TP_::flow_chain_type>::type;
+                            constexpr bool path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                                return ((lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                                         lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+                            }(std::make_index_sequence<lc_chain::num_holders>{});
+                            constexpr bool last_close = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                                return ((Is <= close_index || orig_chain::template holder_at<Is>::operation != operator_type::CLOSE) && ...);
+                            }(std::make_index_sequence<orig_chain::num_holders>{});
+                            using LG = std::decay_t<decltype(std::declval<typename TP_::fused_groups_type>().template get<TP_::task_count - 1>())>;
+                            using LHC = decltype(HolderChain(std::declval<LG>()));
+                            return !path_has_subflow && last_close && LHC::num_holders == 1 &&
+                                   LHC::template holder_at<0>::operation == operator_type::CLOSE_PASSTHROUGH;
+                        }
+                    }();
+                    if (close_has_no_consumer && ctx.current_task->future_ptr == nullptr &&
+                        ctx.current_task->parent_reducer_ptr == nullptr && ctx.current_task->carry_ptr == nullptr) {
+                        ctx.current_task->reducer_ptr = nullptr;
+                    } else {
+                        // Allocate CloseMetadata
+                        void* close_meta_mem = andes::global_malloc(sizeof(CloseMetadata<close_stored_type>));
+                        auto* close_meta = new(close_meta_mem) CloseMetadata<close_stored_type>();
+                        close_meta->guaranteed_first = holder.guaranteed_first;
+                        ctx.current_task->reducer_ptr = close_meta;
+                    }
                 } else if constexpr (holder.meta_type == metadata_type::AGGREGATE_BY_KEY) {
                     // Read capacity from the TableCapacityMetadata set by set_table_size
                     auto* capacity_meta = reinterpret_cast<TableCapacityMetadata*>(ctx.current_task->reducer_ptr);
@@ -5168,6 +7681,7 @@ public:
                     auto const& maybe_first = current_args.template get<0>();
                     using stored_type = std::decay_t<decltype(current_args)>;
                     auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
+                    if (meta == nullptr) { ctx.filter_passed = false; return current_args; }   // no-consumer close (BUILD_METADATA)
 
                     if (!maybe_first.has_value()) {
                         ctx.filter_passed = false;
@@ -5207,6 +7721,7 @@ public:
                 // Get metadata with stored value type
                 using stored_type = std::decay_t<decltype(current_args)>;
                 auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
+                if (meta == nullptr) { ctx.filter_passed = false; return current_args; }   // no-consumer close (BUILD_METADATA)
 
                 // Determine if this thread wins finalization
                 bool is_winner;

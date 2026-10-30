@@ -63,6 +63,14 @@
 #ifndef ANDES_CLOSE_DIRECT_SUBMIT
 #define ANDES_CLOSE_DIRECT_SUBMIT 1
 #endif
+//   ANDES_CLOSE_ELIDE_TAIL — when a typed CLOSE (or SCAN..CLOSE) group is followed
+//     only by the flow's terminal CLOSE_PASSTHROUGH group (which just frees the
+//     close metadata) and nothing observes the result (no future, parent reducer,
+//     carry, or future-typed output, no subflow in the path), the launching task
+//     frees the metadata itself and skips that continuation round.
+#ifndef ANDES_CLOSE_ELIDE_TAIL
+#define ANDES_CLOSE_ELIDE_TAIL 1
+#endif
 #ifndef ANDES_INLINE_SPAWN_LAUNCH
 #define ANDES_INLINE_SPAWN_LAUNCH 1
 #endif
@@ -74,6 +82,55 @@
 //     same order clean_tasks_kernel -> reset_blocks_kernel enforce with a kernel
 //     boundary) instead of launching that two-kernel chain, which otherwise sits
 //     on every small round's critical path. 0 disables.
+//   ANDES_ELIDE_FINAL_ROUND — when a round's only task is a typed task whose kernel
+//     the controller launched itself and nothing else is queued, deferred or
+//     pending free, the controller frees that task and ends the run instead of
+//     tail-launching a round whose only job is to find the queues empty.
+//   ANDES_PDL — on sm_90+, launch_tasks() launches the round-0 controller with
+//     programmatic dependent launch so it overlaps the preceding submit kernel
+//     (which triggers dependents at its start); round 0 waits on
+//     griddepcontrol.wait before touching executor state.
+#ifndef ANDES_PDL
+#define ANDES_PDL 1
+#endif
+#ifndef ANDES_ELIDE_FINAL_ROUND
+#define ANDES_ELIDE_FINAL_ROUND 1
+#endif
+// -DANDES_CTRL_TRACE: globaltimer stamps at fixed points of the seed kernel and the
+// round-0 controller (andes::andes_ctrl_trace[i]), for start-cost tuning only.
+// -DANDES_KOCC: max simultaneously resident blocks per SM of each device-launched kernel
+// family (andes_kocc_max[kind][smid]) -- the occupancy CDP grids REALLY get, which the
+// host occupancy API cannot report. Thread 0 of each block counts in/out (RAII).
+#ifdef ANDES_KOCC
+namespace andes {
+static __device__ unsigned int andes_kocc_cur[16][512], andes_kocc_max[16][512];
+struct KoccScope {
+    unsigned int k, s;
+    __device__ explicit KoccScope(unsigned int kind) : k(kind) {
+        asm volatile("mov.u32 %0, %%smid;" : "=r"(s)); s &= 511u;
+        if (threadIdx.x == 0) atomicMax(&andes_kocc_max[k][s], atomicAdd(&andes_kocc_cur[k][s], 1u) + 1u);
+    }
+    __device__ ~KoccScope() { if (threadIdx.x == 0) atomicSub(&andes_kocc_cur[k][s], 1u); }
+};
+}
+#define ANDES_KOCC(kind) ::andes::KoccScope _andes_kocc_scope(kind)
+#else
+#define ANDES_KOCC(kind) ((void)0)
+#endif
+// -DANDES_LAZY_DEBUG: event ring in host-mapped memory (readable while kernels hang).
+#ifdef ANDES_LAZY_DEBUG
+namespace andes { static __device__ unsigned long long* andes_dbg_ring = nullptr; static __device__ unsigned int andes_dbg_n = 0; }
+#define ANDES_DBG_EV(code, val) do { unsigned long long* _r = ::andes::andes_dbg_ring; if (_r) { const unsigned int _i = atomicAdd(&::andes::andes_dbg_n, 1u); \
+    if (_i < 4096u) *(volatile unsigned long long*)&_r[_i] = ((unsigned long long)(code) << 56) | ((unsigned long long)(val) & 0x00ffffffffffffffull); __threadfence_system(); } } while (0)
+#else
+#define ANDES_DBG_EV(code, val) ((void)0)
+#endif
+#ifdef ANDES_CTRL_TRACE
+namespace andes { static __device__ unsigned long long andes_ctrl_trace[32]; }
+#define ANDES_CTRL_STAMP(i) do { unsigned long long _ct; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_ct)); ::andes::andes_ctrl_trace[(i)] = _ct; } while (0)
+#else
+#define ANDES_CTRL_STAMP(i) ((void)0)
+#endif
 #ifndef ANDES_INLINE_CLEAN_MAX
 #define ANDES_INLINE_CLEAN_MAX 1
 #endif

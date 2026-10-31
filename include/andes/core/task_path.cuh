@@ -1210,10 +1210,22 @@ public:
     
     // Overload with reducer, future, carry, and parent_reducer parameters
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr, void* mem = nullptr) {
         constexpr uint32_t N_DIMS = ComputeTaskNDims<fused_groups_type, Index>::value;
         auto dims = make_default_dims<N_DIMS>();
-        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
+        return createNextTask<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out, mem);
+    }
+
+    // ANDES_STAGE_CHAIN: two continuation-task slots per TaskPath (ping-pong: a
+    // chain's stage k+2 task is still running when it creates stage k+4's).
+    alignas(16) unsigned char chain_slot[2][ANDES_CHAIN_SLOT_BYTES > 0 ? ANDES_CHAIN_SLOT_BYTES : 1];
+    unsigned int chain_slot_busy[2] = {0u, 0u};
+    /// Claim a free chain slot (nullptr if both are in flight); release with *busy = 0.
+    __device__ void* claim_chain_slot(unsigned int** busy) {
+        for (int i = 0; i < 2; ++i)
+            if (atomicCAS(&chain_slot_busy[i], 0u, 1u) == 0u) { *busy = &chain_slot_busy[i]; return chain_slot[i]; }
+        *busy = nullptr;
+        return nullptr;
     }
     
 private:
@@ -1350,14 +1362,14 @@ public:
     template<size_t G, typename IAT, typename... Ts>
     __device__ static GpuTaskBase* segment_creator(TaskPath* self, ArgPack<Ts...> a, DIMS<SegmentEntry<G, IAT>::ndims> d,
                                                    ReducerMetadataBase* r, void* f, void* c, ReducerMetadataBase* pr,
-                                                   bool first, void** out) {
-        return self->template createNextTask_direct<G, IAT>(a, d, r, f, c, pr, first, out);
+                                                   bool first, void** out, void* mem) {
+        return self->template createNextTask_direct<G, IAT>(a, d, r, f, c, pr, first, out, mem);
     }
     template<size_t G, typename IAT, typename T> struct CreatorPtr;
     template<size_t G, typename IAT, typename... Ts>
     struct CreatorPtr<G, IAT, CudaTuple<Ts...>> {
         using fn_t = GpuTaskBase* (*)(TaskPath*, ArgPack<Ts...>, DIMS<SegmentEntry<G, IAT>::ndims>,
-                                      ReducerMetadataBase*, void*, void*, ReducerMetadataBase*, bool, void**);
+                                      ReducerMetadataBase*, void*, void*, ReducerMetadataBase*, bool, void**, void*);
         __device__ static void* get() { return (void*)&segment_creator<G, IAT, Ts...>; }
     };
     template<typename IAT, size_t S>
@@ -1374,26 +1386,26 @@ public:
     // Dispatcher: segment-boundary groups go through the table when the call's
     // argument/dims types match the prediction (else the direct path, as before).
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
-    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
+    __device__ GpuTaskBase* createNextTask(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr, void* mem = nullptr) {
         if constexpr (Index != 0 && Index % flow_segment == 0) {
             using E = SegmentEntry<Index, InitialArgsTuple>;
             if constexpr (std::is_same_v<typename E::args, CudaTuple<OutputArgs...>> && N_DIMS == E::ndims) {
                 using fn_t = typename CreatorPtr<Index, InitialArgsTuple, typename E::args>::fn_t;
                 auto fn = reinterpret_cast<fn_t>(andes_flow_segment_table<TaskPath, InitialArgsTuple>[Index / flow_segment]);
-                return fn(this, output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
+                return fn(this, output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out, mem);
             } else {
 #ifdef ANDES_SEGMENT_STRICT
                 static_assert(Index == ~size_t(0), "flow segment boundary: argument/dims type prediction mismatch");
 #endif
-                return createNextTask_direct<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
+                return createNextTask_direct<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out, mem);
             }
         } else {
-            return createNextTask_direct<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out);
+            return createNextTask_direct<Index, InitialArgsTuple>(output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out, mem);
         }
     }
 
     template<size_t Index, typename InitialArgsTuple, typename... OutputArgs, uint32_t N_DIMS>
-    __device__ GpuTaskBase* createNextTask_direct(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr) {
+    __device__ GpuTaskBase* createNextTask_direct(ArgPack<OutputArgs...> output_args, DIMS<N_DIMS> dims, ReducerMetadataBase* reducer, void* future, void* carry, ReducerMetadataBase* parent_reducer, bool is_first, void** args_out = nullptr, void* mem_hint = nullptr) {
         static_assert(Index < fused_groups_type::size(), "Task index out of bounds");
         if constexpr (Index == 0 && segment_count > 1)
             fill_segment_table<InitialArgsTuple>(std::make_index_sequence<segment_count>{});
@@ -1408,7 +1420,10 @@ public:
 
         andes_assert(andes::is_global_allocator_init(), "Allocator not initialized\n");
 
-        void* mem = andes::global_malloc_fused(sizeof(task_type));  // bulk continuation task: device-first, host-overflow (no device atomics on it)
+        // mem_hint: a caller-owned slot (ANDES_STAGE_CHAIN's per-TaskPath chain slot);
+        // used when the task fits, else the task is heap-allocated as usual.
+        const bool in_slot = mem_hint != nullptr && sizeof(task_type) <= ANDES_CHAIN_SLOT_BYTES;
+        void* mem = in_slot ? mem_hint : andes::global_malloc_fused(sizeof(task_type));  // bulk continuation task: device-first, host-overflow (no device atomics on it)
 
         andes_assert(mem != nullptr, "global_malloc returned nullptr for FlowTask (createNextTask Index=", Index, ", sizeof=", sizeof(task_type), "); allocator likely exhausted\n");
         auto* task = new(mem) task_type(holder_chain, output_args, this, dims, dims.get_size());
@@ -1429,6 +1444,7 @@ public:
         task->carry_ptr = carry;
         task->parent_reducer_ptr = parent_reducer;
         task->is_first = is_first;
+        if (in_slot) task->is_embedded = true;   // the slot owner releases it; never global_free'd
 
         if (args_out) *args_out = &task->args;
 

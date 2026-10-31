@@ -74,6 +74,23 @@
 #ifndef ANDES_INLINE_SPAWN_LAUNCH
 #define ANDES_INLINE_SPAWN_LAUNCH 1
 #endif
+//   ANDES_CLOSE_ELIDE_META — build no CloseMetadata for a close whose group is
+//     statically filter-free (for_each -> [transform ->] close) when one task
+//     spawns it: logical task 0 is then the only possible winner, so the
+//     metadata's winner flag is redundant (saves a malloc + free per stage).
+#ifndef ANDES_CLOSE_ELIDE_META
+#define ANDES_CLOSE_ELIDE_META 1
+#endif
+//   ANDES_STAGE_CHAIN — a typed close stage whose continuation group is statically
+//     simple runs that continuation in a tail-launched one-thread kernel instead of
+//     a heap task submitted to the next executor round (see andes_chain_slot).
+#ifndef ANDES_STAGE_CHAIN
+#define ANDES_STAGE_CHAIN 1
+#endif
+// Continuation tasks up to this size live in a TaskPath chain slot (no malloc).
+#ifndef ANDES_CHAIN_SLOT_BYTES
+#define ANDES_CHAIN_SLOT_BYTES 512
+#endif
 #ifndef ANDES_INLINE_SPAWN_BUDGET
 #define ANDES_INLINE_SPAWN_BUDGET 32
 #endif

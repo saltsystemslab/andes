@@ -951,7 +951,8 @@ __global__ void executor_main_kernel(Executor * executor, uint32_t round){
     // end the run now instead of paying a whole controller round.
     if (tid == 0 && round == 0) ANDES_CTRL_STAMP(19);
     if (tid == 0 && gridDim.x == 1 && live_kernel_launches && round_n_tasks == 1 && typed_launch_queue >= 0 &&
-        !next_nonempty && executor->deferred_queues_empty()) {
+        !next_nonempty && executor->deferred_queues_empty() &&
+        *reinterpret_cast<volatile unsigned int*>(&executor->chain_pending) == 0u) {
         if (round == 0) ANDES_CTRL_STAMP(12);
         const uint32_t q = (uint32_t)typed_launch_queue;
         const uint64_t n_done = executor->reset_queue(round + 1, q);      // the queue dispatched this round
@@ -1101,6 +1102,10 @@ public:
     // whether the round-0 controller is needed at all.
     unsigned int       seed_run_active;
     unsigned int       seed_run_queued;
+    // ANDES_STAGE_CHAIN: typed-stage chains in flight (a continuation kernel is
+    // tail-launched and has not finished yet). The controller must not elide the
+    // final round while one runs: a chain can still submit work for round+1.
+    unsigned int       chain_pending;
 
 #ifdef ANDES_STATS
     unsigned long long stats_cdp_launches;
@@ -1393,6 +1398,7 @@ public:
         for (int i = 0; i < 3; i++) host_version->inline_launch_used[i] = INLINE_LAUNCH_CLOSED;
         host_version->seed_run_active = 0u;
         host_version->seed_run_queued = 0u;
+        host_version->chain_pending = 0u;
 
         host_version->smem_bytes = ext_smem_bytes;
 

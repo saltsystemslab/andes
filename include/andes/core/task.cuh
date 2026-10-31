@@ -574,6 +574,42 @@ __device__ void free_consumed_device_futures(ArgPack<ArgTypes...>& args) {
 // value), so it is built in place here instead of on the heap. Busy flag per size;
 // a second concurrent inline spawn of the same size falls back to the heap.
 template<size_t Bytes> struct alignas(64) InlineTaskStorage { unsigned char bytes[Bytes]; };
+// ANDES_STAGE_CHAIN: a typed close stage whose continuation group is statically
+// simple (CLOSE_PASSTHROUGH / BUILD_METADATA / TRANSFORM / FILTER / FOR_EACH, block
+// size 1, no SUBFLOW in the path) runs that continuation in a one-thread kernel
+// TAIL-launched right after the typed kernel --
+// a tail launch starts only once the launching grid and everything it launched
+// (the typed kernel) are done, and stays at the launcher's nesting depth. The
+// continuation's own FOR_EACH launches the next typed stage, which chains again: no
+// queue submit, no executor round, no process kernel per stage. The continuation
+// task itself is the normal createNextTask object (built through the flow's
+// segment table, so no stage type is ever named inside another stage); the
+// continuation kernel frees it.
+template<typename Exec>
+__global__ void typed_chain_continue_kernel(GpuTaskBase* task, Exec* executor, uint32_t round, unsigned int* slot_busy) {
+    ANDES_FPROF_SPAN(C_PROC);
+    extern __shared__ uint32_t smem[];
+    auto allocator = executor->init_allocator(&smem[0], executor->smem_bytes);   // one-thread block
+    // The continuation's spawn takes an inline-launch slot of this round; its kernel
+    // has finished before the next continuation (our tail) runs, so give it back --
+    // otherwise a long chain inside one round exhausts ANDES_INLINE_SPAWN_BUDGET.
+    unsigned int* inl = &executor->inline_launch_used[round % 3];
+    const unsigned int before = *reinterpret_cast<volatile unsigned int*>(inl);
+    task->run(allocator, round, 0, 0);   // virtual: no concrete stage type named here
+    __threadfence();
+    const unsigned int after = *reinterpret_cast<volatile unsigned int*>(inl);
+    if (before < Exec::INLINE_LAUNCH_CLOSED && after > before && after < Exec::INLINE_LAUNCH_CLOSED)
+        atomicSub(inl, after - before);
+    if (slot_busy != nullptr && task->is_embedded) atomicExch(slot_busy, 0u);   // chain slot: hand it back
+    else if (!task->is_embedded) andes::global_free(task);                     // heap task: it never entered a queue
+    else if (slot_busy != nullptr) atomicExch(slot_busy, 0u);
+    atomicSub(&executor->chain_pending, 1u);
+}
+
+// Is the first argument of a close's stored args (a CudaTuple or an ArgPack) monadic?
+template<typename T> struct close_args_first_is_monadic : cuda_tuple_first_is_monadic<T> {};
+template<typename... Ts> struct close_args_first_is_monadic<ArgPack<Ts...>> : cuda_tuple_first_is_monadic<CudaTuple<Ts...>> {};
+
 template<size_t Bytes> __device__ InlineTaskStorage<Bytes> andes_inline_task_buf;
 template<size_t Bytes> __device__ unsigned int andes_inline_task_busy = 0u;
 template<typename TP, size_t I, typename IAT, typename Dims, typename AP> struct InlineChildType;
@@ -3836,6 +3872,30 @@ struct FlowTask : public GpuTaskBase {
     static constexpr bool typed_launchable =
         (has_fast_reduce && ANDES_FAST_REDUCE) || (has_close_ending && ANDES_DEVIRT) || has_scan_close || has_sort_close || has_rbk_close;
 
+    // ANDES_STAGE_CHAIN eligibility of this group's continuation (see andes_chain_slot).
+    static constexpr bool chain_op_ok(operator_type op) {
+        return op == operator_type::CLOSE_PASSTHROUGH || op == operator_type::BUILD_METADATA ||
+               op == operator_type::TRANSFORM || op == operator_type::FILTER || op == operator_type::FOR_EACH;
+    }
+    static constexpr bool next_group_chainable = [] {
+        using TP = std::remove_reference_t<TaskPathType>;
+        if constexpr (!ANDES_STAGE_CHAIN || TaskIndex + 1 >= TP::task_count) {
+            return false;
+        } else {
+            using NG = std::decay_t<decltype(std::declval<typename TP::fused_groups_type>().template get<TaskIndex + 1>())>;
+            using NHC = decltype(HolderChain(std::declval<NG>()));
+            constexpr bool ops_ok = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return (chain_op_ok(NHC::template holder_at<Is>::operation) && ...);
+            }(std::make_index_sequence<NHC::num_holders>{});
+            using lc_chain = typename ConvertTupleToHolderChain<typename TP::injected_chain_type>::type;
+            constexpr bool path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                         lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+            }(std::make_index_sequence<lc_chain::num_holders>{});
+            return ops_ok && NHC::template holder_at<0>::block_size == 1u && !path_has_subflow;
+        }
+    }();
+
     /// CDP: launch a typed kernel from device code
     __device__ void launch_custom_kernel(void* executor_ptr, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) override {
         if constexpr (has_valid_executor<TaskPathType>::value) {
@@ -4116,13 +4176,21 @@ struct FlowTask : public GpuTaskBase {
             // Pre-create continuation task with correct arg shape; kernel fills in the values
             void* close_dest = nullptr;
             GpuTaskBase* next = nullptr;
+            bool chained = false;
+            unsigned int* chain_slot_busy = nullptr;
+            constexpr bool chain_ok = next_group_chainable && !argpack_has_device_future<close_output>::value;
             const bool elide_tail = this->template can_elide_close_tail<close_output>();
             if constexpr (TaskIndex + 1 < std::remove_reference_t<TaskPathType>::task_count) {
                 if (!elide_tail) {
                     close_output default_args{};
+                    void* slot = nullptr;
+                    if constexpr (chain_ok) slot = this->task_path_ptr->claim_chain_slot(&chain_slot_busy);
                     next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
-                        &close_dest);
+                        &close_dest, slot);
+                    // a claimed slot the task did not fit in (it went to the heap) is released now
+                    if (slot != nullptr && static_cast<void*>(next) != slot) { atomicExch(chain_slot_busy, 0u); chain_slot_busy = nullptr; }
+                    chained = chain_ok && next != nullptr;
                 }
             }
 
@@ -4174,6 +4242,18 @@ struct FlowTask : public GpuTaskBase {
             ANDES_STATS_INC(stats_cdp_launches);
             ANDES_FPROF_COUNT(K_TYPED_LAUNCH);
 
+            if constexpr (chain_ok) {
+                if (chained) {
+                    // Run the continuation once the typed kernel above is done (tail launch).
+                    atomicAdd(&executor->chain_pending, 1u);
+                    executor->note_seed_run_queued();   // a run-mode seed must still start round 0
+                    __threadfence();
+                    typed_chain_continue_kernel<executor_type><<<1, 1, executor->smem_bytes, cudaStreamTailLaunch>>>(
+                        next, executor, round, chain_slot_busy);
+                    ANDES_STATS_INC(stats_cdp_launches);
+                    next = nullptr;
+                }
+            }
             if (next) {
 #if ANDES_CLOSE_DIRECT_SUBMIT
                 // The holder-queue drain would submit `next` once ready() holds
@@ -6551,8 +6631,45 @@ public:
                                    LHC::template holder_at<0>::operation == operator_type::CLOSE_PASSTHROUGH;
                         }
                     }();
+                    // Metadata-free close (ANDES_CLOSE_ELIDE_META): the close's group is
+                    // statically filter-free -- for_each -> [transform ->] close -- so with a
+                    // single spawning task its only surviving "first" task is logical task 0,
+                    // which is exactly who the typed fast path (run_typed_close_task) and the
+                    // generic CLOSE's null-metadata branch forward from. No SUBFLOW in the
+                    // path, so nothing raises pending_defers; no monadic args (whose empty
+                    // tasks must not win). The metadata would only carry the winner flag.
+                    using elide_lc_chain = typename ConvertTupleToHolderChain<typename TP_::injected_chain_type>::type;
+                    constexpr bool elide_path_has_subflow = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                        return ((elide_lc_chain::template holder_at<Is>::operation == operator_type::SUBFLOW ||
+                                 elide_lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
+                    }(std::make_index_sequence<elide_lc_chain::num_holders>{});
+                    // Group-level shape: this group ends in the spawning FOR_EACH and the
+                    // group it spawns is exactly [TRANSFORM, CLOSE] or [CLOSE] -- so the close
+                    // runs as ONE task over all of the for_each's elements (operators that do
+                    // not fuse, e.g. a .close<32>() after a block-1 transform, give one close
+                    // task per element and still need the shared winner flag).
+                    constexpr bool elide_shape = [] {
+                        if constexpr (TaskIndex + 1 >= TP_::task_count ||
+                                      HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation != operator_type::FOR_EACH) {
+                            return false;
+                        } else {
+                            using SG = std::decay_t<decltype(std::declval<typename TP_::fused_groups_type>().template get<TaskIndex + 1>())>;
+                            using SHC = decltype(HolderChain(std::declval<SG>()));
+                            if constexpr (SHC::num_holders == 1)
+                                return SHC::template holder_at<0>::operation == operator_type::CLOSE;
+                            else if constexpr (SHC::num_holders == 2)
+                                return SHC::template holder_at<0>::operation == operator_type::TRANSFORM &&
+                                       SHC::template holder_at<1>::operation == operator_type::CLOSE;
+                            else return false;
+                        }
+                    }();
+                    constexpr bool elide_monadic = close_args_first_is_monadic<close_stored_type>::value;
+                    constexpr bool close_meta_elidable = ANDES_CLOSE_ELIDE_META && elide_shape && !elide_path_has_subflow &&
+                                                         !elide_monadic && !argpack_has_device_future<close_stored_type>::value;
                     if (close_has_no_consumer && ctx.current_task->future_ptr == nullptr &&
                         ctx.current_task->parent_reducer_ptr == nullptr && ctx.current_task->carry_ptr == nullptr) {
+                        ctx.current_task->reducer_ptr = nullptr;
+                    } else if (close_meta_elidable && BlockSize == 1 && ctx.current_task->n_threads_in_task == 1) {
                         ctx.current_task->reducer_ptr = nullptr;
                     } else {
                         // Allocate CloseMetadata
@@ -7723,7 +7840,25 @@ public:
                 // Get metadata with stored value type
                 using stored_type = std::decay_t<decltype(current_args)>;
                 auto* meta = reinterpret_cast<CloseMetadata<stored_type>*>(ctx.current_task->reducer_ptr);
-                if (meta == nullptr) { ctx.filter_passed = false; return current_args; }   // no-consumer close (BUILD_METADATA)
+                if (meta == nullptr) {
+                    // BUILD_METADATA built none. Either nothing consumes the close (its
+                    // continuation is the flow's terminal lone CLOSE_PASSTHROUGH) -> drop;
+                    // or a metadata-free close (ANDES_CLOSE_ELIDE_META): statically
+                    // filter-free with one spawning task, so logical task 0 is the
+                    // first surviving task and forwards.
+                    using TPc = std::remove_reference_t<TaskPathType>;
+                    if constexpr (!next_is_terminal_passthrough && TaskIndex + 1 < TPc::task_count) {
+                        if (ctx.my_tid == 0 && ctx.block_id == 0) {
+                            auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                                current_args, this->reducer_ptr, this->future_ptr, this->carry_ptr,
+                                this->parent_reducer_ptr, ctx.is_first);
+                            andes_assert(next_task != nullptr, "global_malloc returned nullptr for metadata-free CLOSE continuation (TaskIndex=", TaskIndex, ")\n");
+                            ctx.executor->defer(next_task);
+                        }
+                    }
+                    ctx.filter_passed = false;
+                    return current_args;
+                }
 
                 // Determine if this thread wins finalization
                 bool is_winner;

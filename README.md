@@ -26,29 +26,24 @@ This means:
 Spawn 100 million tasks on the GPU and reduce them to a single value:
 
 ```cpp
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/utils/scoped_runtime.cuh>
+#include <andes/andes.cuh>
 #include <andes/operations/lambda_reducer.cuh>
 
 using namespace andes;
-using MyExecutor = Executor<>;   // defaults to Executor<GpuTaskBase*>
 
-scoped_runtime rt(8ULL << 30);    // boots Gallatin; cleans up everything below
-auto* exec = MyExecutor::builder().build();   // auto-registered with rt
+runtime rt;   // executor + Gallatin allocator from one auto-sized budget
 
-auto skynet = flow(exec)
+auto skynet = flow(rt)
     .for_each([]__device__(auto& ctx, int) { return DIMS<1>(100'000'000); })
     .transform([]__device__(auto& ctx, int) { return wrap(ctx.get_tid()); })
     .reduce(sum_reducer<uint64_t>());
 
 auto handle = skynet.finalize_with_result().submit(0);
-exec->launch_tasks();
+rt.launch_tasks();
 // handle.get() → 4,999,999,950,000,000 (sum of 0 to 99,999,999)
 ```
 
-The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are fused where possible. The executor processes everything in rounds on the GPU — `launch_tasks()` is the only host call. When `rt` falls out of scope, the executor and the Gallatin pool are released in that order.
+The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are fused where possible. The executor processes everything in rounds on the GPU — `launch_tasks()` is the only host call. `andes::runtime` sizes the executor and the Gallatin allocator from one device-memory budget (pass `runtime_config{}.memory(bytes)` to set it); when `rt` falls out of scope, the executor and the Gallatin pool are released in that order.
 
 ## Nightly benchmark results
 
@@ -232,7 +227,7 @@ JIT-compiles one `.so` per candidate block size, runs each on a fresh
 executor, picks the winner, and returns its result.
 
 ```cpp
-auto f = flow(sys.executor)
+auto f = flow(rt)
     .for_each(SpawnTasks{})
     .transform(HeavyCompute{}).block_range<1, 256>()
     .reduce(ReducerWrapper<SumReducer>{}).block_range<1, 256>()

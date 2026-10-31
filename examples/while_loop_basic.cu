@@ -1,11 +1,7 @@
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/utils/scoped_runtime.cuh>
+#include <andes/andes.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 struct Decrement {
     template<typename Context>
@@ -22,23 +18,20 @@ struct GreaterThanZero {
 };
 
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);
-
-    TestExecutor* executor = TestExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(4)
         .tasks_per_queue(100)
         .pool_blocks(10)
-        .slots_per_block(64)
-        .build();
+        .slots_per_block(64));
     
-    auto loop_body = flow(executor).transform(Decrement{});
+    auto loop_body = flow(rt).transform(Decrement{});
     
-    auto main_flow = flow(executor)
+    auto main_flow = flow(rt)
         .while_loop(GreaterThanZero{}, loop_body);
     
     auto finalized = main_flow.finalize_with_result();
     auto handle = finalized.submit(5);
-    executor->launch_tasks();
+    rt.launch_tasks();
     
     auto result = handle.get();
     int value = result;

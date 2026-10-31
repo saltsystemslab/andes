@@ -431,6 +431,7 @@
 #ifndef andes_FLOW_CUH
 #define andes_FLOW_CUH
 
+#include <concepts>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/pack_element.cuh>
 #include <array>
@@ -2199,6 +2200,14 @@ public:
     
     // Executor is required
     __host__ __device__ explicit flow(ExecutorType* exec) : executor(exec) {}
+
+    // From an andes::runtime (anything exposing executor_type + executor()):
+    // flow(rt) == flow(rt.executor()).
+    // Constrained so it never competes with the copy constructor for a
+    // non-const flow lvalue (flow has executor_type too, but no executor()).
+    template<typename R>
+        requires (!is_a_flow_v<R>) && requires(R& r) { { r.executor() } -> std::same_as<ExecutorType*>; }
+    __host__ explicit flow(R& rt) : executor(rt.executor()) {}
     
     // Internal constructor for chaining (preserves executor)
     template<typename... H>
@@ -3581,6 +3590,11 @@ private:
 
 public:
 };
+
+// flow(rt) for an andes::runtime: deduce the flow's executor type from the runtime.
+template<typename R>
+    requires requires(R& r) { typename R::executor_type; { r.executor() } -> std::same_as<typename R::executor_type*>; }
+flow(R&) -> flow<typename R::executor_type>;
 
 // Helper to calculate fusable group size at compile time
 template<size_t Index, typename... Holders>

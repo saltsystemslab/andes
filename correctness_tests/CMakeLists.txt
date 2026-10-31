@@ -286,6 +286,13 @@ ConfigureTestExecutable(close_tests
     ${WRAPPER_DIR}/close_wrapper.cu
     ${GALLATIN_SRC})
 
+# andes::runtime: executor + allocator from one memory budget, flow(rt).
+ConfigureTestExecutable(runtime_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/runtime_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(typed_kernel_chain_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/typed_kernel_chain_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -502,6 +509,7 @@ gtest_discover_tests(deterministic_aggregate_perf_tests)
 gtest_discover_tests(agg_phase3_unit_tests)
 gtest_discover_tests(agg_tree_node_unit_tests)
 gtest_discover_tests(close_tests)
+gtest_discover_tests(runtime_tests)
 gtest_discover_tests(load_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
@@ -554,6 +562,7 @@ add_dependencies(all_tests
     typed_kernel_chain_tests
     scan_sort_tests
     close_tests
+    runtime_tests
     load_tests
     local_vector_tests
     recurse_tests

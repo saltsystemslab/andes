@@ -4,7 +4,6 @@
 // because the failure mode is the SUCCESS path of this test.
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 struct GenRange {
@@ -21,17 +20,18 @@ struct SumReducer {
     __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 #ifndef ANDES_AUTOTUNE_VARIANT
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    andes::init_global_allocator(8ULL << 30, 42, false);
-    auto* exec = ExecutorT::generate_on_device(10, 1000, 100, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 9)
+        .tasks_per_queue(1000)
+        .pool_blocks(100)
+        .slots_per_block(64));
 
     // .tune_fusion() first — no preceding lead.
-    auto f = andes::flow(exec)
+    auto f = andes::flow(rt)
         .for_each(GenRange{})
         .transform(AddOne{}).tune_fusion()          // ← no lead; should error
         .reduce(andes::ReducerWrapper<SumReducer>{})
@@ -48,7 +48,6 @@ int main() {
                 winner);
     std::printf("  test passes if you saw a clear error message above.\n");
 
-    ExecutorT::free_on_device(exec);
     return 0;
 }
 #endif

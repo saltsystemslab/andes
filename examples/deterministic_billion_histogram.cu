@@ -21,7 +21,6 @@
 #include <cstring>
 
 using namespace andes;
-using Exec = andes::Executor<>;
 
 constexpr uint64_t CHUNK_SIZE = 1024;
 
@@ -59,20 +58,18 @@ int main(int argc, char** argv) {
     uint64_t n_events = (uint64_t)n_events_M * 1'000'000ULL;
     int n_chunks = (int)((n_events + CHUNK_SIZE - 1) / CHUNK_SIZE);
 
-    andes::scoped_runtime rt(8ULL << 30);
     cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
 
     // for_each(DIMS<1>(n_chunks)) enqueues a root task whose thread count
     // is n_chunks — max_threads_per_task must cover it. Round up to pow2.
     uint32_t mtt = 1u;
     while (mtt < (uint32_t)n_chunks) mtt <<= 1;
-    Exec* exec = Exec::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(mtt)
         .tasks_per_queue((uint32_t)n_chunks + 1024)
-        .pool_capacity((uint64_t)n_chunks * 4 + 1024)
-        .build();
+        .pool_capacity((uint64_t)n_chunks * 4 + 1024));
 
-    auto pipeline = flow(exec)
+    auto pipeline = flow(rt)
         .for_each(SpawnChunks{ n_chunks })
         .transform(ChunkSum{})
         .deterministic_reduce(sum_reducer<float>());
@@ -87,14 +84,14 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::high_resolution_clock::now();
     auto h1 = pipeline.finalize_with_result().submit(0);
-    exec->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     check_cuda("run1");
     auto t1 = std::chrono::high_resolution_clock::now();
     float run1 = h1.get();
 
     auto h2 = pipeline.finalize_with_result().submit(0);
-    exec->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     check_cuda("run2");
     float run2 = h2.get();

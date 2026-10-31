@@ -1356,10 +1356,10 @@ public:
         // built. Without it, device-side task allocation dereferences a null
         // allocator at launch and crashes with an opaque illegal-address error.
         // Fail here with an actionable message instead.
-        if (andes::global_gallatin_singleton::read_instance() == nullptr) {
+        if (andes::global_gallatin_singleton::read_instance() == nullptr && !scoped_runtime::allocator_deferred()) {
             fprintf(stderr,
                 "[andes] ERROR: Executor built before the device allocator is "
-                "initialized. Create an `andes::scoped_runtime` (or call "
+                "initialized. Use `andes::runtime` (or create an `andes::scoped_runtime` / call "
                 "init_global_allocator / andes_init) before building an executor.\n");
             return nullptr;
         }

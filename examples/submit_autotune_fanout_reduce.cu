@@ -15,7 +15,6 @@
 // each child goes through subflow (5→6→12), reduce sums → expected 120.
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 struct GenRange {
@@ -42,20 +41,21 @@ struct SumReducer {
     __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 #ifndef ANDES_AUTOTUNE_VARIANT
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    andes::init_global_allocator(8ULL << 30, 42, false);
-    ExecutorT* exec = ExecutorT::generate_on_device(10, 1000, 100, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 9)
+        .tasks_per_queue(1000)
+        .pool_blocks(100)
+        .slots_per_block(64));
 
-    auto inner = andes::flow(exec)
+    auto inner = andes::flow(rt)
         .transform(AddOne{}).block_range<1, 8>()
         .transform(MulTwo{}).block_range<1, 8>();
 
-    auto outer = andes::flow(exec)
+    auto outer = andes::flow(rt)
         .for_each(GenRange{})
         .subflow(inner)
         .reduce(andes::ReducerWrapper<SumReducer>{}).block_range<1, 4>()
@@ -71,7 +71,6 @@ int main() {
     std::printf("  result=%d expected=%d -> %s\n",
                 winner, expected, winner == expected ? "PASS" : "FAIL");
 
-    ExecutorT::free_on_device(exec);
     return winner == expected ? 0 : 1;
 }
 #endif

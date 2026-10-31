@@ -22,9 +22,10 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 | Component | Role |
 |---|---|
 | `GpuTaskBase` | Abstract base for any GPU task; the `Executor`'s default template parameter (`Executor<>` == `Executor<GpuTaskBase*>`). Subclass directly only in the rare cases the flow operators don't cover — see [Custom Tasks](#custom-tasks--the-escape-hatch) |
-| `Executor<Task = GpuTaskBase*, BlockSize = 256>` | On-device scheduler; owns queues and memory pool. Builder API: `Executor<>::builder().build()` |
-| `scoped_runtime` | RAII host guard: boots Gallatin, owns every executor built within the scope, tears everything down in reverse order |
-| `flow(executor)` | Entry point for building declarative pipelines |
+| `Executor<Task = GpuTaskBase*, BlockSize = 256>` | On-device scheduler; owns queues and memory pool. Usually built for you by `andes::runtime` |
+| `andes::runtime` | RAII host object (`<andes/core/runtime.cuh>`): builds the executor and the Gallatin allocator from one memory budget, frees both on destruction. `andes::basic_runtime<ExecT>` for another executor type |
+| `scoped_runtime` | Lower-level RAII guard: boots Gallatin, owns every executor built within the scope via `Executor::builder()` |
+| `flow(rt)` | Entry point for building declarative pipelines (`flow(rt)` == `flow(rt.executor())`) |
 | `FinalizedFlow` | A flow compiled and ready for submission |
 | `DeviceFuture` / handle | Async result placeholder; polled from host after `launch_tasks()` |
 | Gallatin | GPU slab allocator; provides `global_malloc` / `global_free` on device |
@@ -33,41 +34,57 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 
 ## Boot Sequence
 
-### Preferred: `scoped_runtime` + `Executor::builder()`
+### Preferred: `andes::runtime`
 
 ```cpp
-#include <andes/andes.cuh>
+#include <andes/andes.cuh>          // includes <andes/core/runtime.cuh>
 using namespace andes;
 
-using MyExecutor = Executor<>;   // defaults to Executor<GpuTaskBase*>
-
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);          // boots Gallatin (8 GB pool)
+    andes::runtime rt;              // executor + Gallatin allocator, budget auto-sized to the GPU
 
-    MyExecutor* executor = MyExecutor::builder()
-        .max_threads_per_task(1024)
-        .tasks_per_queue(1'000'000'000)
-        .pool_capacity(640)
-        .build();                                  // auto-registered with rt
+    // or, with an explicit budget and executor sizing:
+    // andes::runtime rt(andes::runtime_config{}
+    //     .memory(16ULL << 30)                  // total: executor + allocator
+    //     .max_threads_per_task(1u << 20));
 
-    // ... build flows, launch tasks ...
+    auto f = flow(rt).transform(AddOne{}).finalize_with_result();
+    auto h = f.submit(41);
+    rt.launch_tasks();
 
     // rt's destructor frees the executor first, then the Gallatin pool.
 }
 ```
 
-Build as many executors inside one scope as you need — every one created via `builder()` is registered for cleanup. The scope frees them in reverse-construction order before tearing down the allocator.
+The executor is built first and its exact footprint measured; the allocator gets the rest of the budget. So the executor can't be starved by the allocator and there is no init order to get wrong. A budget too small for the executor plus the allocator's minimum pool throws `std::runtime_error` with a message saying what to raise. `rt.executor()` returns the device-resident `Executor*` wherever a pointer is needed. `rt.make_executor<E>(cfg)` builds an extra executor (memory taken outside the budget) that the runtime frees, LIFO, before the allocator. `rt.executor_bytes()` / `rt.allocator_bytes()` report the split.
 
-### Builder defaults
+### `runtime_config` settings
 
-| Builder method | Default | Meaning |
+| Setting | Default | Meaning |
 |---|---|---|
-| `scoped_runtime(pool_bytes)` | (no default; pass explicitly) | Bytes for the Gallatin device pool. 8 GiB is the typical value. |
+| `.memory(bytes)` | 0 = auto-size | Total device budget for executor + allocator. Auto-size gives the allocator ~75% of the free memory left after the executor (min 8 GiB, max 64 GiB). |
+| `.allocator_memory(bytes)` | unset | Size only the Gallatin pool, exactly; the executor comes on top. Overrides `.memory()` (last call wins). |
 | `.max_threads_per_task(n)` | 1024 | Caps the MultiQueue sub-queue range (covers threads-per-task up to `n`). |
 | `.tasks_per_queue(n)` | 1'000'000'000 | Per-queue ring-buffer capacity. |
 | `.pool_capacity(n)` / `.pool_blocks(n)` | derived from defaults | Total task slots across the memory pool. |
 | `.slots_per_block(n)` | 1024 | Slots per pool block. |
 | `.smem_bytes(n)` | `EXECUTOR_SMEM_SIZE_DEFAULT` | Per-block shared-memory budget. |
+| `.seed(s)` / `.print_info()` | 42 / off | Allocator seed; print the executor/allocator split at startup. |
+
+The executor settings map one-to-one onto the `Executor::builder()` methods of the same name; unset fields keep the builder defaults.
+
+### Lower-level: `scoped_runtime` + `Executor::builder()`
+
+The pieces `andes::runtime` is built from still work, e.g. for tests or several executors with independent sizing. Here you size the Gallatin pool yourself and must leave room for the executors:
+
+```cpp
+andes::scoped_runtime rt(8ULL << 30);          // boots Gallatin (8 GB pool)
+auto* executor = Executor<>::builder()
+    .max_threads_per_task(1024)
+    .build();                                  // auto-registered with rt
+```
+
+Every executor created via `builder()` inside the scope is freed in reverse-construction order before the allocator. Without any scope, `init_global_allocator(bytes, seed)` / `free_global_allocator()` and `Executor::free_on_device(...)` are the manual equivalents.
 
 ---
 
@@ -78,13 +95,13 @@ Flows are the primary (and intended) API. The chain is built host-side at compil
 ### Entry point
 
 ```cpp
-auto my_flow = flow(executor)
+auto my_flow = flow(rt)
     .transform(AddOne{})
     .filter(IsEven{})
     .transform(MultiplyTwo{});
 ```
 
-`flow(executor)` captures the executor pointer at compile time. The resulting flow object is host-side only; execution is triggered by `finalize()` + `submit()` + `launch_tasks()`.
+`flow(rt)` (or `flow(executor_ptr)`) captures the executor pointer at compile time. The resulting flow object is host-side only; execution is triggered by `finalize()` + `submit()` + `launch_tasks()`.
 
 ### Functor signature
 
@@ -121,7 +138,7 @@ struct AddOne {
         return wrap(x + 1);
     }
 };
-auto f = flow(executor).transform(AddOne{});
+auto f = flow(rt).transform(AddOne{});
 ```
 
 - Returns must be wrapped in `wrap(...)` to produce a `CudaTuple`
@@ -134,7 +151,7 @@ struct IsEven {
     template<typename Context>
     __device__ bool operator()(Context& ctx, int x) const { return x % 2 == 0; }
 };
-auto f = flow(executor).transform(AddOne{}).filter(IsEven{});
+auto f = flow(rt).transform(AddOne{}).filter(IsEven{});
 ```
 
 - Returns `bool`; `false` terminates the flow for that value
@@ -156,7 +173,7 @@ struct UseCoord {
         return wrap(coords[0]);
     }
 };
-auto f = flow(executor).for_each(SpawnN{}).transform(UseCoord{});
+auto f = flow(rt).for_each(SpawnN{}).transform(UseCoord{});
 ```
 
 - `DIMS<N>(d0, d1, ..., dN)` — N-dimensional spawn grid
@@ -173,7 +190,7 @@ struct SumReducer {
     __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
-auto f = flow(executor)
+auto f = flow(rt)
     .for_each(SpawnN{})
     .transform(GetValue{})
     .reduce(SumReducer{});   // auto-wrapped in ReducerWrapper<>
@@ -191,7 +208,7 @@ struct CollectInts {
         return wrap(x);
     }
 };
-auto f = flow(executor)
+auto f = flow(rt)
     .transform(CollectInts{})
     .aggregate(CollectInts{});   // auto-creates a ConcurrentVector<int>
 // Next stage receives ConcurrentVector<int>*
@@ -202,8 +219,8 @@ auto f = flow(executor)
 ### `subflow(sub)` — nested parallel flow
 
 ```cpp
-auto sub = flow(executor).transform(AddOne{}).transform(MultiplyTwo{});
-auto f   = flow(executor).subflow(sub);
+auto sub = flow(rt).transform(AddOne{}).transform(MultiplyTwo{});
+auto f   = flow(rt).subflow(sub);
 // f's next stage receives a DeviceFuture* for the sub result
 ```
 
@@ -213,8 +230,8 @@ auto f   = flow(executor).subflow(sub);
 ### `while_loop(cond, body)` — conditional iteration
 
 ```cpp
-auto body = flow(executor).transform(Double{});
-auto f    = flow(executor).while_loop(LessThan100{}, body);
+auto body = flow(rt).transform(Double{});
+auto f    = flow(rt).while_loop(LessThan100{}, body);
 ```
 
 - Evaluates `cond` before each iteration; loops while `cond` returns `true`
@@ -229,7 +246,7 @@ auto f    = flow(executor).while_loop(LessThan100{}, body);
 ```cpp
 auto finalized = my_flow.finalize();
 finalized.submit(initial_value);   // device-side: allocates and enqueues root task
-executor->launch_tasks();          // host-side: blocking; waits for all tasks
+rt.launch_tasks();                 // host-side: blocking; waits for all tasks
 ```
 
 ### With result (`finalize_with_result`)
@@ -237,7 +254,7 @@ executor->launch_tasks();          // host-side: blocking; waits for all tasks
 ```cpp
 auto finalized = my_flow.finalize_with_result();
 auto handle    = finalized.submit(initial_value);
-executor->launch_tasks();
+rt.launch_tasks();
 
 // After launch_tasks returns, the handle is finalized.
 // get() returns the result type directly:
@@ -269,7 +286,7 @@ distinguishing a real zero from "the chain produced no result".
 ```cpp
 cudaStream_t stream;
 cudaStreamCreate(&stream);
-executor->launch_tasks_async(stream);    // non-blocking
+rt.executor()->launch_tasks_async(stream);    // non-blocking
 // ... do other work ...
 cudaStreamSynchronize(stream);
 ```
@@ -280,7 +297,7 @@ cudaStreamSynchronize(stream);
 // submit() can be called multiple times before launch_tasks()
 auto h1 = finalized.submit(1);
 auto h2 = finalized.submit(2);
-executor->launch_tasks();    // runs both; handles resolved after return
+rt.launch_tasks();           // runs both; handles resolved after return
 ```
 
 ---
@@ -328,7 +345,7 @@ executor->defer_free(ptr);   // freed after the current round completes
 - Flow-generated task objects — allocated from Gallatin by the framework; freed by the executor's cleanup kernel between rounds
 - Custom tasks (`GpuTaskBase` subclasses) — `global_malloc`'d by you; freed via `global_free` in `destroy()` or by the cleanup kernel
 - User-allocated buffers (from `global_malloc` inside a functor) — your responsibility; free explicitly or `defer_free`
-- `scoped_runtime` — frees every registered executor (LIFO) then Gallatin on destruction
+- `andes::runtime` (and the lower-level `scoped_runtime`) — frees every registered executor (LIFO) then Gallatin on destruction
 
 ---
 
@@ -418,21 +435,21 @@ Only `transform` and `filter` fuse. Any `for_each`, `reduce`, `aggregate`, `subf
 
 ```cpp
 // OK — all default block size, fused into one kernel
-flow(executor).transform(A{}).filter(B{}).transform(C{})
+flow(rt).transform(A{}).filter(B{}).transform(C{})
 
 // NOT fused — different block sizes
-flow(executor).transform(A{}).block<256>()
+flow(rt).transform(A{}).block<256>()
               .transform(B{}).block<128>()
 ```
 
 ### `launch_tasks()` is blocking
 It calls `cudaDeviceSynchronize()` internally. Don't hold device locks or streams across `launch_tasks()`.
 
-### Single `scoped_runtime` per process
-Gallatin is a global singleton, so only one `scoped_runtime` can be live at a time. You can build multiple executors *inside* one scope — they're all registered and freed together — but don't overlap `scoped_runtime` lifetimes.
+### Single `andes::runtime` per process
+Gallatin is a global singleton, so only one `andes::runtime` (or `scoped_runtime`) can be live at a time. For more executors use `rt.make_executor<E>(cfg)` — they're all registered and freed together — but don't overlap runtime lifetimes.
 
 ### `ANDES_STATS` build flag
-Compile with `-DANDES_STATS` to enable per-round statistics (task counts, clock cycles, Gallatin segment usage). Call `Executor::print_stats(executor)` or `dump_stats(executor, "file.csv")` after `launch_tasks()`.
+Compile with `-DANDES_STATS` to enable per-round statistics (task counts, clock cycles, Gallatin segment usage). Call `Executor::print_stats(rt.executor())` or `dump_stats(rt.executor(), "file.csv")` after `launch_tasks()`.
 
 ### `ANDES_DEBUG` build flag
 Compile with `-DANDES_DEBUG` to enable `ANDES_DEBUG_PRINT` macros throughout the flow system.

@@ -27,7 +27,6 @@
 #include "marching_cubes_tables.cuh"
 
 using namespace andes;
-using Exec = andes::Executor<andes::GpuTaskBase*>;
 
 struct Vec3 { float x, y, z; };
 struct Tri  { Vec3 a, b, c; };
@@ -174,7 +173,6 @@ int main(int argc, char** argv) {
     // per cube. Cap at 2 M (108 MB at 9 floats each).
     int tri_cap = 2 * 1024 * 1024;
 
-    andes::scoped_runtime rt(8ULL << 30);
     cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
 
     Tri* d_tris = nullptr;
@@ -189,19 +187,18 @@ int main(int argc, char** argv) {
 
     uint64_t n_cubes = (uint64_t)nx * ny * nz;
     uint32_t mtt = 1u; while (mtt < (uint32_t)n_cubes) mtt <<= 1;
-    auto* executor = Exec::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(mtt)
         .tasks_per_queue((uint32_t)(n_cubes + 1024))
-        .pool_capacity(n_cubes * 4 + 1024)
-        .build();
+        .pool_capacity(n_cubes * 4 + 1024));
 
-    auto chain = flow(executor)
+    auto chain = flow(rt)
         .for_each(SpawnCubes{ p })
         .transform(MarchCube{ p });
 
     auto t0 = std::chrono::high_resolution_clock::now();
     chain.finalize().submit(0);
-    executor->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     auto t1 = std::chrono::high_resolution_clock::now();
     cudaError_t err = cudaGetLastError();

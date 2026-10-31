@@ -4,18 +4,14 @@
 using namespace andes;
 
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);
-
-    using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
-    TestExecutor* executor = TestExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(1u << 31)
         .tasks_per_queue(100'000)
         .pool_blocks(1'000)
-        .slots_per_block(1024)
-        .build();
+        .slots_per_block(1024));
     
     // Create a flow with various operations
-    auto test_flow = flow(executor)
+    auto test_flow = flow(rt)
         .for_each([](auto& ctx, int n) { return DIMS<1>(n); })
         .transform([](auto& ctx, int id) { return wrap(id * 2); })
         .filter([](auto& ctx, int val) { return val > 10; })
@@ -29,9 +25,8 @@ int main() {
     printf("Flow should have 4 holders groups:\n");
     finalized.print();
 
-
     // Create a flow with various operations
-    auto test_flow_fused = flow(executor)
+    auto test_flow_fused = flow(rt)
         .for_each([](auto& ctx, int n) { return DIMS<1>(n); })
         .transform([](auto& ctx, int id) { return wrap(id * 2); })
         .filter([](auto& ctx, int val) { return val > 10; })

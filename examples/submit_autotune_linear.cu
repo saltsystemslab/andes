@@ -15,7 +15,6 @@
 // so the per-probe kernel is shorter (less downstream work).
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 struct GenRange {
@@ -40,16 +39,17 @@ struct SumReducer {
     __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 #ifndef ANDES_AUTOTUNE_VARIANT
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    andes::init_global_allocator(8ULL << 30, 42, false);
-    auto* exec = ExecutorT::generate_on_device(10, 1000, 100, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 9)
+        .tasks_per_queue(1000)
+        .pool_blocks(100)
+        .slots_per_block(64));
 
-    auto f = andes::flow(exec)
+    auto f = andes::flow(rt)
         .for_each(GenRange{})
         .transform(AddOne{}).block_range<1, 16>()
         .transform(MulTwo{}).block_range<1, 8>()
@@ -67,7 +67,6 @@ int main() {
     std::printf("  result=%d expected=%d -> %s\n",
                 winner, expected, winner == expected ? "PASS" : "FAIL");
 
-    ExecutorT::free_on_device(exec);
     return winner == expected ? 0 : 1;
 }
 #endif

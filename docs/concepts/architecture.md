@@ -7,7 +7,8 @@ This page describes how Andes executes work on the GPU. Understanding the execut
 The executor is the runtime engine. It manages task queues, launches kernels, and schedules work in rounds until all tasks drain. From the host, a single call drives the entire execution:
 
 ```cpp
-executor->launch_tasks();   // host-blocking; returns when the GPU is idle
+rt.launch_tasks();   // host-blocking; returns when the GPU is idle
+                     // (same as rt.executor()->launch_tasks())
 ```
 
 Internally, `launch_tasks()` starts a persistent controller kernel on the GPU. The controller runs rounds until no work remains, then `cudaDeviceSynchronize()` returns control to the host. There are no host round-trips during execution.
@@ -70,24 +71,22 @@ At compile time, Andes fuses adjacent `transform` / `filter` operations into a s
 
 ### Memory Pool
 
-The executor pre-allocates a pool of task blocks (`andesMemPool`). Tasks are allocated from this pool on-device without host involvement. The pool is configured at boot through the executor's fluent builder:
+The executor pre-allocates a pool of task blocks (`andesMemPool`). Tasks are allocated from this pool on-device without host involvement. The pool is configured at boot through `andes::runtime_config`:
 
 ```cpp
-andes::scoped_runtime rt(8ULL << 30);       // 8 GB Gallatin pool
-
-auto* executor = MyExecutor::builder()
+andes::runtime rt(andes::runtime_config{}
+    .memory(16ULL << 30)           // total device budget: executor + Gallatin pool
     .max_threads_per_task(1024)    // tops out the MultiQueue size (covers up to 2^10 threads/task)
     .tasks_per_queue(100)          // capacity per sub-queue
     .pool_capacity(640)            // total task slots across the memory pool
-    .slots_per_block(64)           // task slots per pool block
-    .build();
+    .slots_per_block(64));         // task slots per pool block
 ```
 
 See [Quick Start](../getting-started/quickstart.md) for the full boot pattern.
 
 ### Gallatin Allocator
 
-For dynamic allocations (futures, aggregation vectors, device-constructed flows), Andes uses the [Gallatin](https://github.com/saltsystemslab/gallatin) GPU memory allocator. Gallatin provides fast, lock-free allocation on the device. `scoped_runtime(pool_bytes)` sizes the pool — pass `8ULL << 30` for the typical 8 GB default, or larger for memory-heavy workloads.
+For dynamic allocations (futures, aggregation vectors, device-constructed flows), Andes uses the [Gallatin](https://github.com/saltsystemslab/gallatin) GPU memory allocator. Gallatin provides fast, lock-free allocation on the device. `andes::runtime` sizes both from one budget: it builds the executor first, measures its exact footprint, and gives the allocator the rest (`.memory(bytes)`), or auto-sizes the pool to the GPU's free memory when no budget is given. Use `.allocator_memory(bytes)` to set the pool size exactly instead. `rt.executor_bytes()` and `rt.allocator_bytes()` report the split.
 
 ## CDP2 Tail-Launch
 
@@ -100,7 +99,7 @@ Each round may also launch child kernels for task processing (one per active que
 A typical execution trace for a flow like:
 
 ```cpp
-flow(executor)
+flow(rt)
     .for_each(Spawn1000{})
     .transform(Compute{})
     .reduce(Sum{})

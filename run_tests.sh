@@ -80,6 +80,7 @@ TEST_TARGETS=(
     "lambda_reducer_tests"
     "deterministic_reduce_tests"
     "close_tests"
+    "runtime_tests"
     "load_tests"
     "local_vector_tests"
     "carry_readd_tests"

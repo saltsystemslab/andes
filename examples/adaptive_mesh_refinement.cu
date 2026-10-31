@@ -26,7 +26,6 @@
 #include <fstream>
 
 using namespace andes;
-using AmrExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 // ──────────────────────────────────────────────────────────────────────
 // Analytic 2D field. Range is roughly [0, ~2.5] — palette is tuned to that.
@@ -153,7 +152,6 @@ int main(int argc, char** argv) {
     int   min_depth    = (argc > 4) ? atoi(argv[4]) : 4;        // 16x16 base mesh
     int   height       = width;  // square domain
 
-    andes::scoped_runtime rt(8ULL << 30);
     cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
 
     uint8_t* d_image = nullptr;
@@ -180,18 +178,17 @@ int main(int argc, char** argv) {
     // Worst-case leaf count = 4^max_depth, but the field has only a couple
     // of refinement zones so we usually finish with <<that. Cap at 4 M.
     uint32_t pool_cap = 4u * 1024u * 1024u;
-    auto* executor = AmrExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(64)
         .tasks_per_queue(pool_cap)
-        .pool_capacity(pool_cap)
-        .build();
+        .pool_capacity(pool_cap));
 
-    auto chain = flow(executor).recurse(RefineCell{p});
+    auto chain = flow(rt).recurse(RefineCell{p});
     auto finalized = chain.finalize();
 
     auto t0 = std::chrono::high_resolution_clock::now();
     finalized.submit(0.0f, 0.0f, 1.0f, 1.0f, /*depth*/0);
-    executor->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     auto t1 = std::chrono::high_resolution_clock::now();
 

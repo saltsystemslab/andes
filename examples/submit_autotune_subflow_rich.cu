@@ -16,7 +16,6 @@
 // For input N: ((N + 1) * 2) + 1 = N*2 + 3.
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 struct AddOne {
@@ -32,23 +31,24 @@ struct MulTwo {
     }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 #ifndef ANDES_AUTOTUNE_VARIANT
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    andes::init_global_allocator(8ULL << 30, /*seed=*/42, /*print_info=*/false);
-    ExecutorT* exec = ExecutorT::generate_on_device(3, 100, 10, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 2)
+        .tasks_per_queue(100)
+        .pool_blocks(10)
+        .slots_per_block(64));
 
-    auto inner_inner = andes::flow(exec)
+    auto inner_inner = andes::flow(rt)
         .transform(AddOne{}).block_range<1, 8>();   // innermost tunable
 
-    auto inner = andes::flow(exec)
+    auto inner = andes::flow(rt)
         .subflow(inner_inner)
         .transform(MulTwo{}).block_range<1, 8>();   // middle tunable
 
-    auto outer = andes::flow(exec)
+    auto outer = andes::flow(rt)
         .subflow(inner)
         .transform(AddOne{}).block_range<1, 4>()    // outer tunable
         .finalize_with_result();
@@ -64,7 +64,6 @@ int main() {
                 winner, expected,
                 winner == expected ? "PASS" : "FAIL");
 
-    ExecutorT::free_on_device(exec);
     return winner == expected ? 0 : 1;
 }
 #endif

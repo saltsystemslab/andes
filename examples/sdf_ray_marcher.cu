@@ -22,7 +22,6 @@
 #include <fstream>
 
 using namespace andes;
-using Exec = andes::Executor<>;
 
 // ──────────────────────────────────────────────────────────────────────
 // vec3 + tiny math helpers
@@ -334,7 +333,6 @@ int main(int argc, char** argv) {
     int width  = (argc > 1) ? atoi(argv[1]) : 1280;
     int height = (argc > 2) ? atoi(argv[2]) : 960;
 
-    andes::scoped_runtime rt(8ULL << 30);
     cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
 
     uint8_t* image = nullptr;
@@ -357,13 +355,12 @@ int main(int argc, char** argv) {
     uint32_t n_pixels = (uint32_t)((uint64_t)width * height);
     uint32_t mtt = 1u;
     while (mtt < n_pixels) mtt <<= 1;
-    auto* executor = Exec::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(mtt)
         .tasks_per_queue(n_pixels + 1024)
-        .pool_capacity((uint64_t)n_pixels * 4 + 1024)
-        .build();
+        .pool_capacity((uint64_t)n_pixels * 4 + 1024));
 
-    auto chain = flow(executor)
+    auto chain = flow(rt)
         .for_each(SpawnPixels{ p })
         .transform(RenderPixel{ p });
 
@@ -371,7 +368,7 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::high_resolution_clock::now();
     finalized.submit(0);
-    executor->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

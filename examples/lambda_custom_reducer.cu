@@ -11,15 +11,10 @@
  * captureless functor structs are. For the most common reductions just use
  * `sum_reducer<T>()` / `max_reducer<T>()` / `min_reducer<T>()` instead.
  */
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/operations/lambda_reducer.cuh>
-#include <andes/utils/scoped_runtime.cuh>
+#include <andes/andes.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using Exec = Executor<GpuTaskBase*>;
 
 namespace {
 struct ZeroIdentity { __host__ __device__ uint32_t operator()() const { return 0u; } };
@@ -28,16 +23,14 @@ struct OrCommit     { __device__         void     operator()(uint32_t* p, uint32
 }
 
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);
-    Exec* exec = Exec::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(128)
         .tasks_per_queue(1000)
-        .pool_capacity(6400)
-        .build();
+        .pool_capacity(6400));
 
     auto bit_or = make_reducer(ZeroIdentity{}, OrCombine{}, OrCommit{});
 
-    auto handle = flow(exec)
+    auto handle = flow(rt)
         .for_each ([] __device__ (auto& ctx, int)       { return DIMS<1>(10); })
         .transform([] __device__ (auto& ctx, int)
                     -> CudaTuple<uint32_t>              {
@@ -47,7 +40,7 @@ int main() {
         .finalize_with_result()
         .submit(0);
 
-    exec->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
 
     uint32_t result = handle.get();

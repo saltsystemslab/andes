@@ -25,7 +25,6 @@
 #include <fstream>
 
 using namespace andes;
-using Exec = andes::Executor<andes::GpuTaskBase*>;
 
 struct ZoomConfig {
     int width, height;
@@ -127,7 +126,6 @@ int main(int argc, char** argv) {
     int height   = width;
     mkdir(out_dir, 0755);
 
-    andes::scoped_runtime rt(8ULL << 30);
     cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
 
     size_t all_bytes = (size_t)n_frames * width * height * 3;
@@ -150,13 +148,12 @@ int main(int argc, char** argv) {
     // wave is 1 thread but the relaunched waves are full-width.
     uint32_t mtt = 1u; while (mtt < n_pixels) mtt <<= 1;
 
-    auto* executor = Exec::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(mtt)
         .tasks_per_queue(1024)
-        .pool_capacity(16 * 1024)
-        .build();
+        .pool_capacity(16 * 1024));
 
-    auto main_flow = flow(executor)
+    auto main_flow = flow(rt)
         .wave(WaveBody{cfg}, wave_sync(WaveSelector{n_pixels, n_frames}));
 
     printf("Rendering %d frames at %dx%d (%.1f MB managed)\n",
@@ -164,7 +161,7 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::high_resolution_clock::now();
     main_flow.finalize().submit(-1);  // sentinel — selector advances to 0
-    executor->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     auto t1 = std::chrono::high_resolution_clock::now();
 

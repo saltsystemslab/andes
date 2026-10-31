@@ -218,6 +218,13 @@ struct GpuTaskBase {
   /// a no-op for embedded tasks; the host AggNode's free path reclaims the
   /// whole block.
   bool is_embedded = false;
+  /// Per-round inline-launch budget slots (Executor::try_take_inline_launch) this
+  /// task's launch holds: 1 when an inline for_each spawn launched it; for an
+  /// ANDES_STAGE_CHAIN continuation, its own link's slot plus the slot of the typed
+  /// stage before it. The continuation returns them when it starts (both kernels
+  /// have finished by then), so a chain inside one round never exhausts the budget
+  /// -- and the budget still bounds how many links are in flight at once.
+  uint8_t inline_slots_held = 0;
 
   /// Non-null when this task was carved from a shared spawn-bundle arena
   /// (Lever C). Points at the arena's BundleArenaHeader. The free path

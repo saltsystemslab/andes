@@ -590,16 +590,16 @@ __global__ void typed_chain_continue_kernel(GpuTaskBase* task, Exec* executor, u
     ANDES_FPROF_SPAN(C_PROC);
     extern __shared__ uint32_t smem[];
     auto allocator = executor->init_allocator(&smem[0], executor->smem_bytes);   // one-thread block
-    // The continuation's spawn takes an inline-launch slot of this round; its kernel
-    // has finished before the next continuation (our tail) runs, so give it back --
-    // otherwise a long chain inside one round exhausts ANDES_INLINE_SPAWN_BUDGET.
-    unsigned int* inl = &executor->inline_launch_used[round % 3];
-    const unsigned int before = *reinterpret_cast<volatile unsigned int*>(inl);
+    // Return the inline-launch budget this link held (see GpuTaskBase::
+    // inline_slots_held): the typed stage and the launcher that held it are done.
+    if (task->inline_slots_held != 0) {
+        unsigned int* inl = &executor->inline_launch_used[round % 3];
+        if (*reinterpret_cast<volatile unsigned int*>(inl) < Exec::INLINE_LAUNCH_CLOSED)
+            atomicSub(inl, (unsigned int)task->inline_slots_held);
+        task->inline_slots_held = 0;
+    }
     task->run(allocator, round, 0, 0);   // virtual: no concrete stage type named here
     __threadfence();
-    const unsigned int after = *reinterpret_cast<volatile unsigned int*>(inl);
-    if (before < Exec::INLINE_LAUNCH_CLOSED && after > before && after < Exec::INLINE_LAUNCH_CLOSED)
-        atomicSub(inl, after - before);
     if (slot_busy != nullptr && task->is_embedded) atomicExch(slot_busy, 0u);   // chain slot: hand it back
     else if (!task->is_embedded) andes::global_free(task);                     // heap task: it never entered a queue
     else if (slot_busy != nullptr) atomicExch(slot_busy, 0u);
@@ -4184,13 +4184,20 @@ struct FlowTask : public GpuTaskBase {
                 if (!elide_tail) {
                     close_output default_args{};
                     void* slot = nullptr;
-                    if constexpr (chain_ok) slot = this->task_path_ptr->claim_chain_slot(&chain_slot_busy);
+                    bool chain_take = false;
+                    if constexpr (chain_ok) {
+                        // A chain link is a device launch like any inline spawn: it must win a
+                        // slot of the per-round launch budget, else the stage takes the queued path.
+                        chain_take = executor->try_take_inline_launch(round);
+                        if (chain_take) slot = this->task_path_ptr->claim_chain_slot(&chain_slot_busy);
+                    }
                     next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                         default_args, this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
                         &close_dest, slot);
                     // a claimed slot the task did not fit in (it went to the heap) is released now
                     if (slot != nullptr && static_cast<void*>(next) != slot) { atomicExch(chain_slot_busy, 0u); chain_slot_busy = nullptr; }
-                    chained = chain_ok && next != nullptr;
+                    chained = chain_take && next != nullptr;
+                    if (chained) next->inline_slots_held = (uint8_t)(1u + this->inline_slots_held);
                 }
             }
 
@@ -4250,6 +4257,19 @@ struct FlowTask : public GpuTaskBase {
                     __threadfence();
                     typed_chain_continue_kernel<executor_type><<<1, 1, executor->smem_bytes, cudaStreamTailLaunch>>>(
                         next, executor, round, chain_slot_busy);
+#ifdef ANDES_DEBUG
+                    {
+                        // Same check as the process-kernel launch: a dropped device launch
+                        // (pending-launch buffer full, smem over the cap) is otherwise silent.
+                        // Covers the typed launch above too (nothing in between resets it).
+                        const cudaError_t err_after = cudaGetLastError();
+                        if (err_after != cudaSuccess)
+                            printf("CDP launch FAILED: typed stage + chain continuation (TaskIndex=%u, n_tasks=%llu, "
+                                   "blocks=%u, smem=%u, round=%u) -> cudaError=%d (%s)\n",
+                                   (unsigned)TaskIndex, (unsigned long long)n_logical_tasks, capped_blocks,
+                                   executor->smem_bytes, round, (int)err_after, cudaGetErrorString(err_after));
+                    }
+#endif
                     ANDES_STATS_INC(stats_cdp_launches);
                     next = nullptr;
                 }
@@ -6274,6 +6294,7 @@ public:
                                         ctx.current_task->reducer_ptr, ctx.current_task->future_ptr,
                                         ctx.current_task->carry_ptr, ctx.current_task->parent_reducer_ptr, ctx.is_first);
                                     child->n_threads_in_task = total_size;
+                                    child->inline_slots_held = 1;   // took an inline-launch budget slot
                                     __threadfence();
                                     using exec_t = std::remove_reference_t<decltype(*ctx.executor)>;
                                     uint32_t bs = child->block_size;
@@ -6352,6 +6373,7 @@ public:
                         if (embedded_next_task_mem == nullptr && total_size != 0 &&
                             next_task->fast_reduce && ANDES_TASK_DIRECT_DISPATCH(next_task) &&
                             ctx.executor->try_take_inline_launch(ctx.round)) {
+                            next_task->inline_slots_held = 1;   // took an inline-launch budget slot
                             using exec_t = std::remove_reference_t<decltype(*ctx.executor)>;
                             uint32_t bs = next_task->block_size;
                             uint32_t tpb = exec_t::ExecutorBlockSize / bs;
@@ -7846,9 +7868,16 @@ public:
                     // or a metadata-free close (ANDES_CLOSE_ELIDE_META): statically
                     // filter-free with one spawning task, so logical task 0 is the
                     // first surviving task and forwards.
+                    // Null metadata alone does NOT mean "no consumer": an elided close
+                    // whose continuation is the terminal passthrough must still deliver
+                    // to the flow's future / parent reducer / carry. Drop only when
+                    // none exists (the close_has_no_consumer case of BUILD_METADATA).
                     using TPc = std::remove_reference_t<TaskPathType>;
-                    if constexpr (!next_is_terminal_passthrough && TaskIndex + 1 < TPc::task_count) {
-                        if (ctx.my_tid == 0 && ctx.block_id == 0) {
+                    if constexpr (TaskIndex + 1 < TPc::task_count) {
+                        const bool has_consumer = !next_is_terminal_passthrough ||
+                            this->future_ptr != nullptr || this->parent_reducer_ptr != nullptr ||
+                            this->carry_ptr != nullptr;
+                        if (has_consumer && ctx.my_tid == 0 && ctx.block_id == 0) {
                             auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                                 current_args, this->reducer_ptr, this->future_ptr, this->carry_ptr,
                                 this->parent_reducer_ptr, ctx.is_first);

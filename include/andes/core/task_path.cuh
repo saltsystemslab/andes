@@ -466,7 +466,12 @@ public:
         // traces the shared origin through the runtime cursor. ALL block threads
         // must call it together; do NOT mix with allocate() (shared header cursor).
         // See LightCtx::smem_alloc_block.
+        // Dep keeps the check (and its use of FlowTaskType) out of the class
+        // until smem_alloc_block is actually called: TaskPathContext is also
+        // instantiated with non-task types during flow type deduction.
+        template<bool Dep = true>
         __device__ void* smem_alloc_block(uint32_t n_bytes) {
+            static_assert(!Dep || FlowTaskType::block_size > 1, "ctx.smem_alloc_block() is block-cooperative (every thread of a .block<N>() task calls it together); a block-size-1 task has no block to cooperate with. Use ctx.allocate() (per-task) instead, or give the stage a .block<N>() with N > 1.");
             extern __shared__ uint32_t __andes_dyn_smem[];
             uint32_t adj = shared_allocator.round_bytes_up(n_bytes);
             if (threadIdx.x == 0) {

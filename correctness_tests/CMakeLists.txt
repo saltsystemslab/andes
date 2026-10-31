@@ -582,3 +582,29 @@ add_dependencies(all_tests
     lambda_diagnostics_tests
     lambda_coverage_tests
 )
+# ── Compile-time contract tests ─────────────────────────────────────────────
+# Each case is an EXCLUDE_FROM_ALL object target compiled only by its CTest.
+# A negative case passes when the build output contains the expected
+# static_assert text; the control case (same source, valid usage) must build.
+# Run with:  ctest -L compile_fail
+function(AndesCompileContractTest NAME SRC CASE EXPECT_REGEX)
+    add_library(${NAME} OBJECT EXCLUDE_FROM_ALL ${SRC})
+    target_compile_definitions(${NAME} PRIVATE ANDES_CF_CASE=${CASE})
+    target_compile_options(${NAME} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_libraries(${NAME} PRIVATE andes)
+    set_target_properties(${NAME} PROPERTIES
+        CUDA_ARCHITECTURES ${GTEST_GPU_ARCHS}
+        CUDA_SEPARABLE_COMPILATION ON)
+    add_test(NAME ${NAME}
+             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${NAME})
+    if(EXPECT_REGEX)
+        set_tests_properties(${NAME} PROPERTIES PASS_REGULAR_EXPRESSION "${EXPECT_REGEX}")
+    endif()
+    set_tests_properties(${NAME} PROPERTIES LABELS compile_fail)
+endfunction()
+
+set(_cf_dir "${CMAKE_CURRENT_SOURCE_DIR}/compile_fail")
+set(_cf_alloc_block_msg "smem_alloc_block\\(\\) is block-cooperative")
+AndesCompileContractTest(cf_smem_alloc_block_control "${_cf_dir}/smem_alloc_block_bs1.cu" 0 "")
+AndesCompileContractTest(cf_smem_alloc_block_bs1_generic "${_cf_dir}/smem_alloc_block_bs1.cu" 1 "${_cf_alloc_block_msg}")
+AndesCompileContractTest(cf_smem_alloc_block_bs1_typed "${_cf_dir}/smem_alloc_block_bs1.cu" 2 "${_cf_alloc_block_msg}")

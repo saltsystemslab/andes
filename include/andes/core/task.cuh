@@ -1017,7 +1017,9 @@ struct LightCtx {
     // __syncthreads broadcast); do NOT mix with allocate() (they share the header
     // cursor). Valid on the base allocator (base_off == 0). Prefer smem_scratch()
     // when a single region for the whole block suffices (fewer syncs).
+    template<uint32_t B = BS>
     __device__ void* smem_alloc_block(uint32_t n_bytes) {
+        static_assert(B > 1, "ctx.smem_alloc_block() is block-cooperative (every thread of a .block<N>() task calls it together); a block-size-1 task has no block to cooperate with. Use ctx.allocate() (per-task) instead, or give the stage a .block<N>() with N > 1.");
         extern __shared__ uint32_t __andes_dyn_smem[];
         uint32_t adj = alloc.round_bytes_up(n_bytes);
         if (threadIdx.x == 0) {

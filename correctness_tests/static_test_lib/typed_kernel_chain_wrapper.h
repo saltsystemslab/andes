@@ -32,7 +32,7 @@ void test_typed_kernel_smem_alloc_block_close(int* result);
 // executor default (override drives launch reservation + allocator capacity).
 void test_typed_kernel_transform_close_smem0(int* result);
 void test_typed_kernel_smem_scratch_close_declared(int* result);
-// ANDES_STAGE_CHAIN stress: a 16-stage typed chain, and 256 concurrent 8-stage chains.
+// ANDES_STAGE_CHAIN stress: a 24-stage typed chain, and 256 concurrent 8-stage chains.
 void test_typed_kernel_long_stage_chain(int* result);
 void test_typed_kernel_many_concurrent_chains(int* result);
 void test_typed_kernel_many_concurrent_single_stage(int* result);

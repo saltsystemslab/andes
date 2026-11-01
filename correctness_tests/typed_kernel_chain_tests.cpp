@@ -102,7 +102,7 @@ TEST_F(TypedKernelChainTests, SmemScratchCloseDeclared) {
 TEST_F(TypedKernelChainTests, LongStageChain) {
     int result = 0;
     test_typed_kernel_long_stage_chain(&result);
-    EXPECT_EQ(result, 1) << "16-stage typed chain must yield start + 16";
+    EXPECT_EQ(result, 1) << "24-stage typed chain must yield start + 24";
 }
 
 // 256 concurrent 8-stage chains: chain links take per-round inline-launch budget

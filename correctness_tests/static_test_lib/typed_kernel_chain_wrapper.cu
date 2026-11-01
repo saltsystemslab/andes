@@ -576,15 +576,14 @@ extern "C" void test_typed_kernel_long_stage_chain(int* result) {
     ensure_allocator_typed_kernel();
     *result = 0;
     TestExecutor* executor = TestExecutor::builder().max_threads_per_task(1u << 20).build();
-    auto f = flow(executor) TK_CHAIN_8 TK_CHAIN_8 .finalize_with_result();   // 16 stages (24 hits a
-                                                                             // front-end compile-time cliff: 16 = 45 s, 24 > 30 min)
+    auto f = flow(executor) TK_CHAIN_8 TK_CHAIN_8 TK_CHAIN_8 .finalize_with_result();   // 24 stages
     const uint64_t start = 1000;
     auto h = f.submit(start);
     executor->launch_tasks();
     cudaDeviceSynchronize();
     const uint64_t got = h.get();
-    if (got == start + 16) *result = 1;
-    else printf("long stage chain: got %llu, expected %llu\n", (unsigned long long)got, (unsigned long long)(start + 16));
+    if (got == start + 24) *result = 1;
+    else printf("long stage chain: got %llu, expected %llu\n", (unsigned long long)got, (unsigned long long)(start + 24));
     TestExecutor::free_on_device(executor);
 }
 

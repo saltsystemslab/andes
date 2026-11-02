@@ -515,10 +515,285 @@ __global__ void wave_kernel(
     }
 }
 
+// ============================================================================
+// Multi-function waves: run waves of several functions in a scheduled order.
+//
+//   flow.wave(A, a_sel, B, b_sel, ...)              // fixed cycle A -> B -> ...
+//   flow.wave(wave_phases(A, B, ...), schedule)     // schedule picks each phase
+//
+// a_sel(args&...) -> uint32_t: the next A phase's thread count (0 = stop), run
+// when the cycle reaches A. schedule(args&...) -> WaveStep{fn, n}: which function
+// runs next and with how many threads (n == 0 = stop). Wrap a selector or the
+// schedule in wave_sync(...) when it reads what the previous phase wrote.
+//
+// Kernels: every function compiles to its own wave_phase_kernel<I> -- the grid
+// loop and that functor only (its own registers; no selector or dispatch code).
+// All choosing happens in wave_multi_issuer, a one-warp kernel that evaluates the
+// schedule for a batch (WAVE_BATCH phases for a data-independent schedule, 1 for
+// wave_sync), issues the phases onto the tail-launch stream -- one uniform
+// cudaLaunchDeviceV2 per lane, so mixed functions keep lane (= schedule) order --
+// then queues itself (or the finish kernel) behind them. For a cycle the order is
+// fixed at compile time; only the issuer computes cursor % L. Each phase starts
+// after the previous phase's grid completes, so a phase (or a sync schedule)
+// sees everything the previous phase wrote.
+// ============================================================================
+struct WaveStep { uint32_t fn; uint32_t n; };
+
+template<typename... Fs>
+struct WavePhases {
+    CudaTuple<Fs...> fns;
+    static constexpr uint32_t count = (uint32_t)sizeof...(Fs);
+    // Type-tracing stub only (a wave forwards its arguments unchanged); the
+    // phases themselves run through wave_phase_kernel<I>.
+    template<typename Ctx, typename... A>
+    __device__ CudaTuple<> operator()(Ctx&, A...) const { return CudaTuple<>(); }
+};
+template<typename... Fs>
+__host__ __device__ WavePhases<Fs...> wave_phases(Fs... fs) {
+    static_assert(sizeof...(Fs) >= 1, "wave_phases needs at least one function");
+    return WavePhases<Fs...>{CudaTuple<Fs...>(fs...)};
+}
+
+/// Fixed cyclic schedule: function i runs when cursor % L == i; its selector
+/// (sels.get<i>) returns the phase's thread count, 0 = stop.
+template<typename... Sels>
+struct WaveCycle { CudaTuple<Sels...> sels; };
+
+template<typename T> struct is_wave_phases : std::false_type {};
+template<typename... Fs> struct is_wave_phases<WavePhases<Fs...>> : std::true_type {};
+template<typename T> struct is_wave_cycle : std::false_type {};
+template<typename... S> struct is_wave_cycle<WaveCycle<S...>> : std::true_type {};
+
+/// A schedule is data-dependent (chained, one phase per batch) when it -- or, for
+/// a cycle, any of its selectors -- is wrapped in wave_sync().
+template<typename S> struct wave_schedule_is_sync : is_wave_sync<S> {};
+template<typename... S> struct wave_schedule_is_sync<WaveCycle<S...>>
+    : std::bool_constant<(is_wave_sync<S>::value || ...)> {};
+
+template<typename Phases, typename Sched, typename AP>
+struct MultiWaveControl : WaveControlBlock<AP> {
+    using phases_type = Phases;
+    using sched_type  = Sched;
+    using args_type   = AP;
+    Phases   phases;
+    Sched    sched;
+    uint32_t cursor;                      // cycle position (WaveCycle only)
+    uint32_t sched_fn[WAVE_BATCH];
+    __device__ MultiWaveControl(Phases p, Sched s) : WaveControlBlock<AP>(), phases(p), sched(s), cursor(0) {}
+};
+
+/// Kernel parameters of phase I: the functor travels by value (parameter space),
+/// like any kernel argument; nothing is read from the control block.
+template<typename AP, typename F>
+struct WavePhaseParams {
+    AP       args;
+    uint32_t n;
+    uint32_t smem_bytes;
+    F        func;
+};
+
+template<size_t I, typename Ctrl>
+using wave_phase_fn_t = std::decay_t<decltype(std::declval<typename Ctrl::phases_type&>().fns.template get<I>())>;
+
+template<size_t I, typename Ctrl, uint32_t BlockSize>
+__global__ void wave_phase_kernel(WavePhaseParams<typename Ctrl::args_type, wave_phase_fn_t<I, Ctrl>> p) {
+    ANDES_FPROF_SPAN(C_WAVE);
+    using AP = typename Ctrl::args_type;
+    extern __shared__ uint32_t smem[];
+    auto allocator = smem_allocator(&smem[0], p.smem_bytes);
+    constexpr uint32_t bs = BlockSize;
+    const uint32_t tasks_per_block = blockDim.x / bs;
+    const uint32_t block_rank = threadIdx.x % bs;
+    const uint32_t local_task = threadIdx.x / bs;
+    auto func = p.func;
+    WaveContext<BlockSize, AP> ctx{allocator, 0, block_rank, true};
+    for (uint64_t base = blockIdx.x * tasks_per_block; base < p.n; base += gridDim.x * tasks_per_block) {
+        const uint64_t lt = base + local_task;
+        if (lt < p.n && local_task < tasks_per_block) {
+            ctx.my_tid = lt;
+            ctx.filter_passed = true;
+            p.args.apply_with_context(func, ctx);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) allocator.reset();
+        __syncthreads();
+    }
+}
+
+/// Next schedule step. Cycle: function cursor % L (selector chosen by a
+/// compile-time unrolled compare chain). Otherwise the user schedule returns it.
+template<typename Ctrl>
+__device__ WaveStep wave_multi_next(Ctrl* control, typename Ctrl::args_type& args) {
+    using Sched = typename Ctrl::sched_type;
+    if constexpr (is_wave_cycle<Sched>::value) {
+        constexpr uint32_t L = Ctrl::phases_type::count;
+        const uint32_t fn = control->cursor % L;
+        uint32_t n = 0;
+        [&]<size_t... Is>(std::index_sequence<Is...>) {
+            ((fn == Is ? (n = (uint32_t)args.apply_mut(unwrap_selector(control->sched.sels.template get<Is>())), true) : false) || ...);
+        }(std::make_index_sequence<L>{});
+        control->cursor++;
+        return WaveStep{fn, n};
+    } else {
+        return args.apply_mut(unwrap_selector(control->sched));
+    }
+}
+
+template<typename Ctrl, uint32_t BlockSize, uint32_t ExecBlockSize,
+         typename TaskPathType, typename ExecutorType, size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void wave_multi_finish(Ctrl* control, typename Ctrl::args_type final_args) {
+    wave_finalize<typename Ctrl::args_type, typename Ctrl::phases_type, BlockSize, ExecBlockSize,
+                  TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+        static_cast<WaveControlBlock<typename Ctrl::args_type>*>(control), final_args);
+    control->~Ctrl();
+    andes::global_free(control);
+}
+
+template<typename Ctrl, uint32_t BlockSize, uint32_t ExecBlockSize,
+         typename TaskPathType, typename ExecutorType, size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void wave_multi_issuer(Ctrl* control) {
+    using AP = typename Ctrl::args_type;
+    constexpr uint32_t L = Ctrl::phases_type::count;
+    constexpr int B = wave_schedule_is_sync<typename Ctrl::sched_type>::value ? 1 : WAVE_BATCH;
+    const unsigned FULL = 0xffffffffu;
+    const int lane = threadIdx.x;
+    if (lane >= 32) return;
+    constexpr uint32_t tpb = (ExecBlockSize / BlockSize) ? (ExecBlockSize / BlockSize) : 1u;
+
+    // Lane 0: evaluate the schedule for this batch (sequential, args evolve).
+    int count = 0, terminated = 0;
+    if (lane == 0) {
+        AP a = control->args;
+        int b = 0;
+        for (; b < B; ++b) {
+            const WaveStep st = wave_multi_next(control, a);
+            if (st.n == 0) { terminated = 1; break; }
+            andes_assert(st.fn < L, "wave schedule returned function index ", st.fn, " >= ", L, "\n");
+            control->sched_args[b] = a;
+            control->sched_n[b]    = st.n;
+            control->sched_fn[b]   = st.fn;
+            const uint64_t nb = ((uint64_t)st.n + tpb - 1) / tpb;
+            control->sched_nb[b]   = nb < control->max_blocks ? (uint32_t)nb : control->max_blocks;
+        }
+        control->args = a;          // where the next batch (or the continuation) resumes
+        count = b;
+    }
+    __threadfence_block();
+    count = __shfl_sync(FULL, count, 0);
+    terminated = __shfl_sync(FULL, terminated, 0);
+    __syncwarp(FULL);
+
+    // All lanes: lane t issues phase t through one uniform launch call, so the
+    // tail-launch stream receives the phases in lane (= schedule) order.
+    if (lane < count) {
+        const uint32_t fn = control->sched_fn[lane];
+        void* kfn = nullptr;
+        [&]<size_t... Is>(std::index_sequence<Is...>) {
+            ((fn == Is ? (kfn = (void*)&wave_phase_kernel<Is, Ctrl, BlockSize>, true) : false) || ...);
+        }(std::make_index_sequence<L>{});
+        void* buf = cudaGetParameterBufferV2(kfn, dim3(control->sched_nb[lane]), dim3(ExecBlockSize), control->smem_bytes);
+        [&]<size_t... Is>(std::index_sequence<Is...>) {
+            ((fn == Is ? (new (buf) WavePhaseParams<AP, wave_phase_fn_t<Is, Ctrl>>{
+                              control->sched_args[lane], control->sched_n[lane], control->smem_bytes,
+                              control->phases.fns.template get<Is>()}, true) : false) || ...);
+        }(std::make_index_sequence<L>{});
+        cudaLaunchDeviceV2(buf, cudaStreamTailLaunch);
+    }
+    __syncwarp(FULL);
+
+    // Behind the batch: the next issuer, or -- once the schedule stopped -- the
+    // finish kernel (continuation / future, then frees the control block after
+    // every phase of the last batch has run).
+    if (lane == 0) {
+        if (!terminated)
+            wave_multi_issuer<Ctrl, BlockSize, ExecBlockSize, TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+                <<<1, 32, 0, cudaStreamTailLaunch>>>(control);
+        else
+            wave_multi_finish<Ctrl, BlockSize, ExecBlockSize, TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+                <<<1, 1, 0, cudaStreamTailLaunch>>>(control, control->args);
+    }
+}
+
+template<size_t ContinuationIndex, typename InitialArgsTuple,
+         typename Phases, typename Sched, uint32_t BlockSize,
+         typename TaskPathType, typename ExecutorType, typename... Args>
+__device__ void launch_multi_wave(
+    Phases phases, Sched sched,
+    TaskPathType* task_path, ExecutorType* executor,
+    ArgPack<Args...> initial_args,
+    ReducerMetadataBase* reducer_ptr, void* future_ptr, void* carry_ptr,
+    ReducerMetadataBase* parent_reducer_ptr, uint32_t smem_bytes)
+{
+    using AP = ArgPack<Args...>;
+    using Ctrl = MultiWaveControl<Phases, Sched, AP>;
+    void* mem = andes::global_malloc(sizeof(Ctrl));
+    auto* control = new (mem) Ctrl(phases, sched);
+    control->args = initial_args;
+    control->n_threads = 0;
+    control->blocks_done = 0;
+    control->task_path = task_path;
+    control->executor = executor;
+    control->reducer_ptr = reducer_ptr;
+    control->future_ptr = future_ptr;
+    control->carry_ptr = carry_ptr;
+    control->parent_reducer_ptr = parent_reducer_ptr;
+    control->smem_bytes = smem_bytes;
+    control->max_blocks = executor->max_blocks();
+    control->is_batch_tail = false;
+    __threadfence();
+    wave_multi_issuer<Ctrl, BlockSize, ExecutorType::ExecutorBlockSize, TaskPathType, ExecutorType,
+                      ContinuationIndex, InitialArgsTuple>
+        <<<1, 32, 0, cudaStreamFireAndForget>>>(control);
+}
+
+template<size_t ContinuationIndex, typename InitialArgsTuple,
+         typename Lambda, typename Selector, uint32_t BlockSize,
+         typename TaskPathType, typename ExecutorType, typename... Args>
+__device__ void launch_wave_single(
+    Lambda func, Selector selector,
+    TaskPathType* task_path,
+    ExecutorType* executor,
+    uint32_t n_threads,
+    ArgPack<Args...> initial_args,
+    ReducerMetadataBase* reducer_ptr,
+    void* future_ptr,
+    void* carry_ptr,
+    ReducerMetadataBase* parent_reducer_ptr,
+    uint32_t smem_bytes
+);
+
 template<size_t ContinuationIndex, typename InitialArgsTuple,
          typename Lambda, typename Selector, uint32_t BlockSize,
          typename TaskPathType, typename ExecutorType, typename... Args>
 __device__ void launch_wave(
+    Lambda func, Selector selector,
+    TaskPathType* task_path,
+    ExecutorType* executor,
+    uint32_t n_threads,
+    ArgPack<Args...> initial_args,
+    ReducerMetadataBase* reducer_ptr,
+    void* future_ptr,
+    void* carry_ptr,
+    ReducerMetadataBase* parent_reducer_ptr,
+    uint32_t smem_bytes
+) {
+    if constexpr (is_wave_phases<Lambda>::value) {
+        // The schedule decides every phase, including the first (n_threads unused).
+        (void)n_threads;
+        launch_multi_wave<ContinuationIndex, InitialArgsTuple, Lambda, Selector, BlockSize, TaskPathType, ExecutorType>(
+            func, selector, task_path, executor, initial_args,
+            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes);
+    } else {
+        launch_wave_single<ContinuationIndex, InitialArgsTuple, Lambda, Selector, BlockSize, TaskPathType, ExecutorType>(
+            func, selector, task_path, executor, n_threads, initial_args,
+            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes);
+    }
+}
+
+template<size_t ContinuationIndex, typename InitialArgsTuple,
+         typename Lambda, typename Selector, uint32_t BlockSize,
+         typename TaskPathType, typename ExecutorType, typename... Args>
+__device__ void launch_wave_single(
     Lambda func, Selector selector,
     TaskPathType* task_path,
     ExecutorType* executor,

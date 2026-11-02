@@ -76,6 +76,7 @@ TEST_TARGETS=(
     "autotune_tests"
     "while_loop_tests"
     "wave_in_while_loop_tests"
+    "multi_wave_tests"
     "reducer_tests"
     "lambda_reducer_tests"
     "deterministic_reduce_tests"

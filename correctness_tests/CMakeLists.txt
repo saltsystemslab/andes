@@ -192,6 +192,12 @@ ConfigureTestExecutable(wave_in_while_loop_tests
     ${WRAPPER_DIR}/wave_in_while_loop_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(multi_wave_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/multi_wave_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/multi_wave_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(reducer_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/reducer_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -497,6 +503,7 @@ gtest_discover_tests(subflow_tests)
 gtest_discover_tests(autotune_tests)
 gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(wave_in_while_loop_tests)
+gtest_discover_tests(multi_wave_tests)
 gtest_discover_tests(reducer_tests)
 gtest_discover_tests(lambda_reducer_tests)
 gtest_discover_tests(deterministic_reduce_tests)
@@ -548,6 +555,7 @@ add_dependencies(all_tests
     autotune_tests
     while_loop_tests
     wave_in_while_loop_tests
+    multi_wave_tests
     reducer_tests
     lambda_reducer_tests
     deterministic_reduce_tests

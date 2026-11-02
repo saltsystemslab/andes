@@ -945,6 +945,11 @@ struct frontier_holder {
     __host__ __device__ frontier_holder(Lambda f, CapacityFunctor cf) : lambda(f), capacity_func(cf) {}
 };
 
+// Multi-function wave building blocks (defined in core/wave.cuh).
+template<typename... Fs> struct WavePhases;
+template<typename... Sels> struct WaveCycle;
+template<typename... Fs> __host__ __device__ WavePhases<Fs...> wave_phases(Fs... fs);
+
 // Holder for WAVE — stores the wave functor and a selector functor
 template<typename Lambda, typename Selector, uint32_t BlockSize = 1>
 struct wave_holder {
@@ -3476,6 +3481,30 @@ public:
             auto new_holders = tuple_cat(holders, make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
+    }
+
+    /**
+     * @brief Multi-function wave in a fixed cycle: A -> B -> ... -> A -> B -> ...
+     *
+     * `.wave(A, a_sel, B, b_sel, ...)`: when the cycle reaches a function, its
+     * selector `(Args&...) -> uint32_t` returns that phase's thread count (0 stops
+     * the wave). Each function compiles to its own kernel; the order is fixed at
+     * compile time. Wrap a selector in wave_sync() if it reads what the previous
+     * phase wrote. For a schedule that picks the function each phase, use
+     * `.wave(wave_phases(A, B, ...), schedule)` with `schedule(Args&...) -> WaveStep`.
+     */
+    template<typename F0, typename S0, typename F1, typename S1, typename... Rest>
+    __host__ __device__ auto wave(F0 f0, S0 s0, F1 f1, S1 s1, Rest... rest) {
+        static_assert(sizeof...(Rest) % 2 == 0,
+            "wave(A, a_sel, B, b_sel, ...): functions and selectors come in pairs");
+        auto all = CudaTuple<F0, S0, F1, S1, Rest...>(f0, s0, f1, s1, rest...);
+        constexpr size_t N = (4 + sizeof...(Rest)) / 2;
+        return [&]<size_t... Is>(std::index_sequence<Is...>) {
+            using Cycle = WaveCycle<std::decay_t<decltype(all.template get<2 * Is + 1>())>...>;
+            return this->wave(wave_phases(all.template get<2 * Is>()...),
+                              Cycle{CudaTuple<std::decay_t<decltype(all.template get<2 * Is + 1>())>...>(
+                                  all.template get<2 * Is + 1>()...)});
+        }(std::make_index_sequence<N>{});
     }
 
     /**

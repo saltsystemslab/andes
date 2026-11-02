@@ -537,6 +537,12 @@ __global__ void wave_kernel(
 // after the previous phase's grid completes, so a phase (or a sync schedule)
 // sees everything the previous phase wrote.
 // ============================================================================
+// Route single-function waves with a light/static selector through the
+// multi-function machinery (lean phase kernel, batched issuer). wave_sync waves
+// keep the chained single-function path. 0 restores the old batched path.
+#ifndef ANDES_WAVE_SINGLE_VIA_MULTI
+#define ANDES_WAVE_SINGLE_VIA_MULTI 1
+#endif
 struct WaveStep { uint32_t fn; uint32_t n; };
 
 template<typename... Fs>
@@ -563,6 +569,15 @@ template<typename T> struct is_wave_phases : std::false_type {};
 template<typename... Fs> struct is_wave_phases<WavePhases<Fs...>> : std::true_type {};
 template<typename T> struct is_wave_cycle : std::false_type {};
 template<typename... S> struct is_wave_cycle<WaveCycle<S...>> : std::true_type {};
+
+/// A single-function wave with a light/static selector, routed through the
+/// multi-function machinery: the first phase runs with the launching task's
+/// thread count, then the selector (called after each phase, as on the chained
+/// path) returns the next count. Keeps the single-function semantics exactly.
+template<typename S>
+struct WaveSingleSchedule { S selector; };
+template<typename T> struct is_wave_single_schedule : std::false_type {};
+template<typename S> struct is_wave_single_schedule<WaveSingleSchedule<S>> : std::true_type {};
 
 /// A schedule is data-dependent (chained, one phase per batch) when it -- or, for
 /// a cycle, any of its selectors -- is wrapped in wave_sync().
@@ -634,6 +649,9 @@ __device__ WaveStep wave_multi_next(Ctrl* control, typename Ctrl::args_type& arg
         }(std::make_index_sequence<L>{});
         control->cursor++;
         return WaveStep{fn, n};
+    } else if constexpr (is_wave_single_schedule<Sched>::value) {
+        if (control->cursor++ == 0) return WaveStep{0, control->n_threads};
+        return WaveStep{0, (uint32_t)args.apply_mut(unwrap_selector(control->sched.selector))};
     } else {
         return args.apply_mut(unwrap_selector(control->sched));
     }
@@ -722,14 +740,14 @@ __device__ void launch_multi_wave(
     TaskPathType* task_path, ExecutorType* executor,
     ArgPack<Args...> initial_args,
     ReducerMetadataBase* reducer_ptr, void* future_ptr, void* carry_ptr,
-    ReducerMetadataBase* parent_reducer_ptr, uint32_t smem_bytes)
+    ReducerMetadataBase* parent_reducer_ptr, uint32_t smem_bytes, uint32_t n_threads = 0)
 {
     using AP = ArgPack<Args...>;
     using Ctrl = MultiWaveControl<Phases, Sched, AP>;
     void* mem = andes::global_malloc(sizeof(Ctrl));
     auto* control = new (mem) Ctrl(phases, sched);
     control->args = initial_args;
-    control->n_threads = 0;
+    control->n_threads = n_threads;
     control->blocks_done = 0;
     control->task_path = task_path;
     control->executor = executor;
@@ -783,6 +801,16 @@ __device__ void launch_wave(
         launch_multi_wave<ContinuationIndex, InitialArgsTuple, Lambda, Selector, BlockSize, TaskPathType, ExecutorType>(
             func, selector, task_path, executor, initial_args,
             reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes);
+    } else if constexpr (ANDES_WAVE_SINGLE_VIA_MULTI && !is_wave_sync<Selector>::value) {
+        // Light / static selector: lean phase kernel + batched issuer (the
+        // functor's kernel carries no selector or batch-issue code).
+        // n_threads == 0: the first step is empty, so the wave ends at once and the
+        // continuation receives the args (the chained path would launch an empty grid).
+        launch_multi_wave<ContinuationIndex, InitialArgsTuple, WavePhases<Lambda>, WaveSingleSchedule<Selector>,
+                          BlockSize, TaskPathType, ExecutorType>(
+            WavePhases<Lambda>{CudaTuple<Lambda>(func)}, WaveSingleSchedule<Selector>{selector},
+            task_path, executor, initial_args,
+            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes, n_threads);
     } else {
         launch_wave_single<ContinuationIndex, InitialArgsTuple, Lambda, Selector, BlockSize, TaskPathType, ExecutorType>(
             func, selector, task_path, executor, n_threads, initial_args,

@@ -431,6 +431,7 @@
 #ifndef andes_FLOW_CUH
 #define andes_FLOW_CUH
 
+#include <concepts>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/pack_element.cuh>
 #include <array>
@@ -943,6 +944,11 @@ struct frontier_holder {
 
     __host__ __device__ frontier_holder(Lambda f, CapacityFunctor cf) : lambda(f), capacity_func(cf) {}
 };
+
+// Multi-function wave building blocks (defined in core/wave.cuh).
+template<typename... Fs> struct WavePhases;
+template<typename... Sels> struct WaveCycle;
+template<typename... Fs> __host__ __device__ WavePhases<Fs...> wave_phases(Fs... fs);
 
 // Holder for WAVE — stores the wave functor and a selector functor
 template<typename Lambda, typename Selector, uint32_t BlockSize = 1>
@@ -2199,6 +2205,14 @@ public:
     
     // Executor is required
     __host__ __device__ explicit flow(ExecutorType* exec) : executor(exec) {}
+
+    // From an andes::runtime (anything exposing executor_type + executor()):
+    // flow(rt) == flow(rt.executor()).
+    // Constrained so it never competes with the copy constructor for a
+    // non-const flow lvalue (flow has executor_type too, but no executor()).
+    template<typename R>
+        requires (!is_a_flow_v<R>) && requires(R& r) { { r.executor() } -> std::same_as<ExecutorType*>; }
+    __host__ explicit flow(R& rt) : executor(rt.executor()) {}
     
     // Internal constructor for chaining (preserves executor)
     template<typename... H>
@@ -3470,6 +3484,30 @@ public:
     }
 
     /**
+     * @brief Multi-function wave in a fixed cycle: A -> B -> ... -> A -> B -> ...
+     *
+     * `.wave(A, a_sel, B, b_sel, ...)`: when the cycle reaches a function, its
+     * selector `(Args&...) -> uint32_t` returns that phase's thread count (0 stops
+     * the wave). Each function compiles to its own kernel; the order is fixed at
+     * compile time. Wrap a selector in wave_sync() if it reads what the previous
+     * phase wrote. For a schedule that picks the function each phase, use
+     * `.wave(wave_phases(A, B, ...), schedule)` with `schedule(Args&...) -> WaveStep`.
+     */
+    template<typename F0, typename S0, typename F1, typename S1, typename... Rest>
+    __host__ __device__ auto wave(F0 f0, S0 s0, F1 f1, S1 s1, Rest... rest) {
+        static_assert(sizeof...(Rest) % 2 == 0,
+            "wave(A, a_sel, B, b_sel, ...): functions and selectors come in pairs");
+        auto all = CudaTuple<F0, S0, F1, S1, Rest...>(f0, s0, f1, s1, rest...);
+        constexpr size_t N = (4 + sizeof...(Rest)) / 2;
+        return [&]<size_t... Is>(std::index_sequence<Is...>) {
+            using Cycle = WaveCycle<std::decay_t<decltype(all.template get<2 * Is + 1>())>...>;
+            return this->wave(wave_phases(all.template get<2 * Is>()...),
+                              Cycle{CudaTuple<std::decay_t<decltype(all.template get<2 * Is + 1>())>...>(
+                                  all.template get<2 * Is + 1>()...)});
+        }(std::make_index_sequence<N>{});
+    }
+
+    /**
      * @brief Double-buffered frontier for fan-out patterns (BFS, SSSP, tree traversal).
      *
      * Each round, threads process entries from the current buffer and write new
@@ -3581,6 +3619,11 @@ private:
 
 public:
 };
+
+// flow(rt) for an andes::runtime: deduce the flow's executor type from the runtime.
+template<typename R>
+    requires requires(R& r) { typename R::executor_type; { r.executor() } -> std::same_as<typename R::executor_type*>; }
+flow(R&) -> flow<typename R::executor_type>;
 
 // Helper to calculate fusable group size at compile time
 template<size_t Index, typename... Holders>

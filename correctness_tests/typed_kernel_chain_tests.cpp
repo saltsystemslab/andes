@@ -96,3 +96,28 @@ TEST_F(TypedKernelChainTests, SmemScratchCloseDeclared) {
         << ".smem<8192>() must override a too-small executor default (4096): the "
            "scratch fits and the sink sums to (n/8)*16";
 }
+
+// 24 chained typed stages (tail-launched continuations, chain slots, metadata-free
+// closes): each stage adds 1, so the result proves every stage ran once, in order.
+TEST_F(TypedKernelChainTests, LongStageChain) {
+    int result = 0;
+    test_typed_kernel_long_stage_chain(&result);
+    EXPECT_EQ(result, 1) << "24-stage typed chain must yield start + 24";
+}
+
+// 256 concurrent 8-stage chains: chain links take per-round inline-launch budget
+// slots (the rest fall back to queued rounds); every chain must still finish right.
+TEST_F(TypedKernelChainTests, ManyConcurrentChains) {
+    int result = 0;
+    test_typed_kernel_many_concurrent_chains(&result);
+    EXPECT_EQ(result, 1) << "every one of 256 concurrent chains must yield start + 8";
+}
+
+// 256 concurrent single-stage flows: past the inline budget the close runs from the
+// queue with elided metadata and must still deliver to each flow's result future.
+TEST_F(TypedKernelChainTests, ManyConcurrentSingleStage) {
+    int result = 0;
+    test_typed_kernel_many_concurrent_single_stage(&result);
+    EXPECT_EQ(result, 1) << "every one of 256 concurrent single-stage flows must yield start + 1";
+}
+

@@ -4,36 +4,34 @@ Understanding how Andes executes flows on the GPU.
 
 ## Executor
 
-The executor manages task queues and launches GPU kernels. The simplest way to stand one up is `scoped_runtime` paired with `Executor::builder()`:
+The executor manages task queues and launches GPU kernels. `andes::runtime` builds it together with the Gallatin allocator, from one device-memory budget:
 
 ```cpp
-using TestExecutor = Executor<>;                 // defaults to GpuTaskBase*
-
-andes::scoped_runtime rt(8ULL << 30);            // 8 GB Gallatin pool
-TestExecutor* executor = TestExecutor::builder().build();
+andes::runtime rt;                               // Executor<> + allocator, budget auto-sized to the GPU
+auto* executor = rt.executor();                  // device-resident Executor<>*, if you need the pointer
 // rt frees the executor and the pool on scope exit.
 ```
 
-Override sizing through the builder when you need custom queue or pool dimensions:
+Override sizing through `runtime_config` when you need custom queue or pool dimensions or a fixed budget:
 
 ```cpp
-TestExecutor* executor = TestExecutor::builder()
+andes::runtime rt(andes::runtime_config{}
+    .memory(16ULL << 30)                         // executor + allocator, total
     .max_threads_per_task(128)
     .tasks_per_queue(100)
-    .pool_capacity(640)
-    .build();
+    .pool_capacity(640));
 ```
 
-Build as many executors as you want inside one `scoped_runtime`; the scope frees them in reverse-construction order before tearing down the Gallatin pool.
+For a different executor type use `andes::basic_runtime<Executor<GpuTaskBase*, 256>>`. Extra executors come from `rt.make_executor<E>(cfg)`; their memory is taken from the GPU's remaining free memory (outside the budget), and the runtime frees them in reverse-construction order before tearing down the Gallatin pool.
 
 ### Task Submission
 
-Tasks are submitted to the executor; `launch_tasks()` then runs them to completion:
+Tasks are submitted to the executor; `rt.launch_tasks()` then runs them to completion:
 
 ```cpp
 auto finalized = my_flow.finalize();
 finalized.submit(input_data);
-executor->launch_tasks();   // host-blocking; returns when the GPU is idle
+rt.launch_tasks();   // host-blocking; returns when the GPU is idle
 ```
 
 ## Parallelism
@@ -43,7 +41,7 @@ executor->launch_tasks();   // host-blocking; returns when the GPU is idle
 Control threads per block:
 
 ```cpp
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(MyOp{})
     .block<256>();  // 256 threads per block
 ```
@@ -66,7 +64,7 @@ struct TileOp {
     }
 };
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(TileOp{})
     .block<256>();  // run the transform with 256 threads/block; TileOp
                     // partitions that into 256/32 = 8 tiles per block
@@ -76,7 +74,7 @@ auto flow1 = flow(executor)
 
 ### Global Allocator
 
-Andes uses Gallatin for device-side allocation. `scoped_runtime(pool_bytes)` boots it for you; pass a larger or smaller value if your workload needs different sizing.
+Andes uses Gallatin for device-side allocation. `andes::runtime` boots it after the executor and gives it the rest of the budget; set `.memory(bytes)` for the total, or `.allocator_memory(bytes)` to size only the pool. A budget too small for the executor plus the allocator's minimum throws `std::runtime_error`.
 
 ### Automatic Cleanup
 

@@ -7,25 +7,18 @@
  * Run:
  *   ./build/examples/lambda_pipeline
  */
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/operations/lambda_reducer.cuh>
-#include <andes/utils/scoped_runtime.cuh>
+#include <andes/andes.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using Exec = Executor<>;
 
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);   // RAII: frees on scope exit
-    Exec* exec = Exec::builder()
+    andes::runtime rt(andes::runtime_config{}   // RAII: frees on scope exit
         .max_threads_per_task(128)
         .tasks_per_queue(1000)
-        .pool_capacity(6400)
-        .build();
+        .pool_capacity(6400));
 
-    auto handle = flow(exec)
+    auto handle = flow(rt)
         .for_each ([] __device__ (auto& ctx, int n)        { return DIMS<1>(n); })
         .transform([] __device__ (auto& ctx, int /*seed*/)
                    -> CudaTuple<int> {
@@ -37,7 +30,7 @@ int main() {
         .finalize_with_result()
         .submit(100);
 
-    exec->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
 
     int sum = handle.get();

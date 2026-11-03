@@ -62,8 +62,29 @@ __host__ inline uint64_t autosize_pool_bytes() {
     return target;
 }
 
+/// Tag for scoped_runtime's deferred-allocator constructor (used by
+/// andes::runtime, which builds its executor before sizing the allocator).
+struct defer_allocator_t { explicit defer_allocator_t() = default; };
+inline constexpr defer_allocator_t defer_allocator{};
+
 class scoped_runtime {
 public:
+    /// Open the scope without initializing the allocator yet; call
+    /// init_allocator() before any flow runs. Executors built in between are
+    /// registered with the scope and may be built before the allocator exists
+    /// (their construction makes no device-allocator calls).
+    __host__ explicit scoped_runtime(defer_allocator_t) : deferred_(true) { active_ = this; }
+
+    /// Initialize the allocator of a scope opened with defer_allocator.
+    __host__ void init_allocator(uint64_t pool_bytes, uint64_t seed = 42, bool print_info = false) {
+        init_global_allocator(pool_bytes, seed, print_info);
+        deferred_ = false;
+    }
+
+    /// True while the active scope has deferred its allocator (an executor may be
+    /// built now and the allocator initialized right after).
+    __host__ static bool allocator_deferred() { return active_ != nullptr && active_->deferred_; }
+
     /// Initialize the global Gallatin allocator with a `pool_bytes` device pool.
     /// @param pool_bytes  Bytes to reserve in the device pool. Defaults to a
     ///                    value auto-sized to the GPU's free memory via
@@ -89,7 +110,7 @@ public:
             executors_.pop_back();
         }
         if (active_ == this) active_ = nullptr;
-        free_global_allocator();
+        if (!deferred_) free_global_allocator();
     }
 
     // Non-copyable, non-movable: only one runtime can hold the singleton.
@@ -117,6 +138,7 @@ private:
         void (*free_fn)(void*);
     };
     std::vector<registration> executors_;
+    bool deferred_ = false;   // allocator not (yet) initialized by this scope
 
     static inline scoped_runtime* active_ = nullptr;
 };

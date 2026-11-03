@@ -192,6 +192,12 @@ ConfigureTestExecutable(wave_in_while_loop_tests
     ${WRAPPER_DIR}/wave_in_while_loop_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(multi_wave_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/multi_wave_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/multi_wave_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(reducer_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/reducer_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -284,6 +290,13 @@ ConfigureTestExecutable(close_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/close_wrapper.cu
+    ${GALLATIN_SRC})
+
+# andes::runtime: executor + allocator from one memory budget, flow(rt).
+ConfigureTestExecutable(runtime_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/runtime_wrapper.cu
     ${GALLATIN_SRC})
 
 ConfigureTestExecutable(typed_kernel_chain_tests
@@ -490,6 +503,7 @@ gtest_discover_tests(subflow_tests)
 gtest_discover_tests(autotune_tests)
 gtest_discover_tests(while_loop_tests)
 gtest_discover_tests(wave_in_while_loop_tests)
+gtest_discover_tests(multi_wave_tests)
 gtest_discover_tests(reducer_tests)
 gtest_discover_tests(lambda_reducer_tests)
 gtest_discover_tests(deterministic_reduce_tests)
@@ -502,6 +516,7 @@ gtest_discover_tests(deterministic_aggregate_perf_tests)
 gtest_discover_tests(agg_phase3_unit_tests)
 gtest_discover_tests(agg_tree_node_unit_tests)
 gtest_discover_tests(close_tests)
+gtest_discover_tests(runtime_tests)
 gtest_discover_tests(load_tests)
 gtest_discover_tests(local_vector_tests)
 gtest_discover_tests(recurse_tests)
@@ -540,6 +555,7 @@ add_dependencies(all_tests
     autotune_tests
     while_loop_tests
     wave_in_while_loop_tests
+    multi_wave_tests
     reducer_tests
     lambda_reducer_tests
     deterministic_reduce_tests
@@ -554,6 +570,7 @@ add_dependencies(all_tests
     typed_kernel_chain_tests
     scan_sort_tests
     close_tests
+    runtime_tests
     load_tests
     local_vector_tests
     recurse_tests
@@ -573,3 +590,29 @@ add_dependencies(all_tests
     lambda_diagnostics_tests
     lambda_coverage_tests
 )
+# ── Compile-time contract tests ─────────────────────────────────────────────
+# Each case is an EXCLUDE_FROM_ALL object target compiled only by its CTest.
+# A negative case passes when the build output contains the expected
+# static_assert text; the control case (same source, valid usage) must build.
+# Run with:  ctest -L compile_fail
+function(AndesCompileContractTest NAME SRC CASE EXPECT_REGEX)
+    add_library(${NAME} OBJECT EXCLUDE_FROM_ALL ${SRC})
+    target_compile_definitions(${NAME} PRIVATE ANDES_CF_CASE=${CASE})
+    target_compile_options(${NAME} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_libraries(${NAME} PRIVATE andes)
+    set_target_properties(${NAME} PROPERTIES
+        CUDA_ARCHITECTURES ${GTEST_GPU_ARCHS}
+        CUDA_SEPARABLE_COMPILATION ON)
+    add_test(NAME ${NAME}
+             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${NAME})
+    if(EXPECT_REGEX)
+        set_tests_properties(${NAME} PROPERTIES PASS_REGULAR_EXPRESSION "${EXPECT_REGEX}")
+    endif()
+    set_tests_properties(${NAME} PROPERTIES LABELS compile_fail)
+endfunction()
+
+set(_cf_dir "${CMAKE_CURRENT_SOURCE_DIR}/compile_fail")
+set(_cf_alloc_block_msg "smem_alloc_block\\(\\) is block-cooperative")
+AndesCompileContractTest(cf_smem_alloc_block_control "${_cf_dir}/smem_alloc_block_bs1.cu" 0 "")
+AndesCompileContractTest(cf_smem_alloc_block_bs1_generic "${_cf_dir}/smem_alloc_block_bs1.cu" 1 "${_cf_alloc_block_msg}")
+AndesCompileContractTest(cf_smem_alloc_block_bs1_typed "${_cf_dir}/smem_alloc_block_bs1.cu" 2 "${_cf_alloc_block_msg}")

@@ -76,10 +76,12 @@ TEST_TARGETS=(
     "autotune_tests"
     "while_loop_tests"
     "wave_in_while_loop_tests"
+    "multi_wave_tests"
     "reducer_tests"
     "lambda_reducer_tests"
     "deterministic_reduce_tests"
     "close_tests"
+    "runtime_tests"
     "load_tests"
     "local_vector_tests"
     "carry_readd_tests"
@@ -253,6 +255,20 @@ for test in "${TESTS[@]}"; do
         FAILED_TESTS+=("$test (missing binary — not built)")
     fi
 done
+
+# Compile-time contract tests (static_asserts that must fire). Compile-only, so
+# they are skipped under compute-sanitizer.
+if [ "$USE_SANITIZER" != true ]; then
+    echo "========================================" | tee -a "$RESULTS_FILE"
+    echo "Running compile-time contract tests (ctest -L compile_fail)" | tee -a "$RESULTS_FILE"
+    TOTAL=$((TOTAL + 1))
+    if ctest -L compile_fail --output-on-failure 2>&1 | tee -a "$RESULTS_FILE"; [ "${PIPESTATUS[0]}" -eq 0 ]; then
+        PASSED=$((PASSED + 1))
+    else
+        FAILED=$((FAILED + 1))
+        FAILED_TESTS+=("compile_fail (ctest -L compile_fail)")
+    fi
+fi
 
 # Summary
 echo "========================================" | tee -a "$RESULTS_FILE"

@@ -26,7 +26,6 @@
 #include <vector>
 
 using namespace andes;
-using Exec = andes::Executor<andes::GpuTaskBase*>;
 
 struct GolConfig {
     int W, H;
@@ -139,7 +138,6 @@ int main(int argc, char** argv) {
 
     mkdir(out_dir, 0755);
 
-    andes::scoped_runtime rt(8ULL << 30);
     cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
 
     size_t bytes = (size_t)n_gens * W * H;
@@ -152,13 +150,12 @@ int main(int argc, char** argv) {
     uint32_t n_cells = (uint32_t)((uint64_t)W * H);
     uint32_t mtt = 1u; while (mtt < n_cells) mtt <<= 1;
 
-    auto* executor = Exec::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(mtt)
         .tasks_per_queue(1024)
-        .pool_capacity(16 * 1024)
-        .build();
+        .pool_capacity(16 * 1024));
 
-    auto main_flow = flow(executor)
+    auto main_flow = flow(rt)
         .wave(WaveBody{cfg}, wave_sync(WaveSelector{n_cells, n_gens}));
 
     printf("Game of Life: %dx%d, %d generations (%.1f MB managed)\n",
@@ -166,7 +163,7 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::high_resolution_clock::now();
     main_flow.finalize().submit(-1);   // sentinel — selector advances to gen 0
-    executor->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     auto t1 = std::chrono::high_resolution_clock::now();
     cudaError_t err = cudaGetLastError();

@@ -9,7 +9,7 @@ Andes' API for building device-side task flows on the GPU.
 The main entry point for building flows:
 
 ```cpp
-auto my_flow = flow(executor)
+auto my_flow = flow(rt)        // same as flow(rt.executor())
     .transform(...)
     .filter(...)
     .reduce(...);
@@ -17,19 +17,45 @@ auto my_flow = flow(executor)
 
 See [Flow Operators](operators.md) for all available operations.
 
-### Executor
+### Runtime and Executor
 
-Manages task queues and GPU execution. The recommended boot pattern is `scoped_runtime` paired with `Executor::builder()`; the scope owns both the Gallatin allocator and every executor built inside it:
+`andes::runtime` (`<andes/core/runtime.cuh>`, included by `<andes/andes.cuh>`) is the recommended entry point. It builds the executor (task pool + queues) and the Gallatin device allocator from one memory budget:
 
 ```cpp
-using TestExecutor = Executor<>;            // defaults to GpuTaskBase*
+andes::runtime rt;                          // budget auto-sized to the GPU's free memory
 
-andes::scoped_runtime rt(8ULL << 30);       // 8 GB Gallatin pool
-TestExecutor* executor = TestExecutor::builder().build();
-// rt's destructor frees the executor first, then the pool.
+// or, configured (one runtime per process):
+andes::runtime rt(andes::runtime_config{}
+    .memory(16ULL << 30)                    // total budget: executor + allocator
+    .max_threads_per_task(1u << 20));
+// The destructor frees the executor first, then the allocator.
 ```
 
-Tune queue count, pool sizing, and shared-memory budget through builder methods (`.max_threads_per_task(...)`, `.tasks_per_queue(...)`, `.pool_capacity(...)`, `.smem_bytes(...)`). See [Quick Start](../getting-started/quickstart.md).
+The executor is built first and its footprint measured; the allocator gets the rest of the budget. A budget too small for both throws `std::runtime_error`.
+
+| Member / setting | Meaning |
+|---|---|
+| `runtime_config::memory(bytes)` | Total device budget for executor + allocator (default: auto-size) |
+| `runtime_config::allocator_memory(bytes)` | Size only the allocator pool, exactly; the executor comes on top |
+| `.max_threads_per_task()` `.tasks_per_queue()` `.pool_capacity()` / `.pool_blocks()` `.slots_per_block()` `.smem_bytes()` | Executor sizing (unset = builder defaults) |
+| `.seed()` `.print_info()` | Allocator seed; print the executor/allocator split |
+| `rt.executor()` | The device-resident `Executor*` |
+| `rt.launch_tasks()` | Run every submitted flow to completion |
+| `rt.make_executor<E>(cfg)` | Extra executor, freed with the runtime (memory outside the budget) |
+| `rt.executor_bytes()` / `rt.allocator_bytes()` | Bytes taken by the executor / given to the allocator |
+| `andes::basic_runtime<ExecT>` | Same, for another executor type, e.g. `Executor<GpuTaskBase*, 256>` |
+
+See [Quick Start](../getting-started/quickstart.md).
+
+#### Lower-level setup
+
+The pieces `andes::runtime` is built from still work, for tests or for several executors with independent sizing. `scoped_runtime` boots the allocator and owns every executor built inside its scope; `Executor::builder()` builds an executor; `init_global_allocator()` / `free_global_allocator()` manage the allocator by hand. With these, size the allocator so it leaves room for the executors:
+
+```cpp
+andes::scoped_runtime rt(8ULL << 30);       // 8 GB Gallatin pool
+auto* executor = Executor<>::builder().max_threads_per_task(128).build();
+// rt's destructor frees the executor first, then the pool.
+```
 
 ### CudaTuple
 
@@ -62,7 +88,7 @@ See [Flow Operators](operators.md) for the full list and signatures.
 - `finalize()` - Prepare flow for execution
 - `finalize_with_result()` - Prepare with result retrieval
 - `submit()` - Enqueue task with input
-- `launch_tasks()` - Execute queued tasks
+- `rt.launch_tasks()` - Execute queued tasks
 
 ### Configuration
 
@@ -76,7 +102,7 @@ See [Flow Operators](operators.md) for the full list and signatures.
 Andes automatically deduces types through the flow chain:
 
 ```cpp
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(IntToFloat{})   // int -> float
     .transform(FloatToDouble{}) // float -> double
     .transform(DoubleToInt{});  // double -> int
@@ -95,7 +121,7 @@ struct TakesInt {
     }
 };
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(ReturnsFloat{})  // Returns float
     .transform(TakesInt{});     // ERROR: expects int
 ```
@@ -108,7 +134,7 @@ All flow operations execute on device memory:
 
 ```cpp
 // Data stays on device throughout flow
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(Op1{})  // Device
     .transform(Op2{})  // Device
     .transform(Op3{}); // Device
@@ -122,7 +148,7 @@ Explicit transfer when needed:
 int* host_result;
 cudaMallocHost(&host_result, sizeof(int));
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(Process{})
     .transform(CopyToHost{host_result});  // Explicit copy
 ```

@@ -5,7 +5,6 @@
 // the AOT side and each JIT-compiled variant.
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 struct GenRange2 {
@@ -27,20 +26,21 @@ struct SumReducer {
     __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 #ifndef ANDES_AUTOTUNE_VARIANT
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    andes::init_global_allocator(8ULL << 30, /*seed=*/42, /*print_info=*/false);
-    ExecutorT* exec = ExecutorT::generate_on_device(10, 1000, 100, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 9)
+        .tasks_per_queue(1000)
+        .pool_blocks(100)
+        .slots_per_block(64));
 
     const int n_in = 5;
     const int m_in = 3;
     const int expected = 10 * (n_in + m_in);   // = 80
 
-    auto f = andes::flow(exec)
+    auto f = andes::flow(rt)
         .for_each(GenRange2{})
         .transform(AddTwo{}).block_range<1, 16>()
         .reduce(andes::ReducerWrapper<SumReducer>{})
@@ -54,7 +54,6 @@ int main() {
                 winner, expected,
                 winner == expected ? "PASS" : "FAIL");
 
-    ExecutorT::free_on_device(exec);
     return winner == expected ? 0 : 1;
 }
 #endif

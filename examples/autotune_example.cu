@@ -21,15 +21,10 @@
  * For runtime autotune, see the submit_autotune_* family of examples — call
  * `.submit_autotune(args...)` on the finalized flow.
  */
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/utils/scoped_runtime.cuh>
-#include <andes/operations/reducer_wrapper.cuh>
+#include <andes/andes.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 static constexpr int N = 1'000'000;
 
@@ -83,16 +78,14 @@ struct SumReducer {
 };
 
 int main() {
-    andes::scoped_runtime rt(16ULL << 30);
-
-    TestExecutor* executor = TestExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}
+        .allocator_memory(16ULL << 30)
         .max_threads_per_task(1u << 31)
         .tasks_per_queue(10000000)
         .pool_blocks(100000)
-        .slots_per_block(1024)
-        .build();
+        .slots_per_block(1024));
 
-    auto pipeline = flow(executor)
+    auto pipeline = flow(rt)
         .for_each(SpawnN{})                                          // step 0
         .transform(op(HeavyHash{}).block_range<1, 16>())            // step 1: tunable
         .filter(KeepLarge{}).block_range<1, 16>()                                    // step 2: fuses with step 1
@@ -103,7 +96,7 @@ int main() {
 
     // Warm up
         auto h = finalized.submit(0);
-        executor->launch_tasks();
+        rt.launch_tasks();
         #ifndef ANDES_AUTOTUNE
         h.get();
         #endif

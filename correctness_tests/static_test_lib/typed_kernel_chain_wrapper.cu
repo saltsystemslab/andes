@@ -556,3 +556,86 @@ extern "C" void test_typed_kernel_smem_scratch_close_declared(int* result) {
     cudaFree(dim); cudaFree(sink); cudaFree(d_qc);
     TestExecutor::free_on_device(executor);
 }
+
+// ---------------------------------------------------------------------------
+// ANDES_STAGE_CHAIN stress: long chains of typed for_each -> transform -> close
+// stages (each link is a tail-launched continuation) and many chains at once
+// (each link must win a per-round inline-launch budget slot, else it takes the
+// queued path). Every stage adds 1 and spawns that many tasks, so the final
+// value proves each stage ran exactly once, in order.
+// ---------------------------------------------------------------------------
+struct ChainInc {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx&, uint64_t n) const { return wrap(n + 1ULL); }
+};
+#define TK_CHAIN_STAGE .for_each(SpawnN{}).transform(ChainInc{}).close()
+#define TK_CHAIN_4 TK_CHAIN_STAGE TK_CHAIN_STAGE TK_CHAIN_STAGE TK_CHAIN_STAGE
+#define TK_CHAIN_8 TK_CHAIN_4 TK_CHAIN_4
+
+extern "C" void test_typed_kernel_long_stage_chain(int* result) {
+    ensure_allocator_typed_kernel();
+    *result = 0;
+    TestExecutor* executor = TestExecutor::builder().max_threads_per_task(1u << 20).build();
+    auto f = flow(executor) TK_CHAIN_8 TK_CHAIN_8 TK_CHAIN_8 .finalize_with_result();   // 24 stages
+    const uint64_t start = 1000;
+    auto h = f.submit(start);
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    const uint64_t got = h.get();
+    if (got == start + 24) *result = 1;
+    else printf("long stage chain: got %llu, expected %llu\n", (unsigned long long)got, (unsigned long long)(start + 24));
+    TestExecutor::free_on_device(executor);
+}
+
+extern "C" void test_typed_kernel_many_concurrent_chains(int* result) {
+    ensure_allocator_typed_kernel();
+    *result = 0;
+    TestExecutor* executor = TestExecutor::builder().max_threads_per_task(1u << 20).build();
+    auto f = flow(executor) TK_CHAIN_8 .finalize_with_result();
+    constexpr int K = 256;   // far more concurrent chains than ANDES_INLINE_SPAWN_BUDGET
+    using handle_t = decltype(f.submit((uint64_t)0));
+    handle_t* hs = static_cast<handle_t*>(::operator new(sizeof(handle_t) * K));
+    for (int i = 0; i < K; ++i) new (&hs[i]) handle_t(f.submit((uint64_t)(100 + i)));
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    int ok = 0, bad = 0;
+    for (int i = 0; i < K; ++i) {
+        const uint64_t got = hs[i].get();
+        if (got == (uint64_t)(100 + i + 8)) ++ok;
+        else if (bad++ < 8) printf("concurrent chain %d: got %llu, expected %d\n", i, (unsigned long long)got, 100 + i + 8);
+        hs[i].~handle_t();
+    }
+    ::operator delete(hs);
+    if (ok == K) *result = 1;
+    else printf("many concurrent chains: %d/%d correct\n", ok, K);
+    TestExecutor::free_on_device(executor);
+}
+
+// Regression (elided close metadata on the QUEUED path): a single-stage
+// for_each -> transform -> close whose continuation is the terminal passthrough.
+// Once the per-round inline budget is spent, stages run from the queue through
+// the generic CLOSE, which used to read "null metadata + terminal passthrough"
+// as "no consumer" and drop the result (handles read back 0).
+extern "C" void test_typed_kernel_many_concurrent_single_stage(int* result) {
+    ensure_allocator_typed_kernel();
+    *result = 0;
+    TestExecutor* executor = TestExecutor::builder().max_threads_per_task(1u << 20).build();
+    auto f = flow(executor) TK_CHAIN_STAGE .finalize_with_result();
+    constexpr int K = 256;
+    using handle_t = decltype(f.submit((uint64_t)0));
+    handle_t* hs = static_cast<handle_t*>(::operator new(sizeof(handle_t) * K));
+    for (int i = 0; i < K; ++i) new (&hs[i]) handle_t(f.submit((uint64_t)(100 + i)));
+    executor->launch_tasks();
+    cudaDeviceSynchronize();
+    int ok = 0, bad = 0;
+    for (int i = 0; i < K; ++i) {
+        const uint64_t got = hs[i].get();
+        if (got == (uint64_t)(100 + i + 1)) ++ok;
+        else if (bad++ < 8) printf("single-stage chain %d: got %llu, expected %d\n", i, (unsigned long long)got, 100 + i + 1);
+        hs[i].~handle_t();
+    }
+    ::operator delete(hs);
+    if (ok == K) *result = 1;
+    else printf("many concurrent single-stage flows: %d/%d correct\n", ok, K);
+    TestExecutor::free_on_device(executor);
+}

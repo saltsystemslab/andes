@@ -74,6 +74,23 @@
 #ifndef ANDES_INLINE_SPAWN_LAUNCH
 #define ANDES_INLINE_SPAWN_LAUNCH 1
 #endif
+//   ANDES_CLOSE_ELIDE_META — build no CloseMetadata for a close whose group is
+//     statically filter-free (for_each -> [transform ->] close) when one task
+//     spawns it: logical task 0 is then the only possible winner, so the
+//     metadata's winner flag is redundant (saves a malloc + free per stage).
+#ifndef ANDES_CLOSE_ELIDE_META
+#define ANDES_CLOSE_ELIDE_META 1
+#endif
+//   ANDES_STAGE_CHAIN — a typed close stage whose continuation group is statically
+//     simple runs that continuation in a tail-launched one-thread kernel instead of
+//     a heap task submitted to the next executor round (see andes_chain_slot).
+#ifndef ANDES_STAGE_CHAIN
+#define ANDES_STAGE_CHAIN 1
+#endif
+// Continuation tasks up to this size live in a TaskPath chain slot (no malloc).
+#ifndef ANDES_CHAIN_SLOT_BYTES
+#define ANDES_CHAIN_SLOT_BYTES 512
+#endif
 #ifndef ANDES_INLINE_SPAWN_BUDGET
 #define ANDES_INLINE_SPAWN_BUDGET 32
 #endif
@@ -201,6 +218,13 @@ struct GpuTaskBase {
   /// a no-op for embedded tasks; the host AggNode's free path reclaims the
   /// whole block.
   bool is_embedded = false;
+  /// Per-round inline-launch budget slots (Executor::try_take_inline_launch) this
+  /// task's launch holds: 1 when an inline for_each spawn launched it; for an
+  /// ANDES_STAGE_CHAIN continuation, its own link's slot plus the slot of the typed
+  /// stage before it. The continuation returns them when it starts (both kernels
+  /// have finished by then), so a chain inside one round never exhausts the budget
+  /// -- and the budget still bounds how many links are in flight at once.
+  uint8_t inline_slots_held = 0;
 
   /// Non-null when this task was carved from a shared spawn-bundle arena
   /// (Lever C). Points at the arena's BundleArenaHeader. The free path

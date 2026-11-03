@@ -726,6 +726,20 @@ struct ComputeIntermediateResult {
 template<typename Context, typename... Args>
 struct TFTState { using context = Context; using result = CudaTuple<Args...>; };
 
+// Context a TFTStep hands to the next holder: a DummyContext carrying only the
+// carried type. It lives at namespace scope, keyed on that type alone. A member
+// class of TFTStep (the legacy NextContext) has the enclosing
+// TFTStep<TFTState<Context, ...>, Holder> -- i.e. the previous context -- in its
+// identity, so the context type nests once per holder, and each level reaches the
+// previous one twice (enclosing class + ctx_carried's alias sugar). cudafe++'s
+// code generator checks every emitted typedef (e.g. safe_invoke_result's
+// decltype(f(ctx, args...)) per transform x context) with an unmemoized
+// type-tree walk (target_type_has_circularity), which expands that DAG as a
+// tree: 34 s -> 394 s of cudafe++ from 19 to 20 for_each/transform/close
+// stages, >25 min at 24.
+template<typename Carried>
+struct TFTCarryContext : DummyContext { using carried_type = Carried; };
+
 template<typename State, typename Holder>
 struct TFTStep;
 
@@ -747,7 +761,7 @@ struct TFTStep<TFTState<Context, Args...>, FirstHolder> {
     };
     using next_carried = std::conditional_t<is_carry, typename CarryExtract<FirstHolder>::type,
                          std::conditional_t<is_readd, CudaTuple<>, ctx_carried>>;
-    struct NextContext : DummyContext { using carried_type = next_carried; };
+    using NextContext = TFTCarryContext<next_carried>;
     using NormalResult = typename ComputeIntermediateResult<std::remove_reference_t<Context>, FirstHolder, Args...>::type;
     using ReaddResult = typename ConcatTuples<CudaTuple<Args...>, ctx_carried>::type;
     using IntermediateResult = std::conditional_t<is_readd, ReaddResult, NormalResult>;

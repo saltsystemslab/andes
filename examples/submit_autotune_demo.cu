@@ -9,7 +9,6 @@
 //   ANDES_AUTOTUNE_ARCH         — e.g. "sm_120"
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 // ─── Functors (must live at namespace scope so the JIT'd .so can name them) ─
@@ -31,8 +30,6 @@ struct SumReducer {
     __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 // AOT-only driver — the JIT .so re-includes this file with
 // ANDES_AUTOTUNE_VARIANT defined to skip main().
 #ifndef ANDES_AUTOTUNE_VARIANT
@@ -40,8 +37,11 @@ using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    andes::init_global_allocator(8ULL << 30, /*seed=*/42, /*print_info=*/false);
-    ExecutorT* exec = ExecutorT::generate_on_device(10, 1000, 100, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 9)
+        .tasks_per_queue(1000)
+        .pool_blocks(100)
+        .slots_per_block(64));
 
     const int input = 5;
     const int expected = 10 * (input + 1);
@@ -49,7 +49,7 @@ int main() {
     // Plain andes flow, with .block_range<>() declaring the tunable knob.
     // The autotune driver introspects the holder's template args at compile
     // time and sweeps power-of-2 candidates in [1, 16].
-    auto f = andes::flow(exec)
+    auto f = andes::flow(rt)
         .for_each(GenRange{})
         .transform(AddOne{}).block_range<1, 16>()
         .reduce(andes::ReducerWrapper<SumReducer>{})
@@ -65,7 +65,6 @@ int main() {
                 winner, expected,
                 winner == expected ? "PASS" : "FAIL");
 
-    ExecutorT::free_on_device(exec);
     return winner == expected ? 0 : 1;
 }
 

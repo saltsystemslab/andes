@@ -6,7 +6,6 @@
 // build still succeeds. Run the dedicated sbatch to exercise the failure.
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 struct AddOne {
@@ -14,14 +13,15 @@ struct AddOne {
     __device__ andes::CudaTuple<int> operator()(C&, int x) const { return andes::wrap(x + 1); }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 int main() {
-    andes::init_global_allocator(8ULL << 30, 42, false);
-    auto* exec = ExecutorT::generate_on_device(10, 1000, 100, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 9)
+        .tasks_per_queue(1000)
+        .pool_blocks(100)
+        .slots_per_block(64));
 
     // Both modifiers on the same op — should NOT compile.
-    auto f = andes::flow(exec)
+    auto f = andes::flow(rt)
         .transform(AddOne{}).block_range<1, 16>().tune_fusion()
         .finalize_with_result();
 

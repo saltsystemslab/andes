@@ -29,7 +29,14 @@ template <typename... Holders> struct HolderChain;
 
 namespace lc {
 
-inline constexpr std::size_t kFoldChunk = 32;
+// Chunk size: large on purpose. Within a chunk the fold expression's operator%
+// deduces each state as a plain type; across chunk boundaries the state keeps its
+// alias spelling, and cudafe++'s code generator walks every emitted typedef with an
+// unmemoized type-tree traversal (target_type_has_circularity), whose cost grows
+// exponentially with the number of chunk boundaries. With 32, cudafe++ took 421 s at
+// 26 for_each/transform/close stages (~125 holders, 4 chunks) and >25 min at 32;
+// with 256 it is 7 s / 10 s, and 47 s at 64 stages (~300 holders, 2 chunks).
+inline constexpr std::size_t kFoldChunk = 256;
 
 template <typename... Ts> struct list {};
 

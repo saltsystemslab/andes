@@ -17,7 +17,6 @@
 #include <fstream>
 
 using namespace andes;
-using MandelExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 // Tunables passed to the device functor.
 struct MandelParams {
@@ -148,7 +147,6 @@ int main(int argc, char** argv) {
     y0 = midy - half;
     y1 = midy + half;
 
-    andes::scoped_runtime rt(8ULL << 30);  // 8 GiB pool; freed at scope exit
     cudaDeviceSetLimit(cudaLimitStackSize, 16 * 1024);
 
     uint8_t* image = nullptr;
@@ -163,18 +161,17 @@ int main(int argc, char** argv) {
                     /*min_tile*/4, /*max_uniform_tile*/32, /*variance_thresh*/2,
                     image, task_counter };
 
-    auto* executor = MandelExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}  // executor + allocator; freed on scope exit
         .max_threads_per_task(64)
         .tasks_per_queue(4 * 1024 * 1024)
-        .pool_capacity(4 * 1024 * 1024)
-        .build();  // auto-registered with rt; freed on scope exit
+        .pool_capacity(4 * 1024 * 1024));
 
-    auto chain = flow(executor).recurse(MandelTile{p});
+    auto chain = flow(rt).recurse(MandelTile{p});
     auto finalized = chain.finalize();
 
     auto t0 = std::chrono::high_resolution_clock::now();
     finalized.submit(x0, y0, x1, y1, /*px*/0, /*py*/0, /*size*/root_size);
-    executor->launch_tasks();
+    rt.launch_tasks();
     cudaDeviceSynchronize();
     auto t1 = std::chrono::high_resolution_clock::now();
 

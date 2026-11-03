@@ -1,12 +1,7 @@
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/utils/scoped_runtime.cuh>
-#include <andes/operations/reducer_wrapper.cuh>
+#include <andes/andes.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = andes::Executor<andes::GpuTaskBase*>;
 
 struct GenerateRange {
     template<typename Context>
@@ -30,23 +25,20 @@ struct SumReducer {
 };
 
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);
-
-    TestExecutor* executor = TestExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(512)
         .tasks_per_queue(1000)
         .pool_blocks(100)
-        .slots_per_block(64)
-        .build();
+        .slots_per_block(64));
     
-    auto flow1 = flow(executor)
+    auto flow1 = flow(rt)
         .for_each(GenerateRange{})
         .transform(GetIndex{})
         .reduce(ReducerWrapper<SumReducer>{});
     
     auto finalized = flow1.finalize_with_result();
     auto handle = finalized.submit(10);
-    executor->launch_tasks();
+    rt.launch_tasks();
     
     auto result = handle.get();
     int value = result;

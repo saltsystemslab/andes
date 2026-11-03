@@ -6,7 +6,6 @@
 // single `.while_loop(C{}, andes::flow(exec)<inner>)` call.
 
 #include <andes/andes.cuh>
-#include <andes/utils/global_allocator.cuh>
 #include <cstdio>
 
 struct Decrement {
@@ -20,20 +19,21 @@ struct GreaterThanZero {
     __device__ bool operator()(Context&, int x) const { return x > 0; }
 };
 
-using ExecutorT = andes::Executor<andes::GpuTaskBase*>;
-
 #ifndef ANDES_AUTOTUNE_VARIANT
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    andes::init_global_allocator(8ULL << 30, /*seed=*/42, /*print_info=*/false);
-    ExecutorT* exec = ExecutorT::generate_on_device(3, 100, 10, 64);
+    andes::runtime rt(andes::runtime_config{}
+        .max_threads_per_task(1u << 2)
+        .tasks_per_queue(100)
+        .pool_blocks(10)
+        .slots_per_block(64));
 
     // Loop body has the tunable knob.
-    auto body = andes::flow(exec)
+    auto body = andes::flow(rt)
         .transform(Decrement{}).block_range<1, 4>();
 
-    auto outer = andes::flow(exec)
+    auto outer = andes::flow(rt)
         .while_loop(GreaterThanZero{}, body)
         .finalize_with_result();
 
@@ -48,7 +48,6 @@ int main() {
                 winner, expected,
                 winner == expected ? "PASS" : "FAIL");
 
-    ExecutorT::free_on_device(exec);
     return winner == expected ? 0 : 1;
 }
 #endif

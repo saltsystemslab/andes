@@ -5,17 +5,13 @@ This guide walks you through building and running your first Andes flow. You wil
 ## Step 1: Include the Headers
 
 ```cpp
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/utils/scoped_runtime.cuh>
+#include <andes/andes.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = Executor<>;
 ```
 
-`<andes/utils/scoped_runtime.cuh>` brings in `scoped_runtime`, the RAII guard that boots the Gallatin allocator. `Executor<>` uses the default template parameter `GpuTaskBase*` — the only specialization the framework actually supports.
+`<andes/andes.cuh>` is the umbrella header: it brings in the flow builder, the executor, and `andes::runtime` (`<andes/core/runtime.cuh>`), the one object that sets up all of Andes' device memory.
 
 ## Step 2: Define Operations
 
@@ -54,27 +50,24 @@ still required (`make_reducer` and `ctx.subtask`).
 
 ## Step 3: Boot the Runtime
 
-`scoped_runtime` is one RAII guard for the whole runtime — Gallatin pool and every executor built inside the scope. Construct one near the top of `main` and the destructor handles cleanup in reverse order:
+`andes::runtime` builds the executor (task pool + queues) and the Gallatin device allocator from one memory budget. Construct one near the top of `main`; its destructor tears everything down in reverse order:
 
 ```cpp
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);   // 8 GB Gallatin pool
-
-    TestExecutor* executor = TestExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(4)
         .tasks_per_queue(100)
-        .pool_capacity(640)
-        .build();                            // auto-registered with rt
+        .pool_capacity(640));
 ```
 
-The builder defaults are sane for examples; tune `max_threads_per_task`, `tasks_per_queue`, and `pool_capacity` when you scale up. Build as many executors as you like — every executor created within the scope is freed at scope exit, before the Gallatin pool is released.
+A bare `andes::runtime rt;` uses the executor defaults and auto-sizes the budget to the GPU's free memory. To cap Andes' total footprint, pass `.memory(bytes)`: the executor is built first, its exact size is measured, and the allocator gets the rest, so the executor can never be starved by the allocator. A budget too small for both throws `std::runtime_error` with a message saying what to raise. Tune `max_threads_per_task`, `tasks_per_queue`, and `pool_capacity` when you scale up.
 
 ## Step 4: Build the Flow
 
 Chain operations with the fluent builder. Adjacent `transform`/`filter` calls fuse into a single kernel automatically:
 
 ```cpp
-    auto my_flow = flow(executor)
+    auto my_flow = flow(rt)
         .transform(AddOne{})
         .transform(MultiplyTwo{});
 ```
@@ -102,7 +95,7 @@ Nothing has been launched yet — flow construction is entirely a compile-time e
 `launch_tasks()` starts the on-device controller, runs every round until the queues drain, and blocks until the GPU is idle:
 
 ```cpp
-    executor->launch_tasks();
+    rt.launch_tasks();
 ```
 
 You do **not** need to call `cudaDeviceSynchronize()` afterwards — `launch_tasks()` calls it internally before returning.
@@ -123,17 +116,13 @@ That's the whole program. `rt`'s destructor frees the executor first, then the G
 
 ## Complete Example
 
-This is `examples/simple_transform_chain.cu` end-to-end:
+This is the `examples/simple_transform_chain.cu` program end-to-end:
 
 ```cpp
-#include <andes/core/flow.cuh>
-#include <andes/core/finalized_flow.cuh>
-#include <andes/core/task_executor.cuh>
-#include <andes/utils/scoped_runtime.cuh>
+#include <andes/andes.cuh>
 #include <stdio.h>
 
 using namespace andes;
-using TestExecutor = Executor<>;
 
 struct AddOne {
     template<typename Context>
@@ -150,21 +139,18 @@ struct MultiplyTwo {
 };
 
 int main() {
-    andes::scoped_runtime rt(8ULL << 30);
-
-    TestExecutor* executor = TestExecutor::builder()
+    andes::runtime rt(andes::runtime_config{}
         .max_threads_per_task(4)
         .tasks_per_queue(100)
-        .pool_capacity(640)
-        .build();
+        .pool_capacity(640));
 
-    auto my_flow = flow(executor)
+    auto my_flow = flow(rt)
         .transform(AddOne{})
         .transform(MultiplyTwo{});
 
     auto finalized = my_flow.finalize_with_result();
     auto handle    = finalized.submit(42);
-    executor->launch_tasks();
+    rt.launch_tasks();
 
     int result = handle.get();
 
@@ -209,7 +195,7 @@ struct AddPair {
 Adjacent `transform()` and `filter()` operations fuse into a single GPU kernel — one launch, no intermediate memory traffic:
 
 ```cpp
-auto fused = flow(executor)
+auto fused = flow(rt)
     .transform(AddOne{})        // ┐
     .filter(IsEven{})           // ├─ fused into one kernel
     .transform(MultiplyTwo{});  // ┘

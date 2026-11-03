@@ -59,11 +59,12 @@ A Flow lambda is a regular C++ lambda with two extras:
   automatically. For `.filter()` return `bool`. For `.for_each()` return
   `DIMS<N>(count)`. The rest follow each operator's documented signature
   in the [Flow Operators reference](../api/operators.md).
-- **Captures** — `[=]` capture-by-value works for device pointers
-  (`int* d_buf`, executor pointers, etc.). Capture-by-reference (`[&]`)
-  is only safe if the referenced value outlives the kernel; in practice
-  most Andes lambdas use `[]` (no capture) or `[ptr] __device__`
-  (single device pointer by value).
+- **Captures** — `[=]` capture-by-value works for values and device
+  pointers (`int* d_buf`, executor pointers, etc.). Do not capture by
+  reference: nvcc rejects `[&]` captures in extended `__device__`
+  lambdas, and a reference would point at host memory anyway. Most Andes
+  lambdas use `[]` (no capture), `[=]`, or `[ptr] __device__` (a single
+  device pointer by value).
 
 ## When you need a struct anyway
 

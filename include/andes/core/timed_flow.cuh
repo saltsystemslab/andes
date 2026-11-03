@@ -3,7 +3,7 @@
  * @file timed_flow.cuh
  * @brief `.with_timer(name)` — host-side cudaEvent timing wrapper for flows.
  *
- * `FinalizedFlow{,WithResult}::with_timer(name)` returns a wrapper whose
+ * `FinalizedFlowWithResult::with_timer(name)` returns a wrapper whose
  * `.submit(...)` records a start cudaEvent before delegating, and returns a
  * TimedSubmissionHandle. The handle's first `.get()` (or explicit `.stop()`)
  * records the stop event, synchronises, and computes the elapsed time. The

@@ -2,9 +2,70 @@
 
 All notable changes to Andes are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims
-to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Releases
+are not yet tagged in git, so the version headings below are not links.
 
 ## [Unreleased]
+
+### Added
+- `andes::runtime` / `basic_runtime<ExecT>` with a chainable `runtime_config`:
+  one object builds the executor and the Gallatin pool from a single memory
+  budget; `flow(rt)`, `rt.launch_tasks()`, `rt.make_executor<E>(cfg)`.
+- `.scan(reducer)` (exclusive prefix scan, decoupled look-back), `.sort()`
+  (stable LSD radix sort on 32-bit keys, optional 4-byte value) and
+  `.reduce_by_key(reducer)` flow operators.
+- Multi-function waves: `.wave(A, a_sel, B, b_sel, ...)` (fixed cycle) and
+  `.wave(wave_phases(A, B, ...), schedule)` with `WaveStep{fn, n}`; each
+  function gets its own phase kernel and a one-warp issuer batches launches.
+- Flow timeline profiler in `ANDES_STATS` (busy/idle time, idle-gap
+  attribution, per-round breakdown), with `ANDES_STATS_QUIET`,
+  `ANDES_STATS_CSV`, controller phase markers and the opt-in
+  `ANDES_STATS_TASKTIME` per-task duration histograms.
+- `ANDES_DISABLE_AUTOTUNE` compiles the JIT autotune driver out for faster
+  builds.
+- `ANDES_GALLATIN_{SEGMENT,MIN,MAX}_BYTES` override the Gallatin geometry.
+- `WaveContext::get_full_block_team<BS>()` lightweight whole-block team.
+- `andes/version.h` with `ANDES_VERSION*` macros.
+- Compile-contract tests (`ctest -L compile_fail`).
+
+### Changed
+- Single-function waves with a light or static selector run on the
+  multi-function machinery (`ANDES_WAVE_SINGLE_VIA_MULTI`, default 1); a
+  first step of 0 now ends the wave and forwards the args instead of
+  dropping the flow.
+- `ctx.smem_alloc_block()` in a block-size-1 task is a compile-time error.
+- Intermediate rounds are cheaper: a typed `for_each -> transform -> close`
+  stage takes one controller round instead of three, statically simple
+  continuations are chained without a queue hop, and `CloseMetadata` is
+  elided where the close's group allows it.
+- Flows of arbitrary length: the TaskPath type machinery resolves at constant
+  template depth (previously about 12-16 stages).
+- Lazy seeding: `submit()` defers the seed kernel to `launch_tasks()`.
+- Executor kernels are preloaded at build time (`ANDES_NO_PRELOAD=1` restores
+  lazy loading).
+- Strided batched tail launch for waves; batched enqueue for spawn bundles;
+  `.saturate()` runtime auto-knee for recurse coarsening.
+- Team shared-memory allocation broadcasts an offset, keeping pointers in the
+  shared address space.
+- Allocator wrappers are compiled once per translation unit, and core headers
+  no longer include `gpu_error/log.cuh` (shorter compile times).
+- Warp-cooperative slow path in `add_task` when a pool block is not yet
+  published.
+
+### Fixed
+- Exponential cudafe++ compile time on long flow chains (20+ stages).
+- Dropped result on an elided queued close; stage-chain links now respect
+  the per-round inline-launch budget.
+- Typed reduce compiled out its block combine (one global atomic per
+  element); the default is now a barrier-free per-block commit.
+- `TaskPath` use-after-free when a second flow was finalized; the device
+  `TaskPath` is now built once per finalized flow.
+- Executor construction that runs out of device memory now fails with a
+  message instead of returning an unusable executor.
+- `[[noreturn]]` shared-memory allocation-failure reporter slowed hot
+  `allocate()` paths on sm_120; it is now opt-in (`ANDES_SMEM_FAIL_NORETURN`).
+- `typed_kernel_chain_tests` was built but not discovered by `ctest`; a
+  configure without a visible GPU now warns before defaulting `GPU_ARCHS`.
 
 ## [1.0.0] - 2026-09-14
 
@@ -40,6 +101,3 @@ Initial public release.
   built before the allocator is initialized (previously a hang / opaque crash).
 - Removed internal automation and personal data from the public tree; corrected
   documentation drift (`andes_assert`, `make_reducer`, prerequisites, presets).
-
-[Unreleased]: https://github.com/SaltSystemsLab/andes/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/SaltSystemsLab/andes/releases/tag/v1.0.0

@@ -35,7 +35,7 @@ runtime rt;   // executor + Gallatin allocator from one auto-sized budget
 
 auto skynet = flow(rt)
     .for_each([]__device__(auto& ctx, int) { return DIMS<1>(100'000'000); })
-    .transform([]__device__(auto& ctx, int) { return wrap(ctx.get_tid()); })
+    .transform([]__device__(auto& ctx, int) { return wrap(ctx.get_task_id()); })
     .reduce(sum_reducer<uint64_t>());
 
 auto handle = skynet.finalize_with_result().submit(0);
@@ -84,13 +84,18 @@ _updated 2026-10-29 18:26 UTC_
 - **filter** — Keep values matching predicates
 - **reduce** — Parallel reduction with a simplified wrapper API
 - **aggregate** — Collect values into device vectors
-- **aggregate_by_key** — Group values into an on-device hash table
+- **aggregate_by_key** — Group values by key into an on-device hash table
+- **scan / sort / reduce_by_key** — Prefix scan, stable radix sort and keyed reduction over the tasks of a `for_each`
+- **deterministic_reduce / deterministic_aggregate** — Bitwise-reproducible reduction and ordered collection
 - **for_each** — Dynamic parallel task spawning
+- **close** — Barrier that forwards one task once every task of the stage has finished
+- **carry / readd** — Set values aside and re-attach them a few stages later
+- **load** — Copy a buffer chosen at run time into device memory mid-flow
 - **recurse** — Self-referential task submission for divide-and-conquer (with `.saturate<W>()` auto-coarsening)
 - **subflow** — Nested asynchronous flows
 - **device_subflow** — Construct and launch flows entirely on-device
 - **while_loop** — Conditional iteration on device
-- **wave / frontier / multi_wave** — Bulk-synchronous frontier expansion for graph and search workloads
+- **wave / frontier** — Device-side iteration without executor round-trips: single- and multi-function waves, and double-buffered frontiers for graph traversal
 - **block/tile** — Cooperative thread group control
 
 ### System Capabilities
@@ -99,8 +104,8 @@ _updated 2026-10-29 18:26 UTC_
 - **DeviceFutures** — Asynchronous result coordination across tasks
 - **Gallatin allocator** — Fast device-side memory management
 - **Compile-time type deduction** — Result types inferred through the flow chain
-- **Autotuning** — External tool for finding optimal block sizes per operation
-- **Performance stats** — Per-round task counts, timing, and allocator metrics
+- **Autotuning** — `.submit_autotune()` JIT-compiles and times block-size variants in-process
+- **Performance stats** — Per-round task counts and timing, plus a flow timeline profiler (`ANDES_STATS`)
 - **Memory-safety modes** — Opt-in red-zone poisoning and valgrind-style leak tracking, both designed for bugs that `compute-sanitizer` cannot catch through Gallatin's pool
 
 ## Getting Started
@@ -248,7 +253,8 @@ mkdocs serve  # http://127.0.0.1:8000
 
 The documentation covers:
 - Installation and quick start
-- Core concepts: flows, task execution, futures, device flows, architecture, memory safety
+- Core concepts: flows, task execution, futures, device flows, waves and frontiers, architecture, memory safety
+- Build and environment reference (CMake options, macros, environment variables)
 - API reference with all operators
 - Performance stats and debugging
 - Working examples with source
@@ -281,23 +287,13 @@ Andes is designed for algorithms with irregular or data-dependent parallelism:
 
 ## Contributing
 
-Andes is under active development and not currently accepting external contributions. For questions or bug reports, please open an issue on GitHub.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Citation
 
-If you use Andes in academic work, please cite it. Machine-readable metadata is
-in [`CITATION.cff`](CITATION.cff) (GitHub renders a "Cite this repository"
-button from it). Once the paper is published, cite the paper:
-
-```bibtex
-@misc{andes,
-  title        = {Andes: Device-Side Task Graph Construction for GPUs},
-  author       = {REPLACE with author list},
-  year         = {2026},
-  howpublished = {\url{https://github.com/SaltSystemsLab/andes}},
-  note         = {REPLACE with paper venue / arXiv ID when available}
-}
-```
+If you use Andes in academic work, please cite it using the metadata in
+[`CITATION.cff`](CITATION.cff) (GitHub shows a "Cite this repository" button
+for it).
 
 ## License
 

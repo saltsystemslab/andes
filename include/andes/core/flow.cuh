@@ -2551,25 +2551,6 @@ public:
     }
 
     /**
-     * @brief Stable ascending sort of the logical tasks of the enclosing for_each by key.
-     *
-     * The ops before `.sort()` produce one 32-bit key per task (unsigned int, int or
-     * float), or a `(key, value)` pair with a 4-byte trivially copyable value; the ops
-     * after it run once per surviving key with `(sorted_position, key)` or
-     * `(sorted_position, key, value)`, and `ctx.get_task_id()` there is the sorted
-     * position. Equal keys keep logical-task order; filtered-out tasks are dropped. LSD radix sort (8-bit digits,
-     * onesweep passes); a single kernel when the input fits one tile. v1: block size 1,
-     * the sort group must end in close().
-     *
-     * ```cpp
-     * flow(ex).for_each([] __device__ (auto&, const float* in, float* out, int n) { return DIMS<1>(n); })
-     *   .transform([] __device__ (auto& c, const float* in, float* out, int) { return in[c.get_task_id()]; })
-     *   .sort()
-     *   .transform([=] __device__ (auto&, uint64_t pos, float k) { out[pos] = k; return wrap(); })
-     *   .close();
-     * ```
-     */
-    /**
      * @brief Reduce values by key over the logical tasks of the enclosing for_each.
      *
      * The op before `.reduce_by_key()` produces a `(key, value)` pair per task (32-bit
@@ -2614,6 +2595,25 @@ public:
         }
     }
 
+    /**
+     * @brief Stable ascending sort of the logical tasks of the enclosing for_each by key.
+     *
+     * The ops before `.sort()` produce one 32-bit key per task (unsigned int, int or
+     * float), or a `(key, value)` pair with a 4-byte trivially copyable value; the ops
+     * after it run once per surviving key with `(sorted_position, key)` or
+     * `(sorted_position, key, value)`, and `ctx.get_task_id()` there is the sorted
+     * position. Equal keys keep logical-task order; filtered-out tasks are dropped. LSD radix sort (8-bit digits,
+     * onesweep passes); a single kernel when the input fits one tile. v1: block size 1,
+     * the sort group must end in close().
+     *
+     * ```cpp
+     * flow(ex).for_each([] __device__ (auto&, const float* in, float* out, int n) { return DIMS<1>(n); })
+     *   .transform([] __device__ (auto& c, const float* in, float* out, int) { return in[c.get_task_id()]; })
+     *   .sort()
+     *   .transform([=] __device__ (auto&, uint64_t pos, float k) { out[pos] = k; return wrap(); })
+     *   .close();
+     * ```
+     */
     __host__ __device__ auto sort() {
         auto holder = lambda_holder<sort_spec, operator_type::SORT, true>(sort_spec{});
         if constexpr (sizeof...(Holders) == 0) {
@@ -3451,23 +3451,27 @@ public:
     }
 
     /**
-     * @brief Single-stream wavefront: the kernel tail-launches itself instead of
-     * returning to the executor between rounds.
+     * @brief Device-side iteration: run @p func as one grid per wave, chained by
+     * CDP2 tail launch instead of executor rounds.
      *
-     * Each wave runs @p func across the dimensions chosen by @p selector. One
-     * thread per wave calls `ctx.next_wave(DIMS<N>(size), args...)` to set up
-     * the next round; when no thread does, the chain terminates. Compared to
-     * `recurse`, `wave` avoids `executor_main_kernel` relaunches, queue
-     * insertions, and per-task `global_malloc`/`global_free` — useful for
-     * tight wavefront loops (Smith-Waterman, DP wavefronts).
+     * The first wave runs with the launching task's thread count and the entry
+     * arguments. After each wave, `selector(Args&... args)` runs: it may update
+     * the carried arguments in place and returns the next wave's thread count
+     * (`0` ends the wave). Each wave starts after the previous one completed.
+     * When the wave ends, the next operator receives one task with the final
+     * arguments. Compared to `recurse`, `wave` avoids controller rounds, queue
+     * insertions and per-task allocation.
      *
-     * @param func     Functor with signature `__device__ CudaTuple<> (Ctx& ctx, Args...)`.
-     *                 The context is a @ref WaveContext; see context-method table in
-     *                 the operator docs.
-     * @param selector Functor returning the thread count for the next wave
-     *                 (`0` terminates). Either light (runs at block 0 / thread 0)
-     *                 or `wave_sync(selector)` (runs on the last finishing block;
-     *                 use when the selector reads state the current wave wrote).
+     * @param func     Functor `__device__ CudaTuple<> (Ctx& ctx, Args...)`; the
+     *                 context is a @ref WaveContext and the return value is ignored.
+     * @param selector Light (default) or `wave_static(sel)`: evaluated ahead of
+     *                 time for batches of up to 32 waves, so it must depend only
+     *                 on the carried arguments. `wave_sync(sel)`: runs on the last
+     *                 finishing block after a device-wide fence; use it when the
+     *                 selector reads state the wave wrote. Light/static selectors
+     *                 use the multi-function machinery (ANDES_WAVE_SINGLE_VIA_MULTI).
+     *
+     * For several functions see the overload below and `wave_phases()`.
      *
      * Not fusable.
      */

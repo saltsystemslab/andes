@@ -7,7 +7,7 @@ Most GPU task-graph frameworks construct their graphs on the host. Andes can als
 The `device_subflow` operation lets a device functor construct and launch an entirely new flow. The system handles future allocation, result propagation, and deferred execution for you.
 
 ```cpp
-auto my_flow = flow(executor)
+auto my_flow = flow(rt)
     .device_subflow(MyDeviceFunctor{})
     .transform(UseResult{});  // receives the subflow's output
 ```
@@ -56,7 +56,7 @@ The flow after `device_subflow` receives the unwrapped result — in this case, 
 |--------|-------------|
 | `submit(round, args...)` | Fire-and-forget submission |
 | `submit_with_future(round, future, args...)` | Submit with a future for result retrieval |
-| `make_future<ResultTypes...>()` | Allocate a `DeviceFuture` on the device heap |
+| `make_future<ResultTypes...>()` | Static: allocate a `DeviceFuture` on the device heap; call it as `decltype(fin)::template make_future<T...>()` |
 
 The `round` parameter comes from `ctx.round` and ensures the submitted work enters the executor's scheduling at the correct point.
 
@@ -74,7 +74,7 @@ The holder queue is drained each round. Deferred tasks are re-checked and submit
 `DeviceFuture<ResultTypes...>` holds a result that will be written asynchronously:
 
 ```cpp
-auto* future = DeviceFinalizedFlow::make_future<int, float>();
+auto* future = decltype(fin)::template make_future<int, float>();   // fin = sub.device_finalize()
 ```
 
 Key behaviors:
@@ -91,18 +91,15 @@ A task that conditionally spawns more work:
 struct RecursiveSplit {
     template<typename Context>
     __device__ DeviceFuture<int>* operator()(Context& ctx, int n) const {
-        if (n <= 1) {
-            auto* f = DeviceFinalizedFlow::make_future<int>();
-            // Manually set the result for the base case
-            f->set(wrap(n));
-            return f;
-        }
-
         auto sub = flow(ctx.executor)
             .transform(HalveAndProcess{});
-
         auto fin = sub.device_finalize();
         auto* future = decltype(fin)::template make_future<int>();
+
+        if (n <= 1) {
+            future->set(wrap(n));    // base case: resolve the future directly
+            return future;
+        }
         fin.submit_with_future(ctx.round, future, n);
         return future;
     }
@@ -117,19 +114,17 @@ Choose different flows based on runtime data:
 struct AdaptiveProcessor {
     template<typename Context>
     __device__ DeviceFuture<int>* operator()(Context& ctx, int x) const {
-        auto* future = DeviceFinalizedFlow::make_future<int>();
-
         if (x > threshold) {
-            auto heavy = flow(ctx.executor).transform(HeavyCompute{});
-            auto fin = heavy.device_finalize();
+            auto fin = flow(ctx.executor).transform(HeavyCompute{}).device_finalize();
+            auto* future = decltype(fin)::template make_future<int>();
             fin.submit_with_future(ctx.round, future, x);
+            return future;
         } else {
-            auto light = flow(ctx.executor).transform(LightCompute{});
-            auto fin = light.device_finalize();
+            auto fin = flow(ctx.executor).transform(LightCompute{}).device_finalize();
+            auto* future = decltype(fin)::template make_future<int>();
             fin.submit_with_future(ctx.round, future, x);
+            return future;
         }
-
-        return future;
     }
 };
 ```

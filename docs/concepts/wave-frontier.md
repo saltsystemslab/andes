@@ -1,78 +1,141 @@
 # Wave & Frontier Operations
 
-Andes provides two specialized operations that bypass the executor's round-trip overhead for self-recursive patterns. Both use CDP2 `cudaStreamTailLaunch` to chain kernel launches directly on the GPU.
+Andes has two operators for iterative patterns that would otherwise pay one executor round per iteration. Both chain kernels directly on the GPU with CDP2 `cudaStreamTailLaunch`, so no executor round-trip, queue insertion or per-task allocation happens between iterations.
 
-## When to Use What
+## When to use what
 
-| Pattern | Operation | Example |
-|---------|-----------|---------|
-| Serial chain: one wave spawns the next | `wave()` | Smith-Waterman, wavefront DP |
-| Fan-out: many threads spawn many children | `frontier()` | BFS, SSSP, tree traversal |
-| Multi-phase pipeline with fixed structure | `multi_wave()` | miniWeather, Borůvka MST |
-| General recursion with mixed operations | `recurse()` | Arbitrary task graphs |
+| Pattern | Operator | Example |
+|---|---|---|
+| One kernel per iteration, repeated until a condition | `wave(F, selector)` | Game of Life, wavefront DP, Smith-Waterman |
+| Several kernels per iteration in a fixed order | `wave(A, a_sel, B, b_sel, ...)` | Boruvka phases, RK sub-steps |
+| Several kernels, order decided at run time | `wave(wave_phases(A, B, ...), schedule)` | solvers that pick the next step from the current state |
+| Fan-out: each entry spawns a variable number of children | `frontier(F, capacity)` | BFS, SSSP, tree traversal |
+| General recursion with mixed operators | `recurse(F)` | arbitrary task graphs |
 
 ## wave()
 
-The `wave()` operation is designed for **wavefront patterns** where each round of parallel work spawns exactly one next round. Instead of returning to the executor between rounds, the kernel tail-launches itself.
-
-### How It Works
-
-1. `wave(func, selector)` takes both the wavefront functor *and* a selector functor — the selector runs at submission and returns the size of the first wave.
-2. The executor launches the first wave kernel (fire-and-forget) with the size the selector returned.
-3. The kernel runs the functor across all threads in the wave.
-4. One thread calls `ctx.next_wave(dims, args...)` to set up the next round.
-5. The kernel tail-launches itself with the new parameters.
-6. When no `next_wave()` is called, the chain terminates.
-7. The executor resumes normal operation.
-
-### Overhead Eliminated
-
-Per wave, compared to `recurse()`:
-
-- No `executor_main_kernel` relaunch
-- No `clean_tasks_kernel`
-- No `global_malloc` / `global_free` per task
-- No queue insertion
-- No virtual dispatch
-
-### Example
+A wave runs a functor over `n` logical tasks as one kernel grid, then decides whether to run again and with how many tasks. The wave carries the arguments it was entered with; a *selector* may update them between waves.
 
 ```cpp
-struct Wavefront {
-    template<typename Ctx>
-    __device__ CudaTuple<> operator()(Ctx& ctx, int* data, uint32_t n, uint32_t waveId) {
-        uint32_t tid = ctx.get_task_id();
-        // ... process element ...
+template<typename F, typename S>
+auto wave(F func, S selector);
+```
 
-        if (tid == 0) {
-            uint32_t nextWave = waveId + 1;
-            if (nextWave < totalWaves) {
-                ctx.next_wave(DIMS<1>(nextWaveSize), data, n, nextWave);
-            }
-        }
-        ctx.kill_task();
+- `func(ctx, args...)` runs once per logical task. `ctx` is a `WaveContext`: `get_task_id()` is the task index in `[0, n)`. The return value is ignored (return `wrap()`).
+- `selector(args&...) -> uint32_t` takes the carried arguments **by reference**, may modify them, and returns the next wave's task count. `0` ends the wave.
+
+Execution order:
+
+1. The first wave runs `func` with the entry arguments and the **launching task's width** (1 when the wave is the first operator of a flow submitted from the host; `n` when it follows a `for_each` group of `n` threads).
+2. After each wave, the selector runs. The next wave runs with the arguments as the selector left them.
+3. When the selector returns 0, the wave ends and the next operator in the flow (if any) receives one task carrying the final arguments.
+
+Each wave starts only after the previous wave's grid has completed, so a wave sees every global-memory write made by the previous one.
+
+### Selector modes
+
+| Form | When the selector runs | Use when |
+|---|---|---|
+| `selector` (light, default) | Ahead of time: the runtime evaluates it up to 32 times in a row and issues those waves as one batch of tail launches | the selector only reads and updates the carried arguments |
+| `wave_static(selector)` | Same as light; an explicit marker that the selector is data-independent | documenting intent |
+| `wave_sync(selector)` | On the last block of the finished wave, after a device-wide fence | the selector reads global state written by the wave (convergence flags, counters) |
+
+A light selector must not depend on data the waves write: because it is evaluated ahead of the waves it schedules, it would see stale values. If in doubt, use `wave_sync`; it is correct for every selector, at the cost of one launch per wave instead of one batched issue per 32 waves.
+
+Light and static single-function waves are routed through the same machinery as multi-function waves (one lean kernel per function plus a one-warp issuer). The compile definition `ANDES_WAVE_SINGLE_VIA_MULTI=0` restores the older path in which the functor's own kernel issues the next batch. `wave_sync` waves always use the chained path.
+
+### Example: one wave per generation
+
+```cpp
+struct LifeStep {
+    uint8_t* a; uint8_t* b;               // two grids, alternated by generation
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, int gen, int n_gens) const {
+        if (gen < 0) return wrap();        // first wave: launching task's width (1), skip
+        const uint64_t cell = ctx.get_task_id();
+        const uint8_t* src = (gen % 2 == 0) ? a : b;
+        uint8_t*       dst = (gen % 2 == 0) ? b : a;
+        dst[cell] = evolve(src, cell);     // user-defined __device__ function
         return wrap();
     }
 };
 
-// Selector for the *initial* wave: receives the same arguments as the
-// wave functor and returns the thread count. Subsequent waves get their
-// size from ctx.next_wave(...) calls inside the functor.
-struct InitialSize {
-    __device__ uint32_t operator()(int* /*data*/, uint32_t n, uint32_t /*waveId*/) const {
-        return n;
+struct NextGen {
+    uint32_t n_cells;
+    __device__ uint32_t operator()(int& gen, int& n_gens) const {
+        ++gen;                             // the next wave sees the new value
+        return gen < n_gens ? n_cells : 0u;
     }
 };
 
-auto wf = flow(executor)
-    .wave(Wavefront{}, InitialSize{})
-    .block<32>()
-    .finalize();
-wf.submit(data, n, 0U);
-executor->launch_tasks();
+andes::runtime rt;
+auto life = flow(rt).wave(LifeStep{d_a, d_b}, NextGen{n_cells}).finalize();
+life.submit(-1, n_gens);                   // gen = -1: the first wave is a no-op
+rt.launch_tasks();
 ```
 
-If you need the selector to read state written by the prior wave (i.e. you're chaining waves and the next size depends on what the body just wrote), wrap it with `wave_sync(...)` so it runs on the last finishing block rather than at block 0 thread 0. See `multi_wave` below for the same pattern across phases.
+`NextGen` only touches the carried arguments, so it can be light. See [`examples/game_of_life.cu`](https://github.com/SaltSystemsLab/andes/blob/main/examples/game_of_life.cu) for a complete program.
+
+## Multi-function waves
+
+A multi-function wave runs a sequence of different functors, each as its own kernel, with the same carried arguments. Two forms exist.
+
+### Fixed cycle: `wave(A, a_sel, B, b_sel, ...)`
+
+Functions and selectors come in pairs. The wave runs A, B, ..., A, B, ... in the order given. When the cycle reaches a function, that function's selector runs first and returns its task count; 0 ends the whole wave. Unlike the single-function form, the first phase's count also comes from its selector.
+
+```cpp
+struct Scale  { float* v; template<typename Ctx> __device__ CudaTuple<> operator()(Ctx& c, uint32_t, uint32_t) const { v[c.get_task_id()] *= 0.5f; return wrap(); } };
+struct Shift  { float* v; template<typename Ctx> __device__ CudaTuple<> operator()(Ctx& c, uint32_t, uint32_t) const { v[c.get_task_id()] += 1.0f; return wrap(); } };
+
+// args: (step, n_steps)
+struct StartStep { uint32_t n; __device__ uint32_t operator()(uint32_t& step, uint32_t& n_steps) const { return step < n_steps ? n : 0u; } };
+struct EndStep   { uint32_t n; __device__ uint32_t operator()(uint32_t& step, uint32_t&)        const { ++step; return n; } };
+
+auto f = flow(rt).wave(Scale{d_v}, StartStep{n}, Shift{d_v}, EndStep{n}).finalize();
+f.submit(0u, 100u);        // Scale, Shift, Scale, Shift, ... 100 times each
+rt.launch_tasks();
+```
+
+### Run-time schedule: `wave(wave_phases(F0, F1, ...), schedule)`
+
+`schedule(args&...) -> andes::WaveStep{fn, n}` runs before every phase, including the first, and names the function index and task count of the next phase. `n == 0` ends the wave; `fn` must be less than the number of functions (checked under `ANDES_DEBUG`).
+
+```cpp
+// Run Scale twice, then Shift once, until step reaches limit.
+struct TwoToOne {
+    uint32_t n;
+    __device__ andes::WaveStep operator()(uint32_t& step, uint32_t& limit) const {
+        if (step >= limit) return andes::WaveStep{0, 0};
+        const uint32_t fn = (step % 3u == 2u) ? 1u : 0u;
+        ++step;
+        return andes::WaveStep{fn, n};
+    }
+};
+
+auto g = flow(rt).wave(andes::wave_phases(Scale{d_v}, Shift{d_v}), TwoToOne{n}).finalize();
+g.submit(0u, 60u);
+rt.launch_tasks();
+```
+
+### Semantics shared by both forms
+
+- **Ordering.** Phases run strictly in schedule order, and phase *i+1* starts after phase *i*'s grid has completed, so it sees all of phase *i*'s writes.
+- **Selectors and schedules.** A plain selector or schedule is evaluated ahead of time for up to 32 phases and must depend only on the carried arguments. Wrap it in `wave_sync(...)` when it reads what the previous phase wrote; for a cycle, wrapping any one selector makes the whole cycle evaluate one phase at a time.
+- **Kernels.** Each function compiles to its own phase kernel containing only that functor and a grid-stride loop, so it has its own register count and no run-time dispatch. A one-warp issuer kernel evaluates the schedule and launches the batch of phases; for a cycle the function order is resolved at compile time.
+- **Continuation.** When the wave ends, the next operator receives one task with the final carried arguments.
+- **Large counts.** When a phase's task count exceeds what one grid can hold, the grid is capped and the phase kernel loops over the remaining tasks.
+
+See [`correctness_tests/static_test_lib/multi_wave_wrapper.cu`](https://github.com/SaltSystemsLab/andes/blob/main/correctness_tests/static_test_lib/multi_wave_wrapper.cu) for tested patterns, including a sync schedule that reads a counter the phases update.
+
+### WaveContext methods
+
+| Method | Meaning |
+|---|---|
+| `get_task_id()` | logical task index within the current wave |
+| `get_block_rank()` | thread rank within the task's `.block<N>()` team |
+| `get_block_team()`, `get_tile_team<N>()` | cooperative-groups handles for the task's team |
+| `allocate(n_bytes)` | per-task shared-memory scratch, reset between grid-stride iterations |
 
 ## frontier()
 
@@ -133,7 +196,7 @@ The batched pattern reduces atomic contention significantly — use it whenever 
 Entries that do **not** call `ctx.kill_task()` produce continuation tasks:
 
 ```cpp
-auto f = flow(executor)
+auto f = flow(rt)
     .frontier(MyFunctor{}, MyCapacity{})
     .reduce(SumReducer{})
     .finalize_with_result();
@@ -187,71 +250,7 @@ struct Capacity {
     }
 };
 
-auto bfs = flow(executor).frontier(BFS{}, Capacity{}).finalize();
+auto bfs = flow(rt).frontier(BFS{}, Capacity{}).finalize();
 bfs.submit(v0_start, v0_end, 1U);
-executor->launch_tasks();
+rt.launch_tasks();
 ```
-
-## multi_wave()
-
-The `multi_wave()` operation extends `wave()` to support **multi-phase pipelines** where each phase is a different kernel with a different thread count. Phases chain via CDP2 tail-launch with no executor round-trip.
-
-### How It Works
-
-1. Phase 0's selector runs at launch time, returning the initial thread count
-2. Phase 0's kernel runs across all threads
-3. Phase 1's selector runs (inside phase 0's kernel), returning phase 1's thread count
-4. Phase 1's kernel tail-launches and runs
-5. ... continues through all phases
-6. The last phase wraps around to phase 0 if its selector returns nonzero
-
-### Selector Semantics
-
-Each phase's selector returns the thread count for **its own phase**. The framework shifts internally: phase I's selector runs after phase I-1's kernel.
-
-Two modes:
-- **Light**: block 0 thread 0 runs the selector. Fast but cannot safely read global state written by the current phase's functor (other blocks may not have finished).
-- **Sync** (`wave_sync()`): atomic block counter ensures the last block runs the selector. All blocks have completed and their `__threadfence()` has executed. Safe to read any global state.
-
-### Memory Ordering
-
-The framework inserts `__threadfence()` before and after each phase's functor to ensure memory visibility across phases. This is necessary because CDP2 tail-launch ordering alone does not guarantee memory visibility without explicit fences.
-
-### Grid-Stride Loops
-
-When a phase's thread count exceeds `max_blocks * blockDim`, the framework caps the grid and uses a grid-stride loop. This reduces CDP2 launch overhead for large phases while handling arbitrary task counts.
-
-### Example: miniWeather RK3 Timestep
-
-Each timestep has 6 sub-steps × 4 operations = 24 phases:
-
-```cpp
-auto flow_xz = flow(executor).multi_wave(
-    // X sub-step 1: Halo → Flux → Tend → Apply
-    wave_phase(WaveHaloX{}, wave_sync(SelHaloX{0,0,1,3})),
-    wave_phase(WaveFluxX{}, SelFluxX{}),
-    wave_phase(WaveTendX{}, SelTend{}),
-    wave_phase(WaveApply{}, wave_sync(SelApply{})),
-    // X sub-step 2
-    wave_phase(WaveHaloX{}, wave_sync(SelHaloX{0,1,1,2})),
-    wave_phase(WaveFluxX{}, SelFluxX{}),
-    wave_phase(WaveTendX{}, SelTend{}),
-    wave_phase(WaveApply{}, wave_sync(SelApply{})),
-    // ... 4 more sub-steps ...
-    wave_phase(WaveNoop{},  wave_sync(SelDone{}))  // terminate
-).finalize();
-```
-
-The Halo selectors configure buffer pointers for each sub-step. Flux and Tend selectors return constant thread counts (light). Apply selectors use `wave_sync` because the next Halo selector reads state written by Apply.
-
-### Performance
-
-For miniWeather (2000×2000 grid, 600 timesteps):
-
-| Version | Time |
-|---------|------|
-| Raw CUDA (host launch) | 7.9s |
-| multi_wave (mixed sync/light) | 8.7s |
-| Andes executor (recurse + subflow) | 9.0s |
-
-The multi_wave eliminates ~14,400 executor round-trips, closing half the gap to raw CUDA. The remaining overhead is from `__threadfence()` calls required for CDP2 memory ordering.

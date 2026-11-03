@@ -1,6 +1,18 @@
 # Flow Operators
 
-Complete reference for all flow operators in Andes.
+Reference for the flow operators in Andes.
+
+The examples assume a runtime and the umbrella header:
+
+```cpp
+#include <andes/andes.cuh>
+using namespace andes;
+
+andes::runtime rt;          // executor + device allocator
+// auto* executor = rt.executor();   // if an Executor* is needed explicitly
+```
+
+`flow(rt)` starts a flow on the runtime's executor and `rt.launch_tasks()` runs everything submitted so far. `flow(rt.executor())` is equivalent.
 
 Operator functors can be either struct types or `[] __device__` lambdas
 — the examples below use structs for spelling out the full signature,
@@ -33,7 +45,7 @@ struct AddOne {
     }
 };
 
-auto flow1 = flow(executor).transform(AddOne{});
+auto flow1 = flow(rt).transform(AddOne{});
 ```
 
 **Multi-value output:**
@@ -71,7 +83,7 @@ struct IsEven {
     }
 };
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(AddOne{})
     .filter(IsEven{});
 ```
@@ -97,7 +109,7 @@ Andes ships canned reducers for the common cases — no struct boilerplate, no w
 ```cpp
 #include <andes/operations/lambda_reducer.cuh>
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .for_each(GenerateNumbers{})
     .reduce(andes::sum_reducer<int>());
 ```
@@ -123,7 +135,7 @@ struct Zero       { __host__ __device__ int  operator()()            const { ret
 struct AddCombine { __host__ __device__ int  operator()(int a, int b) const { return a + b; } };
 struct AddCommit  { __device__          void operator()(int* p, int v) const { atomicAdd(p, v); } };
 
-auto flow2 = flow(executor)
+auto flow2 = flow(rt)
     .for_each(GenerateNumbers{})
     .reduce(andes::make_reducer(Zero{}, AddCombine{}, AddCommit{}));   // sum, native atomic
 ```
@@ -157,7 +169,7 @@ struct SumOfSquares {
     }
 };
 
-auto flow3 = flow(executor)
+auto flow3 = flow(rt)
     .transform([]__device__(auto& ctx, int x) { return wrap((uint64_t)(x * x)); })
     .reduce(SumOfSquares{});   // auto-wrapped in ReducerWrapper<>
 ```
@@ -188,13 +200,13 @@ auto deterministic_reduce(ReducerType reducer)
 
 **Example — float bitwise stability:**
 ```cpp
-auto pipeline = flow(executor)
+auto pipeline = flow(rt)
     .for_each(GenerateFloats{N})       // produces N floats per leaf
     .deterministic_reduce(andes::sum_reducer<float>());
 
 // Same input → same output bytes, every run.
 auto h1 = pipeline.finalize_with_result().submit(0);
-executor->launch_tasks();
+rt.launch_tasks();
 float v1 = h1.get();
 // (re-run …)  float v2 = h2.get();   memcmp(&v1, &v2, 4) == 0
 ```
@@ -236,7 +248,7 @@ struct ProcessIndex {
     }
 };
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .for_each(GenerateRange{})
     .transform(ProcessIndex{});
 ```
@@ -282,7 +294,7 @@ struct PrintVectorSize {
     }
 };
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(PassThrough{})
     .aggregate(PassThrough{})      // Collects into auto-created vector
     .transform(PrintVectorSize{}); // Receives vector pointer
@@ -321,7 +333,7 @@ struct EmitTid {
     }
 };
 
-auto pipeline = flow(executor)
+auto pipeline = flow(rt)
     .for_each([] __device__ (auto&, int) { return DIMS<1>(N); })
     .deterministic_aggregate(EmitTid{})
     .transform(ReadVector{out_buf, &out_size});
@@ -330,7 +342,7 @@ auto pipeline = flow(executor)
 
 **Variable-count example (Phase 2):**
 ```cpp
-auto pipeline = flow(executor)
+auto pipeline = flow(rt)
     .for_each([] __device__ (auto&, int) { return DIMS<1>(N); })
     .deterministic_aggregate([] __device__ (auto& ctx, int) {
         auto* v = ctx.template get_shared_vector<int>(K);
@@ -349,7 +361,7 @@ struct DepthSubtask {
         return depth;
     }
 };
-auto pipeline = flow(executor)
+auto pipeline = flow(rt)
     .for_each([] __device__ (auto&, int) { return DIMS<1>(N); })
     .filter([] __device__ (auto& ctx, int) {
         return (ctx.get_task_id() & 1) == 0;          // keep even tids
@@ -367,31 +379,148 @@ auto pipeline = flow(executor)
 
 ## aggregate_by_key()
 
-Collect values into a device-side hash table keyed by the first tuple element. Pair it with `set_table_size()` upstream to size the table.
+Group values by key into a device-side hash table. Every value is kept: the table maps each distinct key to a `ConcurrentVector` that holds all values emitted with that key, in no particular order. For a per-key reduction (one value per key), use [`reduce_by_key()`](#reduce_by_key) instead.
 
 **Signature:**
 ```cpp
 template<typename SizeFunc, uint32_t BlockSize = 1>
-auto set_table_size(SizeFunc size_func)
+auto set_table_size(SizeFunc size_func)     // size_func(ctx, args...) -> DIMS<1>(initial capacity)
 
 template<typename Func>
-auto aggregate_by_key(Func func)
+auto aggregate_by_key(Func func)            // func(ctx, args...) -> wrap(key, value)
 ```
 
 **Fusable:** No
 
-**Example:**
+`set_table_size()` must come before the stage that produces the pairs. Its functor runs once and returns the initial table capacity; the table grows automatically when its load factor passes 75 %, so the value is a hint, not a limit. The stage after `aggregate_by_key()` receives one task with a pointer to the table (`AggregateHashTable<Key, Value>*`). To visit the groups, spawn one task per slot and skip empty slots:
+
 ```cpp
-auto flow1 = flow(executor)
-    .for_each(GenerateKVs{})
-    .set_table_size([]__device__(auto& ctx, int n) { return n * 2; })  // capacity hint
-    .aggregate_by_key([]__device__(auto& ctx, int k, int v) {
-        return wrap(k, v);   // (key, value)
-    })
-    .transform(ReadTable{}); // receives the hash table pointer
+struct SetCapacity  { template<typename Ctx> __device__ DIMS<1> operator()(Ctx&) const { return DIMS<1>(1024); } };
+struct SpawnN       { template<typename Ctx> __device__ DIMS<1> operator()(Ctx&) const { return DIMS<1>(100000); } };
+struct KeyMod16     { template<typename Ctx> __device__ CudaTuple<int, int> operator()(Ctx& ctx) const {
+                          return wrap((int)(ctx.get_task_id() % 16), 1); } };
+struct SpawnSlots   { template<typename Ctx, typename T> __device__ DIMS<1> operator()(Ctx&, T* t) const { return DIMS<1>(t->capacity); } };
+struct TagSlot      { template<typename Ctx, typename T> __device__ CudaTuple<T*, uint32_t> operator()(Ctx& ctx, T* t) const {
+                          return wrap(t, (uint32_t)ctx.get_task_id()); } };
+struct IsFilled     { template<typename Ctx, typename T> __device__ bool operator()(Ctx&, T* t, uint32_t i) const { return t->is_index_filled(i); } };
+struct GroupSize    { template<typename Ctx, typename T> __device__ CudaTuple<uint32_t> operator()(Ctx&, T* t, uint32_t i) const {
+                          auto kv = t->get_by_index(i);           // (key, ConcurrentVector<Value>*)
+                          return wrap((uint32_t)kv.template get<1>()->size()); } };
+
+auto f = flow(rt)
+    .set_table_size(SetCapacity{})
+    .for_each(SpawnN{})
+    .aggregate_by_key(KeyMod16{})       // 16 groups of 6250 values each
+    .for_each(SpawnSlots{})
+    .transform(TagSlot{})
+    .filter(IsFilled{})
+    .transform(GroupSize{})
+    .reduce(sum_reducer<uint32_t>());   // total values = 100000
 ```
 
-The size functor runs once at flow-start; its return value sizes the hash table. The aggregator returns `wrap(key, value)` per element; duplicate keys merge per the functor's semantics.
+---
+
+## scan()
+
+Exclusive prefix scan over the logical tasks of the enclosing `for_each`.
+
+**Signature:**
+```cpp
+template<typename Reducer>
+auto scan(Reducer reducer)
+```
+
+**Fusable:** Yes (within its group)
+
+The stage before `.scan()` produces one value per task. The stages after it receive `(exclusive_prefix, value)`, where the prefix combines the values of all tasks with a smaller logical index. An inclusive scan is `combine(exclusive_prefix, value)`. `scan` accepts the same reducers as `.reduce()` and uses only `identity` and `combine`. Filtered-out tasks contribute the identity and skip the downstream stages. The scan runs as one single-pass kernel (decoupled look-back).
+
+Current restrictions: block size 1, and the scan's group must end in `.close()`.
+
+```cpp
+uint32_t* in  = ...;   // device arrays of n elements
+uint32_t* out = ...;
+
+auto f = flow(rt)
+    .for_each([] __device__ (auto&, int n) { return DIMS<1>(n); })
+    .transform([=] __device__ (auto& ctx, int) { return in[ctx.get_task_id()]; })
+    .scan(sum_reducer<uint32_t>())
+    .transform([=] __device__ (auto& ctx, uint32_t excl, uint32_t) {
+        out[ctx.get_task_id()] = excl;
+        return wrap();
+    })
+    .close()
+    .finalize();
+f.submit(n);
+rt.launch_tasks();
+```
+
+---
+
+## sort()
+
+Stable ascending sort of the logical tasks of the enclosing `for_each` by a 32-bit key.
+
+**Signature:**
+```cpp
+auto sort()
+```
+
+**Fusable:** Yes (within its group)
+
+The stage before `.sort()` returns a key (`unsigned int`, `int` or `float`) or a `(key, value)` pair whose value is a 4-byte trivially copyable type. The stages after it run once per surviving task with `(sorted_position, key)` or `(sorted_position, key, value)`; `sorted_position` is a `uint64_t`, and `ctx.get_task_id()` there also returns the sorted position. Equal keys keep their logical-task order, and filtered-out tasks are dropped. The implementation is an LSD radix sort with 8-bit digits; inputs that fit one tile sort in a single kernel.
+
+Current restrictions: block size 1, and the sort's group must end in `.close()`.
+
+```cpp
+const float* in  = ...;
+float*       out = ...;
+
+auto f = flow(rt)
+    .for_each([] __device__ (auto&, int n) { return DIMS<1>(n); })
+    .transform([=] __device__ (auto& ctx, int) { return in[ctx.get_task_id()]; })
+    .sort()
+    .transform([=] __device__ (auto&, uint64_t pos, float key) { out[pos] = key; return wrap(); })
+    .close()
+    .finalize();
+```
+
+---
+
+## reduce_by_key()
+
+Reduce values with equal keys over the logical tasks of the enclosing `for_each`.
+
+**Signature:**
+```cpp
+template<typename Reducer>
+auto reduce_by_key(Reducer reducer)
+```
+
+**Fusable:** Yes (within its group)
+
+The stage before `.reduce_by_key()` returns a `(key, value)` pair per task, with a 32-bit key (`unsigned int`, `int` or `float`, compared by bit pattern). Values with the same key are folded with the reducer (any reducer accepted by `.reduce()`). The stages after it run once per distinct key with `(key, reduced_value)`; `ctx.get_task_id()` there is a dense index in `[0, number of distinct keys)`, in unspecified order. Filtered-out tasks contribute nothing. The implementation is a hash aggregation with per-block shared-memory pre-aggregation.
+
+Current restrictions: block size 1, and the group must end in `.close()`.
+
+```cpp
+const uint32_t* keys = ...;  const float* vals = ...;
+uint32_t* out_keys = ...;    float* out_sums = ...;
+
+auto f = flow(rt)
+    .for_each([] __device__ (auto&, int n) { return DIMS<1>(n); })
+    .transform([=] __device__ (auto& ctx, int) {
+        const uint64_t i = ctx.get_task_id();
+        return wrap(keys[i], vals[i]);
+    })
+    .reduce_by_key(sum_reducer<float>())
+    .transform([=] __device__ (auto& ctx, uint32_t key, float sum) {
+        out_keys[ctx.get_task_id()] = key;
+        out_sums[ctx.get_task_id()] = sum;
+        return wrap();
+    })
+    .close()
+    .finalize();
+```
 
 ---
 
@@ -409,7 +538,7 @@ auto close()
 
 **Example:**
 ```cpp
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .for_each([]__device__(auto& ctx, int n) { return DIMS<1>(n); })
     .transform([]__device__(auto& ctx, int id) {
         update_shared_data(id);
@@ -441,7 +570,7 @@ auto readd()                      // appends the carried tuple to the current ar
 
 **Example:**
 ```cpp
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .carry([]__device__(auto& ctx, int id, float aux) {
         return wrap(wrap(aux),   // carried: float aux
                     wrap(id));   // passthrough: int id
@@ -468,7 +597,7 @@ auto subflow(SubFlowType sub)
 
 **Example:**
 ```cpp
-auto sub = flow(executor)
+auto sub = flow(rt)
     .transform(AddOne{})
     .transform(MultiplyTwo{});
 
@@ -481,13 +610,13 @@ struct CaptureResult {
     }
 };
 
-auto parent = flow(executor)
+auto parent = flow(rt)
     .subflow(sub)  // Returns future
     .transform(CaptureResult{d_result});
 
 auto finalized = parent.finalize();
 finalized.submit(5);          // Input: 5 -> (5+1)*2 = 12
-executor->launch_tasks();     // host-blocking; result is now in *d_result
+rt.launch_tasks();     // host-blocking; result is now in *d_result
 ```
 
 ---
@@ -520,14 +649,14 @@ struct GreaterThanZero {
     }
 };
 
-auto loop_body = flow(executor).transform(Decrement{});
+auto loop_body = flow(rt).transform(Decrement{});
 
-auto main_flow = flow(executor)
+auto main_flow = flow(rt)
     .while_loop(GreaterThanZero{}, loop_body);
 
 auto finalized = main_flow.finalize();
 finalized.submit(5);          // Loops: 5->4->3->2->1->0
-executor->launch_tasks();
+rt.launch_tasks();
 ```
 
 ---
@@ -544,7 +673,7 @@ auto block()
 
 **Example:**
 ```cpp
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(MyOp{})
     .block<256>();  // 256 threads per block
 ```
@@ -556,51 +685,52 @@ auto flow1 = flow(executor)
 
 ## wave()
 
-Self-relaunching wavefront operation. Each wave runs `func` once per logical task; a `selector` functor then advances the carried arguments and returns the next wave's thread count (`0` terminates). The kernel tail-launches itself via CDP2 — no executor round-trip between waves.
+Iterate a kernel on the device without returning to the executor. `wave` has three forms; [Wave & Frontier](../concepts/wave-frontier.md) describes their semantics in full.
 
-**Signature:**
+**Signatures:**
 ```cpp
-template<typename Func, typename Selector>
-auto wave(Func func, Selector selector)
+template<typename F, typename S>
+auto wave(F func, S selector);                              // one function
+
+template<typename F0, typename S0, typename F1, typename S1, typename... Rest>
+auto wave(F0 a, S0 a_sel, F1 b, S1 b_sel, Rest... rest);    // fixed cycle A, B, ...
+
+auto wave(WavePhases<Fs...> phases, Schedule schedule);     // phases = wave_phases(F0, F1, ...)
 ```
 
 **Fusable:** No
 
-**Selector:** a functor `uint32_t operator()(Args&... args)` that mutates the carried args in place and returns the next wave's thread count (`0` stops). Wrap it in `wave_sync(selector)` when the selector must read state the current wave wrote — it then runs on the last block to finish, after a device-wide fence. A plain (light) selector runs at block 0 / thread 0 and lets the runtime batch-issue waves.
+- `func(ctx, args...)` runs once per logical task of a wave; its return value is ignored. `ctx` is a `WaveContext`.
+- A selector `uint32_t operator()(Args&... args)` receives the carried arguments by reference, may modify them, and returns the next task count (`0` ends the wave).
+- A schedule `andes::WaveStep operator()(Args&... args)` returns `WaveStep{fn, n}`: the index of the next function and its task count.
+- Wrap a selector or schedule in `wave_sync(...)` when it reads global state the previous wave wrote. Otherwise it is evaluated ahead of time for batches of up to 32 waves. `wave_static(...)` marks a selector as data-independent explicitly.
+- In the single-function form the first wave runs at the launching task's width; in the multi-function forms the first phase's count comes from its selector or the schedule.
+- Each wave starts after the previous one has completed. When the wave ends, the next operator receives one task with the final carried arguments.
 
-**Context methods (`WaveContext`):**
+**Context methods (`WaveContext`):** `get_task_id()`, `get_block_rank()`, `get_block_team()`, `get_tile_team<N>()`, `allocate(n_bytes)`.
 
-- `ctx.get_task_id()` — logical task index within the wave
-- `ctx.get_block_rank()` — thread rank within the cooperative block
-- `ctx.get_block_team()` / `ctx.get_tile_team<N>()` — cooperative group handles
-- `ctx.allocate(n_bytes)` / `ctx.allocate(n_bytes, team)` — shared memory
-- `ctx.kill_task()` — drop this task's continuation
-
-**Example (Game of Life — one wave per generation):**
+**Example (one wave per generation):**
 ```cpp
-struct WaveBody {                       // runs once per cell, each generation
-    GolConfig cfg;
+struct Step {
+    float* grid;
     template<typename Ctx>
-    __device__ CudaTuple<> operator()(Ctx& ctx, int gen) const {
-        if (gen < 0 || gen >= cfg.n_gens) { ctx.kill_task(); return wrap(); }
-        uint64_t cell = ctx.get_task_id();
-        // ... evolve `cell` for generation `gen`, writing into cfg.grid ...
-        ctx.kill_task();
+    __device__ CudaTuple<> operator()(Ctx& ctx, int gen, int n_gens) const {
+        if (gen < 0) return wrap();                 // first wave runs at width 1: skip
+        update_cell(grid, ctx.get_task_id(), gen);  // user-defined __device__ function
         return wrap();
     }
 };
-struct WaveSelector {                    // advance gen, return the next wave's width
-    uint32_t n_cells; int n_gens;
-    __device__ uint32_t operator()(int& gen) const {
+struct NextGen {
+    uint32_t n_cells;
+    __device__ uint32_t operator()(int& gen, int& n_gens) const {
         ++gen;
-        return (gen < n_gens) ? n_cells : 0u;   // 0 terminates
+        return gen < n_gens ? n_cells : 0u;
     }
 };
 
-auto life = flow(executor)
-    .wave(WaveBody{cfg}, wave_sync(WaveSelector{n_cells, n_gens}))
-    .finalize();
-life.submit(-1);   // sentinel gen; the selector advances to gen 0 on the first wave
+auto f = flow(rt).wave(Step{d_grid}, NextGen{n_cells}).finalize();
+f.submit(-1, n_gens);
+rt.launch_tasks();
 ```
 
 ---
@@ -664,7 +794,7 @@ struct BFSCapacity {
     }
 };
 
-auto bfs = flow(executor)
+auto bfs = flow(rt)
     .frontier(BFSFrontier{}, BFSCapacity{})
     .finalize();
 bfs.submit(v0_start, v0_end, 1U);
@@ -675,57 +805,6 @@ bfs.submit(v0_start, v0_end, 1U);
 
 !!! tip "Keep frontier entries small"
     Each entry is stored as an `ArgPack` in the buffer. Constant data (e.g., graph pointers) should be stored in `__device__` globals rather than passed per-entry.
-
----
-
-## multi_wave()
-
-Multi-phase self-relaunching wave for pipeline patterns. Each phase is a separate typed kernel with its own functor and selector. Phases chain via CDP2 tail-launch — no executor round-trip between phases.
-
-**Signature:**
-```cpp
-template<typename... Phases>
-auto multi_wave(Phases... phases)
-```
-
-Each phase is created with `wave_phase(functor, selector)`. The selector returns the thread count for its own phase (0 = terminate the chain).
-
-**Fusable:** No
-
-**Selector modes:**
-
-- Light (default): runs at block 0 thread 0. For selectors that return constants.
-- Sync (`wave_sync(selector)`): runs on the last block to finish. For selectors that read global state written by the current phase's functor.
-
-**Example (Borůvka MST — 4-phase iteration):**
-```cpp
-auto mst = flow(executor).multi_wave(
-    wave_phase(ResetFunc{},    wave_sync(ResetSize{})),
-    wave_phase(FindMinFunc{},  FindMinSize{}),
-    wave_phase(MergeFunc{},    MergeSize{}),
-    wave_phase(CompressFunc{}, wave_sync(CompressSize{}))
-).finalize();
-```
-
-Each selector returns its own phase's thread count. `CompressSize` uses `wave_sync` because it reads the `changed` flag written by `MergeFunc`. When it returns 0, the chain terminates. Otherwise it wraps around to phase 0.
-
-**Example (miniWeather — 24-phase timestep):**
-```cpp
-auto flow_xz = flow(executor).multi_wave(
-    wave_phase(WaveHaloX{}, wave_sync(SelHaloX{0,0,1,3})),
-    wave_phase(WaveFluxX{}, SelFluxX{}),
-    wave_phase(WaveTendX{}, SelTend{}),
-    wave_phase(WaveApply{}, wave_sync(SelApply{})),
-    // ... more sub-steps ...
-    wave_phase(WaveNoop{},  wave_sync(SelDone{}))
-).finalize();
-```
-
-!!! tip "Use `wave_sync` conservatively"
-    Only phases whose selectors read global state written by the current phase need `wave_sync`. Phases with constant-returning selectors can use light selectors.
-
-!!! tip "Grid-stride loops"
-    The framework automatically uses grid-stride loops when the task count exceeds `max_blocks * blockDim`, capping the grid size for efficient CDP2 launches.
 
 ---
 
@@ -743,15 +822,29 @@ Both flow-method and op-builder styles work:
 
 ```cpp
 // Flow method — applies to the preceding operation
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(MyOp{}).block_range<1, 256>();
 
 // Op builder — applies to the wrapped operation
-auto flow2 = flow(executor)
+auto flow2 = flow(rt)
     .reduce(op(ReducerWrapper<SumReducer>{}).block_range<1, 256>());
 ```
 
 `Max` is capped at `ExecutorBlockSize` (default 256). A `static_assert` fires if exceeded.
+
+---
+
+## Tuning modifiers
+
+These attach to the preceding operator.
+
+| Modifier | Applies to | Effect |
+|---|---|---|
+| `.tune_fusion()` | a fusable op after a `.block_range<>()` op | During `.submit_autotune()`, use the same block size as the preceding tunable op, so the two stay fused. No effect otherwise. |
+| `.saturate<W>()` | `recurse` | Once `W` recursive tasks are live in a round, `ctx.subtask` evaluates each child's subtree inline on one thread (folding it into the detected reducer) instead of spawning. The functor is unchanged. |
+| `.saturate()` | `recurse` | Same, with the width detected at run time. Only valid when the recurse body does not depend on per-task identity such as `ctx.get_task_id()`. |
+| `.saturate_range<Min, Max>()` | `recurse` | Make the saturation width an autotuning axis. |
+| `.grain<G>()` | `frontier` (block size 1) | Each frontier thread processes `G` consecutive entries, so `G` times fewer blocks are launched. |
 
 ---
 
@@ -782,13 +875,13 @@ struct BinaryTreeRecurse {
     }
 };
 
-auto tree = flow(executor)
+auto tree = flow(rt)
     .recurse(BinaryTreeRecurse{})
     .transform(CountOne{})
     .reduce(ReducerWrapper<SumReducer>{});
 
 auto handle = tree.finalize_with_result().submit((uint64_t)3);
-executor->launch_tasks();
+rt.launch_tasks();
 // handle.get() returns 15 (1 + 2 + 4 + 8 tasks)
 ```
 
@@ -827,12 +920,86 @@ struct SpawnWork {
     }
 };
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .device_subflow(SpawnWork{})
     .transform(UseResult{});  // receives int
 ```
 
 See [Device Flows](../concepts/device-flows.md) for the full guide.
+
+---
+
+## load()
+
+Copy a host-visible buffer chosen at run time into fresh device memory, mid-flow.
+
+**Signature:**
+```cpp
+#include <andes/operations/load.cuh>     // not included by andes.cuh
+
+template<typename Fn>
+auto load(Fn func)     // func(ctx, args...) -> andes::host_span<T>{const T* data, uint64_t n}
+```
+
+**Fusable:** No
+
+The functor returns an `andes::host_span<T>` describing what to fetch (any device-accessible memory, such as pinned or managed host memory). `.load()` expands into ordinary operators (`transform -> for_each -> transform -> close`) whose thread count scales with `n`, and the next stage receives an `andes::device_span<T>{T* data, uint64_t n}`. The buffer is allocated with `andes::global_malloc` and belongs to the flow: free it on the device with `andes::global_free(span.data)` when done. Large spans spawn up to about 2M threads in one group, which the default executor configuration supports.
+
+```cpp
+struct PickRow {
+    const float* base; uint64_t width;
+    template<typename Ctx>
+    __device__ host_span<float> operator()(Ctx&, int row) const {
+        return host_span<float>{base + row * width, width};
+    }
+};
+struct SumAndFree {
+    template<typename Ctx>
+    __device__ CudaTuple<float> operator()(Ctx&, device_span<float> s) const {
+        float acc = 0.f;
+        for (uint64_t i = 0; i < s.n; ++i) acc += s.data[i];
+        global_free(s.data);
+        return wrap(acc);
+    }
+};
+
+auto h = flow(rt).load(PickRow{managed_matrix, W}).transform(SumAndFree{})
+             .finalize_with_result().submit(3);
+rt.launch_tasks();
+float row_sum = h.get();
+```
+
+---
+
+## wrap_in() / unwrap_present() / unwrap_or()
+
+Run part of a flow over an optional value (`andes::Maybe<T>`, from `<andes/utils/monad_traits.cuh>`).
+
+**Signatures:**
+```cpp
+template<template<typename> class M>
+auto wrap_in()                     // T -> M<T> via M<T>::pure
+
+auto unwrap_present()              // Maybe<T> -> T, dropping empty elements
+
+template<typename D>
+auto unwrap_or(D default_value)    // Maybe<T> -> T, replacing empty elements with default_value
+```
+
+**Fusable:** Yes
+
+Between entry and exit, `transform` and `filter` functors are written against the unwrapped type `T`; Andes lifts them automatically. An empty value skips the lifted functors. A transform may also return `Maybe<U>` itself to produce an empty value. A flow can also be submitted with a `Maybe<T>` argument directly instead of using `wrap_in`.
+
+```cpp
+auto f = flow(rt)
+    .wrap_in<andes::Maybe>()
+    .transform([] __device__ (auto&, int x) {          // sees int
+        return x > 0 ? andes::Maybe<int>{x * 2} : andes::Maybe<int>{};
+    })
+    .unwrap_or(0)                                       // empty -> 0
+    .transform([=] __device__ (auto&, int v) { atomicAdd(d_total, v); return wrap(); })
+    .finalize();
+```
 
 ---
 
@@ -854,11 +1021,24 @@ struct TileSum {
     }
 };
 
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(TileSum{})
     .block<256>();  // run TileSum with 256 threads/block; the functor
                     // partitions that into eight 32-thread tiles
 ```
+
+---
+
+## Shared memory: ctx.allocate() vs ctx.smem_alloc_block()
+
+| Call | Scope | Notes |
+|---|---|---|
+| `ctx.allocate(n_bytes)` | one task | Bump allocation from the block's dynamic shared memory. Works at any block size. |
+| `ctx.allocate(n_bytes, team)` | a team | Collective: every thread of `team` calls it and gets the same pointer. |
+| `ctx.smem_alloc_block(n_bytes)` | the whole CUDA block | Collective over the block, keeps the pointer in the shared address space (faster loads/stores). Every thread must call it together; do not mix with `allocate()`. Only valid in a `.block<N>()` stage with `N > 1`: in a block-size-1 task the call is a compile-time error (`static_assert`). |
+| `ctx.smem_scratch(n_bytes)` | the whole CUDA block | One block-wide region at a fixed offset; no synchronization. |
+
+The per-launch dynamic shared-memory size is the executor's `smem_bytes` unless the flow declares `.smem<N>()` (below).
 
 ---
 
@@ -870,7 +1050,7 @@ Prepare flow for execution without result retrieval.
 ```cpp
 auto finalized = my_flow.finalize();
 finalized.submit(42);
-executor->launch_tasks();
+rt.launch_tasks();
 ```
 
 ---
@@ -883,7 +1063,7 @@ Prepare flow for execution with result retrieval.
 ```cpp
 auto finalized = my_flow.finalize_with_result();
 auto handle = finalized.submit(42);
-executor->launch_tasks();
+rt.launch_tasks();
 
 // handle.get() returns the result type directly:
 //   1 result  -> T
@@ -898,6 +1078,36 @@ if (handle.was_skipped()) { /* upstream filter dropped every task */ }
 
 ---
 
+## smem<N>()
+
+Declare the dynamic shared-memory size of the flow's typed fast-path kernels (`close`, `transform`, `filter`). Call it after the last operator and before `finalize()` / `finalize_with_result()`.
+
+```cpp
+auto f = flow(rt).for_each(Spawn{}).transform(F{}).close<256>().smem<0>().finalize();
+```
+
+`N == 0` launches with no dynamic shared memory, which gives the highest occupancy but makes any `ctx.allocate()` call trap. `N > 0` reserves exactly `N` bytes. Without `.smem<N>()` the executor's `smem_bytes` is used.
+
+---
+
+## with_timer()
+
+Time a flow with CUDA events. Available on the result of `finalize_with_result()`.
+
+```cpp
+auto h = flow(rt).transform(F{}).reduce(sum_reducer<int>())
+             .finalize_with_result()
+             .with_timer("my_flow")       // optional name: prints "[andes timer] my_flow: <ms> ms"
+             .submit(5);
+rt.launch_tasks();
+int v = h.get();                          // first get() records the stop event
+float ms = h.timer_ms();
+```
+
+The interval covers submit through completion of the flow's device work.
+
+---
+
 ## Context types
 
 Each operator's functor receives a `Context&` as its first parameter, but the *concrete type* of that context varies with the operator. The functor's `template<typename Context>` makes this transparent — but knowing which methods are available where helps when you're hunting through autocomplete or compiler errors.
@@ -907,9 +1117,9 @@ Each operator's functor receives a `Context&` as its first parameter, but the *c
 | `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()` |
 | `for_each` | `TaskPathContext` | as above, plus the spawn dimensions are reflected in `get_coords()` for downstream stages |
 | `recurse` | `TaskPathContext` (with `in_recurse=true`) | as above, plus `ctx.subtask(Functor{}, args...)` to spawn children |
-| `wave` | `WaveContext` | `next_wave(DIMS<N>(...), args...)`, `get_task_id()`, `get_block_rank()`, `get_block_team()`, `allocate(...)`, `kill_task()` |
+| `scan`, `sort`, `reduce_by_key` downstream stages | `TaskPathContext` | `get_task_id()` is the logical index, the sorted position, or the dense key index respectively |
+| `wave` (all forms) | `WaveContext` | `get_task_id()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `allocate(...)` |
 | `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
-| `multi_wave` phase | `WaveContext` (per-phase) | same as `wave`; the selector decides per-phase grid size |
 | `device_subflow` | the parent operator's context | call `flow(ctx.executor)` to build a flow on-device; `ctx.round` is the submission round |
 
 ### Querying the context family at compile time
@@ -919,7 +1129,7 @@ The concrete context type (`TaskPathContext<...>`, `WaveContext<...>`, `Frontier
 | Tag | Operators that use it |
 |---|---|
 | `andes::task_path_context_tag` | `transform`, `filter`, `reduce`, `for_each`, `aggregate`, `aggregate_by_key`, `recurse`, `device_subflow`, `while_loop` predicate |
-| `andes::wave_context_tag` | `wave`, `multi_wave` phases |
+| `andes::wave_context_tag` | `wave` (all forms) |
 | `andes::frontier_context_tag` | `frontier` |
 
 Use them for compile-time dispatch:
@@ -930,7 +1140,7 @@ constexpr bool is_wave_op =
     std::is_same_v<typename Holder::context_tag, andes::wave_context_tag>;
 ```
 
-For finer-grained capability checks (e.g. "does this context have `next_wave`?"), a SFINAE/concept on the method itself — `decltype(std::declval<Ctx>().next_wave(...))` — is still the right tool.
+For finer-grained capability checks (e.g. "does this context have `spawn`?"), use a SFINAE check or concept on the method itself, such as `decltype(std::declval<Ctx&>().spawn(...))`.
 
 ## Block-size sugar
 
@@ -940,7 +1150,7 @@ Three method names show up around block sizing. They all mean roughly the same t
 |---|---|
 | `.transform(F{}).block<256>()` | Set block size on the operation you just added. Most common. |
 | `.transform(op(F{}).block<256>())` | Configure the operation *before* attaching it. Useful when you want to apply `.block()` / `.block_range()` to a freshly-constructed op without nesting parens awkwardly. |
-| `.transform(F{}).block_range<1, 256>()` | Mark the operation as autotunable. The default block size is `Min`; the autotune script sweeps powers of two up to `Max`. See [Autotuning](../autotuning.md). |
+| `.transform(F{}).block_range<1, 256>()` | Mark the operation as autotunable. The default block size is `Min`; `.submit_autotune()` sweeps powers of two up to `Max`. See [Autotuning](../autotuning.md). |
 
 Operations with different block sizes do not fuse — pick the same size across a chain of `transform`/`filter` if you want one kernel launch.
 

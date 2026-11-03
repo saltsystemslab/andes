@@ -33,7 +33,7 @@ struct MultiplyTwo {
 };
 ```
 
-Functors must be **stateless** — no host-side captures. Use struct fields if you need parameters.
+Functor state (struct fields, or by-value lambda captures) is copied to the device with the task, so it may hold values and device pointers but not host pointers or references. Use struct fields or `[=] __device__` captures for parameters.
 
 You can also write each operation as a `__device__` lambda for less
 boilerplate:

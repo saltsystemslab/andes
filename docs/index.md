@@ -18,14 +18,16 @@ If you're new here, start with the [Quick Start](getting-started/quickstart.md) 
     - [Task Execution](concepts/task-execution.md) — block sizes, tiles, performance knobs
     - [Futures](concepts/futures.md) — asynchronous result coordination
     - [Device Flows](concepts/device-flows.md) — constructing and launching flows on the device
-    - [Wave & Frontier](concepts/wave-frontier.md) — specialized self-recursive operators
-    - [Performance Stats](concepts/stats.md) — per-round task counts, clocks, allocator metrics
+    - [Wave & Frontier](concepts/wave-frontier.md) — device-side iteration: single- and multi-function waves, frontiers
+    - [Performance Stats](concepts/stats.md) — per-round counts and the flow timeline profiler
+    - [Occupancy & Shared Memory](concepts/occupancy.md) — per-kernel occupancy report and `.smem<N>()`
     - [Debugging](concepts/debugging.md) — assertions, `cuda-gdb` workflow
     - [Memory Safety](concepts/memory-safety.md) — `ANDES_POISON` red zones, leak tracking
 - **Reference**
     - [API Overview](api/overview.md) — categories and the type system
     - [Flow Operators](api/operators.md) — full operator reference
     - [Full API (Doxygen)](doxygen/html/index.html) — every class and function
+    - [Build & Environment](reference/configuration.md) — CMake options, compile definitions, environment variables
 - **Tools & Examples**
     - [Autotuning](autotuning.md) — sweeping block sizes for your hardware
     - [Examples](examples/index.md) — the runnable examples and what each shows

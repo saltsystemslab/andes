@@ -9,7 +9,7 @@ The Andes flow system enables functional programming patterns on the GPU with au
 A **flow** is a chain of operations that process data on the GPU. Flows are built using a fluent API:
 
 ```cpp
-auto my_flow = flow(executor)
+auto my_flow = flow(rt)
     .transform(AddOne{})
     .filter(IsEven{})
     .transform(MultiplyTwo{});
@@ -28,7 +28,7 @@ Operations are functors that process data. They must:
 - Accept a `Context&` as the first parameter
 - Be marked `__device__`
 - Be `const` (struct form only; lambdas don't need this)
-- Return either a bare value (single output) or `CudaTuple` via `wrap()` (multiple outputs)
+- For `transform`, return either a bare value (single output) or a `CudaTuple` built with `wrap()` (zero or several outputs); other operators have their own return types (see the [operator reference](../api/operators.md))
 
 Both struct functors and `__device__` lambdas work. Pick whichever reads
 better — see the [Writing Functors](writing-functors.md) guide for the
@@ -91,7 +91,7 @@ Adjacent fusable operations are automatically combined into single GPU kernels. 
 
 Example:
 ```cpp
-auto flow1 = flow(executor)
+auto flow1 = flow(rt)
     .transform(Op1{})   // \
     .transform(Op2{})   //  } Fused group 1
     .filter(Op3{})      // /
@@ -114,18 +114,18 @@ Flows execute asynchronously:
 ```cpp
 auto finalized = my_flow.finalize_with_result();
 auto handle = finalized.submit(input);
-executor->launch_tasks();    // blocks until the GPU drains
+rt.launch_tasks();    // blocks until the GPU drains
 auto result = handle.get();  // safe immediately after launch_tasks()
 ```
 
-`launch_tasks()` is host-blocking — it calls `cudaDeviceSynchronize()` internally. By the time it returns every future is ready, so `handle.get()` returns immediately. (`get()` only throws if you call it *before* `launch_tasks()`.)
+`launch_tasks()` is host-blocking: it is `launch_tasks_async()` followed by `wait()`, which calls `cudaDeviceSynchronize()`. By the time it returns every future is ready, so `handle.get()` returns immediately. (`get()` only throws if you call it *before* `launch_tasks()`.)
 
 ### Context
 
 Each operation receives a `Context` object providing access to execution state:
 
 **Thread identification:**
-- `get_tid()` - Thread ID within for_each
+- `get_task_id()` - Logical task index within the enclosing `for_each` (or recurse) group
 - `get_coords()` - Multi-dimensional coordinates (for 2D/3D for_each)
 - `get_max_coords()` - Maximum dimensions
 
@@ -138,7 +138,7 @@ Each operation receives a `Context` object providing access to execution state:
 struct UseContext {
     template<typename Context>
     __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
-        int tid = ctx.get_tid();
+        int tid = (int)ctx.get_task_id();
         auto coords = ctx.get_coords();
         return wrap(x + tid);
     }
@@ -153,7 +153,7 @@ All data flows through `CudaTuple`, which:
 
 - Stores multiple values
 - Automatically unwraps for operation inputs
-- Must be created with `wrap()` for operation outputs
+- Is created with `wrap()` for multi-value outputs (a `transform` may also return a bare value, which is wrapped automatically)
 
 ```cpp
 // Single value
@@ -180,7 +180,7 @@ struct AddPair {
     }
 };
 
-auto result = flow(executor)
+auto result = flow(rt)
     .transform(MakePair{})  // Returns CudaTuple<int, int>
     .transform(AddPair{});  // Receives int, int (unwrapped)
 ```

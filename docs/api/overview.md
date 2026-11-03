@@ -79,7 +79,12 @@ Operations for building flows:
 - `aggregate()` - Collect into vector
 - `subflow()` / `device_subflow()` - Execute a nested flow
 - `while_loop()` - Loop until condition false
-- `wave()` / `frontier()` - Self-relaunching wavefront patterns
+- `scan()` / `sort()` / `reduce_by_key()` - Prefix scan, stable sort and keyed reduction over a `for_each` group
+- `deterministic_reduce()` / `deterministic_aggregate()` - Bitwise-reproducible reduction and ordered collection
+- `aggregate_by_key()` - Group values by key in a hash table
+- `close()` - Barrier forwarding one task per group; `carry()` / `readd()` - set values aside and re-attach them
+- `load()` - Copy a run-time-selected buffer into device memory
+- `wave()` / `frontier()` - Device-side iteration (single- and multi-function waves, frontiers)
 
 See [Flow Operators](operators.md) for the full list and signatures.
 

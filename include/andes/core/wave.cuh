@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /**
  * @file wave.cuh
- * @brief Self-relaunching wavefront with light and sync selector modes
+ * @brief Device-side waves chained by CDP2 tail launch: single-function and
+ *        multi-function forms, with light/static and sync selector modes.
  *
- * Two selector modes:
- * - Light (default): selector runs at block 0 thread 0 after functor.
- *   No threadfence, no atomic counter. For selectors that only read args.
- * - Sync (wrap with wave_sync()): selector runs on the last block to finish
- *   after __threadfence. For selectors that read functor-written global state.
+ * Selector modes:
+ * - Light (default) / wave_static(): the selector depends only on the carried
+ *   args, so the schedule is evaluated ahead of time and up to WAVE_BATCH
+ *   waves are issued as one batch of tail launches.
+ * - Sync (wrap with wave_sync()): the selector runs after the previous wave
+ *   completed (last block, after __threadfence) and may read what it wrote.
  *
  * Usage:
- *   flow(executor).wave(func, selector)              // light
- *   flow(executor).wave(func, wave_sync(selector))   // sync
+ *   flow(rt).wave(func, selector)                      // light
+ *   flow(rt).wave(func, wave_sync(selector))           // sync
+ *   flow(rt).wave(A, a_sel, B, b_sel)                  // fixed cycle A, B, A, ...
+ *   flow(rt).wave(wave_phases(A, B), schedule)         // schedule -> WaveStep{fn, n}
+ *
+ * See docs/concepts/wave-frontier.md.
  */
 #ifndef ANDES_WAVE_CUH
 #define ANDES_WAVE_CUH

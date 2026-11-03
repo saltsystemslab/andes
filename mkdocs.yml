@@ -47,12 +47,12 @@ nav:
     - Flow Operators: api/operators.md
     - Full API (Doxygen): doxygen/html/index.html
   - Autotuning: autotuning.md
+  - Reference:
+    - Build & Environment: reference/configuration.md
   - Examples: examples/index.md
 
-# Internal engineering notes / AI guides that live under docs/ but are not part
-# of the published site (they reference issues, commit hashes, and proposed work).
+# Files under docs/ that are not part of the published site.
 exclude_docs: |
-  dev/
   README.md
   ANDES_AI_GUIDE.md
 

@@ -68,7 +68,7 @@ $1 = 84
 thread (0,0,0) in block (0,0,0) in kernel 1
 
 (cuda-gdb) cuda kernel
-kernel 1: "task_executor_kernel"
+kernel 1: "process_tasks_kernel<...>"   (or a typed_* kernel, depending on the stage)
 
 (cuda-gdb) print ctx.get_task_id()
 $2 = 0
@@ -114,8 +114,8 @@ This gives you:
   valgrind-style leak tracker (`ANDES_TRACK_ALLOCS`) for catching
   out-of-bounds writes, use-after-free, double-free, and leaks that
   ordinary `compute-sanitizer` misses inside Gallatin's pool.
-- [Example: assertions_example.cu](../../examples/assertions_example.cu)
-- [Demo: memory_safety_demo.cu](../../debug/memory_safety_demo.cu) —
+- [Example: assertions_example.cu](https://github.com/SaltSystemsLab/andes/blob/main/examples/assertions_example.cu)
+- [Demo: memory_safety_demo.cu](https://github.com/SaltSystemsLab/andes/blob/main/debug/memory_safety_demo.cu) —
   exercises every memory-safety detection path with intentional bugs.
 - [Installation Guide](../getting-started/installation.md) — Debug build instructions
 - [Performance Stats](stats.md) — Non-intrusive execution monitoring

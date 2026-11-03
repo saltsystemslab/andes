@@ -1,6 +1,6 @@
 # Andes Examples
 
-Compilable, single-file examples demonstrating every Andes flow operator and a handful of patterns. Each one builds to a binary in `build/examples/` and prints a success/failure line.
+Compilable, single-file examples demonstrating the main Andes flow operators and a handful of patterns. This file is the canonical list; the documentation site links here. Each one builds to a binary in `build/examples/` and prints a success/failure line.
 
 ## Building
 
@@ -49,6 +49,7 @@ cmake --build . --target simple_transform_chain
 | `print_flow_structure` | Inspecting the compile-time structure of a built flow for debugging. |
 | `print_flow_with_subflow` | The same, with a nested subflow — useful for verifying fusion boundaries. |
 | `autotune_example` | Annotating operations with `.block_range<Min, Max>()` so `.submit_autotune()` can sweep block sizes at runtime via JIT. |
+| `submit_autotune_*` | Variants of `.submit_autotune()`: linear (coordinate-descent) mode, multiple tunable ops, `.tune_fusion()`, subflows, `while_loop`, flows without a result. See [Autotuning](../docs/autotuning.md). |
 
 ### Showcase
 

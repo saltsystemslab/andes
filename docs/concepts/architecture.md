@@ -11,7 +11,7 @@ rt.launch_tasks();   // host-blocking; returns when the GPU is idle
                      // (same as rt.executor()->launch_tasks())
 ```
 
-Internally, `launch_tasks()` starts a persistent controller kernel on the GPU. The controller runs rounds until no work remains, then `cudaDeviceSynchronize()` returns control to the host. There are no host round-trips during execution.
+Internally, `launch_tasks()` launches the controller kernel (`executor_main_kernel`) once from the host. The controller is not persistent: each round it dispatches that round's work and then tail-launches the next controller instance on the device (see [CDP2 Tail-Launch](#cdp2-tail-launch)). When no work remains, no further controller is launched, the grid tree completes, and the `cudaDeviceSynchronize()` in `wait()` returns. There are no host round-trips during execution.
 
 ## Round-Based Execution
 
@@ -76,10 +76,10 @@ The executor pre-allocates a pool of task blocks (`andesMemPool`). Tasks are all
 ```cpp
 andes::runtime rt(andes::runtime_config{}
     .memory(16ULL << 30)           // total device budget: executor + Gallatin pool
-    .max_threads_per_task(1024)    // tops out the MultiQueue size (covers up to 2^10 threads/task)
-    .tasks_per_queue(100)          // capacity per sub-queue
-    .pool_capacity(640)            // total task slots across the memory pool
-    .slots_per_block(64));         // task slots per pool block
+    .max_threads_per_task(1u << 20)  // largest task: 2^20 threads -> 21 size buckets (default 2^31)
+    .tasks_per_queue(1u << 20)       // ring depth per bucket (default 100'000'000)
+    .pool_capacity(1u << 20)         // total task slots in the pool
+    .slots_per_block(1024));         // task slots per pool block (default 1024)
 ```
 
 See [Quick Start](../getting-started/quickstart.md) for the full boot pattern.
@@ -92,7 +92,7 @@ For dynamic allocations (futures, aggregation vectors, device-constructed flows)
 
 Andes uses CUDA Dynamic Parallelism (CDP2) with tail-launch semantics. The controller kernel launches the next round's controller as a tail-launch child — this avoids kernel launch overhead from the host and keeps execution entirely on the GPU.
 
-Each round may also launch child kernels for task processing (one per active queue) and for holder queue draining. These are all device-side launches.
+Each round may also launch child kernels for task processing (one per active queue) and for holder queue draining. These are all device-side launches. Some stages skip the controller altogether: a statically simple typed stage (for example `for_each -> transform -> close`) can launch its continuation directly from the finishing kernel, and `wave` / `frontier` chain their own kernels without returning to the controller ([Wave & Frontier](wave-frontier.md)).
 
 ## Putting It Together
 

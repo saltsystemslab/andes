@@ -5,8 +5,8 @@ Thanks for your interest in Andes!
 ## Current status
 
 Andes is under active development and is **not currently accepting external code
-contributions** (pull requests). This may change after the initial public
-release — watch the repository for updates.
+contributions** (pull requests). Watch the repository for changes to this
+policy.
 
 ## What is welcome
 

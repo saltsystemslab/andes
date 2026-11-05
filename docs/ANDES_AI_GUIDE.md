@@ -9,7 +9,7 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 1. [Core Concepts](#core-concepts)
 2. [Boot Sequence](#boot-sequence)
 3. [Flows — Composable Pipelines](#flows--composable-pipelines)
-4. [Flow Operators Reference](#flow-operators-reference)
+4. [Flow Operators](#flow-operators)
 5. [Execution and Result Retrieval](#execution-and-result-retrieval)
 6. [Memory Model](#memory-model)
 7. [Custom Tasks — the escape hatch](#custom-tasks--the-escape-hatch)
@@ -22,12 +22,12 @@ Andes is a **GPU task scheduler** for CUDA. It lets you define heterogeneous tas
 | Component | Role |
 |---|---|
 | `GpuTaskBase` | Abstract base for any GPU task; the `Executor`'s default template parameter (`Executor<>` == `Executor<GpuTaskBase*>`). Subclass directly only in the rare cases the flow operators don't cover — see [Custom Tasks](#custom-tasks--the-escape-hatch) |
-| `Executor<Task = GpuTaskBase*, BlockSize = 256>` | On-device scheduler; owns queues and memory pool. Usually built for you by `andes::runtime` |
+| `Executor<Task = GpuTaskBase*, executorBlockSize = 256>` | On-device scheduler; owns queues and memory pool. Usually built for you by `andes::runtime` |
 | `andes::runtime` | RAII host object (`<andes/core/runtime.cuh>`): builds the executor and the Gallatin allocator from one memory budget, frees both on destruction. `andes::basic_runtime<ExecT>` for another executor type |
 | `scoped_runtime` | Lower-level RAII guard: boots Gallatin, owns every executor built within the scope via `Executor::builder()` |
 | `flow(rt)` | Entry point for building declarative pipelines (`flow(rt)` == `flow(rt.executor())`) |
 | `FinalizedFlow` | A flow compiled and ready for submission |
-| `DeviceFuture` / handle | Async result placeholder; polled from host after `launch_tasks()` |
+| `DeviceFuture` / handle | Async result placeholder; read on the host with `handle.get()` after `launch_tasks()` |
 | Gallatin | GPU slab allocator; provides `global_malloc` / `global_free` on device |
 
 ---
@@ -62,11 +62,11 @@ The executor is built first and its exact footprint measured; the allocator gets
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `.memory(bytes)` | 0 = auto-size | Total device budget for executor + allocator. Auto-size gives the allocator ~75% of the free memory left after the executor (min 8 GiB, max 64 GiB). |
+| `.memory(bytes)` | 0 = auto-size | Total device budget for executor + allocator. Auto-size gives the allocator ~75% of (free memory after the executor - 2 GiB), floored at the Gallatin minimum and capped at 64 GiB. |
 | `.allocator_memory(bytes)` | unset | Size only the Gallatin pool, exactly; the executor comes on top. Overrides `.memory()` (last call wins). |
-| `.max_threads_per_task(n)` | 1024 | Caps the MultiQueue sub-queue range (covers threads-per-task up to `n`). |
-| `.tasks_per_queue(n)` | 1'000'000'000 | Per-queue ring-buffer capacity. |
-| `.pool_capacity(n)` / `.pool_blocks(n)` | derived from defaults | Total task slots across the memory pool. |
+| `.max_threads_per_task(n)` | 2^31 (32 buckets) | Largest task size in threads, a power of 2. Sets the number of queue buckets (`log2(n) + 1`); tasks are bucketed by threads-per-task. |
+| `.tasks_per_queue(n)` | 100'000'000 | Ring depth of each size bucket. |
+| `.pool_capacity(n)` / `.pool_blocks(n)` | 131'072 blocks | Total task slots (or pool blocks) in the executor's task pool. |
 | `.slots_per_block(n)` | 1024 | Slots per pool block. |
 | `.smem_bytes(n)` | `EXECUTOR_SMEM_SIZE_DEFAULT` | Per-block shared-memory budget. |
 | `.seed(s)` / `.print_info()` | 42 / off | Allocator seed; print the executor/allocator split at startup. |
@@ -105,12 +105,7 @@ auto my_flow = flow(rt)
 
 ### Functor signature
 
-All flow functors must be:
-- **Structs** (no lambda captures — GPU can't capture host-side state)
-- **`__device__`** callable
-- **Stateless** (all data passed via arguments or captured in struct fields that are device-copyable)
-
-Standard signature:
+A functor is a `__device__`-callable struct or an extended `__device__` lambda. Lambdas may capture by value (`[=] __device__`), which is the usual way to pass device pointers; captured values are copied into the task, so never capture host pointers or references. See [Writing Functors](concepts/writing-functors.md) for the rules and the two places a named struct is required (`make_reducer` callables and `ctx.subtask` children).
 
 ```cpp
 struct MyFunctor {
@@ -119,123 +114,19 @@ struct MyFunctor {
 };
 ```
 
-`Context` provides:
-- `ctx.get_coords()` — coordinates from a preceding `for_each`
-- `ctx.get_block_team()` — cooperative-group team of all threads in the block
-- `ctx.template get_tile_team<N>()` — sub-block tile of `N` threads (must be a power-of-2 divisor of `block_size`)
-- `ctx.submit(task)` — submit a new task to the executor
+Commonly used context methods (`TaskPathContext`):
+- `ctx.get_task_id()` — logical index of this task within its `for_each` (or recurse) group
+- `ctx.get_coords()` — N-dimensional coordinates from a preceding `for_each`
+- `ctx.get_block_team()` / `ctx.template get_tile_team<N>()` — cooperative-group teams (`N` a power-of-2 divisor of the block size)
+- `ctx.allocate(n)` — per-task shared-memory scratch
+- `ctx.subtask(F{}, args...)` — spawn a child inside `recurse`
+- `ctx.executor`, `ctx.round` — for building device-side flows
 
 ---
 
-## Flow Operators Reference
+## Flow Operators
 
-### `transform(func)` — element-wise mapping
-
-```cpp
-struct AddOne {
-    template<typename Context>
-    __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
-        return wrap(x + 1);
-    }
-};
-auto f = flow(rt).transform(AddOne{});
-```
-
-- Returns must be wrapped in `wrap(...)` to produce a `CudaTuple`
-- **Fusable**: adjacent transforms collapse into one GPU kernel
-
-### `filter(predicate)` — conditional pass-through
-
-```cpp
-struct IsEven {
-    template<typename Context>
-    __device__ bool operator()(Context& ctx, int x) const { return x % 2 == 0; }
-};
-auto f = flow(rt).transform(AddOne{}).filter(IsEven{});
-```
-
-- Returns `bool`; `false` terminates the flow for that value
-- **Fusable** with adjacent transforms
-
-### `for_each(func)` — spawn a grid of parallel tasks
-
-```cpp
-struct SpawnN {
-    template<typename Context>
-    __device__ DIMS<1> operator()(Context& ctx, uint64_t n) const {
-        return DIMS<1>(n);   // spawn n tasks in 1D
-    }
-};
-struct UseCoord {
-    template<typename Context>
-    __device__ CudaTuple<uint64_t> operator()(Context& ctx, uint64_t /*unused*/) const {
-        auto coords = ctx.get_coords();
-        return wrap(coords[0]);
-    }
-};
-auto f = flow(rt).for_each(SpawnN{}).transform(UseCoord{});
-```
-
-- `DIMS<N>(d0, d1, ..., dN)` — N-dimensional spawn grid
-- Subsequent stages receive coordinates via `ctx.get_coords()`
-- **Not fusable** (creates a task boundary)
-
-### `reduce(reducer)` — parallel reduction
-
-```cpp
-// Reducer struct: define identity(), combine(), commit()
-struct SumReducer {
-    __host__ __device__ static int identity() { return 0; }
-    __device__ static int combine(int a, int b) { return a + b; }
-    __device__ static void commit(int* acc, int v) { atomicAdd(acc, v); }
-};
-
-auto f = flow(rt)
-    .for_each(SpawnN{})
-    .transform(GetValue{})
-    .reduce(SumReducer{});   // auto-wrapped in ReducerWrapper<>
-```
-
-- For sums / min / max / bitwise, use the canned `sum_reducer<T>()`, `max_reducer<T>()`, etc. from `<andes/operations/lambda_reducer.cuh>`
-- **Not fusable**
-
-### `aggregate(func)` — collect into a `ConcurrentVector`
-
-```cpp
-struct CollectInts {
-    template<typename Context>
-    __device__ CudaTuple<int> operator()(Context& ctx, int x) const {
-        return wrap(x);
-    }
-};
-auto f = flow(rt)
-    .transform(CollectInts{})
-    .aggregate(CollectInts{});   // auto-creates a ConcurrentVector<int>
-// Next stage receives ConcurrentVector<int>*
-```
-
-- **Not fusable**
-
-### `subflow(sub)` — nested parallel flow
-
-```cpp
-auto sub = flow(rt).transform(AddOne{}).transform(MultiplyTwo{});
-auto f   = flow(rt).subflow(sub);
-// f's next stage receives a DeviceFuture* for the sub result
-```
-
-- Launches `sub` as an independent async task
-- **Not fusable**
-
-### `while_loop(cond, body)` — conditional iteration
-
-```cpp
-auto body = flow(rt).transform(Double{});
-auto f    = flow(rt).while_loop(LessThan100{}, body);
-```
-
-- Evaluates `cond` before each iteration; loops while `cond` returns `true`
-- **Not fusable**
+The operator reference is [api/operators.md](api/operators.md). It covers `transform`, `filter`, `for_each`, `reduce`, `deterministic_reduce`, `aggregate`, `deterministic_aggregate`, `aggregate_by_key`, `scan`, `sort`, `reduce_by_key`, `close`, `carry` / `readd`, `subflow`, `while_loop`, `recurse`, `device_subflow`, `load`, `wave`, `frontier`, the monadic `wrap_in` / `unwrap_*` operators and the block-size and tuning modifiers. Iterative device-side patterns are described in [Wave & Frontier](concepts/wave-frontier.md).
 
 ---
 
@@ -284,12 +175,12 @@ distinguishing a real zero from "the chain produced no result".
 ### Async variant
 
 ```cpp
-cudaStream_t stream;
-cudaStreamCreate(&stream);
-rt.executor()->launch_tasks_async(stream);    // non-blocking
-// ... do other work ...
-cudaStreamSynchronize(stream);
+rt.executor()->launch_tasks_async();   // non-blocking; work runs on the default stream
+// ... host work ...
+rt.executor()->wait();                 // drain, then finalize handles
 ```
+
+`launch_tasks()` is exactly `launch_tasks_async(); wait();`. Read handles only after `wait()`.
 
 ### Multiple submissions
 
@@ -424,11 +315,13 @@ For most divide-and-conquer patterns, `.recurse(...)` is the better choice — i
 `Executor` has `static_assert(sizeof(Task) == 8)` — the task template parameter must be a **pointer** type (8 bytes on 64-bit). Always use `GpuTaskBase*`, never `GpuTaskBase`.
 
 ### Functor restrictions
-- **No host-side captures** — functors stored in tasks must be GPU-copyable. Use struct fields instead of lambda captures.
+- **Device-copyable state only** — functor state (struct fields or by-value lambda captures) is copied into device tasks. Capture device pointers and values, never host pointers or references.
 - **No virtual calls in functors** — the flow system uses devirtualized function pointers for performance.
+- **Shared memory** — `ctx.smem_alloc_block()` is block-collective and fails to compile in a block-size-1 task; use `ctx.allocate()` there.
+- **`scan` / `sort` / `reduce_by_key`** — block size 1 only, and the group must end in `.close()`.
 
 ### Fusion rules
-Only `transform` and `filter` fuse. Any `for_each`, `reduce`, `aggregate`, `subflow`, or `while_loop` breaks the fusion chain, creating an explicit task boundary.
+`transform`, `filter` (and the monadic `wrap_in` / `unwrap_*` steps, `scan`, `sort`, `reduce_by_key`) fuse with their neighbours. Any `for_each`, `reduce`, `aggregate`, `subflow`, `while_loop`, `recurse`, `wave` or `frontier` creates a task boundary.
 
 ### Block size modifier
 `.block<N>()` applies to the **preceding** operation. Operations with different block sizes do not fuse:
@@ -443,13 +336,13 @@ flow(rt).transform(A{}).block<256>()
 ```
 
 ### `launch_tasks()` is blocking
-It calls `cudaDeviceSynchronize()` internally. Don't hold device locks or streams across `launch_tasks()`.
+Its `wait()` calls `cudaDeviceSynchronize()`. Don't hold device locks or streams across `launch_tasks()`.
 
 ### Single `andes::runtime` per process
 Gallatin is a global singleton, so only one `andes::runtime` (or `scoped_runtime`) can be live at a time. For more executors use `rt.make_executor<E>(cfg)` — they're all registered and freed together — but don't overlap runtime lifetimes.
 
 ### `ANDES_STATS` build flag
-Compile with `-DANDES_STATS` to enable per-round statistics (task counts, clock cycles, Gallatin segment usage). Call `Executor::print_stats(rt.executor())` or `dump_stats(rt.executor(), "file.csv")` after `launch_tasks()`.
+Configure with `-DANDES_STATS=ON`. Every `launch_tasks()` then prints the per-round report and a flow-profile block and resets the counters (`ANDES_STATS_QUIET=1` silences the per-launch output). See [Performance Stats](concepts/stats.md).
 
 ### `ANDES_DEBUG` build flag
-Compile with `-DANDES_DEBUG` to enable `ANDES_DEBUG_PRINT` macros throughout the flow system.
+Configure with `-DANDES_DEBUG=ON`. It compiles in `andes_assert(...)` checks (which trap on failure) and other debug-only validation; in Release builds they compile to nothing. See [Build & environment reference](reference/configuration.md).

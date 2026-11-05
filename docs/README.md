@@ -34,23 +34,17 @@ Generates API docs in `doxygen_output/html/`. The MkDocs hook copies these into 
 ```
 docs/
 ├── index.md                    # Home page
-├── getting-started/
-│   ├── installation.md         # Build instructions
-│   └── quickstart.md           # Step-by-step first flow
-├── concepts/
-│   ├── flow-system.md          # Operations, fusion, data flow
-│   ├── architecture.md         # Executor rounds, queues, scheduling
-│   ├── task-execution.md       # Blocks, tiles, parallelism
-│   ├── futures.md              # Async result coordination
-│   ├── device-flows.md         # Device-side flow construction
-│   ├── stats.md                # Performance measurement
-│   └── debugging.md            # Assertions and cuda-gdb
-├── api/
-│   ├── overview.md             # API summary
-│   └── operators.md            # All flow operators
-├── autotuning.md               # Block size autotuner guide
-├── examples/
-│   ├── basic.md                # Introductory examples
-│   └── advanced.md             # Subflows, while loops, nesting
-└── contributing.md
+├── getting-started/            # installation.md, quickstart.md
+├── concepts/                   # flow system, functors, architecture, task execution,
+│                               # futures, device flows, wave & frontier, stats,
+│                               # occupancy, debugging, memory safety
+├── api/                        # overview.md, operators.md
+├── reference/configuration.md  # CMake options, macros, environment variables
+├── autotuning.md               # .submit_autotune() guide
+├── examples/index.md           # pointer to examples/README.md
+├── ANDES_AI_GUIDE.md           # condensed guide for code assistants (not published)
+├── hooks.py                    # MkDocs hook that copies the Doxygen output
+└── overrides/                  # theme overrides
 ```
+
+The navigation is defined in `mkdocs.yml` at the repository root.

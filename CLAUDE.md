@@ -50,22 +50,28 @@ cd ..
   Traps on double-free / unknown-pointer-free.
 - `-DGPU_ARCHS=90` — overrides the autodetect (which probes the local
   GPU). Useful when the build node has no visible GPU, e.g. an HPC
-  login node. Same flag also applies to `-DGTEST_GPU_ARCHS`.
+  login node. `-DGTEST_GPU_ARCHS` overrides it for the test binaries only.
+
+Macros without a CMake option (e.g. `ANDES_STATS_TASKTIME`,
+`ANDES_DISABLE_AUTOTUNE`) go through `-DCMAKE_CUDA_FLAGS="-D..."`. The full
+list of options, macros and environment variables is in
+[docs/reference/configuration.md](docs/reference/configuration.md).
 
 ## Architecture
 
 ### Execution Model
 
-The executor maintains a set of **task queues** (one per flow step). Each round, it launches `process_tasks_kernel` for every non-empty queue. Tasks in a queue call device functions, which may enqueue new tasks into downstream queues. Rounds repeat until all queues are empty.
+The executor keeps three rotating `MultiQueue`s (active / staging / freeing). Each `MultiQueue` has one bucket per task size: bucket `i` holds tasks with `2^i` threads per task, and `max_threads_per_task` sets the bucket count. Each round, the controller (`executor_main_kernel`) launches `process_tasks_kernel` (or a typed kernel) for every non-empty bucket. Running tasks may enqueue new tasks for the next round; tasks waiting on unready futures sit in the holder queue. The controller tail-launches itself each round until no work remains. Some statically simple typed stages chain their continuation directly without a controller round (`ANDES_STAGE_CHAIN`, `ANDES_CLOSE_DIRECT_SUBMIT` in `task_base.cuh`).
 
 Key files:
 - `include/andes/core/task_executor.cuh` — `Executor<TaskBase*>`, `process_tasks_kernel`, `launch_tasks()`
 - `include/andes/core/task_queue.cuh` — per-step task queue
-- `include/andes/core/multi_queue.cuh` — round-robin queue set
+- `include/andes/core/multi_queue.cuh` — set of per-task-size queue buckets
+- `include/andes/core/runtime.cuh` — `andes::runtime` / `runtime_config`: builds the executor and the Gallatin pool from one memory budget; `flow(rt)`, `rt.launch_tasks()`
 
 ### Flow Builder (Host Side)
 
-`flow(executor)` returns a `Flow<...>` object. Each chained call (`.transform()`, `.filter()`, `.for_each()`, etc.) appends a typed `HolderChain` node at **compile time**. No GPU work happens until `.submit()`.
+`flow(rt)` (or `flow(executor_ptr)`) returns a `flow<...>` object. Each chained call (`.transform()`, `.filter()`, `.for_each()`, etc.) appends a typed `HolderChain` node at **compile time**. No GPU work happens until `.submit()`.
 
 Key files:
 - `include/andes/core/flow.cuh` — `Flow` class, all operator methods
@@ -87,12 +93,14 @@ Each operation type in `include/andes/operations/` and `include/andes/core/` imp
 - **subflow / device_subflow** — nest an entire `Flow` as a task
 - **while_loop** — conditional re-enqueue on device
 - **recurse** — self-referential task submission
+- **scan / sort / reduce_by_key** — whole-group primitives over the logical tasks of a `for_each` (look-back scan, LSD radix sort, hash reduce-by-key); v1 requires block size 1 and a terminating `close()`. Implemented in `task.cuh`.
+- **wave / frontier** (`core/wave.cuh`, `core/frontier.cuh`) — device-side iteration via CDP2 tail launch. `wave(F, sel)`, `wave(A, a_sel, B, b_sel, ...)` and `wave(wave_phases(...), schedule)`; each wave function gets its own phase kernel and a one-warp issuer batches launches. Single light/static waves route through the multi-function path (`ANDES_WAVE_SINGLE_VIA_MULTI`). See docs/concepts/wave-frontier.md.
 
 ### Memory
 
 All device-side allocation goes through **Gallatin** (a fast segregated-fit GPU allocator, pulled via CPM from `saltsystemslab/gallatin`). Gallatin's `boot_shared_block_container` kernels are wrapped in an anonymous namespace upstream so compute-sanitizer doesn't flag them as duplicate-symbol entries when multiple TUs include gallatin.cuh.
 
-- `include/andes/utils/global_allocator.cuh` — `andes_init_global_allocator()`, thin wrapper around Gallatin
+- `include/andes/utils/global_allocator.cuh` — `init_global_allocator()` / `free_global_allocator()`, `global_malloc` / `global_free`; thin wrapper around Gallatin (geometry via `ANDES_GALLATIN_*_BYTES`)
 - `include/andes/utils/smem_allocator.cuh` — per-block shared-memory bump allocator passed into kernels as `smem_bytes`
 - `include/andes/utils/concurrent_vector.cuh` — lock-free append-only device vector (used by aggregate)
 - `include/andes/utils/local_vector.cuh` — per-task scratch vector
@@ -118,13 +126,13 @@ Documented in [docs/concepts/memory-safety.md](docs/concepts/memory-safety.md). 
 
 ### Context
 
-Every device functor receives a `Context&` as its first argument. The context provides `ctx.get_tid()`, `ctx.submit_subtask(...)`, and allocator access. The concrete context type depends on the operator (e.g. `TaskPathContext`, `WaveContext`, `FrontierContext`) and is constructed by the executor inside `process_tasks_kernel`.
+Every device functor receives a `Context&` as its first argument. The context provides `ctx.get_task_id()`, `ctx.get_coords()`, team accessors, `ctx.subtask(F{}, args...)` (inside `recurse`), and shared-memory allocation (`ctx.allocate()`; `ctx.smem_alloc_block()` only in `.block<N>()` stages with N > 1, enforced by `static_assert`). The concrete context type depends on the operator (e.g. `TaskPathContext`, `WaveContext`, `FrontierContext`) and is constructed by the executor inside `process_tasks_kernel`.
 
 ## Test Structure
 
 Each test has three layers:
 
-1. **`correctness_tests/foo_tests.cpp`** — GTest file; uses a `::testing::Test` fixture that calls `andes_init()` / `andes_close()` in `SetUpTestSuite` / `TearDownTestSuite`, and `init_foo_allocator()` / `cleanup_foo_allocator()` per test.
+1. **`correctness_tests/foo_tests.cpp`** — GTest file; uses a `::testing::Test` fixture that calls `andes_init()` / `andes_close()` in `SetUpTestSuite` / `TearDownTestSuite`. Wrappers boot the allocator through `andes_test_init_global_allocator()` (`static_test_lib/gallatin_allocator_inst.h`).
 
 2. **`correctness_tests/static_test_lib/foo_wrapper.cu`** — CUDA translation unit; instantiates the concrete `Executor<...>` type and implements the test functions called by the GTest file. Isolating template instantiation here keeps compile times manageable.
 
@@ -141,5 +149,6 @@ Each test has three layers:
 - `include/andes/utils/dims.cuh` — `DIMS<N>(count)` helper for specifying task dimensions in `for_each`
 - `include/andes/utils/tuple.cuh` — `CudaTuple<Ts...>` and `wrap(...)` used as the return type of all device functors
 - `include/andes/utils/andes_assert.cuh` — `andes_assert(cond, ...)` for device-side assertions (active under `ANDES_DEBUG`)
-- `include/andes/utils/andes_stats.cuh` — `ANDES_STATS_INC` macros; stats printed after `launch_tasks()` when `ANDES_STATS=ON`
+- `include/andes/utils/andes_stats.cuh` — `ANDES_STATS_INC` macros; under `ANDES_STATS` every `launch_tasks()` prints and resets the stats
+- `include/andes/utils/flow_profile.cuh` — flow timeline profiler (part of `ANDES_STATS`; `ANDES_STATS_QUIET`, `ANDES_STATS_CSV`, `ANDES_STATS_TASKTIME`)
 - `include/andes/utils/submit_autotune.cuh` — JIT autotune driver behind `.submit_autotune()` / `.submit_autotune_full()` / `.submit_autotune_linear()`

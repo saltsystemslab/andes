@@ -23,18 +23,26 @@ cmake --build . --parallel "$(nproc)" --target all_tests
 ./run_tests.sh build_dir/
 ```
 
-Optional knobs:
+Optional knobs. The first two are CMake variables (set on the `cmake`
+command line); the last two are compile definitions with no CMake variable,
+so pass them through the compiler flags, e.g.
+`-DCMAKE_CUDA_FLAGS="-DANDES_TRACK_SITES=8192"`:
 
-- `-DANDES_TRACK_MIN_ALLOC=64` — assumed smallest alloc size; tracker
-  capacity is `pool_bytes / min_alloc * load_factor`. Bump to reduce
-  managed-memory cost; lower if the assertion `[andes] tracker full while
-  inserting …` fires.
-- `-DANDES_TRACK_LOAD_FACTOR=2` — open-addressing load factor.
-- `-DANDES_TRACK_SITES=4096` — capacity of the per-site aggregation table
-  used in leak grouping. 4096 is plenty for any realistic codebase.
-- `-DANDES_FRAMEWORK_REGISTRY_CAPACITY=65536` — max in-flight `TaskPath` /
-  `SubTaskPath` / `DeviceFuture` per drain interval. Bump if you see
-  `framework registry overflow at <ptr> …` in logs.
+- `-DANDES_TRACK_MIN_ALLOC=32` (CMake, default 32) — assumed smallest
+  allocation size; tracker capacity is `pool_bytes / min_alloc * load_factor`.
+  Raise it to reduce managed-memory cost; lower it if the assertion
+  `[andes] tracker full while inserting …` fires.
+- `-DANDES_TRACK_LOAD_FACTOR=2` (CMake, default 2) — open-addressing load
+  factor.
+- `ANDES_TRACK_SITES` (compile definition, default 4096) — capacity of the
+  per-site aggregation table used in leak grouping.
+- `ANDES_FRAMEWORK_REGISTRY_CAPACITY` (compile definition, default 65536) —
+  max in-flight `TaskPath` / `SubTaskPath` / `DeviceFuture` per drain
+  interval. Raise it if you see `framework registry overflow at <ptr> …` in
+  logs.
+
+See [Build & environment reference](../reference/configuration.md) for the
+full list.
 
 ## ANDES_POISON: red zones and use-after-free detection
 
@@ -319,7 +327,7 @@ The tracker prints its actual size and slot count at init:
 
 ## See Also
 
-- [`debug/memory_safety_demo.cu`](../../debug/memory_safety_demo.cu) — a
+- [`debug/memory_safety_demo.cu`](https://github.com/SaltSystemsLab/andes/blob/main/debug/memory_safety_demo.cu) — a
   runnable program that exercises every detection path (OOB, UAF,
   double-free, leak, snapshot/diff) and prints the resulting traps.
 - [Debugging and Assertions](debugging.md) — `andes_assert` and basic

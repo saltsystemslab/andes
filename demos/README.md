@@ -31,9 +31,9 @@ cmake --build . --target n_queens_wavefront
 | `skynet_full_fanout.cu` | Same shape, but a 10M-wide single fan-out. The hero example for "Andes scales to many tasks per launch." |
 | `autotune_demo.cu` | Spawn 10M tasks → heavy transform → light filter → reduce, with `.block_range<...>()` annotations so `.submit_autotune()` can sweep block sizes at runtime via JIT. |
 
-### N-Queens (four strategies)
+### N-Queens (five strategies)
 
-Four different ways to solve N-Queens on Andes. All produce the same answer; they exist to compare expressive styles and performance characteristics.
+Five different ways to solve N-Queens on Andes. All produce the same answer; they exist to compare expressive styles and performance characteristics.
 
 | Demo | Strategy |
 |---|---|

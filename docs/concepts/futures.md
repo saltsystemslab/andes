@@ -35,7 +35,7 @@ Use `finalize_with_result()` to get a handle for retrieving results:
 ```cpp
 auto finalized = my_flow.finalize_with_result();
 auto handle = finalized.submit(input);
-executor->launch_tasks();
+rt.launch_tasks();
 
 // After launch_tasks, the handle is finalized. get() returns the result
 // type directly: T for one result, std::tuple<T1, T2, ...> for many.
@@ -53,7 +53,7 @@ Use `finalize()` when you don't need the result:
 ```cpp
 auto finalized = my_flow.finalize();
 finalized.submit(input);
-executor->launch_tasks();
+rt.launch_tasks();
 // No result retrieval
 ```
 
@@ -62,10 +62,10 @@ executor->launch_tasks();
 Subflows return `DeviceFuture` pointers that are automatically unwrapped:
 
 ```cpp
-auto sub = flow(executor)
+auto sub = flow(rt)
     .transform(MultiplyTwo{});
 
-auto main = flow(executor)
+auto main = flow(rt)
     .subflow(sub)           // Returns DeviceFuture<int>*
     .transform(AddOne{});   // Receives int (unwrapped)
 ```
@@ -80,10 +80,10 @@ The system automatically:
 Futures can be nested (e.g., while loops with subflows):
 
 ```cpp
-auto inner = flow(executor)
+auto inner = flow(rt)
     .while_loop(Condition{}, Body{});  // Returns DeviceFuture
 
-auto outer = flow(executor)
+auto outer = flow(rt)
     .subflow(inner)         // Returns DeviceFuture<DeviceFuture<...>*>*
     .transform(Process{});  // Receives fully unwrapped values
 ```
@@ -109,9 +109,9 @@ Futures are created automatically for:
 Operations automatically wait for futures to be ready:
 
 ```cpp
-auto sub = flow(executor).transform(SlowOp{});
+auto sub = flow(rt).transform(SlowOp{});
 
-auto main = flow(executor)
+auto main = flow(rt)
     .subflow(sub)
     .transform(FastOp{});  // Waits for sub to complete
 ```
@@ -129,7 +129,7 @@ Futures are automatically freed when:
 `launch_tasks()` is host-blocking — it already calls `cudaDeviceSynchronize()` internally. By the time it returns, every future produced by submitted tasks is ready:
 
 ```cpp
-executor->launch_tasks();   // blocks until all kernels complete
+rt.launch_tasks();   // blocks until all kernels complete
 // futures are now ready to read
 ```
 
@@ -166,22 +166,22 @@ The executor manages deferred tasks and launches them when their futures are rea
 
 ```cpp
 // Subflow that returns a value
-auto sub1 = flow(executor)
+auto sub1 = flow(rt)
     .transform(ProcessData{});
 
 // Another subflow
-auto sub2 = flow(executor)
+auto sub2 = flow(rt)
     .transform(MoreProcessing{});
 
 // Main flow chains subflows
-auto main = flow(executor)
+auto main = flow(rt)
     .subflow(sub1)          // Future 1
     .subflow(sub2)          // Future 2 (waits for Future 1)
     .transform(Combine{});  // Waits for Future 2
 
 auto finalized = main.finalize_with_result();
 auto handle = finalized.submit(input);
-executor->launch_tasks();   // blocks until the chain drains
+rt.launch_tasks();   // blocks until the chain drains
 
 auto result = handle.get();
 ```

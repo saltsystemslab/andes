@@ -126,6 +126,5 @@ chain this means it fell off the typed fast path; restructuring to a fusable
 
 - [Performance Stats](stats.md) — the wider `ANDES_STATS` report.
 - [Task Execution](task-execution.md) — the CDP round-based executor.
-- `andes_database/TYPED_RUN_KERNEL_OPT.md` — the full mechanism/measurement log.
 - `debug/smem_lever_occupancy_demo.cu` — a runnable demo (achieved blocks/SM +
   ALU-vs-latency wall-clock with and without `.smem<0>()`).

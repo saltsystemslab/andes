@@ -36,11 +36,12 @@ Andes ships with presets for common configurations:
 cmake --preset dev-debug         # Debug build with ANDES_DEBUG assertions
 cmake --preset dev-sanitizer     # Debug + POISON + TRACK_ALLOCS for memory bug hunts
 cmake --preset release-profile   # Release + -lineinfo + ptxas verbose
-cmake --preset autotune          # Release with ANDES_AUTOTUNE timing emission
+cmake --preset stats             # Release + ANDES_STATS per-round stats and flow profiler
+cmake --preset autotune          # Release with ANDES_AUTOTUNE (on by default; .submit_autotune() JIT sweeps)
 cmake --build --preset dev-debug
 ```
 
-The preset puts build output in `build/<preset-name>/` so multiple configs can coexist.
+The preset puts build output in `build/<preset-name>/` so multiple configs can coexist. All CMake options, compile definitions and environment variables are listed in the [Build & environment reference](../reference/configuration.md).
 
 ### 4. Build with Documentation (Optional)
 

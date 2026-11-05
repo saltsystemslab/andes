@@ -1,137 +1,117 @@
 # Performance Stats
 
-Andes can record per-round execution metrics — task counts, timing, and allocator usage. This is useful for understanding how work distributes across rounds, identifying bottlenecks, and verifying that algorithmic changes have the expected effect.
+Andes can record per-round execution metrics (task counts, timing, allocator usage) and a timeline of every launch. Use them to see how work spreads across rounds, where a flow's wall time goes, and whether a change had the intended effect.
 
-## Enabling Stats
+## Enabling stats
 
-Build with the `ANDES_STATS` flag:
+`ANDES_STATS` is a CMake option that adds the `ANDES_STATS` compile definition to every target linking `andes::andes`:
 
 ```bash
-cmake .. -DANDES_STATS=ON
-make
+cmake .. -DANDES_STATS=ON          # or: cmake --preset stats
+cmake --build . --parallel
 ```
 
-When enabled, the executor records metrics each round with minimal overhead (a few atomics and a `clock64()` call per round). When disabled, all stats code is compiled out.
+Without it, all stats code is compiled out.
 
-## What's Recorded
+## What happens automatically
 
-Each round, the executor captures:
+With `ANDES_STATS` defined, every `launch_tasks()` (more precisely, the `wait()` at its end) does three things after the GPU drains:
 
-| Metric | Description |
-|--------|-------------|
-| **Round count** | Total number of executor rounds |
-| **CDP2 launches** | Number of device-side kernel launches |
-| **Total tasks** | Cumulative tasks processed across all rounds |
-| **Per-round tasks** | Tasks processed in each round |
-| **Per-round clocks** | GPU clock cycles spent in each round |
-| **Per-round alloc segments** | Gallatin allocator segments in use at round end |
+1. prints the executor report (`print_stats`, below);
+2. prints a compact flow-profile block for that launch;
+3. resets the per-round counters, so the next launch starts from zero.
 
-Per-round data is stored in a ring buffer of up to 4096 rounds. For executions exceeding 4096 rounds, earlier rounds are overwritten.
+A cumulative flow-profile report is printed once at program exit. Set `ANDES_STATS_QUIET=1` in the environment to suppress the per-launch output; the exit report is still printed.
 
-## Viewing Stats
+## Executor report
 
-### print_stats()
+The report contains, in order:
 
-Print a summary to stdout after execution completes:
-
-```cpp
-executor->launch_tasks();   // blocks until the GPU drains
-
-#ifdef ANDES_STATS
-Executor::print_stats(executor);
-#endif
-```
-
-Output:
+- a per-group breakdown of each flow submitted since the last report: for each fused group, which kernel it dispatches and that kernel's occupancy;
+- totals: executor rounds, CDP2 kernel launches, tasks issued, deferred frees drained;
+- a per-round table (tasks, clocks, alloc segments, deferred frees);
+- Gallatin allocator statistics (`print_global_stats()`);
+- the occupancy report described in [Occupancy](occupancy.md).
 
 ```
 === Andes Stats ===
   Executor rounds      : 4
   CDP2 kernel launches : 12
   Total tasks issued   : 100003
-
-  Per-round breakdown:
-    Max tasks in a round : 100000
-    Max round clocks     : 8234567
-    Total round clocks   : 12345678
-    Round    0:        1 tasks,      1234 clocks,      2 alloc segments
-    Round    1:   100000 tasks,   8234567 clocks,     48 alloc segments
-    Round    2:        1 tasks,      5678 clocks,     48 alloc segments
-    Round    3:        1 tasks,       890 clocks,      2 alloc segments
-===================
+  ...
+    Round    1:   100000 tasks,      8234567 clocks,      0 alloc segments,        0 deferred frees
 ```
 
-`print_stats()` also calls Gallatin's `print_global_stats()` to show allocator-level metrics.
+The per-round alloc-segment column needs a Gallatin segment walk in the controller, which inflates measured controller time. It is off by default; compile with `-DANDES_STATS_SEGMENTS=1` to enable it.
 
-### dump_stats()
+Per-round data is kept for at most `ANDES_STATS_MAX_ROUNDS` rounds (default 4096; override with a compile definition).
 
-Write per-round data to a CSV file for analysis:
+### Calling the report functions directly
+
+The functions are static members of the executor type and take the device executor pointer:
 
 ```cpp
+using Exec = andes::runtime::executor_type;      // andes::Executor<> by default
+
 #ifdef ANDES_STATS
-Executor::dump_stats(executor, "stats.csv");
+Exec::print_stats(rt.executor());                // print now
+Exec::dump_stats(rt.executor(), "stats.csv");    // per-round CSV
+Exec::reset_stats(rt.executor());                // clear counters
 #endif
 ```
 
-Output format:
+Because `launch_tasks()` already prints and resets, call `dump_stats` from code that drives the executor with `launch_tasks_async()` and reads the counters before `wait()`, or use the flow profiler's CSV output instead. The CSV header is:
 
 ```csv
-round,tasks,clocks,alloc_segments
-0,1,1234,2
-1,100000,8234567,48
-2,1,5678,48
-3,1,890,2
+round,tasks,clocks,alloc_segments,deferred_frees
 ```
 
-This is useful for plotting round-by-round behavior or comparing runs programmatically.
+## Flow profiler
 
-### reset_stats()
+The flow profiler (`include/andes/utils/flow_profile.cuh`) is part of `ANDES_STATS`. It reports latency rather than counts:
 
-Clear all counters between runs:
+- GPU busy vs. idle time over each `launch_tasks()`, from begin/end timestamps of sampled blocks of every executor kernel. Kernels that run user work (process, typed, dispatch, wave, frontier) count as busy; controller, cleanup and queue-drain kernels count as framework time.
+- Each idle gap, labelled by the user-kernel classes before and after it and the framework activity inside it (controller round, cleanup chain, holder-queue drain, free-queue drain).
+- Executor rounds, including drain-only rounds; `defer()` call sites; allocator call sites on single-task (critical-path) rounds with their latency.
+- Host time in `submit()` / `launch_tasks()` not covered by device time.
 
-```cpp
-#ifdef ANDES_STATS
-Executor::reset_stats(executor);
-#endif
+The device cost is a few atomics and ring-buffer writes per sampled block.
 
-// Run another workload...
-executor->launch_tasks();
-```
+| Knob | Kind | Effect |
+|---|---|---|
+| `ANDES_STATS_QUIET=1` | environment | Suppress the per-launch executor report and profile block. |
+| `ANDES_STATS_CSV=<path>` | environment | Write the raw timeline events to `<path>`. |
+| `ANDES_STATS_TASKTIME` | compile definition | Per-round count, mean, max and log2 histogram of task `run()`, allocator calls and queue `add_task`, to separate imbalance in user code from allocator or enqueue contention. Diagnostic; adds overhead. Implies `ANDES_STATS_EXACT_END`. |
+| `ANDES_STATS_EXACT_END` | compile definition | Record the exit time of every thread instead of every block's thread 0. |
+| `ANDES_ROUND_TRACE` | compile definition | Enable the flow profiler without the rest of `ANDES_STATS`. |
+| `ANDES_STATS_MAX_ROUNDS` | compile definition | Rounds kept in the executor's per-round arrays (default 4096). |
+| `ANDES_STATS_SEGMENTS=1` | compile definition | Record Gallatin segments per round (slow). |
 
-## Interpreting the Data
+Compile definitions are passed through `CMAKE_CUDA_FLAGS`, for example `-DCMAKE_CUDA_FLAGS="-DANDES_STATS_TASKTIME"`. See [Build & environment reference](../reference/configuration.md).
+
+## Interpreting the data
 
 ### Round structure
 
-A healthy execution typically shows:
+A typical execution shows:
 
-- **Round 0**: A small number of seed tasks (often 1)
-- **Middle rounds**: The bulk of the work — `for_each` expansions, fused transform chains
-- **Final rounds**: Reducer finalization, result propagation
+- **Round 0**: a few seed tasks (often 1);
+- **middle rounds**: the bulk of the work, such as `for_each` expansions and fused transform chains;
+- **final rounds**: reducer finalization and result propagation.
 
-If you see many rounds with very few tasks, it may indicate excessive serialization — work that could be parallelized is being sequenced through futures or subflows.
-
-### Alloc segments
-
-The alloc segments column shows how many Gallatin memory segments are active at the end of each round. A steady increase suggests memory is being allocated but not freed — check for futures or aggregation vectors that aren't being consumed.
+Many rounds with very few tasks indicate serialization: work that could run in parallel is being sequenced through futures, subflows or `close()` barriers. The flow profiler's single-task-round and idle-gap tables show what those rounds cost.
 
 ### Clock cycles
 
-Clock values are raw `clock64()` deltas, measured on the GPU. They include all kernel execution within a round (task processing, cleanup, holder queue draining). Comparing clocks across rounds shows where time is spent, but note that clock rates vary with GPU boost state.
+Clock values are raw `clock64()` deltas measured on the GPU. They include all kernel execution within a round (task processing, cleanup, holder-queue draining). Clock rates vary with the GPU boost state, so compare rounds within one run rather than across machines.
 
-## ANDES_STATS_ADD Macro
+## ANDES_STATS_ADD / ANDES_STATS_INC
 
-For custom instrumentation, use the `ANDES_STATS_ADD` macro in device code:
+For custom instrumentation in framework code, `ANDES_STATS_INC(field)` and `ANDES_STATS_ADD(field, value)` atomically update a stats field of the executor (they expect a variable named `executor` in scope). Without `ANDES_STATS` they compile to nothing.
 
-```cpp
-ANDES_STATS_ADD(stats_total_tasks, 5);  // Add 5 to the total tasks counter
-```
+## See also
 
-When `ANDES_STATS` is not defined, this compiles to nothing.
-
-## See Also
-
-- [Occupancy & Shared Memory](occupancy.md) — the per-kernel achieved/possible
-  occupancy report, the CDP smem penalty, and the `.smem<N>()` lever
-- [Architecture](architecture.md) — How rounds and queues work
-- [Debugging](debugging.md) — Runtime assertions
-- [Autotuning](../autotuning.md) — Using stats to guide block size selection
+- [Occupancy & Shared Memory](occupancy.md): per-kernel occupancy report, the CDP shared-memory penalty, and `.smem<N>()`
+- [Architecture](architecture.md): how rounds and queues work
+- [Debugging](debugging.md): runtime assertions
+- [Build & environment reference](../reference/configuration.md)

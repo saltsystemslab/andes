@@ -1113,7 +1113,7 @@ private:
     __host__ __device__ auto execute_chain(ContextType& ctx, Args... args) {
         if constexpr (Index >= sizeof...(Holders)) {
             // End of chain - return final result
-            return make_tuple(args...); // Return CudaTuple of arguments
+            return ::andes::make_tuple(args...); // Return CudaTuple of arguments
 
         } else {
             auto& current_holder = holders.template get<Index>();
@@ -1136,18 +1136,18 @@ private:
             else if constexpr (current_holder.operation == operator_type::REDUCE ||
                                current_holder.operation == operator_type::DETERMINISTIC_REDUCE) {
                 // For reduce, first arg is accumulator, rest are data
-                return make_tuple(args...);
+                return ::andes::make_tuple(args...);
                 // auto result = current_holder.apply(ctx, args...);
                 // return execute_chain<Index + 1>(ctx, result);
             }
             else if constexpr (current_holder.operation == operator_type::FOR_EACH) {
 
-                return make_tuple(args...);
+                return ::andes::make_tuple(args...);
                 // current_holder.apply(ctx, args...); // Side effects only
                 // return execute_chain<Index + 1>(ctx, args...);
             }
             else if constexpr (current_holder.operation == operator_type::AGGREGATE) {
-                return make_tuple(args...);
+                return ::andes::make_tuple(args...);
                 // auto result = current_holder.apply(ctx, args...);
                 // return execute_chain<Index + 1>(ctx, result);
             }
@@ -2091,7 +2091,7 @@ struct while_body_holder_with_taskpath {
 // Helper to slice a tuple from Start to End (exclusive)
 template<size_t Start, size_t End, typename... Ts, size_t... Is>
 __host__ __device__ auto tuple_slice_impl(const CudaTuple<Ts...>& t, std::index_sequence<Is...>) {
-    return make_tuple(t.template get<Start + Is>()...);
+    return ::andes::make_tuple(t.template get<Start + Is>()...);
 }
 
 template<size_t Start, size_t End, typename... Ts>
@@ -2232,7 +2232,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
@@ -2240,7 +2240,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         }
@@ -2280,7 +2280,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2303,7 +2303,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2321,7 +2321,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2339,7 +2339,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2358,7 +2358,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
@@ -2366,7 +2366,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         }
@@ -2405,7 +2405,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2460,7 +2460,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
@@ -2501,7 +2501,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         }
@@ -2533,7 +2533,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
@@ -2544,7 +2544,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         }
@@ -2578,7 +2578,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
@@ -2589,7 +2589,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         }
@@ -2619,7 +2619,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2654,7 +2654,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
@@ -2662,7 +2662,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         }
@@ -2684,7 +2684,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         } else {
@@ -2692,7 +2692,7 @@ public:
             if constexpr (sizeof...(Holders) == 0) {
                 return flow<ExecutorType, decltype(holder)>(executor, holder);
             } else {
-                auto new_holders = tuple_cat(holders, make_tuple(holder));
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
                 return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
             }
         }
@@ -2726,7 +2726,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2739,7 +2739,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2781,7 +2781,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2811,7 +2811,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2850,7 +2850,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2864,7 +2864,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2879,7 +2879,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2895,7 +2895,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2909,7 +2909,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -2951,7 +2951,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -3006,7 +3006,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -3080,10 +3080,10 @@ public:
         auto body_holder = while_body_holder<flow<ExecutorType, SubHolders...>>(sub_flow);
 
         if constexpr (sizeof...(Holders) == 0) {
-            auto new_holders = make_tuple(condition_holder, body_holder);
+            auto new_holders = ::andes::make_tuple(condition_holder, body_holder);
             return flow<ExecutorType, decltype(condition_holder), decltype(body_holder)>(executor, new_holders);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(condition_holder, body_holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(condition_holder, body_holder));
             return flow<ExecutorType, Holders..., decltype(condition_holder), decltype(body_holder)>(executor, new_holders);
         }
     }
@@ -3211,7 +3211,7 @@ private:
     template<uint32_t NewBlockSize, size_t... Is>
     __host__ __device__ auto modify_last_impl_block(std::index_sequence<Is...>) {
         constexpr size_t last_idx = sizeof...(Holders) - 1;
-        auto new_holders = make_tuple(modify_holder_block<NewBlockSize, Is, last_idx>(holders.template get<Is>())...);
+        auto new_holders = ::andes::make_tuple(modify_holder_block<NewBlockSize, Is, last_idx>(holders.template get<Is>())...);
         return flow<ExecutorType, decltype(modify_holder_block<NewBlockSize, Is, last_idx>(holders.template get<Is>()))...>(
             executor, modify_holder_block<NewBlockSize, Is, last_idx>(holders.template get<Is>())...
         );
@@ -3445,7 +3445,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -3482,7 +3482,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -3541,7 +3541,7 @@ public:
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
         } else {
-            auto new_holders = tuple_cat(holders, make_tuple(holder));
+            auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
             return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
         }
     }
@@ -3763,14 +3763,14 @@ __host__ __device__ auto build_fusion_groups(CudaTuple<Holders...> chain, CudaTu
             constexpr size_t group_size = get_fusable_group_size<Index, Holders...>();
             ANDES_DEBUG_PRINT("  -> Collected fusable group of size %lu, advancing to Index=%lu\n", 
                    group_size, Index + group_size);
-            auto new_groups = tuple_cat(groups, make_tuple(fusable_group));
+            auto new_groups = tuple_cat(groups, ::andes::make_tuple(fusable_group));
             return build_fusion_groups<Index + group_size>(chain, new_groups);
         } else {
             // Non-fusable operation - single element group
             ANDES_DEBUG_PRINT("  -> Non-fusable, creating single-element group, advancing to Index=%lu\n", Index + 1);
             auto current_holder = chain.template get<Index>();
-            auto single_group = make_tuple(current_holder);
-            auto new_groups = tuple_cat(groups, make_tuple(single_group));
+            auto single_group = ::andes::make_tuple(current_holder);
+            auto new_groups = tuple_cat(groups, ::andes::make_tuple(single_group));
             return build_fusion_groups<Index + 1>(chain, new_groups);
         }
     }
@@ -3789,7 +3789,7 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
         return group;
     } else {
         auto current_holder = chain.template get<CurrentIndex>();
-        auto new_group = tuple_cat(group, make_tuple(current_holder));
+        auto new_group = tuple_cat(group, ::andes::make_tuple(current_holder));
         
         ANDES_DEBUG_PRINT("collect_fusable_impl: Index=%lu, current fusable=%d block=%u\n",
                CurrentIndex, (int)decltype(current_holder)::fusable,
@@ -3818,7 +3818,7 @@ __host__ __device__ auto collect_fusable_impl(CudaTuple<Holders...> chain, CudaT
                                  SizesMatch<CurrentType, NextType>::value) {
                 // Next is non-fusable but sizes match, include it as terminator
                 ANDES_DEBUG_PRINT("  -> Including non-fusable as terminator (sizes match)\n");
-                auto final_group = tuple_cat(new_group, make_tuple(next_holder));
+                auto final_group = tuple_cat(new_group, ::andes::make_tuple(next_holder));
                 return final_group;
             } else {
                 // Sizes don't match, stop here.

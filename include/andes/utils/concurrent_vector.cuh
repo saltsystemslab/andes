@@ -42,10 +42,23 @@ constexpr uint32_t numberOfBits(uint64_t x) {
  * 
  * Lock-free vector with exponentially growing backing arrays. Multiple threads
  * can safely insert elements concurrently using push_back().
- * 
+ *
+ * Appends are warp-aggregated: the active lanes of a warp that push to the
+ * same vector reserve their slots with one atomicAdd (grouped by vector
+ * address, so lanes pushing to different vectors are fine). Backing arrays
+ * grow ahead: reaching the middle of level k allocates level k+1.
+ *
+ * size() is the number of RESERVED slots; a slot may not be written yet while
+ * other threads are still appending, so size()/operator[] are only safe to
+ * read once all appends have finished (e.g. in a later flow stage). For reads
+ * concurrent with appends, instantiate with Published = true and use
+ * push_back_published() + published_size() / try_read() / for_each_published():
+ * every slot below published_size() has been written and is visible.
+ *
  * @tparam T Element type
- * @tparam min_items Minimum capacity (default 64)
- * @tparam max_items Maximum capacity (default 1048576)
+ * @tparam min_items Capacity of the first level (default 64)
+ * @tparam max_items Maximum capacity (default 2^26)
+ * @tparam Published Track a published prefix for concurrent readers
  * 
  * @code
  * ConcurrentVector<int> vec;
@@ -58,9 +71,10 @@ constexpr uint32_t numberOfBits(uint64_t x) {
  * uint64_t count = vec.size();
  * @endcode
  */
-template <typename T, uint64_t min_items = 64, uint64_t max_items = (1ull << 26)>
+template <typename T, uint64_t min_items = 64, uint64_t max_items = (1ull << 26), bool Published = false>
 struct ConcurrentVector {
-    using my_type = ConcurrentVector<T, min_items, max_items>;
+    using my_type = ConcurrentVector<T, min_items, max_items, Published>;
+    static_assert(min_items >= 1, "ConcurrentVector: min_items must be positive");
     
     static constexpr uint32_t n_directory = (numberOfBits(max_items-1) + 1 - numberOfBits(min_items-1));
     static constexpr uint32_t min_bits = numberOfBits(min_items-1) + 1;
@@ -69,6 +83,7 @@ struct ConcurrentVector {
     uint64_t locks;             ///< Lock bits for directory entries
     uint64_t size_;              ///< Current size
     uint64_t finalized;         ///< Finalization flag
+    uint64_t published_;        ///< Published prefix (Published = true only)
     
     /**
      * @brief Initialize the vector
@@ -79,6 +94,7 @@ struct ConcurrentVector {
         size_ = 0;
         locks = 0;
         finalized = 0;
+        published_ = 0;
         
         for (uint32_t i = 0; i < n_directory; i++) {
             directory[i] = nullptr;
@@ -146,67 +162,123 @@ struct ConcurrentVector {
         return true;
     }
     
-    __device__ uint64_t get_directory_index(uint64_t item_index) {
-        uint64_t index = 0;
-        uint64_t items_covered = min_items;
-        
-        while (true) {
-            if (item_index < items_covered) {
-                return index;
+    // Level k holds slots [0, min) for k = 0 and [min << (k-1), min << k) for
+    // k >= 1, so the level of slot i is the bit length of i / min_items.
+    __device__ __forceinline__ uint64_t get_directory_index(uint64_t item_index) const {
+        const uint64_t q = item_index / min_items;  // constant divisor: a multiply
+        return q == 0 ? 0 : (uint64_t)(64 - __clzll((long long)q));
+    }
+
+    __device__ __forceinline__ uint64_t get_local_position(uint64_t item_index, uint64_t index) const {
+        return index == 0 ? item_index : item_index - (min_items << (index - 1));
+    }
+
+    __device__ __forceinline__ static uint64_t level_capacity(uint64_t index) {
+        return index <= 1 ? min_items : (min_items << (index - 1));
+    }
+
+    /// Allocate every level needed to hold `n` items (single thread).
+    __device__ void reserve(uint64_t n) {
+        if (n == 0) return;
+        if (n > max_items) n = max_items;
+        const uint64_t last = get_directory_index(n - 1);
+        for (uint64_t k = 0; k <= last && k < n_directory; ++k)
+            if (directory[k] == nullptr) add_new_backing((uint32_t)k);
+    }
+
+    /// Number of slots whose element is written and visible (Published only).
+    __device__ uint64_t published_size() const {
+        static_assert(Published, "published_size() needs ConcurrentVector<..., Published = true>");
+        uint64_t n = atomicAdd((unsigned long long*)&published_, 0ULL);
+        __threadfence();
+        return n < max_items ? n : max_items;
+    }
+
+    /// Copies slot i into `out` if it is published; returns whether it was.
+    __device__ bool try_read(uint64_t i, T& out) const {
+        if (i >= published_size()) return false;
+        out = const_cast<my_type*>(this)->operator[](i);
+        return true;
+    }
+
+    /// Calls fn(i, item) for every published slot in [from, published_size())
+    /// and returns the new cursor (pass it back as `from` to resume).
+    template <typename F>
+    __device__ uint64_t for_each_published(uint64_t from, F&& fn) const {
+        const uint64_t n = published_size();
+        for (uint64_t i = from; i < n; ++i) fn(i, const_cast<my_type*>(this)->operator[](i));
+        return n > from ? n : from;
+    }
+
+    __device__ uint64_t push_back(const T& item) { return push_impl<false>(item); }
+
+    /// Append and publish: once this returns, every slot up to and including
+    /// this one is visible to published_size() / try_read() readers.
+    __device__ uint64_t push_back_published(const T& item) {
+        static_assert(Published, "push_back_published() needs ConcurrentVector<..., Published = true>");
+        return push_impl<true>(item);
+    }
+
+private:
+    template <bool Publish>
+    __device__ uint64_t push_impl(const T& item) {
+        // Warp-aggregated reservation, grouped by vector address.
+        const uint32_t active = __activemask();
+        const uint32_t peers = __match_any_sync(active, (unsigned long long)this);
+        uint32_t lane;
+        asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane));
+        const uint32_t leader = __ffs(peers) - 1;
+        const uint32_t rank = __popc(peers & ((1u << lane) - 1u));
+        const uint32_t count = __popc(peers);
+        unsigned long long base = 0;
+        if (lane == leader) base = atomicAdd((unsigned long long*)&size_, (unsigned long long)count);
+        base = __shfl_sync(peers, base, leader);
+        const uint64_t my_index = base + rank;
+
+        bool stored = false;
+        if (my_index < max_items) {
+            const uint64_t directory_index = get_directory_index(my_index);
+            if (directory_index < n_directory) {
+                const uint64_t local_index = get_local_position(my_index, directory_index);
+                // Grow ahead: the slot in the middle of level k allocates k+1.
+                if (local_index == level_capacity(directory_index) / 2 &&
+                    directory_index + 1 < n_directory &&
+                    directory[directory_index + 1] == nullptr)
+                    add_new_backing((uint32_t)directory_index + 1);
+                T* backing = directory[directory_index];
+                if (backing == nullptr) {
+                    add_new_backing((uint32_t)directory_index);
+                    while (backing == nullptr) {
+                        __threadfence();
+                        backing = (T*)atomicAdd((unsigned long long*)&directory[directory_index], 0ULL);
+                    }
+                }
+                backing[local_index] = item;
+                stored = true;
             }
-            index += 1;
-            items_covered = items_covered << 1;
         }
-    }
-    
-    __device__ uint64_t get_local_position(uint64_t clipped_hash, uint64_t index) {
-        if (index == 0) return clipped_hash;
-        if (index == 1) return clipped_hash - min_items;
-        
-        // Total items before level index = min_items * 2^(index-1)
-        uint64_t items_before = min_items << (index - 1);
-        uint64_t result = clipped_hash - items_before;
-        
-        // Verify result is within bounds for this directory
-        andes_assert(result < (min_items << (index - 1)), "local_position ", result, " larger than dir_size ", (min_items << (index - 1)), " for index ", index, "\n");
-        
-        return result;
-    }
-    
-    __device__ uint64_t push_back(const T& item) {
-#ifdef ANDES_WARP_AGG_APPEND
-        // OpenCilk-reducer style: the warp coalesces its concurrent appends
-        // into ONE atomicAdd on size_, each lane getting a unique slot
-        // (base + intra-warp rank). Collapses up to 32 serialized atomics
-        // on the single size_ counter into one.
-        uint64_t my_index =
-            andes::warp_coalesced_atomic_add_u64((unsigned long long*)&size_, 1ULL);
-#else
-        uint64_t my_index = atomicAdd((unsigned long long int*)&size_, 1ULL);
-#endif
 
-        if (my_index >= max_items) return ~0ULL;
-
-        uint64_t directory_index = get_directory_index(my_index);
-        if (directory_index >= n_directory) return ~0ULL;
-
-        uint64_t local_index = get_local_position(my_index, directory_index);
-
-        T* global_read_directory = directory[directory_index];
-
-        if (global_read_directory == nullptr) {
-            add_new_backing(directory_index);
-
-            while (global_read_directory == nullptr) {
+        if constexpr (Publish) {
+            // Every lane's element is written and fenced before the leader
+            // advances the published prefix past this group, in reservation
+            // order (earlier groups are running: they reserved first).
+            __threadfence();
+            __syncwarp(peers);
+            if (lane == leader) {
+                unsigned ns = 32;
+                while (atomicAdd((unsigned long long*)&published_, 0ULL) != base) {
+                    __nanosleep(ns);
+                    if (ns < 1024) ns <<= 1;
+                }
                 __threadfence();
-                global_read_directory = (T*) atomicAdd((unsigned long long int *)&directory[directory_index],0ULL);
+                atomicExch((unsigned long long*)&published_, base + count);
             }
+            __syncwarp(peers);
         }
-
-        global_read_directory[local_index] = item;
-        return my_index;
+        return stored ? my_index : ~0ULL;
     }
 
+public:
     /**
      * @brief Bulk-initialise from a known-size source buffer.
      *
@@ -265,6 +337,7 @@ struct ConcurrentVector {
         }
 
         size_ = items_done;
+        published_ = items_done;
         __threadfence();
         return items_done;
     }

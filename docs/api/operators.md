@@ -289,7 +289,7 @@ struct PassThrough {
 struct PrintVectorSize {
     template<typename Context, typename Vector>
     __device__ CudaTuple<> operator()(Context& ctx, Vector* vec) const {
-        printf("Vector size: %lu\n", vec->get_size());
+        printf("Vector size: %lu\n", (unsigned long)vec->size());
         return wrap();
     }
 };
@@ -299,6 +299,44 @@ auto flow1 = flow(rt)
     .aggregate(PassThrough{})      // Collects into auto-created vector
     .transform(PrintVectorSize{}); // Receives vector pointer
 ```
+
+
+### ConcurrentVector
+
+`andes::ConcurrentVector<T, min_items = 64, max_items = 2^26, Published = false>`
+(`include/andes/utils/concurrent_vector.cuh`) is the lock-free device vector
+behind `.aggregate()`; it can also be used directly in functors.
+
+| Call | Meaning |
+|---|---|
+| `init()` | Initialize (one thread); allocates the first level. |
+| `push_back(x)` | Append from any thread; returns the slot. Lanes of a warp that push to the same vector reserve their slots with one atomic. |
+| `reserve(n)` | Allocate every level needed for `n` items up front (one thread), so appends never allocate. |
+| `size()`, `operator[](i)` | Number of reserved slots and element access. Safe once all appends have finished (e.g. in a later stage): while appends are running, a reserved slot may not be written yet. |
+| `release()` | Free the backing storage. |
+
+Storage grows in levels that double in size; reaching the middle of a level
+allocates the next one ahead of time.
+
+**Reading while others append.** Instantiate with `Published = true` and append
+with `push_back_published(x)`. Every slot below `published_size()` is written
+and visible, so readers can scan safely while appends continue:
+
+```cpp
+using Pool = andes::ConcurrentVector<Clause, 64, (1ull << 26), /*Published=*/true>;
+
+__device__ void share(Pool* pool, const Clause& c) { pool->push_back_published(c); }
+
+// Scan clauses published since `cursor`; returns the new cursor to resume from.
+__device__ uint64_t scan(Pool* pool, uint64_t cursor) {
+    return pool->for_each_published(cursor, [&](uint64_t i, const Clause& c) { /* use c */ });
+}
+```
+
+`try_read(i, out)` reads one slot if it is published. Publication follows
+reservation order per warp group, so `push_back_published` costs more than
+`push_back` under heavy contention; vectors with `Published = false` (the default,
+used by `.aggregate()`) do not pay it.
 
 ---
 

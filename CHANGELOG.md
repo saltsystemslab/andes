@@ -8,6 +8,7 @@ are not yet tagged in git, so the version headings below are not links.
 ## [Unreleased]
 
 ### Added
+- `ConcurrentVector`: published appends for readers concurrent with writers (`Published` template flag, `push_back_published`, `published_size`, `try_read`, `for_each_published`) and `reserve(n)`.
 - `andes::runtime` / `basic_runtime<ExecT>` with a chainable `runtime_config`:
   one object builds the executor and the Gallatin pool from a single memory
   budget; `flow(rt)`, `rt.launch_tasks()`, `rt.make_executor<E>(cfg)`.

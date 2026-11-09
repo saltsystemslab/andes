@@ -785,16 +785,22 @@ auto frontier(Func func, CapacityFunc capacity_func)
 
 **Fusable:** No
 
-The capacity functor receives the same arguments as the main functor and returns a `uint32_t` buffer size.
+The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and entries that cannot be stored when growth fails are dropped and counted (`andes::frontier_dropped()`), never read. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
 
 **Context methods:**
 
-- `ctx.spawn(args...)` — write one entry to the next frontier
+- `ctx.spawn(args...)`, `ctx.spawn(DIMS<M>, args...)` — write entries to the next frontier; `false` if not stored
 - `ctx.reserve(n)` — atomically reserve `n` slots, returns base index
-- `ctx.write(idx, args...)` — write entry at a reserved index
+- `ctx.write(idx, args...)` — write entry at a reserved index; `false` if not stored
+- `ctx.try_reserve(n, base)` — all-or-nothing reservation; `false` reserves nothing
+- `ctx.reserve_team(team, n)`, `ctx.try_reserve_team(team, n, base)` — one reservation for a `.block<N>()` team
+- `ctx.frontier_width()`, `ctx.round()`, `ctx.next_count()`, `ctx.next_capacity()`, `ctx.initial_capacity()` — round introspection
+- `ctx.stop_requested()`, `ctx.request_stop()`, `ctx.yield(args...)` — stop scope and cooperative yield ([Stop Scopes](../concepts/stop-scopes.md))
 - `ctx.get_task_id()` — entry index in the current buffer
 - `ctx.get_block_rank()` — thread rank within cooperative block
 - `ctx.kill_task()` — prevent continuation into the next flow stage
+
+Entry arguments of type `andes::owned_span<T>` are owned by the entry and released after it runs ([Device Utilities](../concepts/device-utilities.md)).
 
 Entries that do **not** call `ctx.kill_task()` produce continuation tasks that flow into the next operation (e.g., reduce, transform).
 
@@ -1152,12 +1158,12 @@ Each operator's functor receives a `Context&` as its first parameter, but the *c
 
 | Operator | Context type | Useful methods |
 |---|---|---|
-| `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()` |
+| `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `stop_requested()`, `request_stop()` |
 | `for_each` | `TaskPathContext` | as above, plus the spawn dimensions are reflected in `get_coords()` for downstream stages |
 | `recurse` | `TaskPathContext` (with `in_recurse=true`) | as above, plus `ctx.subtask(Functor{}, args...)` to spawn children |
 | `scan`, `sort`, `reduce_by_key` downstream stages | `TaskPathContext` | `get_task_id()` is the logical index, the sorted position, or the dense key index respectively |
-| `wave` (all forms) | `WaveContext` | `get_task_id()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `allocate(...)` |
-| `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
+| `wave` (all forms) | `WaveContext` | `get_task_id()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `allocate(...)`, `stop_requested()`, `request_stop()` |
+| `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `try_reserve(n, base)`, `reserve_team(team, n)`, `frontier_width()`, `round()`, `next_count()`, `next_capacity()`, `stop_requested()`, `request_stop()`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
 | `device_subflow` | the parent operator's context | call `flow(ctx.executor)` to build a flow on-device; `ctx.round` is the submission round |
 
 ### Querying the context family at compile time

@@ -1,0 +1,21 @@
+#include <gtest/gtest.h>
+#include "static_test_lib/flow_control_wrapper.h"
+
+TEST(FlowControl, FrontierGrows)              { EXPECT_EQ(test_fc_frontier_grows(), TEST_SUCCESS); }
+TEST(FlowControl, FrontierGrowsReserveWrite)  { EXPECT_EQ(test_fc_frontier_grows_reserve_write(), TEST_SUCCESS); }
+TEST(FlowControl, FrontierTryReserve)         { EXPECT_EQ(test_fc_frontier_try_reserve(), TEST_SUCCESS); }
+TEST(FlowControl, FrontierTeamReserve)        { EXPECT_EQ(test_fc_frontier_team_reserve(), TEST_SUCCESS); }
+TEST(FlowControl, CancelFrontier)             { EXPECT_EQ(test_fc_cancel_frontier(), TEST_SUCCESS); }
+TEST(FlowControl, DeadlineFrontier)           { EXPECT_EQ(test_fc_deadline_frontier(), TEST_SUCCESS); }
+TEST(FlowControl, CancelWave)                 { EXPECT_EQ(test_fc_cancel_wave(), TEST_SUCCESS); }
+TEST(FlowControl, CancelRecurse)              { EXPECT_EQ(test_fc_cancel_recurse(), TEST_SUCCESS); }
+TEST(FlowControl, HostCancel)                 { EXPECT_EQ(test_fc_host_cancel(), TEST_SUCCESS); }
+TEST(FlowControl, StopTree)                   { EXPECT_EQ(test_fc_stop_tree(), TEST_SUCCESS); }
+TEST(FlowControl, StopSubflow)                { EXPECT_EQ(test_fc_stop_subflow(), TEST_SUCCESS); }
+TEST(FlowControl, FrontierYield)              { EXPECT_EQ(test_fc_frontier_yield(), TEST_SUCCESS); }
+TEST(FlowControl, RecurseYield)               { EXPECT_EQ(test_fc_recurse_yield(), TEST_SUCCESS); }
+TEST(FlowControl, RecurseHeartbeat)           { EXPECT_EQ(test_fc_recurse_heartbeat(), TEST_SUCCESS); }
+TEST(FlowControl, SaturateLegacyReducer)      { EXPECT_EQ(test_fc_saturate_legacy_reducer(), TEST_SUCCESS); }
+TEST(FlowControl, DeadlineHelper)             { EXPECT_EQ(test_fc_deadline_helper(), TEST_SUCCESS); }
+TEST(FlowControl, WarpUtils)                  { EXPECT_EQ(test_fc_warp_utils(), TEST_SUCCESS); }
+TEST(FlowControl, OwnedSpan)                 { EXPECT_EQ(test_fc_owned_span(), TEST_SUCCESS); }

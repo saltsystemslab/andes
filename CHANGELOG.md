@@ -8,6 +8,38 @@ are not yet tagged in git, so the version headings below are not links.
 ## [Unreleased]
 
 ### Added
+- Growable frontier buffers: the capacity functor's value is now a sizing hint;
+  a round that spawns more entries grows its buffer with Gallatin segments.
+  Entries that cannot be stored (allocation failure) are dropped, counted
+  (`andes::frontier_dropped()`, `ANDES_DEBUG` assert) and never read.
+  `ctx.write()` / `ctx.spawn()` return `bool`; new `ctx.try_reserve(n, base)`
+  (all-or-nothing), `ctx.reserve_team(team, n)` and
+  `ctx.try_reserve_team(team, n, base)` for `.block<N>()` entries.
+- `FrontierContext` accessors: `frontier_width()`, `round()`, `next_count()`,
+  `next_capacity()`, `initial_capacity()`.
+- Stop scopes: `andes::stop_source` / `stop_token`, a tree of cooperative
+  stop signals with per-scope `%globaltimer` deadlines (`child()`,
+  `request_stop()` from host or device, `set_deadline_from_now()`,
+  `stopped(&reason, &skipped)`, `reset()`). Attached with `set_stop_token()`
+  on a finalized flow and inherited by its subflows, while bodies and device
+  subflows (`DeviceFinalizedFlow::submit_from(ctx, ...)`). Frontier and wave
+  stop and free their buffers; queued recurse tasks skip the functor. Every
+  context gets `stop_requested()`, `request_stop()`, `get_stop_reason()`,
+  `get_stop_token()`.
+- Cooperative yield: `ctx.yield(state...)` (frontier) and
+  `ctx.yield(Functor{}, state...)` (recurse) end a task and reschedule it from
+  the given state, or end it when a stop is pending; `andes::time_slice`
+  per-task budgets.
+- `andes::deadline` device-clock deadline values.
+- `ANDES_RECURSE_HEARTBEAT_NS` (opt-in, default off): heartbeat promotion of
+  folded recursion; `andes::heartbeat_splits()`.
+- `andes::owned_span<T>`: reference-counted variable-length frontier entry
+  argument, released by the frontier after the entry runs.
+- `andes/utils/warp.cuh`: `andes::warp::compact`, `compact_local`, `argmax`,
+  `argmin`, `first_lane` / `last_lane`, `find_first` / `find_last`, warp
+  scans and sum, `lane0_write` / `lane0_run`.
+- Feature macros in `andes/version.h` (`ANDES_HAS_RUNTIME`,
+  `ANDES_HAS_STOP_TOKEN`, ...).
 - `ConcurrentVector`: published appends for readers concurrent with writers (`Published` template flag, `push_back_published`, `published_size`, `try_read`, `for_each_published`) and `reserve(n)`.
 - `andes::runtime` / `basic_runtime<ExecT>` with a chainable `runtime_config`:
   one object builds the executor and the Gallatin pool from a single memory
@@ -30,6 +62,9 @@ are not yet tagged in git, so the version headings below are not links.
 - Compile-contract tests (`ctest -L compile_fail`).
 
 ### Changed
+- **Breaking:** the public `FrontierContext` fields `frontier_width`,
+  `next_buffer`, `next_count` and `next_capacity` are replaced by the accessor
+  methods above (`next_count()` now returns the count, not a pointer).
 - Single-function waves with a light or static selector run on the
   multi-function machinery (`ANDES_WAVE_SINGLE_VIA_MULTI`, default 1); a
   first step of 0 now ends the wave and forwards the args instead of
@@ -54,6 +89,15 @@ are not yet tagged in git, so the version headings below are not links.
   published.
 
 ### Fixed
+- `.recurse().saturate()` into a reduce with a legacy accumulator reducer
+  (atomic `operator()(ctx, value)`, no static `combine`): the inline fold drove
+  a local reducer instance, i.e. atomics on local memory, and returned wrong
+  totals (e.g. 1024 instead of 2^16). Only static-combine reducers fold now;
+  others take the normal spawn path.
+- Frontier overflow: entries past the capacity were silently dropped, and the
+  next round still launched over the full reserved count, reading past the
+  end of the buffer. The buffers now grow, and a failed growth is clamped and
+  counted.
 - Exponential cudafe++ compile time on long flow chains (20+ stages).
 - Dropped result on an elided queued close; stage-chain links now respect
   the per-round inline-launch budget.

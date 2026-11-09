@@ -147,7 +147,7 @@ The `frontier()` operation is designed for **recursive fan-out patterns** where 
 2. Each thread reads its entry from the current buffer
 3. Threads process their entries and write children to the next buffer via `ctx.spawn()` or `ctx.reserve()`/`ctx.write()`
 4. A controller kernel swaps buffers and relaunches if the next buffer is non-empty
-5. When the frontier drains (no children), buffers are freed automatically
+5. When the frontier drains (no children), or its flow's stop scope is stopped, buffers are freed automatically
 6. Entries that don't call `ctx.kill_task()` produce continuation tasks into the flow chain
 
 ### Overhead Eliminated
@@ -162,7 +162,7 @@ Compared to `recurse()`:
 
 ### Capacity Functor
 
-The second argument to `frontier()` is a capacity functor that determines the buffer size. It receives the same arguments as the main functor:
+The second argument to `frontier()` is a capacity functor that sizes the primary buffers. It receives the same arguments as the main functor and runs once, when the frontier starts:
 
 ```cpp
 struct MyCapacity {
@@ -171,6 +171,17 @@ struct MyCapacity {
     }
 };
 ```
+
+The capacity is a sizing hint, not a limit. A round that spawns more entries grows its buffer with extra segments (capacity C, then C, 2C, 4C, ...) allocated from Gallatin by the first writer that needs them. Grown segments are kept for later rounds and freed with the frontier. Entries that fit the primary buffer cost one branch more than before; entries past it go through a short segment lookup.
+
+If a growth allocation fails (the Gallatin pool is exhausted), the entries that cannot be stored are **dropped and counted**, never read:
+
+- `write()` / `spawn()` return `false` for an entry that was not stored;
+- the next round is clamped to the stored entries, so it never reads a missing slot;
+- `andes::frontier_dropped()` (host) returns the number of dropped entries since the last call;
+- under `ANDES_DEBUG` the controller asserts, and under `ANDES_DEBUG` or `ANDES_STATS` it prints a warning.
+
+A round holds at most 2^32 - 1 entries.
 
 ### Spawning Children
 
@@ -190,6 +201,79 @@ for (uint32_t i = 0; i < n; i++) {
 ```
 
 The batched pattern reduces atomic contention significantly — use it whenever spawning multiple children per entry.
+
+**All-or-nothing:**
+```cpp
+uint32_t base;
+if (ctx.try_reserve(n, base)) {     // reserves n slots only if the frontier can hold them all
+    for (uint32_t i = 0; i < n; i++) ctx.write(base + i, ...);
+} else {
+    // nothing was reserved: handle the overflow (e.g. expand this entry locally)
+}
+```
+`try_reserve` grows the buffer first and claims the slots second, so a refused request reserves nothing and is not counted as dropped.
+
+### Warp-cooperative entries
+
+With `.block<N>()` on the frontier, N threads (a team) share one entry: `ctx.get_block_team()` is the team and `ctx.get_block_rank()` the thread's rank in it. The team-wide helpers make one reservation for the whole team:
+
+```cpp
+auto f = flow(rt).frontier(ScanOccurrences{}, Capacity{}).block<32>().finalize();
+
+struct ScanOccurrences {
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t clause) {
+        auto team = ctx.get_block_team();
+        uint32_t k = /* this lane's number of children */;
+        uint32_t base = ctx.reserve_team(team, k);   // one atomic for the team
+        for (uint32_t i = 0; i < k; i++) ctx.write(base + i, ...);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+```
+
+`reserve_team(team, my_n)` takes a per-member count (0 allowed) and returns each member's base; `try_reserve_team(team, n, base)` is the all-or-nothing form for a team-uniform `n`. Every member of the team must call them. `andes/utils/warp.cuh` has more warp building blocks (see [Device Utilities](device-utilities.md)).
+
+### FrontierContext methods
+
+| Method | Returns |
+|---|---|
+| `get_task_id()` | Index of this entry in the current round |
+| `get_block_rank()`, `get_block_team()`, `get_tile_team<N>()` | Team rank / team / sub-team (with `.block<N>()`) |
+| `frontier_width()` | Entries in the current round |
+| `round()` | Rounds completed before this one (0 for the seed round) |
+| `next_count()` | Slots reserved so far in the next round (a snapshot) |
+| `next_capacity()` | Entries the next round can hold: `0xFFFFFFFF` (unlimited) unless a growth allocation failed |
+| `initial_capacity()` | The capacity functor's value |
+| `spawn(args...)`, `spawn(DIMS<M>, args...)` | `bool`: stored |
+| `reserve(n)`, `write(idx, args...)` | Base index / `bool`: stored |
+| `try_reserve(n, base)`, `reserve_team(team, n)`, `try_reserve_team(team, n, base)` | See above |
+| `stop_requested()`, `request_stop()`, `get_stop_reason()`, `get_stop_token()` | Stop scope of the flow (see [Stop Scopes](stop-scopes.md)) |
+| `yield(args...)` | End this entry and continue it in the next round from `args` (nothing if a stop is pending) |
+| `undersaturated()`, `saturated()` | Round width vs `.saturate()` (coarsening) |
+| `allocate(n)`, `allocate(n, team)` | Shared-memory scratch |
+| `kill_task()` | No continuation for this entry |
+
+### Variable-length entries: `owned_span`
+
+An entry argument of type `andes::owned_span<T>` (`andes/utils/owned_span.cuh`) is a reference-counted array allocated with `owned_span<T>::make(n)`. The frontier owns one reference per entry and releases it after the entry runs (or when the entry is dropped or skipped after a stop), so per-entry arrays do not leak:
+
+```cpp
+struct Expand {
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, andes::owned_span<int> cube) {
+        auto child = andes::owned_span<int>::make(cube.size() + 1);
+        for (uint32_t i = 0; i < cube.size(); i++) child[i] = cube[i];
+        child[cube.size()] = pick_literal(cube);
+        ctx.spawn(child);        // spawning hands `child`'s reference to the child entry
+        ctx.kill_task();
+        return wrap();           // `cube` is released after this entry
+    }
+};
+```
+
+To keep an entry's span beyond the entry (pass it to a child, or store it in a global), call `retain()` once per extra owner first; `spawn(DIMS<M>, span)` adds the M - 1 extra references itself. A span kept outside a frontier is released by its owner with `release()`.
 
 ### Continuation into Flow Chain
 
@@ -213,7 +297,7 @@ Each frontier entry that returns without killing creates a task at the next flow
     One `reserve(n)` call does a single `atomicAdd` for `n` slots. Calling `spawn()` in a loop does `n` separate atomics.
 
 !!! tip "Size buffers appropriately"
-    The capacity functor runs once at frontier creation. Over-sizing wastes memory; under-sizing silently drops entries. For graph algorithms, `n_edges / GRAIN` is a safe upper bound.
+    The capacity functor runs once at frontier creation. Over-sizing wastes memory; under-sizing makes the frontier grow (extra segments, allocated on demand). For graph algorithms, `n_edges / GRAIN` is a safe upper bound.
 
 ### Example: BFS with Coarse-Grained Frontier
 

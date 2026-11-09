@@ -31,6 +31,8 @@
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/andes_assert.cuh>
 #include <andes/utils/warp_atomic.cuh>
+#include <andes/utils/stop_token.cuh>
+#include <andes/utils/owned_span.cuh>
 
 namespace andes {
 
@@ -43,12 +45,132 @@ struct ReducerMetadataBase;
  * Allocated once via Gallatin. Holds two arg buffers, counts, and
  * continuation metadata. Freed automatically when the frontier drains.
  */
+// Growable frontier buffers. Each of the two buffers is a list of segments:
+// segment 0 is the primary block of `capacity` (C) entries; segment k >= 1
+// covers [C * 2^(k-1), C * 2^k). Segments past 0 are allocated on demand
+// (Gallatin), in order, by the first writer that needs them, and stay
+// allocated across rounds (freed when the frontier drains). If an allocation
+// fails, the buffer's `limit` drops to that segment's first index: entries at
+// or past it are dropped and counted, and the next round is clamped to it, so a
+// round never reads an unwritten or unbacked slot.
+static constexpr uint32_t FRONTIER_MAX_SEGS = 33;   // C * 2^32 > any u32 index
+
+namespace frontier_detail {
+// Segment index and offset of entry idx for primary capacity C.
+__device__ __forceinline__ uint32_t seg_of(uint64_t idx, uint64_t C) {
+    const uint64_t q = idx / C;
+    return q == 0 ? 0u : 64u - (uint32_t)__clzll(q);
+}
+__host__ __device__ __forceinline__ uint64_t seg_start(uint32_t k, uint64_t C) { return k == 0 ? 0 : (C << (k - 1)); }
+__host__ __device__ __forceinline__ uint64_t seg_size(uint32_t k, uint64_t C) { return k == 0 ? C : (C << (k - 1)); }
+// Sentinels in a segment slot: being allocated / allocation failed.
+template <typename T> __device__ __forceinline__ T* seg_busy() { return reinterpret_cast<T*>(uintptr_t(1)); }
+template <typename T> __device__ __forceinline__ T* seg_failed() { return reinterpret_cast<T*>(uintptr_t(2)); }
+template <typename T> __device__ __forceinline__ bool seg_valid(T* p) { return reinterpret_cast<uintptr_t>(p) > 2u; }
+template <typename T> __device__ __forceinline__ T* seg_load(T** slot) {
+    return reinterpret_cast<T*>(atomicAdd(reinterpret_cast<unsigned long long*>(slot), 0ull));
+}
+}  // namespace frontier_detail
+
+/// Entries dropped because a frontier could not grow (Gallatin out of memory),
+/// summed over all frontiers. Read with andes::frontier_dropped().
+template <int = 0> __device__ unsigned long long frontier_dropped_total = 0;
+
+/// Host: entries dropped by frontiers since the last call (resets the counter).
+/// A non-zero value means some frontier round lost work.
+__host__ inline unsigned long long frontier_dropped(bool reset = true) {
+    unsigned long long v = 0;
+    cudaMemcpyFromSymbol(&v, frontier_dropped_total<0>, sizeof(v));
+    if (reset) { const unsigned long long z = 0; cudaMemcpyToSymbol(frontier_dropped_total<0>, &z, sizeof(z)); }
+    return v;
+}
+
+namespace frontier_detail {
+// owned_span arguments of a frontier entry (utils/owned_span.cuh): the entry
+// owns one reference of each; these drop / add references for a whole pack.
+template <typename AP> struct pack_spans : std::false_type {};
+template <typename... A> struct pack_spans<ArgPack<A...>> : owned_span_detail::pack_has_span<A...> {};
+template <std::size_t I, typename... A>
+__device__ __forceinline__ void span_ref_one(const ArgPack<A...>& p, int delta) {
+    using E = std::decay_t<pack_element_t<I, A...>>;
+    if constexpr (is_owned_span<E>::value) {
+        if (delta < 0) p.template get<I>().release();
+        else for (int d = 0; d < delta; ++d) p.template get<I>().retain();
+    }
+}
+template <typename... A, std::size_t... Is>
+__device__ __forceinline__ void span_ref_all(const ArgPack<A...>& p, int delta, std::index_sequence<Is...>) {
+    (span_ref_one<Is>(p, delta), ...);
+}
+template <typename... A>
+__device__ __forceinline__ void release_spans(const ArgPack<A...>& p) {
+    if constexpr (owned_span_detail::pack_has_span<A...>::value) span_ref_all(p, -1, std::index_sequence_for<A...>{});
+}
+template <typename... A>
+__device__ __forceinline__ void retain_spans(const ArgPack<A...>& p, int times) {
+    if constexpr (owned_span_detail::pack_has_span<A...>::value) if (times > 0) span_ref_all(p, times, std::index_sequence_for<A...>{});
+}
+}  // namespace frontier_detail
+
 template<typename ArgPackType>
 struct FrontierControlBlock {
-    ArgPackType* buffers[2];
+    ArgPackType* buffers[2];          // primary segment of each buffer (== segs[b][0])
+    ArgPackType* segs[2][FRONTIER_MAX_SEGS];
     uint32_t counts[2];
-    uint32_t capacity;
+    uint32_t limit[2];                // first index the buffer cannot hold (0xFFFFFFFF = unlimited)
+    uint32_t capacity;                // primary segment size C (the capacity functor's value)
     uint32_t active;
+    uint32_t round;                   // rounds completed so far (ctx.round())
+    stop_state* stop;                 // the flow's effective stop scope (nullptr = none)
+
+    // Entry idx of buffer b (idx below the buffer's clamped count, so backed).
+    __device__ __forceinline__ ArgPackType& at(uint32_t b, uint64_t idx) {
+        if (idx < capacity) return buffers[b][idx];
+        const uint32_t k = frontier_detail::seg_of(idx, capacity);
+        return segs[b][k][idx - frontier_detail::seg_start(k, capacity)];
+    }
+
+    // Segment k of buffer b, allocating it (and every lower segment) if needed.
+    // nullptr when an allocation failed; the buffer's limit is then lowered to
+    // the failed segment's first index.
+    __device__ ArgPackType* segment(uint32_t b, uint32_t k) {
+        using namespace frontier_detail;
+        ArgPackType* p = nullptr;
+        for (uint32_t j = 1; j <= k; ++j) {
+            ArgPackType** slot = &segs[b][j];
+            p = seg_load(slot);
+            if (!seg_valid(p)) {
+                if (p == nullptr &&
+                    atomicCAS(reinterpret_cast<unsigned long long*>(slot), 0ull,
+                              reinterpret_cast<unsigned long long>(seg_busy<ArgPackType>())) == 0ull) {
+                    p = static_cast<ArgPackType*>(andes::global_malloc(seg_size(j, capacity) * sizeof(ArgPackType)));
+                    if (p == nullptr) {
+                        p = seg_failed<ArgPackType>();
+                        const uint64_t st = seg_start(j, capacity);
+                        atomicMin(&limit[b], st > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)st);
+                    }
+                    __threadfence();
+                    atomicExch(reinterpret_cast<unsigned long long*>(slot), reinterpret_cast<unsigned long long>(p));
+                } else {
+                    while ((p = seg_load(slot)) == seg_busy<ArgPackType>()) __nanosleep(64);
+                }
+                if (!seg_valid(p)) return nullptr;
+            }
+        }
+        return p;
+    }
+
+    // Store entry idx of buffer b; false when it cannot be held.
+    // A dropped entry gives up its owned_span references.
+    __device__ __forceinline__ bool store(uint32_t b, uint64_t idx, const ArgPackType& v) {
+        if (idx < capacity) { buffers[b][idx] = v; return true; }
+        if (idx >= *reinterpret_cast<volatile uint32_t*>(&limit[b])) { frontier_detail::release_spans(v); return false; }
+        const uint32_t k = frontier_detail::seg_of(idx, capacity);
+        ArgPackType* seg = segment(b, k);
+        if (seg == nullptr) { frontier_detail::release_spans(v); return false; }
+        seg[idx - frontier_detail::seg_start(k, capacity)] = v;
+        return true;
+    }
 
     // Continuation metadata
     void* task_path;
@@ -81,17 +203,18 @@ struct FrontierContext {
     uint32_t block_id;
     bool filter_passed;
 
-    // Next buffer write target
-    ArgPackType* next_buffer;
-    uint32_t* next_count;
-    uint32_t next_capacity;
+    // Next buffer write target (control->counts/limit/segs of buffer next_b)
+    FrontierControlBlock<ArgPackType>* control;
+    uint32_t next_b;
+    uint32_t* next_count_ptr;
 
     // Undersaturation coarsening signal (seeded per round by frontier_kernel).
     // frontier_width = this round's entry count; wave = ~one GPU wave of tasks;
     // saturate = the .saturate<W>() config (0 off, 0xFFFFFFFF auto).
-    uint32_t frontier_width = 0;
+    uint32_t frontier_width_ = 0;
     uint32_t wave = 0;
     uint32_t saturate = 0;
+    uint32_t round_ = 0;
 
     static constexpr uint32_t block_size = BlockSize;
 
@@ -114,8 +237,8 @@ struct FrontierContext {
     // visited marks, so it would re-visit / duplicate. Calling .saturate() is
     // the user asserting the expansion is fold-safe.
     __device__ bool undersaturated() const {
-        return (saturate == 0xFFFFFFFFu) ? (frontier_width < wave)
-             : (saturate != 0)           ? (frontier_width < saturate)
+        return (saturate == 0xFFFFFFFFu) ? (frontier_width_ < wave)
+             : (saturate != 0)           ? (frontier_width_ < saturate)
              :                             false;
     }
 
@@ -131,8 +254,8 @@ struct FrontierContext {
     // Same fold-safety rule as undersaturated(): safe for tree/DAG-free search
     // (each node reached once); calling .saturate() asserts it.
     __device__ bool saturated() const {
-        return (saturate == 0xFFFFFFFFu) ? (frontier_width >= wave)
-             : (saturate != 0)           ? (frontier_width >= saturate)
+        return (saturate == 0xFFFFFFFFu) ? (frontier_width_ >= wave)
+             : (saturate != 0)           ? (frontier_width_ >= saturate)
              :                             false;
     }
 
@@ -166,63 +289,162 @@ struct FrontierContext {
         return shared_allocator.allocate(n_bytes, team);
     }
 
+    // ---- introspection -----------------------------------------------------
+    /// Entries in the round being processed (the current frontier's width).
+    __device__ uint32_t frontier_width() const { return frontier_width_; }
+    /// Rounds completed before this one (0 for the seed round).
+    __device__ uint32_t round() const { return round_; }
+    /// Slots reserved so far in the next frontier (a snapshot: other threads
+    /// keep reserving while this round runs).
+    __device__ uint32_t next_count() const { return *reinterpret_cast<volatile uint32_t*>(next_count_ptr); }
+    /// Entries the next frontier can hold. The buffer grows on demand, so this
+    /// is unlimited (0xFFFFFFFF) unless a growth allocation has failed.
+    __device__ uint32_t next_capacity() const { return *reinterpret_cast<volatile uint32_t*>(&control->limit[next_b]); }
+    /// The capacity functor's value: entries held without growing.
+    __device__ uint32_t initial_capacity() const { return control->capacity; }
+
+    // ---- stop scope (utils/stop_token.cuh) ----------------------------------------
+    /// True once the flow's stop scope (or an enclosing one) is stopped or past
+    /// its deadline. Poll it inside long entries.
+    __device__ bool stop_requested() const { return stop_detail::is_stopped(control->stop); }
+    __device__ void request_stop() const { stop_detail::request(control->stop); }
+    __device__ stop_token get_stop_token() const { return stop_token{control->stop}; }
+    __device__ stop_reason get_stop_reason() const { return stop_token{control->stop}.reason(); }
+
     /**
-     * @brief Reserve N slots in the next frontier. Returns base index.
+     * @brief Cooperative yield: end this entry now and continue it in a later
+     * round from the given state (re-enqueued as a new entry with these args),
+     * so long-running entries work in slices and other entries / flows get the
+     * GPU in between. When a stop is pending the entry is NOT re-enqueued: it
+     * simply ends. Returns true if it was rescheduled. Implies kill_task().
+     */
+    template<typename... NewArgs>
+    __device__ bool yield(NewArgs... state) {
+        kill_task();
+        if (stop_requested()) {
+            frontier_detail::release_spans(make_arg_pack(state...));
+            stop_detail::note_skipped(control->stop, 1ull);
+            return false;
+        }
+        return spawn(state...);
+    }
+
+    // ---- writing the next frontier --------------------------------------------
+    /**
+     * @brief Reserve N slots in the next frontier. Returns the base index; fill
+     * them with write(). The frontier grows to hold them.
      */
     __device__ uint32_t reserve(uint32_t n) {
 #ifdef ANDES_WARP_AGG_APPEND
         // OpenCilk-reducer / Parlay-collect: coalesce the warp's divergent
         // per-neighbor reservations into ONE atomicAdd on next_count.
-        return andes::warp_reserve_any_u32(next_count, n);
+        return andes::warp_reserve_any_u32(next_count_ptr, n);
 #else
-        return atomicAdd(next_count, n);
+        return atomicAdd(next_count_ptr, n);
 #endif
     }
 
     /**
-     * @brief Write an entry at a previously reserved index.
+     * @brief All-or-nothing reservation: reserves [base, base + n) only if the
+     * next frontier can hold all of it (growing it first). Returns false and
+     * reserves nothing usable otherwise.
      */
-    template<typename... NewArgs>
-    __device__ void write(uint32_t idx, NewArgs... new_args) {
-        if (idx < next_capacity) {
-            next_buffer[idx] = make_arg_pack(new_args...);
+    __device__ bool try_reserve(uint32_t n, uint32_t& base) {
+        // Grow first, claim second: a request the frontier cannot hold leaves
+        // next_count untouched (so it is neither reserved nor counted as dropped).
+        uint32_t cur = next_count();
+        for (;;) {
+            if ((uint64_t)cur + n > next_capacity()) return false;
+            if (n != 0) {
+                const uint64_t last = (uint64_t)cur + n - 1;
+                if (last >= control->capacity &&
+                    control->segment(next_b, frontier_detail::seg_of(last, control->capacity)) == nullptr)
+                    return false;
+            }
+            const uint32_t prev = atomicCAS(next_count_ptr, cur, cur + n);
+            if (prev == cur) { base = cur; return true; }
+            cur = prev;
         }
     }
 
     /**
-     * @brief Spawn a single child into the next frontier.
+     * @brief Team-collective reservation: every member of `team` asks for
+     * `my_n` slots (any count, 0 allowed); one atomic for the whole team.
+     * Returns this member's base index. All members must call it.
+     */
+    template<typename Team>
+    __device__ uint32_t reserve_team(Team& team, uint32_t my_n) {
+        const uint32_t size = team.num_threads(), rank = team.thread_rank();
+        uint32_t incl = my_n;
+        for (uint32_t o = 1; o < size; o <<= 1) {
+            const uint32_t v = team.shfl_up(incl, o);
+            if (rank >= o) incl += v;
+        }
+        const uint32_t total = team.shfl(incl, size - 1);
+        uint32_t base = 0;
+        if (rank == 0 && total != 0) base = atomicAdd(next_count_ptr, total);
+        base = team.shfl(base, 0);
+        return base + incl - my_n;
+    }
+
+    /**
+     * @brief Team-collective all-or-nothing reservation of `n` slots (uniform
+     * across the team): rank 0 reserves, everyone gets the same answer.
+     */
+    template<typename Team>
+    __device__ bool try_reserve_team(Team& team, uint32_t n, uint32_t& base) {
+        uint32_t b = 0, ok = 0;
+        if (team.thread_rank() == 0) ok = try_reserve(n, b) ? 1u : 0u;
+        ok = team.shfl(ok, 0);
+        base = team.shfl(b, 0);
+        return ok != 0;
+    }
+
+    /**
+     * @brief Write an entry at a previously reserved index. Returns false if
+     * the entry could not be stored (the frontier failed to grow; counted in
+     * andes::frontier_dropped()).
      */
     template<typename... NewArgs>
-    __device__ void spawn(NewArgs... new_args) {
+    __device__ bool write(uint32_t idx, NewArgs... new_args) {
+        return control->store(next_b, idx, make_arg_pack(new_args...));
+    }
+
+    /**
+     * @brief Spawn a single child into the next frontier. Returns false if it
+     * could not be stored (see write()).
+     */
+    template<typename... NewArgs>
+    __device__ bool spawn(NewArgs... new_args) {
 #ifdef ANDES_WARP_AGG_APPEND
         // OpenCilk-reducer style: coalesce the warp's single-child spawns into
         // ONE atomicAdd on next_count; each lane still gets a unique slot.
-        uint32_t base = andes::warp_coalesced_atomic_add_u32(next_count, 1u);
+        uint32_t base = andes::warp_coalesced_atomic_add_u32(next_count_ptr, 1u);
 #else
-        uint32_t base = atomicAdd(next_count, 1);
+        uint32_t base = atomicAdd(next_count_ptr, 1);
 #endif
-        if (base < next_capacity) {
-            next_buffer[base] = make_arg_pack(new_args...);
-        }
+        return control->store(next_b, base, make_arg_pack(new_args...));
     }
 
     /**
      * @brief Spawn N children into the next frontier with identical args.
-     * Each child gets a global tid from its buffer position.
+     * Each child gets a global tid from its buffer position. Returns false if
+     * any could not be stored.
      */
     template<uint32_t M, typename... NewArgs>
-    __device__ void spawn(DIMS<M> dims, NewArgs... new_args) {
+    __device__ bool spawn(DIMS<M> dims, NewArgs... new_args) {
         uint32_t n = dims.get_size();
 #ifdef ANDES_WARP_AGG_APPEND
-        uint32_t base = andes::warp_reserve_any_u32(next_count, n);
+        uint32_t base = andes::warp_reserve_any_u32(next_count_ptr, n);
 #else
-        uint32_t base = atomicAdd(next_count, n);
+        uint32_t base = atomicAdd(next_count_ptr, n);
 #endif
-        for (uint32_t i = 0; i < n; i++) {
-            if (base + i < next_capacity) {
-                next_buffer[base + i] = make_arg_pack(new_args...);
-            }
-        }
+        const auto pack = make_arg_pack(new_args...);
+        if (n == 0) { frontier_detail::release_spans(pack); return true; }
+        frontier_detail::retain_spans(pack, (int)n - 1);   // one owned_span reference per child
+        bool ok = true;
+        for (uint32_t i = 0; i < n; i++) ok &= control->store(next_b, (uint64_t)base + i, pack);
+        return ok;
     }
 };
 
@@ -251,10 +473,36 @@ __global__ void frontier_controller(
     uint32_t active = control->active;
     uint32_t next_idx = active ^ 1;
 
-    // Reset the buffer we just consumed
+    // Reset the buffer we just consumed. Its grown segments stay allocated for
+    // reuse; a failed segment is cleared so the next growth retries.
     control->counts[active] = 0;
+    control->limit[active] = 0xFFFFFFFFu;
+    for (uint32_t k = 1; k < FRONTIER_MAX_SEGS; ++k)
+        if (control->segs[active][k] == frontier_detail::seg_failed<ArgPackType>()) control->segs[active][k] = nullptr;
 
+    // Clamp the next round to the slots that are actually held. Reserved slots
+    // past the limit (the frontier could not grow) are dropped work.
     uint32_t next_n = control->counts[next_idx];
+    const uint32_t lim = control->limit[next_idx];
+    if (next_n > lim) {
+        const unsigned long long lost = (unsigned long long)(next_n - lim);
+        atomicAdd(&frontier_dropped_total<0>, lost);
+#if defined(ANDES_DEBUG) || defined(ANDES_STATS)
+        printf("andes frontier: %llu entries dropped in round %u (the next buffer could not grow past %u entries)\n",
+               lost, control->round + 1, lim);
+#endif
+        andes_assert(false, "frontier dropped ", (unsigned)lost, " entries: growth allocation failed\n");
+        next_n = lim;
+    }
+    control->round++;
+    // A stopped flow drains: no further rounds. (Entries holding owned_spans
+    // still get one release-only round so their references are returned.)
+    if constexpr (!frontier_detail::pack_spans<ArgPackType>::value) {
+        if (next_n > 0 && stop_detail::is_stopped(control->stop)) {
+            stop_detail::note_skipped(control->stop, next_n);
+            next_n = 0;
+        }
+    }
     if (next_n > 0) {
         // Swap and relaunch
         control->active = next_idx;
@@ -279,9 +527,12 @@ __global__ void frontier_controller(
                 control->parent_reducer_ptr)->pending_defers, 1);
         }
 
-        // Free buffers and control block
-        andes::global_free(control->buffers[0]);
-        andes::global_free(control->buffers[1]);
+        // Free buffers (every grown segment too) and the control block
+        for (uint32_t b = 0; b < 2; ++b) {
+            andes::global_free(control->buffers[b]);
+            for (uint32_t k = 1; k < FRONTIER_MAX_SEGS; ++k)
+                if (frontier_detail::seg_valid(control->segs[b][k])) andes::global_free(control->segs[b][k]);
+        }
         andes::global_free(control);
     }
 }
@@ -304,24 +555,34 @@ __global__ void frontier_kernel(
     auto allocator = smem_allocator(&smem[0], control->smem_bytes);
 
     uint32_t active = control->active;
-    ArgPackType* current = control->buffers[active];
-    ArgPackType* next = control->buffers[active ^ 1];
-    uint32_t* next_count = &control->counts[active ^ 1];
+    const uint32_t next_b = active ^ 1;
 
     constexpr uint32_t bs = BlockSize;
 
     FrontierContext<BlockSize, ArgPackType> ctx{
         allocator, 0, 0, true,
-        next, next_count, control->capacity
+        control, next_b, &control->counts[next_b]
     };
+    // A stopped flow runs no entries this round (the controller then drains);
+    // entries holding owned_spans only give their references back.
+    if (stop_detail::is_stopped(control->stop)) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) stop_detail::note_skipped(control->stop, n_entries);
+        if constexpr (frontier_detail::pack_spans<ArgPackType>::value) {
+            const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+            for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < n_entries; i += stride)
+                frontier_detail::release_spans(control->at(active, i));
+        }
+        n_entries = 0;
+    }
 
     // Seed the undersaturation signal: this round's width (n_entries) vs ~one
     // GPU wave of tasks (control->wave, computed at launch). saturate comes from
     // the operator's .saturate<W>() config. See FrontierContext::undersaturated().
     {
-        ctx.frontier_width = n_entries;
-        ctx.wave           = control->wave;
-        ctx.saturate       = control->saturate;
+        ctx.frontier_width_ = n_entries;
+        ctx.wave            = control->wave;
+        ctx.saturate        = control->saturate;
+        ctx.round_          = control->round;
     }
 
     uint64_t global_tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
@@ -336,7 +597,9 @@ __global__ void frontier_kernel(
             if (idx >= n_entries) break;
             ctx.my_tid = idx;
             ctx.filter_passed = true;   // reset per entry (kill_task clears it)
-            auto result = current[idx].apply_with_context(func, ctx);
+            auto result = control->at(active, idx).apply_with_context(func, ctx);
+            if constexpr (frontier_detail::pack_spans<ArgPackType>::value)
+                frontier_detail::release_spans(control->at(active, idx));   // the entry is consumed
 
             // If not killed, create continuation task for next flow stage
             if constexpr (ContinuationIndex < TaskPathType::task_count) {
@@ -372,7 +635,7 @@ __global__ void frontier_kernel(
             if (lt < n_entries && local_task < tasks_per_block) {
                 ctx.my_tid = lt;
                 ctx.filter_passed = true;
-                auto result = current[lt].apply_with_context(func, ctx);
+                auto result = control->at(active, lt).apply_with_context(func, ctx);
 
                 // Only block_rank 0 creates continuation
                 if constexpr (ContinuationIndex < TaskPathType::task_count) {
@@ -397,6 +660,11 @@ __global__ void frontier_kernel(
 
             __syncthreads();
             if (threadIdx.x == 0) allocator.reset();
+            if constexpr (frontier_detail::pack_spans<ArgPackType>::value) {
+                // The whole team is done with the entry: its rank 0 gives the references back.
+                if (lt < n_entries && local_task < tasks_per_block && block_rank == 0)
+                    frontier_detail::release_spans(control->at(active, lt));
+            }
             __syncthreads();
         }
     }
@@ -439,13 +707,24 @@ __device__ void launch_frontier(
     uint32_t capacity = initial_args.apply(capacity_func);
 
     // Allocate control block and buffers
+    if (capacity == 0) capacity = 1;   // the seed needs one slot; the buffers grow from there
     auto* control = (FCB*)andes::global_malloc(sizeof(FCB));
+    andes_assert(control != nullptr, "frontier: control block allocation failed\n");
     control->buffers[0] = (AP*)andes::global_malloc(capacity * sizeof(AP));
     control->buffers[1] = (AP*)andes::global_malloc(capacity * sizeof(AP));
+    andes_assert(control->buffers[0] != nullptr && control->buffers[1] != nullptr,
+                 "frontier: buffer allocation failed (capacity ", capacity, ")\n");
+    for (uint32_t b = 0; b < 2; ++b) {
+        control->segs[b][0] = control->buffers[b];
+        for (uint32_t k = 1; k < FRONTIER_MAX_SEGS; ++k) control->segs[b][k] = nullptr;
+        control->limit[b] = 0xFFFFFFFFu;
+    }
     control->counts[0] = 1;
     control->counts[1] = 0;
     control->capacity = capacity;
     control->active = 0;
+    control->round = 0;
+    control->stop = stop_detail::task_path_stop(task_path);
     control->task_path = task_path;
     control->executor = executor;
     control->reducer_ptr = reducer_ptr;

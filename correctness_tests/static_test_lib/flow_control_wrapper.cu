@@ -1,0 +1,783 @@
+// Flow control and frontier extensions: growable frontier buffers, try_reserve,
+// team reservation, FrontierContext accessors, cancel tokens and deadlines
+// (frontier / wave / recurse), andes::deadline, andes::warp, owned_span.
+#include "flow_control_wrapper.h"
+// Short heartbeat so folded recursion in RecurseHeartbeat is sure to split.
+#define ANDES_RECURSE_HEARTBEAT_NS 20000
+#include <andes/andes.cuh>
+#include "gallatin_allocator_inst.h"
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <vector>
+#include <algorithm>
+#include <random>
+#include <chrono>
+
+using namespace andes;
+using FcExecutor = Executor<GpuTaskBase*, 256>;
+
+inline void fc_ensure_allocator() {
+    static bool initialized = false;
+    if (!initialized) {
+        andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42);
+        initialized = true;
+    }
+}
+static FcExecutor* fc_make_executor() {
+    return FcExecutor::generate_on_device(32, 1'000'000, 100'000ULL, 1024);   // default executor smem
+}
+
+inline __device__ unsigned long long fc_count = 0;
+inline __device__ unsigned long long fc_bad = 0;
+inline __device__ unsigned long long fc_aux = 0;
+static __global__ void fc_reset() { fc_count = 0; fc_bad = 0; fc_aux = 0; }
+static void fc_reset_host() { fc_reset<<<1, 1>>>(); cudaDeviceSynchronize(); }
+static unsigned long long fc_read(const unsigned long long& sym) {
+    unsigned long long v = 0;
+    cudaMemcpyFromSymbol(&v, sym, sizeof(v));
+    return v;
+}
+
+struct FcCap {
+    uint32_t cap;
+    template <typename... A> __device__ uint32_t operator()(A...) const { return cap; }
+};
+
+// ---------------------------------------------------------------------------
+// Growth
+// ---------------------------------------------------------------------------
+// Full binary tree of the given depth; checks the accessors on the way.
+struct FcBinaryTree {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t depth, uint32_t round) {
+        atomicAdd(&fc_count, 1ull);
+        if (ctx.round() != round) atomicAdd(&fc_bad, 1ull);
+        if (ctx.frontier_width() != (1u << round)) atomicAdd(&fc_bad, 1ull);
+        if (ctx.next_capacity() != 0xFFFFFFFFu) atomicAdd(&fc_bad, 1ull);
+        if (ctx.initial_capacity() != 16u) atomicAdd(&fc_bad, 1ull);
+        if (depth > 0) {
+            if (!ctx.spawn(depth - 1, round + 1)) atomicAdd(&fc_bad, 1ull);
+            if (!ctx.spawn(depth - 1, round + 1)) atomicAdd(&fc_bad, 1ull);
+        }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_frontier_grows() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    frontier_dropped(true);
+    auto f = flow(ex).frontier(FcBinaryTree{}, FcCap{16}).finalize();
+    f.submit((uint32_t)16, (uint32_t)0);   // 2^17 - 1 nodes, widest round 65536 vs capacity 16
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto n = fc_read(fc_count), bad = fc_read(fc_bad);
+    const auto dropped = frontier_dropped(true);
+    printf("frontier_grows: nodes=%llu (expect %u) bad=%llu dropped=%llu\n", n, (1u << 17) - 1, bad, dropped);
+    FcExecutor::free_on_device(ex);
+    return (n == (1u << 17) - 1 && bad == 0 && dropped == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// One seed reserves 200000 slots with capacity 8, then writes them.
+struct FcBigReserve {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t n) {
+        atomicAdd(&fc_count, 1ull);
+        if (n > 0) {
+            const uint32_t base = ctx.reserve(n);
+            for (uint32_t i = 0; i < n; ++i)
+                if (!ctx.write(base + i, (uint32_t)0)) atomicAdd(&fc_bad, 1ull);
+        }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_frontier_grows_reserve_write() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto f = flow(ex).frontier(FcBigReserve{}, FcCap{8}).finalize();
+    f.submit((uint32_t)200000);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto n = fc_read(fc_count), bad = fc_read(fc_bad);
+    printf("frontier_grows_reserve_write: entries=%llu (expect 200001) bad=%llu\n", n, bad);
+    FcExecutor::free_on_device(ex);
+    return (n == 200001 && bad == 0 && frontier_dropped(true) == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// try_reserve: a request that cannot fit fails without reserving; one that fits works.
+struct FcTryReserve {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t kind) {
+        atomicAdd(&fc_count, 1ull);
+        if (kind == 1) {
+            ctx.spawn((uint32_t)0);                                 // next_count = 1
+            uint32_t base = 77;
+            if (ctx.try_reserve(0xFFFFFFFFu, base)) atomicAdd(&fc_bad, 1ull);   // 1 + 2^32-1 > limit
+            if (base != 77) atomicAdd(&fc_bad, 1ull);
+            if (ctx.next_count() != 1u) atomicAdd(&fc_bad, 1ull);   // nothing reserved
+            if (!ctx.try_reserve(5000, base)) atomicAdd(&fc_bad, 1ull);
+            if (base != 1u) atomicAdd(&fc_bad, 1ull);
+            for (uint32_t i = 0; i < 5000; ++i) ctx.write(base + i, (uint32_t)0);
+            uint32_t b0 = 0;
+            if (!ctx.try_reserve(0, b0)) atomicAdd(&fc_bad, 1ull);  // empty request succeeds
+        }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_frontier_try_reserve() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto f = flow(ex).frontier(FcTryReserve{}, FcCap{64}).finalize();
+    f.submit((uint32_t)1);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto n = fc_read(fc_count), bad = fc_read(fc_bad);
+    printf("frontier_try_reserve: entries=%llu (expect 5002) bad=%llu\n", n, bad);
+    FcExecutor::free_on_device(ex);
+    return (n == 5002 && bad == 0 && frontier_dropped(true) == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Warp-cooperative entries: each 32-lane entry reserves (lane % 3) children per
+// lane with reserve_team, and lane 0 makes a team try_reserve of 2 more.
+struct FcTeamEntry {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t depth) {
+        auto team = ctx.get_block_team();
+        const uint32_t lane = team.thread_rank();
+        if (lane == 0) atomicAdd(&fc_count, 1ull);
+        if (depth > 0) {
+            const uint32_t mine = lane % 3;
+            const uint32_t base = ctx.reserve_team(team, mine);
+            for (uint32_t i = 0; i < mine; ++i)
+                if (!ctx.write(base + i, (uint32_t)0)) atomicAdd(&fc_bad, 1ull);
+            uint32_t b2 = 0;
+            const bool ok = ctx.try_reserve_team(team, 2, b2);
+            const uint32_t b_lane0 = team.shfl(b2, 0);
+            if (!ok || b2 != b_lane0) atomicAdd(&fc_bad, 1ull);
+            if (ok && lane < 2) ctx.write(b2 + lane, (uint32_t)0);
+        }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_frontier_team_reserve() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    // Per lane: 0,1,2 repeating -> sum over 32 lanes = 31 children + 2 = 33.
+    auto f = flow(ex).frontier(FcTeamEntry{}, FcCap{4}).block<32>().finalize();
+    f.submit((uint32_t)1);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto n = fc_read(fc_count), bad = fc_read(fc_bad);
+    printf("frontier_team_reserve: entries=%llu (expect 34) bad=%llu\n", n, bad);
+    FcExecutor::free_on_device(ex);
+    return (n == 34 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------
+// An effectively unbounded binary tree; the entry that sees the count pass the
+// threshold cancels the flow.
+struct FcCancelTree {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t depth) {
+        const unsigned long long c = atomicAdd(&fc_count, 1ull) + 1;
+        if (c == 10000ull) ctx.request_stop();
+        if (ctx.stop_requested()) atomicAdd(&fc_aux, 1ull);
+        if (depth > 0) { ctx.spawn(depth - 1); ctx.spawn(depth - 1); }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_cancel_frontier() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto tok = stop_source::create();
+    auto f = flow(ex).frontier(FcCancelTree{}, FcCap{1024}).finalize();
+    f.set_stop_token(tok);
+    f.submit((uint32_t)40);   // 2^41 nodes without the cancel
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    stop_reason reason = stop_reason::none;
+    const bool was = tok.stopped(&reason);
+    const auto n = fc_read(fc_count);
+    printf("cancel_frontier: nodes=%llu (10000 <= n < 32768) cancelled=%d reason=%u\n", n, (int)was, (unsigned)reason);
+    tok.destroy();
+    FcExecutor::free_on_device(ex);
+    return (was && reason == stop_reason::requested && n >= 10000 && n < 32768) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// An endless chain stopped by a deadline on the token.
+struct FcEndlessChain {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t v) {
+        atomicAdd(&fc_count, 1ull);
+        ctx.spawn(v + 1);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_deadline_frontier() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto tok = stop_source::create();
+    auto f = flow(ex).frontier(FcEndlessChain{}, FcCap{4}).finalize();
+    f.set_stop_token(tok);
+    tok.set_deadline_from_now(50.0);
+    auto t0 = std::chrono::steady_clock::now();
+    f.submit((uint32_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    stop_reason reason = stop_reason::none;
+    const bool was = tok.stopped(&reason);
+    const auto n = fc_read(fc_count);
+    printf("deadline_frontier: rounds=%llu wall=%.1f ms cancelled=%d reason=%u\n", n, ms, (int)was, (unsigned)reason);
+    // Reuse after reset: a 0-depth run finishes normally and is not cancelled.
+    tok.reset();
+    fc_reset_host();
+    auto g = flow(ex).frontier(FcBinaryTree{}, FcCap{16}).finalize();
+    g.set_stop_token(tok);
+    g.submit((uint32_t)3, (uint32_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const bool was2 = tok.stopped();
+    const auto n2 = fc_read(fc_count);
+    tok.destroy();
+    FcExecutor::free_on_device(ex);
+    return (was && reason == stop_reason::deadline && n > 10 && ms < 5000.0 && !was2 && n2 == 15) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Wave: the selector never stops; task 0 of wave 100 cancels through the token
+// passed as an argument. Waves 101+ (already issued in the batch) skip.
+struct FcWaveBody {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, stop_token tok, uint32_t wave) {
+        if (ctx.get_task_id() == 0) {
+            atomicAdd(&fc_count, 1ull);
+            if (wave == 100) tok.request_stop();
+        }
+        return wrap();
+    }
+};
+struct FcWaveForever {
+    __device__ uint32_t operator()(stop_token&, uint32_t& wave) {
+        wave++;
+        return 64u;
+    }
+};
+
+int test_fc_cancel_wave() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto tok = stop_source::create();
+    auto f = flow(ex).wave(FcWaveBody{}, FcWaveForever{}).finalize();
+    f.set_stop_token(tok);
+    f.submit(tok.token(), (uint32_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto n = fc_read(fc_count);
+    const bool was = tok.stopped();
+    printf("cancel_wave: waves=%llu (expect 101) cancelled=%d\n", n, (int)was);
+    tok.destroy();
+    FcExecutor::free_on_device(ex);
+    return (was && n == 101) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Recurse: unbounded binary recursion cancelled from inside after 2000 calls.
+// Every node that ran contributes 1 downstream; skipped (cancelled) nodes
+// contribute nothing, so the reduced total equals the number of bodies run.
+struct FcRecurseTree {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t depth) const {
+        const unsigned long long c = atomicAdd(&fc_count, 1ull) + 1;
+        if (c == 2000ull) ctx.request_stop();
+        if (depth < 40) {
+            ctx.subtask(FcRecurseTree{}, depth + 1);
+            ctx.subtask(FcRecurseTree{}, depth + 1);
+        }
+        return wrap(depth);
+    }
+};
+struct FcOne { template <typename Ctx> __device__ CudaTuple<uint64_t> operator()(Ctx&, uint64_t) const { return wrap((uint64_t)1); } };
+struct FcSum {
+    uint64_t state;
+    uint32_t finalized_flag;
+    __device__ FcSum() : state(0), finalized_flag(0) {}
+    __device__ static constexpr uint64_t default_value() { return 0; }
+    template <typename Ctx>
+    __device__ uint64_t operator()(Ctx&, uint64_t value) {
+        return atomicAdd((unsigned long long*)&state, (unsigned long long)value);
+    }
+    __device__ bool try_finalize() { return atomicCAS(&finalized_flag, 0u, 1u) == 0; }
+    __device__ uint64_t get_result() const { return state; }
+};
+
+int test_fc_cancel_recurse() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto tok = stop_source::create();
+    auto f = flow(ex).recurse(FcRecurseTree{}).transform(FcOne{}).reduce(FcSum{}).finalize_with_result();
+    f.set_stop_token(tok);
+    auto h = f.submit((uint64_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t total = h.get();
+    const auto n = fc_read(fc_count);
+    const bool was = tok.stopped();
+    printf("cancel_recurse: bodies=%llu (2000 <= n < 65536) reduced=%llu (expect = bodies) cancelled=%d\n",
+           n, (unsigned long long)total, (int)was);
+    tok.destroy();
+    FcExecutor::free_on_device(ex);
+    return (was && n >= 2000 && n < 65536 && total == n) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Host-side cancel of a running flow (an endless chain), from another thread of
+// control: the host waits 30 ms, then cancels.
+int test_fc_host_cancel() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto tok = stop_source::create();
+    auto f = flow(ex).frontier(FcEndlessChain{}, FcCap{4}).finalize();
+    f.set_stop_token(tok);
+    f.submit((uint32_t)0);
+    ex->launch_tasks_async();
+    auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < 30.0) {}
+    tok.request_stop();
+    ex->wait();
+    stop_reason reason = stop_reason::none;
+    const bool was = tok.stopped(&reason);
+    printf("host_cancel: rounds=%llu cancelled=%d reason=%u\n", fc_read(fc_count), (int)was, (unsigned)reason);
+    tok.destroy();
+    FcExecutor::free_on_device(ex);
+    return (was && reason == stop_reason::requested) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ---------------------------------------------------------------------------
+// Stop scopes: hierarchy, subflow inheritance, yield
+// ---------------------------------------------------------------------------
+// Endless chain that stops its own scope after `limit` rounds (0 = never).
+struct FcChainStopAt {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t v, uint32_t limit, unsigned long long* counter) {
+        atomicAdd(counter, 1ull);
+        if (limit != 0 && v + 1 == limit) ctx.request_stop();
+        ctx.spawn(v + 1, limit, counter);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_stop_tree() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    auto group = stop_source::create();
+    auto a = group.child(), b = group.child();
+    unsigned long long* d_cnt; cudaMalloc(&d_cnt, 2 * sizeof(unsigned long long));
+    cudaMemset(d_cnt, 0, 2 * sizeof(unsigned long long));
+    auto fa = flow(ex).frontier(FcChainStopAt{}, FcCap{4}).finalize();
+    auto fb = flow(ex).frontier(FcChainStopAt{}, FcCap{4}).finalize();
+    fa.set_stop_token(a);
+    fb.set_stop_token(b);
+    group.set_deadline_from_now(60.0);
+    fa.submit((uint32_t)0, (uint32_t)1000, d_cnt);      // stops itself (scope a) after 1000 rounds
+    fb.submit((uint32_t)0, (uint32_t)0, d_cnt + 1);     // runs until the group's deadline
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    unsigned long long n[2]; cudaMemcpy(n, d_cnt, sizeof(n), cudaMemcpyDeviceToHost);
+    stop_reason ra{}, rb{}, rg{};
+    const bool sa = a.stopped(&ra), sb = b.stopped(&rb), sg = group.stopped(&rg);
+    printf("stop_tree: a rounds=%llu reason=%u | b rounds=%llu reason=%u | group stopped=%d reason=%u\n",
+           n[0], (unsigned)ra, n[1], (unsigned)rb, (int)sg, (unsigned)rg);
+    a.destroy(); b.destroy(); group.destroy(); cudaFree(d_cnt);
+    FcExecutor::free_on_device(ex);
+    return (sa && ra == stop_reason::requested && n[0] >= 1000 && n[0] <= 1001 &&
+            sb && rb == stop_reason::ancestor && n[1] > 1000 &&
+            sg && rg == stop_reason::deadline) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// A subflow (an endless frontier) inherits the launching flow's stop scope.
+int test_fc_stop_subflow() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto src = stop_source::create();
+    auto inner = flow(ex).frontier(FcEndlessChain{}, FcCap{4});
+    auto f = flow(ex).subflow(inner).finalize();
+    f.set_stop_token(src);
+    src.set_deadline_from_now(30.0);
+    auto t0 = std::chrono::steady_clock::now();
+    f.submit((uint32_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    stop_reason r{};
+    unsigned long long skipped = 0;
+    const bool st = src.stopped(&r, &skipped);
+    const auto n = fc_read(fc_count);
+    printf("stop_subflow: rounds=%llu wall=%.1f ms stopped=%d reason=%u skipped=%llu\n", n, ms, (int)st, (unsigned)r, skipped);
+    src.destroy();
+    FcExecutor::free_on_device(ex);
+    return (st && r == stop_reason::deadline && n > 10 && ms < 5000.0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Long entries work in ~20 us slices and yield; the total work is exact.
+// With `stop_after_yields` > 0 an entry stops the flow once that many yields
+// happened, after which yields reschedule nothing.
+__device__ __forceinline__ void fc_spin_ns(unsigned long long ns) {
+    const unsigned long long t0 = deadline::now_ns();
+    while (deadline::now_ns() - t0 < ns) {}
+}
+struct FcSlicedWork {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t remaining, uint32_t stop_after_yields) {
+        if (remaining == 0xFFFFFFFFu) {                       // seed: 64 workers of 4000 units
+            for (int i = 0; i < 64; ++i) ctx.spawn((uint32_t)4000, stop_after_yields);
+            ctx.kill_task();
+            return wrap();
+        }
+        time_slice slice(20'000);
+        unsigned long long done = 0;
+        while (remaining > 0) {
+            fc_spin_ns(50);
+            --remaining; ++done;
+            if (remaining > 0 && slice.expired()) {
+                atomicAdd(&fc_count, done);
+                const unsigned long long y = atomicAdd(&fc_aux, 1ull) + 1;
+                if (stop_after_yields != 0 && y == stop_after_yields) ctx.request_stop();
+                const bool resched = ctx.yield(remaining, stop_after_yields);
+                if (resched && ctx.stop_requested()) atomicAdd(&fc_bad, 1ull);   // must not reschedule after a stop
+                return wrap();
+            }
+        }
+        atomicAdd(&fc_count, done);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_frontier_yield() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto f = flow(ex).frontier(FcSlicedWork{}, FcCap{128}).finalize();
+    f.submit((uint32_t)0xFFFFFFFFu, (uint32_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto units = fc_read(fc_count), yields = fc_read(fc_aux), bad = fc_read(fc_bad);
+    printf("frontier_yield: units=%llu (expect %u) yields=%llu bad=%llu\n", units, 64u * 4000u, yields, bad);
+    // Same, stopped after 64 yields: less work, rescheduling stops, skips are counted.
+    fc_reset_host();
+    auto src = stop_source::create();
+    auto g = flow(ex).frontier(FcSlicedWork{}, FcCap{128}).finalize();
+    g.set_stop_token(src);
+    g.submit((uint32_t)0xFFFFFFFFu, (uint32_t)64);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto units2 = fc_read(fc_count), bad2 = fc_read(fc_bad);
+    stop_reason r{};
+    unsigned long long skipped = 0;
+    const bool st = src.stopped(&r, &skipped);
+    printf("frontier_yield_stop: units=%llu (< %u) stopped=%d reason=%u skipped=%llu bad=%llu\n",
+           units2, 64u * 4000u, (int)st, (unsigned)r, skipped, bad2);
+    src.destroy();
+    FcExecutor::free_on_device(ex);
+    return (units == 64ull * 4000ull && yields > 64 && bad == 0 &&
+            st && r == stop_reason::requested && units2 < 64ull * 4000ull && skipped > 0 && bad2 == 0)
+               ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// recurse yield: 8 chains of 50 slices each; only each chain's final task
+// contributes downstream (yielded tasks are killed), so the reduce sees 8.
+struct FcRecurseSliced {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint64_t remaining) const {
+        if (remaining == 1000) {                              // root: start 8 chains
+            for (int i = 0; i < 8; ++i) ctx.subtask(FcRecurseSliced{}, (uint64_t)50);
+            ctx.kill_task();
+            return wrap(remaining);
+        }
+        if (remaining > 0) {
+            atomicAdd(&fc_aux, 1ull);
+            ctx.yield(FcRecurseSliced{}, remaining - 1);
+            return wrap(remaining);
+        }
+        atomicAdd(&fc_count, 1ull);
+        return wrap((uint64_t)0);
+    }
+};
+
+int test_fc_recurse_yield() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    auto f = flow(ex).recurse(FcRecurseSliced{}).transform(FcOne{}).reduce(FcSum{}).finalize_with_result();
+    auto h = f.submit((uint64_t)1000);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t total = h.get();
+    const auto finals = fc_read(fc_count), yields = fc_read(fc_aux);
+    printf("recurse_yield: reduced=%llu (expect 8) finals=%llu yields=%llu (expect 400)\n",
+           (unsigned long long)total, finals, yields);
+    FcExecutor::free_on_device(ex);
+    return (total == 8 && finals == 8 && yields == 400) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Heartbeat promotion: a binary tree under .saturate<1024>() folds inline once
+// 1024 tasks are live (depth 10, so each folded subtree has ~2047 nodes x 100
+// ns); folding tasks split after 20 us. Leaves contribute 1 (internal nodes
+// kill themselves, as in n_queens_naive), so the reduce must see exactly 2^20.
+struct FcHbTree {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint32_t depth) const {
+        fc_spin_ns(100);
+        if (depth == 0) return wrap((uint64_t)1);
+        ctx.subtask(FcHbTree{}, depth - 1);
+        ctx.subtask(FcHbTree{}, depth - 1);
+        ctx.kill_task();
+        return wrap((uint64_t)0);
+    }
+};
+
+int test_fc_recurse_heartbeat() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    heartbeat_splits(true);
+    auto f = flow(ex).recurse(FcHbTree{}).template saturate<1024>().reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    auto h = f.submit((uint32_t)20);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t total = h.get();
+    const auto splits = heartbeat_splits(true);
+    printf("recurse_heartbeat: leaves=%llu (expect %u) splits=%llu\n", (unsigned long long)total, 1u << 20, splits);
+    FcExecutor::free_on_device(ex);
+    return (total == (1u << 20) && splits > 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Regression: a legacy accumulator reducer (atomic operator(), no static
+// combine) under .saturate<1024>(). It used to be folded through a LOCAL
+// instance (atomics on local memory) and returned 1024 instead of 2^depth.
+int test_fc_saturate_legacy_reducer() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    auto f = flow(ex).recurse(FcHbTree{}).template saturate<1024>().reduce(FcSum{}).finalize_with_result();
+    auto h = f.submit((uint32_t)16);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t total = h.get();
+    printf("saturate_legacy_reducer: leaves=%llu (expect %u)\n", (unsigned long long)total, 1u << 16);
+    FcExecutor::free_on_device(ex);
+    return (total == (1u << 16)) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ---------------------------------------------------------------------------
+// andes::deadline
+// ---------------------------------------------------------------------------
+static __global__ void fc_deadline_kernel(deadline host_dl, unsigned long long* out) {
+    const deadline none = deadline::none();
+    if (none.expired() || none.is_set()) atomicAdd(&fc_bad, 1ull);
+    const deadline d = deadline::from_now_ms(2.0);
+    const unsigned long long t0 = deadline::now_ns();
+    const unsigned long long r0 = d.remaining_ns();
+    while (!d.expired()) {}
+    const unsigned long long t1 = deadline::now_ns();
+    if (d.remaining_ns() != 0ull) atomicAdd(&fc_bad, 1ull);
+    if (r0 == 0ull || r0 > 2000000ull) atomicAdd(&fc_bad, 1ull);
+    out[0] = t1 - t0;
+    out[1] = host_dl.expired() ? 1ull : 0ull;
+}
+
+int test_fc_deadline_helper() {
+    fc_reset_host();
+    unsigned long long* d_out; cudaMalloc(&d_out, 2 * sizeof(unsigned long long));
+    const deadline far = deadline::from_now_ms_host(60000.0);
+    fc_deadline_kernel<<<1, 1>>>(far, d_out);
+    unsigned long long h[2] = {0, 0};
+    cudaMemcpy(h, d_out, sizeof(h), cudaMemcpyDeviceToHost);
+    cudaFree(d_out);
+    const auto bad = fc_read(fc_bad);
+    printf("deadline_helper: waited %.3f ms (>= 2) far_expired=%llu bad=%llu\n", h[0] / 1e6, h[1], bad);
+    return (h[0] >= 2000000ull && h[1] == 0 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ---------------------------------------------------------------------------
+// andes::warp
+// ---------------------------------------------------------------------------
+static __global__ void fc_warp_kernel(const int* in, int n, int* compacted, uint32_t* cursor,
+                                      int* local_out, int* results) {
+    const uint32_t lane = warp::lane_id();
+    // compact: keep odd values, all warps of the block append to one buffer
+    for (int base = blockIdx.x * blockDim.x + (threadIdx.x & ~31); base < n; base += gridDim.x * blockDim.x) {
+        const int i = base + (int)lane;
+        const bool in_range = i < n;
+        const int v = in_range ? in[i] : 0;
+        warp::compact(in_range && (v & 1), v, compacted, cursor, warp::FULL_MASK);
+    }
+    if (blockIdx.x != 0 || threadIdx.x >= 32) return;
+    // compact_local: warp-private, order preserved
+    uint32_t cur = 0;
+    for (int base = 0; base < 64; base += 32) {
+        const int v = in[base + (int)lane];
+        warp::compact_local((v % 3) == 0, v, local_out, cur, warp::FULL_MASK);
+    }
+    if (lane == 0) results[0] = (int)cur;
+    // argmax / argmin with ties (values lane % 5, valid for even lanes)
+    const int val = (int)(lane % 5);
+    const auto mx = warp::argmax(val, lane, (lane % 2) == 0);
+    const auto mn = warp::argmin(val, lane, (lane % 2) == 0);
+    if (lane == 0) { results[1] = mx.value; results[2] = (int)mx.index; results[3] = mn.value; results[4] = (int)mn.index; }
+    const auto none = warp::argmax(val, lane, false);
+    if (lane == 0) results[5] = (int)none.index;
+    // scans
+    int total = 0;
+    const int ex = warp::exclusive_scan((int)lane + 1, &total);
+    if (ex != (int)(lane * (lane + 1) / 2)) atomicAdd(&fc_bad, 1ull);
+    if (total != 528 || warp::sum(1) != 32) atomicAdd(&fc_bad, 1ull);
+    // first / last lane
+    if (warp::first_lane(lane >= 7) != 7 || warp::last_lane(lane <= 20) != 20 || warp::first_lane(false) != -1)
+        atomicAdd(&fc_bad, 1ull);
+    // find_first / find_last over a strided array: in[i*2] == 1000 at i = 45 and 70
+    const uint32_t ff = warp::find_first(in, 100u, [](int x) { return x == 1000; }, 2u);
+    const uint32_t fl = warp::find_last(in, 100u, [](int x) { return x == 1000; }, 2u);
+    const uint32_t fnone = warp::find_first(in, 100u, [](int x) { return x == -5; }, 2u);
+    if (lane == 0) { results[6] = (int)ff; results[7] = (int)fl; results[8] = (int)fnone; }
+    // lane0_write publication
+    __shared__ int pub;
+    warp::lane0_write(&pub, 4242);
+    if (pub != 4242) atomicAdd(&fc_bad, 1ull);
+}
+
+int test_fc_warp_utils() {
+    fc_reset_host();
+    const int n = 100000;
+    std::vector<int> h(n);
+    std::mt19937 rng(7);
+    for (auto& x : h) x = (int)(rng() % 1000);
+    h[90] = 1000; h[140] = 1000;   // strided index 45 and 70 (stride 2)
+    int *d_in, *d_comp, *d_local, *d_res; uint32_t* d_cur;
+    cudaMalloc(&d_in, n * sizeof(int)); cudaMalloc(&d_comp, n * sizeof(int)); cudaMalloc(&d_local, 64 * sizeof(int));
+    cudaMalloc(&d_res, 16 * sizeof(int)); cudaMalloc(&d_cur, sizeof(uint32_t)); cudaMemset(d_cur, 0, sizeof(uint32_t));
+    cudaMemcpy(d_in, h.data(), n * sizeof(int), cudaMemcpyHostToDevice);
+    fc_warp_kernel<<<64, 256>>>(d_in, n, d_comp, d_cur, d_local, d_res);
+    cudaDeviceSynchronize();
+    uint32_t cnt = 0; cudaMemcpy(&cnt, d_cur, sizeof(cnt), cudaMemcpyDeviceToHost);
+    std::vector<int> comp(cnt), local(64), res(16);
+    cudaMemcpy(comp.data(), d_comp, cnt * sizeof(int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(local.data(), d_local, 64 * sizeof(int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(res.data(), d_res, 16 * sizeof(int), cudaMemcpyDeviceToHost);
+    std::vector<int> want_comp; for (int x : h) if (x & 1) want_comp.push_back(x);
+    std::vector<int> got_sorted = comp; std::sort(got_sorted.begin(), got_sorted.end());
+    std::sort(want_comp.begin(), want_comp.end());
+    std::vector<int> want_local; for (int i = 0; i < 64; ++i) if (h[i] % 3 == 0) want_local.push_back(h[i]);
+    bool ok = got_sorted == want_comp;
+    ok &= res[0] == (int)want_local.size() && std::equal(want_local.begin(), want_local.end(), local.begin());
+    ok &= res[1] == 4 && res[2] == 4;     // even lanes 4,14,24 have value 4 -> smallest index 4
+    ok &= res[3] == 0 && res[4] == 0;     // even lanes 0,10,20,30 have value 0 -> index 0
+    ok &= res[5] == (int)UINT32_MAX;
+    ok &= res[6] == 45 && res[7] == 70 && res[8] == 100;
+    const auto bad = fc_read(fc_bad);
+    printf("warp_utils: compacted=%u (expect %zu) local=%d argmax=(%d,%d) argmin=(%d,%d) find=(%d,%d,%d) bad=%llu\n",
+           cnt, want_comp.size(), res[0], res[1], res[2], res[3], res[4], res[6], res[7], res[8], bad);
+    cudaFree(d_in); cudaFree(d_comp); cudaFree(d_local); cudaFree(d_res); cudaFree(d_cur);
+    return (ok && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ---------------------------------------------------------------------------
+// owned_span
+// ---------------------------------------------------------------------------
+// Slot (cudaMalloc'd by the test) holding the extra reference kept by FcSpanForward.
+inline __device__ owned_span<int>* fc_kept_slot = nullptr;
+
+// Tree of "cubes": a node at depth d holds the path of literals from the root;
+// each child copies the parent cube and appends one literal. Leaves verify it.
+struct FcCubeTree {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, owned_span<int> cube, uint32_t code) {
+        atomicAdd(&fc_count, 1ull);
+        // cube[i] must be bit i of code (path encoding)
+        for (uint32_t i = 0; i < cube.size(); ++i)
+            if (cube[i] != (int)((code >> i) & 1u)) atomicAdd(&fc_bad, 1ull);
+        if (cube.use_count() != 1u) atomicAdd(&fc_bad, 1ull);
+        if (cube.size() < 10) {
+            for (uint32_t bit = 0; bit < 2; ++bit) {
+                auto child = owned_span<int>::make(cube.size() + 1);
+                if (!child) { atomicAdd(&fc_bad, 1ull); continue; }
+                for (uint32_t i = 0; i < cube.size(); ++i) child[i] = cube[i];
+                child[cube.size()] = (int)bit;
+                ctx.spawn(child, code | (bit << cube.size()));
+            }
+        }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+static __global__ void fc_make_root(owned_span<int>* out) { *out = owned_span<int>::make(0); }
+
+// Seed keeps an extra reference in a device global and forwards the span to a child.
+struct FcSpanForward {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, owned_span<int> s, uint32_t depth) {
+        atomicAdd(&fc_count, 1ull);
+        if (depth == 0) {
+            s[0] = 99;
+            s.retain(); *fc_kept_slot = s;    // the global's reference
+            s.retain(); ctx.spawn(s, 1u);     // the child's reference
+        } else if (s[0] != 99) atomicAdd(&fc_bad, 1ull);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+static __global__ void fc_make_one(owned_span<int>* out) { *out = owned_span<int>::make(4); }
+static __global__ void fc_kept_use(unsigned int* out) { *out = fc_kept_slot->use_count(); fc_kept_slot->release(); }
+
+int test_fc_owned_span() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host();
+    owned_span<int>* d_s; cudaMalloc(&d_s, sizeof(owned_span<int>));
+    fc_make_root<<<1, 1>>>(d_s);
+    owned_span<int> root; cudaMemcpy(&root, d_s, sizeof(root), cudaMemcpyDeviceToHost);
+    auto f = flow(ex).frontier(FcCubeTree{}, FcCap{32}).finalize();
+    f.submit(root, (uint32_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto nodes = fc_read(fc_count), bad = fc_read(fc_bad);
+    // Forwarding with retain: the global's reference survives the flow.
+    fc_reset_host();
+    owned_span<int>* d_kept; cudaMalloc(&d_kept, sizeof(owned_span<int>));
+    cudaMemcpyToSymbol(fc_kept_slot, &d_kept, sizeof(d_kept));
+    fc_make_one<<<1, 1>>>(d_s);
+    owned_span<int> one; cudaMemcpy(&one, d_s, sizeof(one), cudaMemcpyDeviceToHost);
+    auto g = flow(ex).frontier(FcSpanForward{}, FcCap{4}).finalize();
+    g.submit(one, (uint32_t)0);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    unsigned int* d_u; cudaMalloc(&d_u, sizeof(unsigned int));
+    fc_kept_use<<<1, 1>>>(d_u);
+    unsigned int kept = 0; cudaMemcpy(&kept, d_u, sizeof(kept), cudaMemcpyDeviceToHost);
+    const auto bad2 = fc_read(fc_bad), n2 = fc_read(fc_count);
+    printf("owned_span: tree nodes=%llu (expect 2047) bad=%llu; forward entries=%llu kept_refs=%u (expect 1) bad=%llu\n",
+           nodes, bad, n2, kept, bad2);
+    cudaFree(d_s); cudaFree(d_u); cudaFree(d_kept);
+    FcExecutor::free_on_device(ex);
+    return (nodes == 2047 && bad == 0 && n2 == 2 && kept == 1 && bad2 == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}

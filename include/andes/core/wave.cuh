@@ -32,6 +32,7 @@
 #include <andes/core/submission_handle.cuh>
 #include <cooperative_groups.h>
 #include <andes/utils/andes_assert.cuh>
+#include <andes/utils/stop_token.cuh>
 
 namespace andes {
 
@@ -99,6 +100,9 @@ struct WaveControlBlock {
     uint32_t smem_bytes;
     uint32_t max_blocks;
     bool is_batch_tail;  // true = last wave in a static batch, should re-batch
+    // The flow's effective stop scope (TaskPathBase::stop_), copied at launch:
+    // once it stops, the selector reports 0 (stop) and issued phases skip their work.
+    stop_state* stop = nullptr;
 
     // Per-batch schedule, filled by the enqueuer's lane 0 (sequential selector
     // eval) and read by all 32 lanes (parallel launch issue). Global (not smem)
@@ -118,9 +122,17 @@ struct WaveContext {
 
     static constexpr uint32_t block_size = BlockSize;
 
+    // The flow's stop scope (utils/stop_token.cuh), set by the wave kernels.
+    stop_state* stop_ = nullptr;
+
     __device__ uint64_t get_task_id() const { return my_tid; }
     __device__ uint32_t get_block_rank() const { return block_id; }
     __device__ void kill_task() { filter_passed = false; }
+    /// Stop scope of the flow: once stopped, no further waves are issued.
+    __device__ bool stop_requested() const { return stop_detail::is_stopped(stop_); }
+    __device__ void request_stop() const { stop_detail::request(stop_); }
+    __device__ stop_token get_stop_token() const { return stop_token{stop_}; }
+    __device__ stop_reason get_stop_reason() const { return stop_token{stop_}.reason(); }
 
     __device__ auto get_block_team() const {
         if constexpr (BlockSize > 1) {
@@ -286,7 +298,7 @@ __device__ void wave_issue_batch(
         int b = 0;
         for (; b < WAVE_BATCH; b++) {
             auto& real_sel = unwrap_selector(selector);
-            uint32_t next_n = a.apply_mut(real_sel);
+            uint32_t next_n = stop_detail::is_stopped(control->stop) ? 0u : a.apply_mut(real_sel);
             if (next_n == 0) { terminated = 1; term_args = a; break; }
             control->sched_args[b] = a;
             control->sched_n[b] = next_n;
@@ -352,7 +364,7 @@ __device__ void wave_handle_selector(
     uint32_t n_blocks_launched
 ) {
     auto& real_selector = unwrap_selector(selector);
-    uint32_t next_n = control->args.apply_mut(real_selector);
+    uint32_t next_n = stop_detail::is_stopped(control->stop) ? 0u : control->args.apply_mut(real_selector);
 
     if (next_n > 0) {
         control->n_threads = next_n;
@@ -427,6 +439,11 @@ __global__ void wave_static_kernel(
     uint32_t local_task = threadIdx.x / bs;
 
     WaveContext<BlockSize, ArgPackType> ctx{allocator, 0, block_rank, true};
+    ctx.stop_ = control->stop;
+    if (stop_detail::is_stopped(control->stop)) {   // stopped: skip the work
+        if (blockIdx.x == 0 && threadIdx.x == 0) stop_detail::note_skipped(control->stop, 1ull);
+        n_logical_tasks = 0;
+    }
     for (uint64_t base = blockIdx.x * tasks_per_block;
          base < n_logical_tasks;
          base += gridDim.x * tasks_per_block) {
@@ -472,6 +489,11 @@ __global__ void wave_kernel(
     WaveContext<BlockSize, ArgPackType> ctx{
         allocator, 0, block_rank, true
     };
+    ctx.stop_ = control->stop;
+    if (stop_detail::is_stopped(control->stop)) {   // stopped: skip the work
+        if (blockIdx.x == 0 && threadIdx.x == 0) stop_detail::note_skipped(control->stop, 1ull);
+        n_logical_tasks = 0;
+    }
 
     for (uint64_t base = blockIdx.x * tasks_per_block;
          base < n_logical_tasks;
@@ -610,6 +632,7 @@ struct WavePhaseParams {
     AP       args;
     uint32_t n;
     uint32_t smem_bytes;
+    stop_state* stop;       // the flow's stop scope (nullptr = none)
     F        func;
 };
 
@@ -628,9 +651,13 @@ __global__ void wave_phase_kernel(WavePhaseParams<typename Ctrl::args_type, wave
     const uint32_t local_task = threadIdx.x / bs;
     auto func = p.func;
     WaveContext<BlockSize, AP> ctx{allocator, 0, block_rank, true};
-    for (uint64_t base = blockIdx.x * tasks_per_block; base < p.n; base += gridDim.x * tasks_per_block) {
+    ctx.stop_ = p.stop;
+    const bool stopped = stop_detail::is_stopped(p.stop);   // stopped: skip the work
+    if (stopped && blockIdx.x == 0 && threadIdx.x == 0) stop_detail::note_skipped(p.stop, 1ull);
+    const uint64_t n_tasks = stopped ? 0u : p.n;
+    for (uint64_t base = blockIdx.x * tasks_per_block; base < n_tasks; base += gridDim.x * tasks_per_block) {
         const uint64_t lt = base + local_task;
-        if (lt < p.n && local_task < tasks_per_block) {
+        if (lt < n_tasks && local_task < tasks_per_block) {
             ctx.my_tid = lt;
             ctx.filter_passed = true;
             p.args.apply_with_context(func, ctx);
@@ -646,6 +673,7 @@ __global__ void wave_phase_kernel(WavePhaseParams<typename Ctrl::args_type, wave
 template<typename Ctrl>
 __device__ WaveStep wave_multi_next(Ctrl* control, typename Ctrl::args_type& args) {
     using Sched = typename Ctrl::sched_type;
+    if (stop_detail::is_stopped(control->stop)) return WaveStep{0, 0};   // stopped flow: issue no more waves
     if constexpr (is_wave_cycle<Sched>::value) {
         constexpr uint32_t L = Ctrl::phases_type::count;
         const uint32_t fn = control->cursor % L;
@@ -719,7 +747,7 @@ __global__ void wave_multi_issuer(Ctrl* control) {
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             ((fn == Is ? (new (buf) WavePhaseParams<AP, wave_phase_fn_t<Is, Ctrl>>{
                               control->sched_args[lane], control->sched_n[lane], control->smem_bytes,
-                              control->phases.fns.template get<Is>()}, true) : false) || ...);
+                              control->stop, control->phases.fns.template get<Is>()}, true) : false) || ...);
         }(std::make_index_sequence<L>{});
         cudaLaunchDeviceV2(buf, cudaStreamTailLaunch);
     }
@@ -756,6 +784,7 @@ __device__ void launch_multi_wave(
     control->n_threads = n_threads;
     control->blocks_done = 0;
     control->task_path = task_path;
+    control->stop = stop_detail::task_path_stop(task_path);
     control->executor = executor;
     control->reducer_ptr = reducer_ptr;
     control->future_ptr = future_ptr;
@@ -848,6 +877,7 @@ __device__ void launch_wave_single(
     control->n_threads = n_threads;
     control->blocks_done = 0;
     control->task_path = task_path;
+    control->stop = stop_detail::task_path_stop(task_path);
     control->executor = executor;
     control->reducer_ptr = reducer_ptr;
     control->future_ptr = future_ptr;

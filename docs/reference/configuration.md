@@ -45,6 +45,7 @@ The `CMakePresets.json` presets combine these: `default`, `dev-debug`, `dev-sani
 | `ANDES_STATS_EXACT_END` | undefined | With `ANDES_STATS`, record every thread's exit time. Implied by `ANDES_STATS_TASKTIME`. |
 | `ANDES_STATS_SEGMENTS` | `0` | With `ANDES_STATS`, record Gallatin segments per round (costly). |
 | `ANDES_STATS_MAX_ROUNDS` | `4096` | Rounds kept in the per-round stats arrays. |
+| `ANDES_RECURSE_HEARTBEAT_NS` | `0` | Heartbeat promotion for folded recursion (`.recurse().saturate()` into a reduce): a task that has folded subtrees inline for this many ns spawns its remaining children as real tasks, so a long folded subtree can be split back out. 0 = off (the fold runs to completion inline). Opt-in: on n_queens_naive (d4067) 200 us was 5% slower than off. `andes::heartbeat_splits()` counts tasks that split. |
 | `ANDES_ROUND_TRACE` | undefined | Enable the flow profiler without `ANDES_STATS`. |
 | `ANDES_TRACK_SITES` | `4096` | With `ANDES_TRACK_ALLOCS`, size of the call-site table used to group leaks. |
 | `ANDES_FRAMEWORK_REGISTRY_CAPACITY` | `65536` | Capacity of the framework-allocation registry (in-flight `TaskPath` / `SubTaskPath` / `DeviceFuture` objects per drain). |

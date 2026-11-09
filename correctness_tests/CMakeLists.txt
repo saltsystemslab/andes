@@ -375,6 +375,12 @@ ConfigureTestExecutable(frontier_tests
     ${WRAPPER_DIR}/frontier_wrapper.cu
     ${GALLATIN_SRC})
 
+ConfigureTestExecutable(flow_control_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/flow_control_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/flow_control_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(dynamic_hash_table_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/dynamic_hash_table_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -527,6 +533,7 @@ gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
+gtest_discover_tests(flow_control_tests)
 gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
 gtest_discover_tests(memory_safety_tests)
@@ -581,6 +588,7 @@ add_dependencies(all_tests
     with_timer_tests
     device_flow_tests
     frontier_tests
+    flow_control_tests
     dynamic_hash_table_tests
     singleton_multi_tu_tests
     memory_safety_tests

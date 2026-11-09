@@ -433,6 +433,7 @@
 
 #include <concepts>
 #include <andes/utils/arg_pack.cuh>
+#include <andes/utils/stop_token.cuh>
 #include <andes/utils/pack_element.cuh>
 #include <array>
 #include <andes/utils/tuple.cuh>
@@ -3857,7 +3858,30 @@ struct DeviceFinalizedFlow {
     
     TaskPathType* task_path;
     ExecutorType* executor;
-    
+
+    /// Give this device-built flow its own stop scope (utils/stop_token.cuh).
+    __device__ DeviceFinalizedFlow& set_stop_token(stop_token tok) {
+        task_path->stop_own_ = tok.state;
+        task_path->stop_ = tok.state;
+        return *this;
+    }
+
+    /**
+     * @brief Submit from inside a running task: takes the round from `ctx` and
+     * inherits the launching flow's stop scope (unless set_stop_token gave this
+     * flow its own). Prefer these over the round-taking forms in device_subflow.
+     */
+    template<typename Ctx, typename... Args>
+    __device__ void submit_from(Ctx& ctx, Args... args) {
+        task_path->inherit_stop(ctx.get_stop_token().state);
+        submit(ctx.round, args...);
+    }
+    template<typename Ctx, typename FutureType, typename... Args>
+    __device__ void submit_with_future_from(Ctx& ctx, FutureType* future, Args... args) {
+        task_path->inherit_stop(ctx.get_stop_token().state);
+        submit_with_future(ctx.round, future, args...);
+    }
+
     /**
      * @brief Submit flow (fire-and-forget, no result)
      *

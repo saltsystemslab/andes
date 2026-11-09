@@ -437,6 +437,42 @@ public:
         // spawn nodes do so only their spawned children contribute).
         bool _did_fold = false;
 
+        // Heartbeat promotion of folded recursion (ANDES_RECURSE_HEARTBEAT_NS,
+        // 0 = off): a task that has been folding subtrees inline for one
+        // heartbeat period switches to split mode, after which every child it
+        // would still fold is spawned as a real task (see SerialFoldCtx). Checked
+        // every 256 subtask calls; the period starts at the first check.
+#if ANDES_RECURSE_HEARTBEAT_NS > 0
+        uint32_t _hb_calls = 0;
+        bool _hb_split = false;
+        unsigned long long _hb_start = 0;
+#endif
+        __device__ bool heartbeat_split() {
+#if ANDES_RECURSE_HEARTBEAT_NS > 0
+            if (_hb_split) return true;
+            if ((++_hb_calls & 255u) != 0u) return false;
+            unsigned long long now;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+            if (_hb_start == 0ull) { _hb_start = now; return false; }
+            if (now - _hb_start >= (unsigned long long)ANDES_RECURSE_HEARTBEAT_NS) {
+                _hb_split = true;
+                atomicAdd(&heartbeat_splits_total<0>, 1ull);
+            }
+            return _hb_split;
+#else
+            return false;
+#endif
+        }
+
+        // Stop scope of this flow (utils/stop_token.cuh): set with set_stop_token
+        // on the finalized flow, or inherited from the flow that launched this one.
+        // stop_requested() is true once the scope or an enclosing one is stopped or
+        // past its deadline; all of these are no-ops without a token.
+        __device__ bool stop_requested() const { return stop_detail::is_stopped(task_path->stop_); }
+        __device__ void request_stop() const { stop_detail::request(task_path->stop_); }
+        __device__ stop_token get_stop_token() const { return stop_token{task_path->stop_}; }
+        __device__ stop_reason get_stop_reason() const { return stop_token{task_path->stop_}.reason(); }
+
         __device__ void* allocate(uint32_t n_bytes) {
             return shared_allocator.allocate(n_bytes);
         }
@@ -778,12 +814,40 @@ public:
                  :                                      false;
         }
 
-        // Spawn a recursive subtask with a lambda and args
-        // The subtask acts as the same chain position and enqueues the next group on completion
+        // Cooperative yield inside a .recurse() functor: end this task now and
+        // continue it later as a subtask `func(state...)` (a new task in a later
+        // round), so long-running recursive work runs in slices and other tasks
+        // and flows get the GPU in between. The resumed task carries this task's
+        // contribution, so this one is killed. When a stop is pending nothing is
+        // re-enqueued. Returns true if rescheduled. (With .saturate() coarsening
+        // active, the subtask may run inline like any ctx.subtask.)
+        template<typename F, typename... SubArgs>
+        __device__ bool yield(F func, SubArgs... state) {
+            this->filter_passed = false;
+            if (stop_requested()) {
+                if (block_id == 0) stop_detail::note_skipped(task_path->stop_, 1ull);
+                return false;
+            }
+            subtask_impl</*AllowFold=*/false>(func, state...);   // never inline: give the thread up
+            return true;
+        }
+
+        // Spawn a recursive subtask with a lambda and args. Once the flow's stop
+        // scope is stopped, subtask() spawns (and folds) nothing.
         template<typename F, typename... SubArgs>
         __device__ void subtask(F func, SubArgs... sub_args) {
+            subtask_impl</*AllowFold=*/true>(func, sub_args...);
+        }
+
+        // The subtask acts as the same chain position and enqueues the next group on completion
+        template<bool AllowFold, typename F, typename... SubArgs>
+        __device__ void subtask_impl(F func, SubArgs... sub_args) {
             if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
                 andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
+                if (stop_detail::is_stopped(task_path->stop_)) {   // stopped flow: spawn nothing
+                    if (block_id == 0) stop_detail::note_skipped(task_path->stop_, 1ull);
+                    return;
+                }
 
                 // Automatic Lever B fold: if this is a recurse->reduce flow and
                 // the live recurse frontier already saturates the GPU, run this
@@ -794,13 +858,22 @@ public:
                 // for non-recurse->reduce flows) and at runtime by
                 // recurse_saturate!=0 (a flow without .saturate<W>() never folds
                 // — byte-identical path).
-                if constexpr (_RRI::has_reduce && block_size == 1) {
+                if constexpr (AllowFold && _RRI::has_reduce && block_size == 1) {
                     // recurse_saturate: 0xFFFFFFFF = .saturate() auto (fold on the
                     // executor's runtime knee latch); 0 = off (no coarsening);
                     // else = manual .saturate<W>() (fold at a fixed frontier width).
                     bool _fold = (recurse_saturate == 0xFFFFFFFFu) ? auto_saturated
                                : (recurse_saturate != 0)           ? (recurse_frontier >= recurse_saturate)
                                :                                      false;
+#if ANDES_RECURSE_HEARTBEAT_NS > 0
+                    if (_fold && !heartbeat_split()) {
+                        _fold_acc = andes::fold_combine<typename _RRI::R, typename _RRI::E>(
+                            _fold_acc,
+                            andes::serial_eval_promoting<typename _RRI::E, typename _RRI::R>(this, func, sub_args...));
+                        _did_fold = true;
+                        return;
+                    }
+#else
                     if (_fold) {
                         _fold_acc = andes::fold_combine<typename _RRI::R, typename _RRI::E>(
                             _fold_acc,
@@ -808,6 +881,7 @@ public:
                         _did_fold = true;
                         return;
                     }
+#endif
                 }
                 constexpr size_t continuation = FlowTaskType::task_index + 1;
                 using TP = typename FlowTaskType::task_path_type;
@@ -839,6 +913,10 @@ public:
         __device__ void subtask(DIMS<M> sub_dims, F func, SubArgs... sub_args) {
             if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
                 andes_assert(in_recurse, "ctx.subtask() can only be called inside a .recurse() functor\n");
+                if (stop_detail::is_stopped(task_path->stop_)) {   // stopped flow: spawn nothing
+                    if (block_id == 0) stop_detail::note_skipped(task_path->stop_, 1ull);
+                    return;
+                }
 
                 constexpr size_t continuation = FlowTaskType::task_index + 1;
                 using TP = typename FlowTaskType::task_path_type;

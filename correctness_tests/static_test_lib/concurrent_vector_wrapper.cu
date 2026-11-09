@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <vector>
+#include <algorithm>
 
 using namespace andes;
 
@@ -354,4 +356,180 @@ int test_concurrent_vector_large_scale() {
     cudaFree(d_vec);
     
     return success ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ---------------------------------------------------------------------------
+// Warp-aggregated appends, exact contents, reserve, published readers
+// ---------------------------------------------------------------------------
+using CVInt = ConcurrentVector<int>;
+
+template<typename VecType>
+static __global__ void init_vectors_kernel(VecType* vecs, int n) {
+    if (threadIdx.x == 0 && blockIdx.x == 0)
+        for (int i = 0; i < n; i++) vecs[i].init();
+}
+
+static __global__ void mixed_push_kernel(CVInt* vecs, int n) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n) vecs[tid % 3].push_back(tid);
+}
+
+static __global__ void collect_kernel(CVInt* vec, int* out, uint64_t n) {
+    uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (*vec)[i];
+}
+
+template<typename VecType>
+static __global__ void size_kernel(VecType* vec, unsigned long long* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = vec->size();
+}
+
+static bool read_back(CVInt* vec, uint64_t n, std::vector<int>& host) {
+    int* d_out; cudaMalloc(&d_out, (n ? n : 1) * sizeof(int));
+    collect_kernel<<<(unsigned)((n + 255) / 256), 256>>>(vec, d_out, n);
+    host.resize(n);
+    bool ok = cudaMemcpy(host.data(), d_out, n * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+    cudaFree(d_out);
+    return ok && cudaDeviceSynchronize() == cudaSuccess;
+}
+
+static unsigned long long size_of(CVInt* vec) {
+    unsigned long long* d; cudaMalloc(&d, sizeof(unsigned long long));
+    size_kernel<<<1, 1>>>(vec, d);
+    unsigned long long h = 0;
+    cudaMemcpy(&h, d, sizeof(h), cudaMemcpyDeviceToHost);
+    cudaFree(d);
+    return h;
+}
+
+int test_concurrent_vector_mixed_vectors_per_warp() {
+    ensure_cv_allocator();
+    const int n = 300000;
+    CVInt* vecs; cudaMalloc(&vecs, 3 * sizeof(CVInt));
+    init_vectors_kernel<<<1, 1>>>(vecs, 3);
+    mixed_push_kernel<<<(n + 255) / 256, 256>>>(vecs, n);
+    if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(vecs); return TEST_FAILURE; }
+    int fail = 0;
+    for (int v = 0; v < 3; v++) {
+        uint64_t expect = (uint64_t)(n - v + 2) / 3;
+        uint64_t got = size_of(vecs + v);
+        std::vector<int> h;
+        if (got != expect || !read_back(vecs + v, got, h)) { fail = 1; break; }
+        std::sort(h.begin(), h.end());
+        for (uint64_t i = 0; i < got; i++)
+            if (h[i] != (int)(v + 3 * i)) { fail = 1; break; }
+    }
+    cudaFree(vecs);
+    printf("MixedVectorsPerWarp: %s\n", fail ? "FAIL" : "PASS");
+    return fail ? TEST_FAILURE : TEST_SUCCESS;
+}
+
+static __global__ void push_iota_kernel(CVInt* vec, int n) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n) vec->push_back(tid);
+}
+
+int test_concurrent_vector_exact_contents() {
+    ensure_cv_allocator();
+    const int n = 2'000'003;   // spans many levels at min_items = 64
+    CVInt* vec; cudaMalloc(&vec, sizeof(CVInt));
+    init_vectors_kernel<<<1, 1>>>(vec, 1);
+    push_iota_kernel<<<(n + 255) / 256, 256>>>(vec, n);
+    if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(vec); return TEST_FAILURE; }
+    std::vector<int> h;
+    int fail = (size_of(vec) != (unsigned long long)n) || !read_back(vec, n, h);
+    if (!fail) {
+        std::vector<char> seen(n, 0);
+        for (int x : h) { if (x < 0 || x >= n || seen[x]) { fail = 1; break; } seen[x] = 1; }
+    }
+    cudaFree(vec);
+    printf("ExactContents: %s\n", fail ? "FAIL" : "PASS");
+    return fail ? TEST_FAILURE : TEST_SUCCESS;
+}
+
+static __global__ void reserve_kernel(CVInt* vec, uint64_t n, int* all_allocated) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        vec->init();
+        vec->reserve(n);
+        int ok = 1;
+        for (uint64_t k = 0; k <= vec->get_directory_index(n - 1); k++)
+            if (vec->directory[k] == nullptr) ok = 0;
+        *all_allocated = ok;
+    }
+}
+
+int test_concurrent_vector_reserve() {
+    ensure_cv_allocator();
+    const int n = 1'000'000;
+    CVInt* vec; cudaMalloc(&vec, sizeof(CVInt));
+    int* d_ok; cudaMalloc(&d_ok, sizeof(int));
+    reserve_kernel<<<1, 1>>>(vec, n, d_ok);
+    push_iota_kernel<<<(n + 255) / 256, 256>>>(vec, n);
+    int ok = 0;
+    if (cudaDeviceSynchronize() != cudaSuccess) ok = 0;
+    else cudaMemcpy(&ok, d_ok, sizeof(int), cudaMemcpyDeviceToHost);
+    std::vector<int> h;
+    int fail = !ok || size_of(vec) != (unsigned long long)n || !read_back(vec, n, h);
+    if (!fail) { std::sort(h.begin(), h.end()); for (int i = 0; i < n; i++) if (h[i] != i) { fail = 1; break; } }
+    cudaFree(vec); cudaFree(d_ok);
+    printf("Reserve: %s\n", fail ? "FAIL" : "PASS");
+    return fail ? TEST_FAILURE : TEST_SUCCESS;
+}
+
+struct PubItem { uint32_t tid; uint32_t magic; };
+static constexpr uint32_t PUB_MAGIC = 0xC0FFEEu;
+using CVPub = ConcurrentVector<PubItem, 64, (1ull << 26), /*Published=*/true>;
+
+static __global__ void pub_prepare_kernel(CVPub* vec, uint64_t n) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) { vec->init(); vec->reserve(n); }
+}
+static __global__ void pub_poison_kernel(CVPub* vec, uint64_t n) {
+    uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+    if (i < n) (*vec)[i] = PubItem{0u, 0u};
+}
+// Even blocks write; odd blocks read the published prefix while writes run.
+static __global__ void pub_mixed_kernel(CVPub* vec, uint32_t n_writers, unsigned long long* bad,
+                                        unsigned long long* reads) {
+    const uint32_t wblock = blockIdx.x / 2;
+    if ((blockIdx.x & 1u) == 0) {
+        uint32_t tid = wblock * blockDim.x + threadIdx.x;
+        if (tid < n_writers) vec->push_back_published(PubItem{tid, PUB_MAGIC});
+    } else {
+        uint64_t cursor = 0, my_bad = 0, my_reads = 0;
+        for (int pass = 0; pass < 64; pass++) {
+            const uint64_t from = cursor;
+            cursor = vec->for_each_published(from, [&](uint64_t i, const PubItem& it) {
+                if ((i - from) % blockDim.x == threadIdx.x) {
+                    my_reads++;
+                    if (it.magic != PUB_MAGIC || it.tid >= n_writers) my_bad++;
+                }
+            });
+        }
+        if (my_bad) atomicAdd(bad, my_bad);
+        atomicAdd(reads, my_reads);
+    }
+}
+static __global__ void pub_final_kernel(CVPub* vec, unsigned long long* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) { out[0] = vec->published_size(); out[1] = vec->size(); }
+}
+
+int test_concurrent_vector_published_concurrent_readers() {
+    ensure_cv_allocator();
+    const uint32_t n = 1u << 20;
+    const uint32_t bs = 256, writer_blocks = (n + bs - 1) / bs;
+    CVPub* vec; cudaMalloc(&vec, sizeof(CVPub));
+    unsigned long long* d; cudaMalloc(&d, 4 * sizeof(unsigned long long));
+    cudaMemset(d, 0, 4 * sizeof(unsigned long long));
+    pub_prepare_kernel<<<1, 1>>>(vec, n);
+    pub_poison_kernel<<<writer_blocks, bs>>>(vec, n);
+    pub_mixed_kernel<<<2 * writer_blocks, bs>>>(vec, n, d, d + 1);
+    pub_final_kernel<<<1, 1>>>(vec, d + 2);
+    unsigned long long h[4] = {0, 0, 0, 0};
+    int fail = cudaDeviceSynchronize() != cudaSuccess;
+    if (!fail) cudaMemcpy(h, d, sizeof(h), cudaMemcpyDeviceToHost);
+    fail = fail || h[0] != 0 || h[2] != n || h[3] != n;
+    printf("PublishedConcurrentReaders: bad=%llu reads=%llu published=%llu size=%llu %s\n",
+           h[0], h[1], h[2], h[3], fail ? "FAIL" : "PASS");
+    cudaFree(vec); cudaFree(d);
+    return fail ? TEST_FAILURE : TEST_SUCCESS;
 }

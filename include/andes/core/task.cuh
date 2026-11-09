@@ -761,11 +761,9 @@ struct ContinuationHolder0 {
     using type = typename HC::template holder_at<0>;
 };
 
-// SFINAE: can reducer R drive the inline serial fold? The requirement is the
-// UNIVERSAL runtime reducer interface the executor itself uses — an instance
-// get_result() plus a single-value operator()(ctx, E) — so BOTH flavours fold:
-// the static-combine LambdaReducer family AND legacy atomic-accumulator structs
-// (get_result()/operator() only, e.g. the hash-table SumReduceU32). SFINAE-safe:
+// SFINAE: does reducer R have the runtime reducer interface the executor uses —
+// an instance get_result() plus a single-value operator()(ctx, E)? (Folding
+// also needs a static combine; see holder_fold_api.) SFINAE-safe:
 // a holder's lambda_type that is not a single-value reducer (plain functors,
 // multi-arg reducers) yields false with no hard error, so that flow simply does
 // not coarsen and takes the ordinary spawn path. E = the reducer's value type,
@@ -788,10 +786,19 @@ struct reducer_fold_api<R, std::void_t<
 // reducer_value_type_of (which itself hard-errors on legacy reducers).
 template<typename H, typename = void>
 struct holder_fold_api : std::false_type { using R = void; using E = int; };
+// Folding additionally requires a static R::combine (the LambdaReducer family:
+// sum_reducer, ...). A legacy accumulator struct would be folded by driving a
+// LOCAL instance through its operator(), and those operators are atomics on the
+// instance's own state -- an atomic on a thread's local memory is undefined, and
+// on sm_120 it returned wrong totals (legacy reducer + .saturate<1024>() over a
+// binary tree: 1024 instead of 2^depth leaves). Such reducers take the ordinary,
+// always-correct spawn path instead.
 template<typename H>
 struct holder_fold_api<H, std::void_t<typename H::lambda_type>>
     : std::bool_constant<H::operation == operator_type::REDUCE &&
-                         reducer_fold_api<typename H::lambda_type>::value> {
+                         reducer_fold_api<typename H::lambda_type>::value &&
+                         reducer_has_static_combine<typename H::lambda_type,
+                                                    typename reducer_fold_api<typename H::lambda_type>::E>::value> {
     using R = typename H::lambda_type;
     using E = typename reducer_fold_api<R>::E;
 };
@@ -5264,6 +5271,16 @@ public:
                             if (_may_fold)
                                 rctx._fold_acc = andes::fold_identity<typename _RRI_disp::R, typename _RRI_disp::E>();
                         }
+                        // Stopped flow (stop_token): skip the body as if it
+                        // called ctx.kill_task() -- no children, no continuation.
+                        if (stop_detail::is_stopped(rctx.task_path->stop_)) {
+                            if (rctx.get_block_rank() == 0) stop_detail::note_skipped(rctx.task_path->stop_, 1ull);
+                            using RecurseRet = decltype(apply_holder(holder, current_args, rctx));
+                            rctx.filter_passed = false;
+                            static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(ctx) =
+                                static_cast<typename TPCleanT::template TaskPathContext<FlowTaskCleanT>&>(rctx);
+                            return RecurseRet{};
+                        }
                         auto r = apply_holder(holder, current_args, rctx);
                         // A node that folded carries its subtree value; fold it
                         // in and force the contribution (override kill_task).
@@ -5541,8 +5558,9 @@ public:
 
                 auto* subflow_taskpath = holder.device_taskpath;
 
-                // Set executor on subflow TaskPath
+                // Set executor on subflow TaskPath; it inherits this flow's stop scope.
                 subflow_taskpath->set_executor(ctx.executor, ctx.round);
+                subflow_taskpath->inherit_stop(stop_detail::task_path_stop(task_path_ptr));
 
                 // Compute the subflow's result type
                 using args_tuple_type = typename std::decay_t<decltype(current_args)>::as_tuple_type;
@@ -5856,6 +5874,7 @@ public:
                 
                 auto* subflow_taskpath = holder.device_taskpath;
                 subflow_taskpath->set_executor(ctx.executor, ctx.round);
+                subflow_taskpath->inherit_stop(stop_detail::task_path_stop(task_path_ptr));   // inherit this flow's stop scope
                 
                 // Compute the subflow's result type - use ExtractArgsForWhileBody to unwrap futures
                 using args_tuple_type = typename std::decay_t<decltype(current_args)>::as_tuple_type;

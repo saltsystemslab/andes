@@ -1193,6 +1193,16 @@ public:
 
     // The TaskPath built at construction (reused by every submit).
     __host__ TaskPath<FlowType, ExecutorType>* device_taskpath() const { return d_task_path; }
+
+    /// Attach a stop scope (utils/stop_token.cuh) to this flow. Its frontier,
+    /// wave and recurse operators stop early once the scope (or an enclosing
+    /// one) is stopped or past its deadline; the subflows it launches inherit
+    /// it. Pass stop_token{} to detach. Ordered on the default stream, so it
+    /// applies to every later submit().
+    __host__ void set_stop_token(stop_token tok) {
+        set_task_path_stop_kernel<<<1, 1>>>(d_task_path, tok.state);
+    }
+    __host__ void set_stop_token(const stop_source& src) { set_stop_token(src.token()); }
     
     // Submit with future for result retrieval - deduces result types from actual arguments
     template<typename... Args>
@@ -1420,6 +1430,13 @@ public:
             d_ptr, [](TaskPathType* ptr) { (void)ptr; }
         );
     }
+
+    /// Attach a stop scope (utils/stop_token.cuh) to this flow; see
+    /// FinalizedFlowWithResult::set_stop_token. stop_token{} detaches.
+    __host__ void set_stop_token(stop_token tok) {
+        set_task_path_stop_kernel<<<1, 1>>>(device_task_path.get(), tok.state);
+    }
+    __host__ void set_stop_token(const stop_source& src) { set_stop_token(src.token()); }
 
     // Submit without future (fire-and-forget)
     template<typename... Args>

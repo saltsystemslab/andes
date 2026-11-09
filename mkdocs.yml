@@ -38,6 +38,8 @@ nav:
     - Futures: concepts/futures.md
     - Device Flows: concepts/device-flows.md
     - Wave & Frontier: concepts/wave-frontier.md
+    - Stop Scopes & Yield: concepts/stop-scopes.md
+    - Device Utilities: concepts/device-utilities.md
     - Performance Stats: concepts/stats.md
     - Occupancy: concepts/occupancy.md
     - Debugging: concepts/debugging.md

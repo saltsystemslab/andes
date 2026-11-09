@@ -289,7 +289,7 @@ struct PassThrough {
 struct PrintVectorSize {
     template<typename Context, typename Vector>
     __device__ CudaTuple<> operator()(Context& ctx, Vector* vec) const {
-        printf("Vector size: %lu\n", vec->get_size());
+        printf("Vector size: %lu\n", (unsigned long)vec->size());
         return wrap();
     }
 };
@@ -299,6 +299,44 @@ auto flow1 = flow(rt)
     .aggregate(PassThrough{})      // Collects into auto-created vector
     .transform(PrintVectorSize{}); // Receives vector pointer
 ```
+
+
+### ConcurrentVector
+
+`andes::ConcurrentVector<T, min_items = 64, max_items = 2^26, Published = false>`
+(`include/andes/utils/concurrent_vector.cuh`) is the lock-free device vector
+behind `.aggregate()`; it can also be used directly in functors.
+
+| Call | Meaning |
+|---|---|
+| `init()` | Initialize (one thread); allocates the first level. |
+| `push_back(x)` | Append from any thread; returns the slot. Lanes of a warp that push to the same vector reserve their slots with one atomic. |
+| `reserve(n)` | Allocate every level needed for `n` items up front (one thread), so appends never allocate. |
+| `size()`, `operator[](i)` | Number of reserved slots and element access. Safe once all appends have finished (e.g. in a later stage): while appends are running, a reserved slot may not be written yet. |
+| `release()` | Free the backing storage. |
+
+Storage grows in levels that double in size; reaching the middle of a level
+allocates the next one ahead of time.
+
+**Reading while others append.** Instantiate with `Published = true` and append
+with `push_back_published(x)`. Every slot below `published_size()` is written
+and visible, so readers can scan safely while appends continue:
+
+```cpp
+using Pool = andes::ConcurrentVector<Clause, 64, (1ull << 26), /*Published=*/true>;
+
+__device__ void share(Pool* pool, const Clause& c) { pool->push_back_published(c); }
+
+// Scan clauses published since `cursor`; returns the new cursor to resume from.
+__device__ uint64_t scan(Pool* pool, uint64_t cursor) {
+    return pool->for_each_published(cursor, [&](uint64_t i, const Clause& c) { /* use c */ });
+}
+```
+
+`try_read(i, out)` reads one slot if it is published. Publication follows
+reservation order per warp group, so `push_back_published` costs more than
+`push_back` under heavy contention; vectors with `Published = false` (the default,
+used by `.aggregate()`) do not pay it.
 
 ---
 
@@ -747,16 +785,22 @@ auto frontier(Func func, CapacityFunc capacity_func)
 
 **Fusable:** No
 
-The capacity functor receives the same arguments as the main functor and returns a `uint32_t` buffer size.
+The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and entries that cannot be stored when growth fails are dropped and counted (`andes::frontier_dropped()`), never read. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
 
 **Context methods:**
 
-- `ctx.spawn(args...)` — write one entry to the next frontier
+- `ctx.spawn(args...)`, `ctx.spawn(DIMS<M>, args...)` — write entries to the next frontier; `false` if not stored
 - `ctx.reserve(n)` — atomically reserve `n` slots, returns base index
-- `ctx.write(idx, args...)` — write entry at a reserved index
+- `ctx.write(idx, args...)` — write entry at a reserved index; `false` if not stored
+- `ctx.try_reserve(n, base)` — all-or-nothing reservation; `false` reserves nothing
+- `ctx.reserve_team(team, n)`, `ctx.try_reserve_team(team, n, base)` — one reservation for a `.block<N>()` team
+- `ctx.frontier_width()`, `ctx.round()`, `ctx.next_count()`, `ctx.next_capacity()`, `ctx.initial_capacity()` — round introspection
+- `ctx.stop_requested()`, `ctx.request_stop()`, `ctx.yield(args...)` — stop scope and cooperative yield ([Stop Scopes](../concepts/stop-scopes.md))
 - `ctx.get_task_id()` — entry index in the current buffer
 - `ctx.get_block_rank()` — thread rank within cooperative block
 - `ctx.kill_task()` — prevent continuation into the next flow stage
+
+Entry arguments of type `andes::owned_span<T>` are owned by the entry and released after it runs ([Device Utilities](../concepts/device-utilities.md)).
 
 Entries that do **not** call `ctx.kill_task()` produce continuation tasks that flow into the next operation (e.g., reduce, transform).
 
@@ -1114,12 +1158,12 @@ Each operator's functor receives a `Context&` as its first parameter, but the *c
 
 | Operator | Context type | Useful methods |
 |---|---|---|
-| `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()` |
+| `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `stop_requested()`, `request_stop()` |
 | `for_each` | `TaskPathContext` | as above, plus the spawn dimensions are reflected in `get_coords()` for downstream stages |
 | `recurse` | `TaskPathContext` (with `in_recurse=true`) | as above, plus `ctx.subtask(Functor{}, args...)` to spawn children |
 | `scan`, `sort`, `reduce_by_key` downstream stages | `TaskPathContext` | `get_task_id()` is the logical index, the sorted position, or the dense key index respectively |
-| `wave` (all forms) | `WaveContext` | `get_task_id()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `allocate(...)` |
-| `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
+| `wave` (all forms) | `WaveContext` | `get_task_id()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `allocate(...)`, `stop_requested()`, `request_stop()` |
+| `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `try_reserve(n, base)`, `reserve_team(team, n)`, `frontier_width()`, `round()`, `next_count()`, `next_capacity()`, `stop_requested()`, `request_stop()`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
 | `device_subflow` | the parent operator's context | call `flow(ctx.executor)` to build a flow on-device; `ctx.round` is the submission round |
 
 ### Querying the context family at compile time

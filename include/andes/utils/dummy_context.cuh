@@ -11,6 +11,7 @@
 #ifndef ANDES_DUMMY_CONTEXT_CUH
 #define ANDES_DUMMY_CONTEXT_CUH
 
+#include <andes/utils/stop_token.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/utils/arg_pack.cuh>
 #include <andes/utils/local_vector.cuh>
@@ -32,6 +33,14 @@ struct DummyContext {
 
     /// Kill task (no-op for type deduction)
     __device__ void kill_task() {}
+
+    /// Stop scope (type deduction: never stopped)
+    __device__ bool stop_requested() const { return false; }
+    __device__ void request_stop() const {}
+    __device__ stop_token get_stop_token() const { return stop_token{}; }
+    __device__ stop_reason get_stop_reason() const { return stop_reason::none; }
+    /// Cooperative yield (type deduction: no-op)
+    template<typename... A> __device__ bool yield(A...) { return false; }
 
     /// Subtask spawning (no-op for type deduction). Type tracing walks
     /// the body of `.recurse()` functors with DummyContext, so the

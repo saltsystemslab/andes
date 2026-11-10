@@ -6,7 +6,7 @@
 
 // Frontier buffers grow past the capacity functor's value (binary tree, capacity 16).
 int test_fc_frontier_grows();
-// One reserve() of 200000 slots with capacity 8.
+// Capacity 8: a 60000-slot reserve, then 3x fan-out in the next round.
 int test_fc_frontier_grows_reserve_write();
 // try_reserve: oversized request fails without reserving; a fitting one succeeds.
 int test_fc_frontier_try_reserve();

@@ -69,12 +69,10 @@ __device__ __forceinline__ void mark(stop_state* s, stop_reason r) {
     if (atomicCAS(&s->flag, 0u, 1u) == 0u) s->reason = (unsigned int)r;
 }
 
-/// The poll every operator and ctx.stop_requested() use. One load per level
-/// while nothing is stopped (plus a clock read for levels with a deadline).
-/// Latches the result into `s` so later polls stop at the first level.
-__device__ __forceinline__ bool is_stopped(stop_state* s) {
-    if (s == nullptr) return false;
-    if (*reinterpret_cast<volatile unsigned int*>(&s->flag) != 0u) return true;
+/// Slow part of the poll: walk the ancestors and read the clock. Out of line
+/// so the inline poll in hot kernels stays a couple of loads.
+template <int = 0>
+__device__ __noinline__ bool is_stopped_slow(stop_state* s) {
     stop_state* p = s;
     unsigned long long now = 0;
     for (int d = 0; p != nullptr && d < STOP_MAX_DEPTH; ++d) {
@@ -94,6 +92,17 @@ __device__ __forceinline__ bool is_stopped(stop_state* s) {
         p = *reinterpret_cast<stop_state* volatile*>(&p->parent);
     }
     return false;
+}
+
+/// The poll every operator and ctx.stop_requested() use. Inline: no token ->
+/// false; flag set -> true; no deadline and no parent -> false. Otherwise the
+/// out-of-line walk (ancestors, clock). Latches an ancestor/deadline stop into
+/// `s` so later polls stop at the first load.
+__device__ __forceinline__ bool is_stopped(stop_state* s) {
+    if (s == nullptr) return false;
+    if (*reinterpret_cast<volatile unsigned int*>(&s->flag) != 0u) return true;
+    if (s->parent == nullptr && *reinterpret_cast<volatile unsigned long long*>(&s->deadline_ns) == 0ull) return false;
+    return is_stopped_slow(s);
 }
 
 __device__ __forceinline__ void request(stop_state* s) {

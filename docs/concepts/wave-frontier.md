@@ -172,7 +172,12 @@ struct MyCapacity {
 };
 ```
 
-The capacity is a sizing hint, not a limit. A round that spawns more entries grows its buffer with extra segments (capacity C, then C, 2C, 4C, ...) allocated from Gallatin by the first writer that needs them. Grown segments are kept for later rounds and freed with the frontier. Entries that fit the primary buffer cost one branch more than before; entries past it go through a short segment lookup.
+The capacity is a sizing hint, not a hard limit. A round that spawns more entries than the primary buffer holds grows it with extra segments (C, then C, 2C, 4C, ...), carved by the first writer that needs them from a growth pool with one atomic; the frontier kernel never calls the allocator. The controller keeps the pool stocked between rounds:
+
+- a capacity hint below `ANDES_FRONTIER_INITIAL_POOL_ENTRIES` (65 536) gets that much growth room for the seed round;
+- once any round has outgrown the primary capacity, every later round gets room for `ANDES_FRONTIER_GROWTH_FACTOR` (4) times the previous round's entry count.
+
+So a frontier can grow by up to that factor per round. A capacity that is a true upper bound (no round ever exceeds it) never allocates growth memory. Grown segments are kept for later rounds and freed with the frontier. Entries that fit the primary buffer take the same fast path as before.
 
 If a growth allocation fails (the Gallatin pool is exhausted), the entries that cannot be stored are **dropped and counted**, never read:
 

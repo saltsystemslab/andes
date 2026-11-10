@@ -9,7 +9,9 @@ are not yet tagged in git, so the version headings below are not links.
 
 ### Added
 - Growable frontier buffers: the capacity functor's value is now a sizing hint;
-  a round that spawns more entries grows its buffer with Gallatin segments.
+  a round can grow its buffer by up to `ANDES_FRONTIER_GROWTH_FACTOR` (4) x the
+  previous round, from a controller-stocked pool (no allocator calls in the
+  frontier kernel).
   Entries that cannot be stored (allocation failure) are dropped, counted
   (`andes::frontier_dropped()`, `ANDES_DEBUG` assert) and never read.
   `ctx.write()` / `ctx.spawn()` return `bool`; new `ctx.try_reserve(n, base)`

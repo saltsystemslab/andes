@@ -101,7 +101,8 @@ struct WaveControlBlock {
     uint32_t max_blocks;
     bool is_batch_tail;  // true = last wave in a static batch, should re-batch
     // The flow's effective stop scope (TaskPathBase::stop_), copied at launch:
-    // once it stops, the selector reports 0 (stop) and issued phases skip their work.
+    // once it stops, the selector / schedule reports 0, so no further waves are
+    // issued (already-issued phases of the current batch still run).
     stop_state* stop = nullptr;
 
     // Per-batch schedule, filled by the enqueuer's lane 0 (sequential selector
@@ -296,9 +297,10 @@ __device__ void wave_issue_batch(
     if (lane == 0) {
         ArgPackType a = start_args;
         int b = 0;
+        const bool stopped = stop_detail::is_stopped(control->stop);   // once per batch, not per wave
         for (; b < WAVE_BATCH; b++) {
             auto& real_sel = unwrap_selector(selector);
-            uint32_t next_n = stop_detail::is_stopped(control->stop) ? 0u : a.apply_mut(real_sel);
+            uint32_t next_n = stopped ? 0u : a.apply_mut(real_sel);
             if (next_n == 0) { terminated = 1; term_args = a; break; }
             control->sched_args[b] = a;
             control->sched_n[b] = next_n;
@@ -439,11 +441,7 @@ __global__ void wave_static_kernel(
     uint32_t local_task = threadIdx.x / bs;
 
     WaveContext<BlockSize, ArgPackType> ctx{allocator, 0, block_rank, true};
-    ctx.stop_ = control->stop;
-    if (stop_detail::is_stopped(control->stop)) {   // stopped: skip the work
-        if (blockIdx.x == 0 && threadIdx.x == 0) stop_detail::note_skipped(control->stop, 1ull);
-        n_logical_tasks = 0;
-    }
+    ctx.stop_ = control->stop;   // stop polls live in the issuer / selector, not in phase kernels
     for (uint64_t base = blockIdx.x * tasks_per_block;
          base < n_logical_tasks;
          base += gridDim.x * tasks_per_block) {
@@ -489,11 +487,7 @@ __global__ void wave_kernel(
     WaveContext<BlockSize, ArgPackType> ctx{
         allocator, 0, block_rank, true
     };
-    ctx.stop_ = control->stop;
-    if (stop_detail::is_stopped(control->stop)) {   // stopped: skip the work
-        if (blockIdx.x == 0 && threadIdx.x == 0) stop_detail::note_skipped(control->stop, 1ull);
-        n_logical_tasks = 0;
-    }
+    ctx.stop_ = control->stop;   // stop polls live in the issuer / selector, not in phase kernels
 
     for (uint64_t base = blockIdx.x * tasks_per_block;
          base < n_logical_tasks;
@@ -651,10 +645,11 @@ __global__ void wave_phase_kernel(WavePhaseParams<typename Ctrl::args_type, wave
     const uint32_t local_task = threadIdx.x / bs;
     auto func = p.func;
     WaveContext<BlockSize, AP> ctx{allocator, 0, block_rank, true};
+    // No stop poll here: it would add registers to every phase kernel (measured
+    // 48 -> 58 on Smith-Waterman, 5 -> 4 blocks/SM). The issuer checks before
+    // each batch, so a stop takes effect within one batch of phases.
     ctx.stop_ = p.stop;
-    const bool stopped = stop_detail::is_stopped(p.stop);   // stopped: skip the work
-    if (stopped && blockIdx.x == 0 && threadIdx.x == 0) stop_detail::note_skipped(p.stop, 1ull);
-    const uint64_t n_tasks = stopped ? 0u : p.n;
+    const uint64_t n_tasks = p.n;
     for (uint64_t base = blockIdx.x * tasks_per_block; base < n_tasks; base += gridDim.x * tasks_per_block) {
         const uint64_t lt = base + local_task;
         if (lt < n_tasks && local_task < tasks_per_block) {
@@ -673,7 +668,6 @@ __global__ void wave_phase_kernel(WavePhaseParams<typename Ctrl::args_type, wave
 template<typename Ctrl>
 __device__ WaveStep wave_multi_next(Ctrl* control, typename Ctrl::args_type& args) {
     using Sched = typename Ctrl::sched_type;
-    if (stop_detail::is_stopped(control->stop)) return WaveStep{0, 0};   // stopped flow: issue no more waves
     if constexpr (is_wave_cycle<Sched>::value) {
         constexpr uint32_t L = Ctrl::phases_type::count;
         const uint32_t fn = control->cursor % L;
@@ -717,7 +711,10 @@ __global__ void wave_multi_issuer(Ctrl* control) {
     if (lane == 0) {
         AP a = control->args;
         int b = 0;
-        for (; b < B; ++b) {
+        // A stopped flow issues no more waves (checked once per batch).
+        const bool stopped = stop_detail::is_stopped(control->stop);
+        if (stopped) terminated = 1;
+        for (; b < B && !stopped; ++b) {
             const WaveStep st = wave_multi_next(control, a);
             if (st.n == 0) { terminated = 1; break; }
             andes_assert(st.fn < L, "wave schedule returned function index ", st.fn, " >= ", L, "\n");

@@ -42,11 +42,11 @@ A scope is stopped once it, or any enclosing scope, is stopped or past its deadl
 
 | Operator | Once the flow's scope is stopped |
 |---|---|
-| `frontier` | A round that starts after the stop runs no entries; the controller frees the buffers instead of relaunching. Entries holding `owned_span`s get one release-only pass. |
-| `wave` (all forms) | No further waves are issued (as if the selector or schedule returned 0); already-issued phases skip their work. |
+| `frontier` | The controller checks at every round boundary: no further rounds are launched and the buffers are freed (the round in progress finishes). Entries holding `owned_span`s get one release-only pass. |
+| `wave` (all forms) | The issuer checks before each batch of up to 32 waves: no further waves are issued (as if the selector or schedule returned 0); waves already issued in the current batch still run. |
 | `recurse` | Queued recursive tasks skip the user functor, as if they called `ctx.kill_task()`: no children, no continuation. |
 
-Skipped work is counted in the scope (`stopped(..., &skipped)`). Stopping is cooperative: running work finishes its current entry, phase or slice, results produced before the stop stay valid, and downstream operators see only what completed.
+Skipped work is counted in the scope (`stopped(..., &skipped)`). Stopping is cooperative: running work finishes its current entry, phase or slice, results produced before the stop stay valid, and downstream operators see only what completed. The checks sit at round / batch boundaries on purpose: a poll inside the hot frontier and wave kernels cost registers and up to 12% (Smith-Waterman, d4067). Long-running entries should poll `ctx.stop_requested()` themselves.
 
 ## Observing a stop inside a task
 

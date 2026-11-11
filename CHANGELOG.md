@@ -36,6 +36,13 @@ are not yet tagged in git, so the version headings below are not links.
   functors (`ANDES_CORO_BEGIN` / `ANDES_CORO_YIELD` / `ANDES_CORO_YIELD_AS` /
   `ANDES_CORO_END`, state derived from `andes::coro_state`): a yielded task
   resumes right after the yield. Example: `examples/coro_resume.cu`.
+  Also stateful fork (`FORK` / `FORK_EACH` / `FORK_AS`), fork-join and races
+  (`SPAWN` / `SPAWN_ANY` / `JOIN` / `RETURN` / `ABANDON`), `AWAIT`, and
+  checkpointing (`YIELD_OR_SAVE` / `SAVE_IF_STOPPING`, `andes::coro_checkpoint`).
+  In `.block<N>()` stages every macro is team-collective (one continuation per
+  task, rank 0's state, broadcast decisions).
+- Frontier contexts gain `get_light_tile_team<N>()` and
+  `get_full_block_team<N>()` (the latter for `.block<executor block size>()`).
 - `andes::deadline` device-clock deadline values.
 - `ANDES_RECURSE_HEARTBEAT_NS` (opt-in, default off): heartbeat promotion of
   folded recursion; `andes::heartbeat_splits()`.

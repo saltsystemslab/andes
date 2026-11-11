@@ -37,6 +37,10 @@
 
 namespace andes {
 
+// Defined in core/task.cuh; complete wherever a frontier functor is instantiated.
+template<uint32_t BS> struct LightBlockTeam;
+template<uint32_t N> struct LightTileTeam;
+
 // Forward declarations
 struct ReducerMetadataBase;
 
@@ -347,6 +351,29 @@ struct FrontierContext {
         } else {
             return cooperative_groups::this_thread();
         }
+    }
+
+    // Light N-wide (N <= 32) sub-warp tile (andes::LightTileTeam): native
+    // __syncwarp / __shfl_*_sync instead of a cooperative_groups tile. A task's
+    // threads are contiguous and warp-aligned, so its tiles never straddle tasks.
+    template<uint32_t N>
+    __device__ LightTileTeam<N> get_light_tile_team() const {
+        static_assert(N <= 32, "get_light_tile_team<N>(): N must be <= 32 (sub-warp width).");
+        static_assert(N <= (BlockSize > 1 ? BlockSize : 1u),
+                      "get_light_tile_team<N>(): N must not exceed the frontier's block<N>() size.");
+        return LightTileTeam<N>{};
+    }
+
+    // Light whole-block team (andes::LightBlockTeam: __syncthreads + a shared
+    // broadcast). It syncs the whole CUDA block, so it is only valid when one
+    // task spans the block: .block<B>() with B equal to the executor block size.
+    template<uint32_t ExpectBS>
+    __device__ LightBlockTeam<BlockSize> get_full_block_team() const {
+        static_assert(ExpectBS == BlockSize,
+            "get_full_block_team<N>(): N must equal the frontier's block<N>() size.");
+        andes_assert(blockDim.x == BlockSize,
+            "get_full_block_team(): the frontier's block size must equal the executor block size\n");
+        return LightBlockTeam<BlockSize>{};
     }
 
     __device__ void* allocate(uint32_t n_bytes) {

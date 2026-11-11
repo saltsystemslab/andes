@@ -40,6 +40,14 @@ int test_fc_coro_frontier();
 int test_fc_coro_recurse();
 // A stop ends every coroutine cleanly mid-phase.
 int test_fc_coro_stop();
+// Coroutines in block<N> stages (cg and light teams; team-collective macros).
+int test_fc_coro_team_yield();
+int test_fc_coro_team_fork();
+int test_fc_coro_team_join();
+int test_fc_coro_team_race_await();
+int test_fc_coro_full_block_team();
+int test_fc_coro_team_checkpoint();
+int test_fc_coro_team_recurse();
 // andes::deadline device helper.
 int test_fc_deadline_helper();
 // andes::warp utilities.

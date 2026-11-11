@@ -137,6 +137,17 @@ struct Search {
 
 Each yield saves the resume point, re-enqueues the task with `st` (nothing when a stop is pending) and returns; the resumed task jumps to the line after it. Rules: everything used after a yield lives in `st` (a local with an initializer between `BEGIN` and a yield is a compile error); one yield per source line; yields in the functor body only, not in helpers or a nested `switch`; the functor's return type is spelled out (the yield returns `{}`). `examples/coro_resume.cu` runs 64 time-sliced searches to completion and then under a group deadline.
 
+The same header also forks and joins: `ANDES_CORO_FORK` / `ANDES_CORO_FORK_EACH` (stateful fork; `ANDES_CORO_FORK_AS` in recurse), `ANDES_CORO_SPAWN` / `ANDES_CORO_SPAWN_ANY` + `ANDES_CORO_JOIN` + `ANDES_CORO_RETURN` (fork-join with results, and races with `andes::coro_lost`), `ANDES_CORO_AWAIT`, and `ANDES_CORO_YIELD_OR_SAVE` / `ANDES_CORO_SAVE_IF_STOPPING` with `andes::coro_checkpoint` for save-and-resume on a stop. `examples/coro_features.cu` demonstrates each one; the header comment lists them all.
+
+**Teams (`.block<N>()`).** The N threads of a task run the coroutine together, and every macro is team-collective:
+
+- All N threads must reach each macro, as with a cooperative-groups `sync()`.
+- The task suspends, forks or spawns once, using rank 0's `st`.
+- The conditions that steer control flow are rank 0's, broadcast over `ctx.get_block_team()`: the `AWAIT` condition, `JOIN`'s continue-or-suspend, and the stop check. Use `andes::coro_lost(ctx, st)`, not `coro_lost(st)`, in a team.
+- After a `JOIN`, every thread sees rank 0's results.
+
+Cooperative-groups teams (`get_block_team`, `get_tile_team<M>`) and light teams (`get_light_tile_team<M>`, and `get_full_block_team<N>` when N is the executor block size) work between suspensions as in any functor. With `block_size` 1, the team logic compiles away.
+
 ## Deadlines as values: `andes::deadline`
 
 For a deadline that is not a scope (per entry, or passed between kernels), `andes::deadline` (`andes/utils/deadline.cuh`) wraps `%globaltimer`: `deadline::from_now_ms_host(ms)` (host, armed on the device clock), `deadline::from_now_ms(ms)` (device), `expired()`, `remaining_ns()`, `deadline::none()`.

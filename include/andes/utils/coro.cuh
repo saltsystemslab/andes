@@ -58,6 +58,14 @@
  *     For a pure divide-and-conquer reduction, recurse + reduce is ~7% faster
  *     (no frame allocation); use SPAWN/JOIN when you need the parent's state
  *     after the join, a race, or a result other tasks AWAIT.
+ *   - block<N> stages: the task's N threads run the coroutine together. Every
+ *     macro is team-collective -- all N threads must reach it (team-uniform
+ *     control flow, like a cooperative-groups sync), rank 0's state is the one
+ *     saved / forked / spawned, and conditions that steer control flow (AWAIT,
+ *     JOIN, the stop check, coro_lost(ctx, st)) are rank 0's, broadcast over
+ *     ctx.get_block_team(). cooperative-groups teams (get_block_team,
+ *     get_tile_team) and light teams (get_light_tile_team, get_full_block_team)
+ *     work between suspensions as in any other functor.
  *   - When the flow's stop scope is stopped, suspensions re-enqueue nothing and
  *     the task ends; a coroutine frontier then runs one drain round in which
  *     every queued entry runs and sees ctx.stop_requested() (for checkpointing).
@@ -68,6 +76,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <type_traits>
 #include <andes/utils/global_allocator.cuh>
 
@@ -314,6 +323,94 @@ __device__ inline void abandon(Ctx& ctx, const State& st) {
     else arrive_and_maybe_free(f);
 }
 
+// ---- teams (block<N> stages) -------------------------------------------------
+// In a block<N> stage the N threads of a task run the coroutine together, and
+// every suspension is team-collective: rank 0 (the leader) does the enqueue /
+// frame bookkeeping, and the decisions that steer control flow are broadcast
+// over the task's cooperative-groups tile, so the team stays converged. With
+// block_size 1 all of this folds away at compile time.
+// Contexts without a block_size (e.g. recurse's serial fold) run one thread.
+template <typename C, typename = void>
+struct team_size { static constexpr uint32_t value = 1; };
+template <typename C>
+struct team_size<C, std::void_t<decltype(C::block_size)>> { static constexpr uint32_t value = C::block_size; };
+template <typename Ctx>
+inline constexpr uint32_t team_size_v = team_size<std::decay_t<Ctx>>::value;
+
+template <typename Ctx>
+__device__ __forceinline__ bool leader(const Ctx& ctx) {
+    if constexpr (team_size_v<Ctx> > 1) return ctx.get_block_rank() == 0;
+    else return true;
+}
+
+/// Rank 0's value of v, on every thread of the task's team.
+template <typename Ctx, typename T>
+__device__ __forceinline__ T team_bcast(const Ctx& ctx, const T& v) {
+    if constexpr (team_size_v<Ctx> > 1) {
+        static_assert(std::is_trivially_copyable_v<T>, "andes coro: team broadcast needs a trivially copyable type");
+        constexpr uint32_t W = (uint32_t)((sizeof(T) + 3) / 4);
+        uint32_t w[W] = {};
+        memcpy(w, &v, sizeof(T));
+        auto team = ctx.get_block_team();
+#pragma unroll
+        for (uint32_t i = 0; i < W; ++i) w[i] = team.shfl(w[i], 0);
+        T out;
+        memcpy(&out, w, sizeof(T));
+        return out;
+    } else {
+        return v;
+    }
+}
+template <typename Ctx>
+__device__ __forceinline__ bool team_bool(const Ctx& ctx, bool b) {
+    if constexpr (team_size_v<Ctx> > 1) return team_bcast(ctx, (uint32_t)b) != 0u;
+    else return b;
+}
+
+// Team-collective wrappers behind the macros.
+template <typename Ctx, typename... A>
+__device__ __forceinline__ void yield(Ctx& ctx, A... a) {
+    if (leader(ctx)) ctx.yield(a...);
+    else ctx.kill_task();
+}
+template <typename Ctx, typename State>
+__device__ __forceinline__ void spawn(Ctx& ctx, State& st, const State& child, bool race) {
+    if (leader(ctx)) spawn_child(ctx, st, child, race);
+}
+template <typename Ctx, typename State>
+__device__ __forceinline__ bool join(Ctx& ctx, State& st) {
+    if constexpr (team_size_v<Ctx> > 1) {
+        const bool go = team_bool(ctx, leader(ctx) ? join_arrive(ctx, st) : false);
+        if (!go) { ctx.kill_task(); return false; }
+        st.join = team_bcast(ctx, st.join);               // the leader's results, on every thread
+        return true;
+    } else {
+        return join_arrive(ctx, st);
+    }
+}
+template <typename Ctx, typename State, typename V>
+__device__ __forceinline__ void ret(Ctx& ctx, const State& st, const V& v) {
+    if (leader(ctx)) deliver(ctx, st, v);
+    ctx.kill_task();
+}
+template <typename Ctx, typename State>
+__device__ __forceinline__ void give_up(Ctx& ctx, const State& st) {
+    if (leader(ctx)) abandon(ctx, st);
+    ctx.kill_task();
+}
+template <typename Ctx, typename State, typename Ck>
+__device__ __forceinline__ void yield_or_save(Ctx& ctx, const State& st, Ck* ck) {
+    if (leader(ctx)) { if (!ctx.yield(st)) ck->push(st); }
+    else ctx.kill_task();
+}
+template <typename Ctx, typename State, typename Ck>
+__device__ __forceinline__ bool save_if_stopping(Ctx& ctx, const State& st, Ck* ck) {
+    if (!team_bool(ctx, ctx.stop_requested())) return false;
+    if (leader(ctx)) ck->push(st);
+    ctx.kill_task();
+    return true;
+}
+
 template <typename State>
 __device__ inline bool race_lost(const State& st) {
     if (st.join.parent == nullptr || st.join.slot == CORO_ROOT_SLOT) return false;
@@ -326,6 +423,11 @@ __device__ inline bool race_lost(const State& st) {
 /// True when this coroutine is a child of a race that a sibling already won.
 template <typename State>
 __device__ inline bool coro_lost(const State& st) { return coro_detail::race_lost(st); }
+/// Team form for block<N> stages: every thread of the task gets the same answer.
+template <typename Ctx, typename State>
+__device__ inline bool coro_lost(const Ctx& ctx, const State& st) {
+    return coro_detail::team_bool(ctx, coro_detail::race_lost(st));
+}
 
 }  // namespace andes
 
@@ -338,7 +440,7 @@ __device__ inline bool coro_lost(const State& st) { return coro_detail::race_los
 #define ANDES_CORO_YIELD_AS(ctx, st, ...)                                        \
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
-        (ctx).yield(__VA_ARGS__);                                                \
+        ::andes::coro_detail::yield(ctx, __VA_ARGS__);                           \
         return {};                                                               \
         case __LINE__:;                                                          \
     } while (0)
@@ -349,7 +451,7 @@ __device__ inline bool coro_lost(const State& st) { return coro_detail::race_los
 #define ANDES_CORO_FORK(ctx, st, k)                                              \
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
-        if (!(ctx).stop_requested()) {                                           \
+        if (::andes::coro_detail::leader(ctx) && !(ctx).stop_requested()) {     \
             const uint32_t andes_fork_k_ = (uint32_t)(k);                        \
             for (uint32_t andes_b_ = 0; andes_b_ < andes_fork_k_; ++andes_b_) {   \
                 (st).branch = andes_b_;                                          \
@@ -366,7 +468,7 @@ __device__ inline bool coro_lost(const State& st) { return coro_detail::race_los
 #define ANDES_CORO_FORK_EACH(ctx, st, mask)                                      \
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
-        if (!(ctx).stop_requested()) {                                           \
+        if (::andes::coro_detail::leader(ctx) && !(ctx).stop_requested()) {     \
             uint32_t andes_m_ = (uint32_t)(mask);                                \
             while (andes_m_) {                                                   \
                 (st).branch = (uint32_t)(__ffs(andes_m_) - 1);                   \
@@ -382,7 +484,7 @@ __device__ inline bool coro_lost(const State& st) { return coro_detail::race_los
 #define ANDES_CORO_FORK_AS(ctx, st, k, Functor)                                  \
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
-        if (!(ctx).stop_requested()) {                                           \
+        if (::andes::coro_detail::leader(ctx) && !(ctx).stop_requested()) {     \
             const uint32_t andes_fork_k_ = (uint32_t)(k);                        \
             for (uint32_t andes_b_ = 0; andes_b_ < andes_fork_k_; ++andes_b_) {   \
                 (st).branch = andes_b_;                                          \
@@ -396,32 +498,30 @@ __device__ inline bool coro_lost(const State& st) { return coro_detail::race_los
 
 /// Start a child coroutine (same coroutine type); its result lands in
 /// st.join.result[order of SPAWN]. Not a suspension point.
-#define ANDES_CORO_SPAWN(ctx, st, child) ::andes::coro_detail::spawn_child(ctx, st, child, false)
+#define ANDES_CORO_SPAWN(ctx, st, child) ::andes::coro_detail::spawn(ctx, st, child, false)
 /// Start a child of a race: the first child to RETURN wins, the rest can stop
 /// early (andes::coro_lost(st)).
-#define ANDES_CORO_SPAWN_ANY(ctx, st, child) ::andes::coro_detail::spawn_child(ctx, st, child, true)
+#define ANDES_CORO_SPAWN_ANY(ctx, st, child) ::andes::coro_detail::spawn(ctx, st, child, true)
 
 /// Wait for this coroutine's children; continues on the next line with
 /// st.join.result[] (race: result[0] and st.join.winner).
 #define ANDES_CORO_JOIN(ctx, st)                                                 \
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
-        if (!::andes::coro_detail::join_arrive(ctx, st)) return {};              \
+        if (!::andes::coro_detail::join(ctx, st)) return {};                     \
         case __LINE__:;                                                          \
     } while (0)
 
 /// Finish, delivering v to the parent's join slot (or the root out pointer).
 #define ANDES_CORO_RETURN(ctx, st, v)                                            \
     do {                                                                         \
-        ::andes::coro_detail::deliver(ctx, st, v);                               \
-        (ctx).kill_task();                                                       \
+        ::andes::coro_detail::ret(ctx, st, v);                                   \
         return {};                                                               \
     } while (0)
 /// Finish without a result (e.g. a child that lost its race).
 #define ANDES_CORO_ABANDON(ctx, st)                                              \
     do {                                                                         \
-        ::andes::coro_detail::abandon(ctx, st);                                  \
-        (ctx).kill_task();                                                       \
+        ::andes::coro_detail::give_up(ctx, st);                                  \
         return {};                                                               \
     } while (0)
 
@@ -430,21 +530,24 @@ __device__ inline bool coro_lost(const State& st) { return coro_detail::race_los
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
         case __LINE__:                                                           \
-        if (!(cond)) { (ctx).yield(st); return {}; }                             \
+        if (!::andes::coro_detail::team_bool(ctx, (cond))) {                    \
+            ::andes::coro_detail::yield(ctx, st);                                \
+            return {};                                                           \
+        }                                                                        \
     } while (0)
 
 /// Yield, or -- when the flow is stopping -- save st into the checkpoint.
 #define ANDES_CORO_YIELD_OR_SAVE(ctx, st, ck)                                    \
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
-        if (!(ctx).yield(st)) (ck)->push(st);                                    \
+        ::andes::coro_detail::yield_or_save(ctx, st, ck);                        \
         return {};                                                               \
         case __LINE__:;                                                          \
     } while (0)
 /// At entry: when the flow is stopping (the drain round), save st and end.
 #define ANDES_CORO_SAVE_IF_STOPPING(ctx, st, ck)                                 \
     do {                                                                         \
-        if ((ctx).stop_requested()) { (ck)->push(st); (ctx).kill_task(); return {}; } \
+        if (::andes::coro_detail::save_if_stopping(ctx, st, ck)) return {};      \
     } while (0)
 
 #endif  // ANDES_CORO_CUH

@@ -55,6 +55,9 @@
  *     frontier). A parent's frame (allocated at its first SPAWN, freed by the
  *     last arrival) holds its suspended state; only functors that SPAWN pay for
  *     the allocator call. Up to K children per JOIN (andes::coro_join<R, K>).
+ *     For a pure divide-and-conquer reduction, recurse + reduce is ~7% faster
+ *     (no frame allocation); use SPAWN/JOIN when you need the parent's state
+ *     after the join, a race, or a result other tasks AWAIT.
  *   - When the flow's stop scope is stopped, suspensions re-enqueue nothing and
  *     the task ends; a coroutine frontier then runs one drain round in which
  *     every queued entry runs and sees ctx.stop_requested() (for checkpointing).

@@ -103,6 +103,40 @@ struct Solve {
 
 `andes::time_slice(budget_ns, check_every = 1)` reads the clock only every `check_every` calls of `expired()`; `should_yield(ctx)` also checks `ctx.stop_requested()`.
 
+## Resuming at the yield point: `ANDES_CORO_*`
+
+`ctx.yield(state...)` restarts the functor from the top with the saved state. To continue right after the yield instead, write the functor as a stackless coroutine with `andes/utils/coro.cuh` (CUDA device code has no C++20 coroutines). The state struct derives from `andes::coro_state`, whose `pc` records the resume point:
+
+```cpp
+struct SearchState : andes::coro_state { uint32_t i; uint64_t best; uint32_t best_len; };
+
+struct Search {
+    template<class Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, SearchState st) {
+        andes::time_slice slice(200'000);
+        ANDES_CORO_BEGIN(st);
+            init(st);                                   // runs once
+            for (st.i = 0; st.i < RANGE; ++st.i) {
+                step(st);
+                if (slice.should_yield(ctx)) ANDES_CORO_YIELD(ctx, st);   // resumes at st.i + 1
+            }
+            ANDES_CORO_YIELD(ctx, st);                  // an unconditional resume point
+            verify(st);                                 // runs once, after it
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+```
+
+| Macro | |
+|---|---|
+| `ANDES_CORO_BEGIN(st)` / `ANDES_CORO_END()` | Open / close the resumable section |
+| `ANDES_CORO_YIELD(ctx, st)` | Frontier entry whose only argument is `st` |
+| `ANDES_CORO_YIELD_AS(ctx, st, args...)` | Any form, as `ctx.yield(args...)`: `(ctx, st, st, other_arg)` for a multi-argument frontier entry, `(ctx, st, Functor{}, st)` for recurse |
+
+Each yield saves the resume point, re-enqueues the task with `st` (nothing when a stop is pending) and returns; the resumed task jumps to the line after it. Rules: everything used after a yield lives in `st` (a local with an initializer between `BEGIN` and a yield is a compile error); one yield per source line; yields in the functor body only, not in helpers or a nested `switch`; the functor's return type is spelled out (the yield returns `{}`). `examples/coro_resume.cu` runs 64 time-sliced searches to completion and then under a group deadline.
+
 ## Deadlines as values: `andes::deadline`
 
 For a deadline that is not a scope (per entry, or passed between kernels), `andes::deadline` (`andes/utils/deadline.cuh`) wraps `%globaltimer`: `deadline::from_now_ms_host(ms)` (host, armed on the device clock), `deadline::from_now_ms(ms)` (device), `expired()`, `remaining_ns()`, `deadline::none()`.

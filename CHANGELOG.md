@@ -32,6 +32,10 @@ are not yet tagged in git, so the version headings below are not links.
   `ctx.yield(Functor{}, state...)` (recurse) end a task and reschedule it from
   the given state, or end it when a stop is pending; `andes::time_slice`
   per-task budgets.
+- `andes/utils/coro.cuh`: stackless coroutines for frontier and recurse
+  functors (`ANDES_CORO_BEGIN` / `ANDES_CORO_YIELD` / `ANDES_CORO_YIELD_AS` /
+  `ANDES_CORO_END`, state derived from `andes::coro_state`): a yielded task
+  resumes right after the yield. Example: `examples/coro_resume.cu`.
 - `andes::deadline` device-clock deadline values.
 - `ANDES_RECURSE_HEARTBEAT_NS` (opt-in, default off): heartbeat promotion of
   folded recursion; `andes::heartbeat_splits()`.

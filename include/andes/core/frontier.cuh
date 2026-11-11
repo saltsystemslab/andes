@@ -33,6 +33,7 @@
 #include <andes/utils/warp_atomic.cuh>
 #include <andes/utils/stop_token.cuh>
 #include <andes/utils/owned_span.cuh>
+#include <andes/utils/coro.cuh>
 
 namespace andes {
 
@@ -118,6 +119,11 @@ template <typename... A, std::size_t... Is>
 __device__ __forceinline__ void span_ref_all(const ArgPack<A...>& p, int delta, std::index_sequence<Is...>) {
     (span_ref_one<Is>(p, delta), ...);
 }
+// Entries that are coroutines (a single argument derived from andes::coro_state):
+// after a stop they get one drain round in which they run and can checkpoint.
+template <typename AP> struct pack_is_coro : std::false_type {};
+template <typename T> struct pack_is_coro<ArgPack<T>> : std::is_base_of<coro_state, std::decay_t<T>> {};
+
 template <typename... A>
 __device__ __forceinline__ void release_spans(const ArgPack<A...>& p) {
     if constexpr (owned_span_detail::pack_has_span<A...>::value) span_ref_all(p, -1, std::index_sequence_for<A...>{});
@@ -576,7 +582,9 @@ __global__ void frontier_controller(
     if (release_only) next_n = 0;
     else if (next_n > 0 && stop_detail::is_stopped(stop)) {
         stop_detail::note_skipped(stop, next_n);
-        if constexpr (frontier_detail::pack_spans<ArgPackType>::value) { release_next = true; control->release_only = 1u; }
+        if constexpr (frontier_detail::pack_spans<ArgPackType>::value || frontier_detail::pack_is_coro<ArgPackType>::value) {
+            release_next = true; control->release_only = 1u;      // one drain round, then stop
+        }
         else next_n = 0;
     }
     // Growth headroom for the round about to run (it writes into the buffer just
@@ -651,12 +659,14 @@ __global__ void frontier_kernel(
     // hold owned_spans (stop checks themselves happen in the controller, at round
     // boundaries, so the hot kernel carries no stop-poll code).
     if (round_info >> 31) {
-        if constexpr (frontier_detail::pack_spans<ArgPackType>::value) {
+        // Coroutine entries run normally in the drain round (they see the stop);
+        // other entries holding owned_spans only give their references back.
+        if constexpr (frontier_detail::pack_spans<ArgPackType>::value && !frontier_detail::pack_is_coro<ArgPackType>::value) {
             const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
             for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < n_entries; i += stride)
                 frontier_detail::release_spans(entry(i));
         }
-        n_entries = 0;
+        if constexpr (!frontier_detail::pack_is_coro<ArgPackType>::value) n_entries = 0;
     }
 
     // Seed the undersaturation signal: this round's width (n_entries) vs ~one

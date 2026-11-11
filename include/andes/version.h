@@ -27,4 +27,5 @@
 #define ANDES_HAS_STOP_TOKEN 1          // andes::stop_source/stop_token tree, set_stop_token, ctx.stop_requested(), ctx.yield()
 #define ANDES_HAS_DEADLINE 1            // andes::deadline (device %globaltimer deadlines)
 #define ANDES_HAS_OWNED_SPAN 1         // andes::owned_span<T> (ref-counted frontier entry arrays)
+#define ANDES_HAS_CORO 1                // andes/utils/coro.cuh (ANDES_CORO_BEGIN / YIELD / END)
 #define ANDES_HAS_WARP_UTILS 1          // andes/utils/warp.cuh (andes::warp::compact, argmax, ...)

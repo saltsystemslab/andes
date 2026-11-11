@@ -21,6 +21,7 @@
 #include <andes/utils/deadline.cuh>
 #include <andes/utils/warp.cuh>
 #include <andes/utils/owned_span.cuh>
+#include <andes/utils/coro.cuh>
 
 // Operations
 #include <andes/operations/reducer_wrapper.cuh>

@@ -34,6 +34,12 @@ int test_fc_recurse_yield();
 int test_fc_recurse_heartbeat();
 // .saturate() with a legacy (atomic, no static combine) reducer stays exact.
 int test_fc_saturate_legacy_reducer();
+// Stackless coroutine in a frontier: three phases resume where they yielded.
+int test_fc_coro_frontier();
+// Stackless coroutine in recurse (ANDES_CORO_YIELD_AS).
+int test_fc_coro_recurse();
+// A stop ends every coroutine cleanly mid-phase.
+int test_fc_coro_stop();
 // andes::deadline device helper.
 int test_fc_deadline_helper();
 // andes::warp utilities.

@@ -594,6 +594,165 @@ int test_fc_saturate_legacy_reducer() {
 }
 
 // ---------------------------------------------------------------------------
+// Stackless coroutines (utils/coro.cuh): resume at the yield point
+// ---------------------------------------------------------------------------
+inline __device__ unsigned long long fc_coro_init = 0, fc_coro_mid = 0, fc_coro_done = 0, fc_coro_slices = 0;
+static __global__ void fc_coro_reset() { fc_coro_init = fc_coro_mid = fc_coro_done = fc_coro_slices = 0; }
+
+// Three phases: A (2000 units, time-sliced), an unconditional yield, B (1000
+// units, time-sliced). init / mid / done code must each run once per entry, and
+// each phase must resume exactly where it left off.
+struct FcCoroState : andes::coro_state {
+    uint32_t i, a_done, b_done, order;
+};
+struct FcCoroEntry {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcCoroState st) {
+        if (st.order == 0xFFFFFFFFu) {                 // seed: 64 workers
+            for (int w = 0; w < 64; ++w) ctx.spawn(FcCoroState{});
+            ctx.kill_task();
+            return wrap();
+        }
+        time_slice slice(10'000);
+        atomicAdd(&fc_coro_slices, 1ull);
+        ANDES_CORO_BEGIN(st);
+            atomicAdd(&fc_coro_init, 1ull);            // once
+            st.order = 1;
+            for (st.i = 0; st.i < 2000; ++st.i) {
+                fc_spin_ns(50);
+                ++st.a_done;
+                if (slice.expired()) ANDES_CORO_YIELD(ctx, st);
+            }
+            if (st.order != 1) atomicAdd(&fc_bad, 1ull);
+            st.order = 2;
+            atomicAdd(&fc_coro_mid, 1ull);             // once, between the phases
+            ANDES_CORO_YIELD(ctx, st);
+            if (st.order != 2) atomicAdd(&fc_bad, 1ull);
+            for (st.i = 0; st.i < 1000; ++st.i) {
+                fc_spin_ns(50);
+                ++st.b_done;
+                if (slice.expired()) ANDES_CORO_YIELD(ctx, st);
+            }
+            if (st.a_done != 2000 || st.b_done != 1000) atomicAdd(&fc_bad, 1ull);
+            atomicAdd(&fc_coro_done, 1ull);            // once
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+static void fc_coro_read(unsigned long long* v) {
+    cudaMemcpyFromSymbol(&v[0], fc_coro_init, 8); cudaMemcpyFromSymbol(&v[1], fc_coro_mid, 8);
+    cudaMemcpyFromSymbol(&v[2], fc_coro_done, 8); cudaMemcpyFromSymbol(&v[3], fc_coro_slices, 8);
+}
+
+int test_fc_coro_frontier() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host(); fc_coro_reset<<<1, 1>>>(); cudaDeviceSynchronize();
+    auto f = flow(ex).frontier(FcCoroEntry{}, FcCap{128}).finalize();
+    FcCoroState seed{}; seed.order = 0xFFFFFFFFu;
+    f.submit(seed);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    unsigned long long v[4]; fc_coro_read(v);
+    const auto bad = fc_read(fc_bad);
+    printf("coro_frontier: init=%llu mid=%llu done=%llu (expect 64 each) invocations=%llu (> 3 per entry) bad=%llu\n",
+           v[0], v[1], v[2], v[3], bad);
+    FcExecutor::free_on_device(ex);
+    return (v[0] == 64 && v[1] == 64 && v[2] == 64 && v[3] > 3 * 64 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// recurse form: ANDES_CORO_YIELD_AS(ctx, st, Functor{}, st); 8 chains, each a
+// loop of 50 steps that yields every 5, then contributes 1 downstream.
+struct FcCoroRecState : andes::coro_state { uint32_t i, steps; };
+struct FcCoroRec {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, FcCoroRecState st) const {
+        if (st.steps == 0xFFFFFFFFu) {
+            for (int c = 0; c < 8; ++c) ctx.subtask(FcCoroRec{}, FcCoroRecState{});
+            ctx.kill_task();
+            return wrap((uint64_t)0);
+        }
+        ANDES_CORO_BEGIN(st);
+            atomicAdd(&fc_coro_init, 1ull);
+            for (st.i = 0; st.i < 50; ++st.i) {
+                ++st.steps;
+                if (st.i % 5 == 4) ANDES_CORO_YIELD_AS(ctx, st, FcCoroRec{}, st);
+            }
+            if (st.steps != 50) atomicAdd(&fc_bad, 1ull);
+            atomicAdd(&fc_coro_done, 1ull);
+        ANDES_CORO_END();
+        return wrap((uint64_t)1);
+    }
+};
+
+int test_fc_coro_recurse() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host(); fc_coro_reset<<<1, 1>>>(); cudaDeviceSynchronize();
+    auto f = flow(ex).recurse(FcCoroRec{}).reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    FcCoroRecState seed{}; seed.steps = 0xFFFFFFFFu;
+    auto h = f.submit(seed);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t total = h.get();
+    unsigned long long v[4]; fc_coro_read(v);
+    const auto bad = fc_read(fc_bad);
+    printf("coro_recurse: reduced=%llu (expect 8) init=%llu done=%llu (expect 8) bad=%llu\n",
+           (unsigned long long)total, v[0], v[2], bad);
+    FcExecutor::free_on_device(ex);
+    return (total == 8 && v[0] == 8 && v[2] == 8 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// A stop in the middle: no entry finishes phase B, every entry ends (the flow
+// drains), and init ran exactly once per entry.
+struct FcCoroStopEntry {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcCoroState st) {
+        if (st.order == 0xFFFFFFFFu) {
+            for (int w = 0; w < 64; ++w) ctx.spawn(FcCoroState{});
+            ctx.kill_task();
+            return wrap();
+        }
+        time_slice slice(10'000);
+        const unsigned long long s = atomicAdd(&fc_coro_slices, 1ull) + 1;
+        if (s == 200) ctx.request_stop();
+        ANDES_CORO_BEGIN(st);
+            atomicAdd(&fc_coro_init, 1ull);
+            for (st.i = 0; st.i < 1000000; ++st.i) {    // far longer than the stop allows
+                fc_spin_ns(50);
+                if (slice.expired()) ANDES_CORO_YIELD(ctx, st);
+            }
+            atomicAdd(&fc_coro_done, 1ull);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_coro_stop() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_reset_host(); fc_coro_reset<<<1, 1>>>(); cudaDeviceSynchronize();
+    auto src = stop_source::create();
+    auto f = flow(ex).frontier(FcCoroStopEntry{}, FcCap{128}).finalize();
+    f.set_stop_token(src);
+    FcCoroState seed{}; seed.order = 0xFFFFFFFFu;
+    f.submit(seed);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    unsigned long long v[4]; fc_coro_read(v);
+    stop_reason r{};
+    const bool st = src.stopped(&r);
+    printf("coro_stop: init=%llu (expect 64) done=%llu (expect 0) slices=%llu stopped=%d reason=%u\n",
+           v[0], v[2], v[3], (int)st, (unsigned)r);
+    src.destroy();
+    FcExecutor::free_on_device(ex);
+    return (v[0] == 64 && v[2] == 0 && st && r == stop_reason::requested) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ---------------------------------------------------------------------------
 // andes::deadline
 // ---------------------------------------------------------------------------
 static __global__ void fc_deadline_kernel(deadline host_dl, unsigned long long* out) {

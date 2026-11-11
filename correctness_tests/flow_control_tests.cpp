@@ -19,6 +19,13 @@ TEST(FlowControl, SaturateLegacyReducer)      { EXPECT_EQ(test_fc_saturate_legac
 TEST(FlowControl, CoroFrontier)               { EXPECT_EQ(test_fc_coro_frontier(), TEST_SUCCESS); }
 TEST(FlowControl, CoroRecurse)                { EXPECT_EQ(test_fc_coro_recurse(), TEST_SUCCESS); }
 TEST(FlowControl, CoroStop)                   { EXPECT_EQ(test_fc_coro_stop(), TEST_SUCCESS); }
+TEST(FlowControl, CoroTeamYield) { EXPECT_EQ(test_fc_coro_team_yield(), TEST_SUCCESS); }
+TEST(FlowControl, CoroTeamFork) { EXPECT_EQ(test_fc_coro_team_fork(), TEST_SUCCESS); }
+TEST(FlowControl, CoroTeamJoin) { EXPECT_EQ(test_fc_coro_team_join(), TEST_SUCCESS); }
+TEST(FlowControl, CoroTeamRaceAwait) { EXPECT_EQ(test_fc_coro_team_race_await(), TEST_SUCCESS); }
+TEST(FlowControl, CoroFullBlockTeam) { EXPECT_EQ(test_fc_coro_full_block_team(), TEST_SUCCESS); }
+TEST(FlowControl, CoroTeamCheckpoint) { EXPECT_EQ(test_fc_coro_team_checkpoint(), TEST_SUCCESS); }
+TEST(FlowControl, CoroTeamRecurse) { EXPECT_EQ(test_fc_coro_team_recurse(), TEST_SUCCESS); }
 TEST(FlowControl, DeadlineHelper)             { EXPECT_EQ(test_fc_deadline_helper(), TEST_SUCCESS); }
 TEST(FlowControl, WarpUtils)                  { EXPECT_EQ(test_fc_warp_utils(), TEST_SUCCESS); }
 TEST(FlowControl, OwnedSpan)                 { EXPECT_EQ(test_fc_owned_span(), TEST_SUCCESS); }

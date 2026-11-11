@@ -944,3 +944,383 @@ int test_fc_owned_span() {
     FcExecutor::free_on_device(ex);
     return (nodes == 2047 && bad == 0 && n2 == 2 && kept == 1 && bad2 == 0) ? TEST_SUCCESS : TEST_FAILURE;
 }
+
+// ---------------------------------------------------------------------------
+// Coroutines in block<N> stages: every macro is team-collective (one
+// continuation per task, rank 0's state), and cooperative-groups and light
+// teams work between suspensions.
+// ---------------------------------------------------------------------------
+static void fc_team_reset() { fc_reset_host(); fc_coro_reset<<<1, 1>>>(); cudaDeviceSynchronize(); }
+#define FC_TEAM_CHECK_UNIFORM(team, x) do { if ((team).shfl((uint32_t)(x), 0) != (uint32_t)(x)) atomicAdd(&fc_bad, 1ull); } while (0)
+
+// 1. block<32>: phases separated by YIELDs use a cg block team, a cg tile<8>
+//    and a light tile<16>. Each entry must run exactly 4 times.
+struct FcTeamState : andes::coro_state { uint32_t phase, acc; };
+struct FcCoroTeamYield {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcTeamState st) {
+        auto team = ctx.get_block_team();
+        const uint32_t lane = team.thread_rank();
+        if (st.phase == 0xFFFFFFFFu) {
+            if (lane == 0) for (int w = 0; w < 64; ++w) ctx.spawn(FcTeamState{});
+            ctx.kill_task();
+            return wrap();
+        }
+        if (lane == 0) atomicAdd(&fc_coro_slices, 1ull);
+        FC_TEAM_CHECK_UNIFORM(team, st.pc);
+        FC_TEAM_CHECK_UNIFORM(team, st.phase);
+        ANDES_CORO_BEGIN(st);
+            if (lane == 0) atomicAdd(&fc_coro_init, 1ull);
+            {   // cg block team: sum of the lane ids
+                uint32_t v = lane;
+                for (uint32_t o = 16; o; o >>= 1) v += team.shfl_down(v, o);
+                v = team.shfl(v, 0);
+                if (v != 496) atomicAdd(&fc_bad, 1ull);
+                st.acc = v;
+            }
+            st.phase = 1;
+            ANDES_CORO_YIELD(ctx, st);
+            if (st.phase != 1 || st.acc != 496) atomicAdd(&fc_bad, 1ull);
+            {   // cg tile<8>
+                auto tile = ctx.template get_tile_team<8>();
+                uint32_t v = 1;
+                for (uint32_t o = 4; o; o >>= 1) v += tile.shfl_down(v, o);
+                if (tile.shfl(v, 0) != 8 || tile.thread_rank() != lane % 8) atomicAdd(&fc_bad, 1ull);
+                tile.sync();
+            }
+            st.phase = 2;
+            ANDES_CORO_YIELD(ctx, st);
+            if (st.phase != 2) atomicAdd(&fc_bad, 1ull);
+            {   // light tile<16>
+                auto lt = ctx.template get_light_tile_team<16>();
+                if (lt.thread_rank() != lane % 16 || lt.shfl(lane, 3) != (lane / 16) * 16 + 3) atomicAdd(&fc_bad, 1ull);
+                if (lt.shfl_up(lane, 1) != (lane % 16 ? lane - 1 : lane)) atomicAdd(&fc_bad, 1ull);
+                lt.sync();
+            }
+            st.phase = 3;
+            ANDES_CORO_YIELD(ctx, st);
+            if (st.phase != 3) atomicAdd(&fc_bad, 1ull);
+            if (lane == 0) atomicAdd(&fc_coro_done, 1ull);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_coro_team_yield() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_team_reset();
+    auto f = flow(ex).frontier(FcCoroTeamYield{}, FcCap{128}).block<32>().finalize();
+    FcTeamState seed{}; seed.phase = 0xFFFFFFFFu;
+    f.submit(seed);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    unsigned long long v[4]; fc_coro_read(v);
+    const auto bad = fc_read(fc_bad);
+    printf("coro_team_yield: init=%llu done=%llu (expect 64) runs=%llu (expect 256) bad=%llu\n", v[0], v[2], v[3], bad);
+    FcExecutor::free_on_device(ex);
+    return (v[0] == 64 && v[2] == 64 && v[3] == 256 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// 2. block<64> (a multi-warp cg tile): FORK_EACH and FORK alternate for 4
+//    levels of 3 branches; the 81 leaves carry distinct base-3 path codes.
+struct FcTeamForkState : andes::coro_state { uint32_t level, code; };
+struct FcCoroTeamFork {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcTeamForkState st) {
+        auto team = ctx.get_block_team();
+        const uint32_t lane = team.thread_rank();
+        FC_TEAM_CHECK_UNIFORM(team, st.code);
+        ANDES_CORO_BEGIN(st);
+            while (st.level < 4) {
+                if (st.level % 2 == 0) {
+                    ANDES_CORO_FORK_EACH(ctx, st, 0b10101u);         // branch = 0, 2, 4
+                    st.code = st.code * 3 + st.branch / 2;
+                } else {
+                    ANDES_CORO_FORK(ctx, st, 3);                     // branch = 0, 1, 2
+                    st.code = st.code * 3 + st.branch;
+                }
+                ++st.level;
+            }
+            {   // the whole 64-thread team agrees on the leaf (cg multi-warp shfl)
+                uint32_t v = (lane == 0) ? st.code : 0u;
+                v = team.shfl(v, 0);
+                if (v != st.code) atomicAdd(&fc_bad, 1ull);
+                team.sync();
+            }
+            if (lane == 0) { atomicAdd(&fc_count, 1ull); atomicAdd(&fc_aux, (unsigned long long)st.code); }
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_coro_team_fork() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_team_reset();
+    auto f = flow(ex).frontier(FcCoroTeamFork{}, FcCap{128}).block<64>().finalize();
+    f.submit(FcTeamForkState{});
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto leaves = fc_read(fc_count), sum = fc_read(fc_aux), bad = fc_read(fc_bad);
+    printf("coro_team_fork: leaves=%llu (expect 81) code_sum=%llu (expect 3240) bad=%llu\n", leaves, sum, bad);
+    FcExecutor::free_on_device(ex);
+    return (leaves == 81 && sum == 3240 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// 3. block<32> fork-join: fib(12) via SPAWN / JOIN / RETURN; each leaf's value
+//    is a team reduction and every lane sees the same join results.
+struct FcTeamFib : andes::coro_state { uint32_t n; andes::coro_join<uint64_t, 2> join; };
+struct FcCoroTeamFib {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcTeamFib st) {
+        auto team = ctx.get_block_team();
+        const uint32_t lane = team.thread_rank();
+        if (lane == 0) atomicAdd(&fc_coro_slices, 1ull);
+        ANDES_CORO_BEGIN(st);
+            if (st.n < 2) {
+                uint32_t v = (lane < st.n) ? 1u : 0u;                // team sum = n
+                for (uint32_t o = 16; o; o >>= 1) v += team.shfl_down(v, o);
+                v = team.shfl(v, 0);
+                ANDES_CORO_RETURN(ctx, st, (uint64_t)v);
+            }
+            { FcTeamFib a{}; a.n = st.n - 1; ANDES_CORO_SPAWN(ctx, st, a); }
+            { FcTeamFib b{}; b.n = st.n - 2; ANDES_CORO_SPAWN(ctx, st, b); }
+            ANDES_CORO_JOIN(ctx, st);
+            {
+                auto lt = ctx.template get_light_tile_team<32>();
+                if (lt.shfl((uint32_t)st.join.result[0], 0) != (uint32_t)st.join.result[0] ||
+                    lt.shfl((uint32_t)st.join.result[1], 0) != (uint32_t)st.join.result[1]) atomicAdd(&fc_bad, 1ull);
+            }
+            ANDES_CORO_RETURN(ctx, st, st.join.result[0] + st.join.result[1]);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_coro_team_join() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_team_reset();
+    uint64_t* d_out; cudaMalloc(&d_out, 8); cudaMemset(d_out, 0, 8);
+    FcTeamFib root{}; root.n = 12;
+    coro_set_root_out(root, d_out);
+    auto f = flow(ex).frontier(FcCoroTeamFib{}, FcCap{1024}).block<32>().finalize();
+    f.submit(root);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    uint64_t got = 0; cudaMemcpy(&got, d_out, 8, cudaMemcpyDeviceToHost); cudaFree(d_out);
+    unsigned long long v[4]; fc_coro_read(v);
+    const auto bad = fc_read(fc_bad);
+    // fib(12) call tree: 465 nodes; the 232 internal ones run twice at most (resumed after the join).
+    printf("coro_team_join: fib(12)=%llu (expect 144) runs=%llu (<= 697) bad=%llu\n",
+           (unsigned long long)got, v[3], bad);
+    FcExecutor::free_on_device(ex);
+    return (got == 144 && v[3] >= 465 && v[3] <= 697 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// 4. block<32> race + await: 4 children race (child 2 wins at step 5, the
+//    rest see coro_lost(ctx, st) and abandon); 16 consumers AWAIT the winner.
+inline __device__ andes::coro_promise<uint32_t> fc_team_promise;
+static __global__ void fc_team_promise_reset() { fc_team_promise.value = 0; fc_team_promise.is_ready = 0; }
+struct FcTeamRace : andes::coro_state { uint32_t role, i; andes::coro_join<uint32_t, 4> join; };
+struct FcCoroTeamRace {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcTeamRace st) {
+        auto team = ctx.get_block_team();
+        const uint32_t lane = team.thread_rank();
+        ANDES_CORO_BEGIN(st);
+            if (st.role == 0) {                                      // parent
+                for (st.i = 0; st.i < 4; ++st.i) { FcTeamRace c{}; c.role = 1; ANDES_CORO_SPAWN_ANY(ctx, st, c); }
+                for (st.i = 0; st.i < 16; ++st.i) { FcTeamRace c{}; c.role = 2; if (lane == 0) ctx.spawn(c); }
+                ANDES_CORO_JOIN(ctx, st);
+                FC_TEAM_CHECK_UNIFORM(team, st.join.winner);
+                FC_TEAM_CHECK_UNIFORM(team, st.join.result[0]);
+                if (lane == 0) { fc_team_promise.set(st.join.winner * 1000 + st.join.result[0]); }
+            } else if (st.role == 1) {                               // racing child
+                for (st.i = 0; st.i < 50; ++st.i) {
+                    if (andes::coro_lost(ctx, st)) {
+                        if (lane == 0) atomicAdd(&fc_aux, 1ull);
+                        ANDES_CORO_ABANDON(ctx, st);
+                    }
+                    if (st.join.slot == 2 && st.i == 5) ANDES_CORO_RETURN(ctx, st, 77u);
+                    ANDES_CORO_YIELD(ctx, st);
+                }
+                ANDES_CORO_ABANDON(ctx, st);
+            } else {                                                 // consumer
+                ANDES_CORO_AWAIT(ctx, st, fc_team_promise.ready());
+                if (fc_team_promise.get() != 2077u) atomicAdd(&fc_bad, 1ull);
+                if (lane == 0) atomicAdd(&fc_count, 1ull);
+            }
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_coro_team_race_await() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_team_reset(); fc_team_promise_reset<<<1, 1>>>(); cudaDeviceSynchronize();
+    auto f = flow(ex).frontier(FcCoroTeamRace{}, FcCap{128}).block<32>().finalize();
+    f.submit(FcTeamRace{});
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    andes::coro_promise<uint32_t> p{};
+    cudaMemcpyFromSymbol(&p, fc_team_promise, sizeof(p));
+    const auto consumers = fc_read(fc_count), lost = fc_read(fc_aux), bad = fc_read(fc_bad);
+    printf("coro_team_race_await: promise=%u (expect 2077) consumers=%llu (expect 16) losers=%llu (<= 3) bad=%llu\n",
+           p.value, consumers, lost, bad);
+    FcExecutor::free_on_device(ex);
+    return (p.is_ready && p.value == 2077u && consumers == 16 && lost <= 3 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// 5. Light whole-block team: block<256> (= the executor block size), a sync +
+//    shared broadcast every slice, 32 entries x 6 runs.
+struct FcTeamLoop : andes::coro_state { uint32_t i, seed; };
+struct FcCoroFullBlock {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcTeamLoop st) {
+        auto team = ctx.template get_full_block_team<256>();
+        const uint32_t lane = team.thread_rank();
+        if (st.seed == 0xFFFFFFFFu) {
+            if (lane == 0) for (uint32_t w = 0; w < 32; ++w) { FcTeamLoop c{}; c.seed = w; ctx.spawn(c); }
+            ctx.kill_task();
+            return wrap();
+        }
+        if (lane == 0) atomicAdd(&fc_coro_slices, 1ull);
+        ANDES_CORO_BEGIN(st);
+            for (st.i = 0; st.i < 5; ++st.i) {
+                if (team.shfl(st.seed * 100 + st.i + (lane == 7 ? 0u : 1000000u), 7) != st.seed * 100 + st.i)
+                    atomicAdd(&fc_bad, 1ull);
+                team.sync();
+                ANDES_CORO_YIELD(ctx, st);
+            }
+            if (lane == 0) atomicAdd(&fc_coro_done, 1ull);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_coro_full_block_team() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_team_reset();
+    auto f = flow(ex).frontier(FcCoroFullBlock{}, FcCap{128}).block<256>().finalize();
+    FcTeamLoop seed{}; seed.seed = 0xFFFFFFFFu;
+    f.submit(seed);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    unsigned long long v[4]; fc_coro_read(v);
+    const auto bad = fc_read(fc_bad);
+    printf("coro_full_block_team: done=%llu (expect 32) runs=%llu (expect 192) bad=%llu\n", v[2], v[3], bad);
+    FcExecutor::free_on_device(ex);
+    return (v[2] == 32 && v[3] == 192 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// 6. A stop with checkpointing in a block<32> frontier: every entry is saved
+//    exactly once (YIELD_OR_SAVE mid-run, SAVE_IF_STOPPING in the drain round).
+struct FcCoroTeamCkpt {
+    andes::coro_checkpoint<FcTeamLoop>* ck;
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, FcTeamLoop st) {
+        auto team = ctx.get_block_team();
+        const uint32_t lane = team.thread_rank();
+        if (st.seed == 0xFFFFFFFFu) {
+            if (lane == 0) for (uint32_t w = 0; w < 64; ++w) { FcTeamLoop c{}; c.seed = w; ctx.spawn(c); }
+            ctx.kill_task();
+            return wrap();
+        }
+        ANDES_CORO_SAVE_IF_STOPPING(ctx, st, ck);
+        if (lane == 0 && atomicAdd(&fc_coro_slices, 1ull) + 1 == 300) ctx.request_stop();
+        ANDES_CORO_BEGIN(st);
+            for (st.i = 0; st.i < 1000000; ++st.i) {
+                fc_spin_ns(200);
+                ANDES_CORO_YIELD_OR_SAVE(ctx, st, ck);
+            }
+            if (lane == 0) atomicAdd(&fc_coro_done, 1ull);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_coro_team_checkpoint() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_team_reset();
+    auto* ck = andes::coro_checkpoint<FcTeamLoop>::create(4096);
+    auto src = stop_source::create();
+    auto f = flow(ex).frontier(FcCoroTeamCkpt{ck}, FcCap{128}).block<32>().finalize();
+    f.set_stop_token(src);
+    FcTeamLoop seed{}; seed.seed = 0xFFFFFFFFu;
+    f.submit(seed);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    uint32_t lost = 0;
+    const uint32_t saved = andes::coro_checkpoint<FcTeamLoop>::saved(ck, &lost);
+    std::vector<FcTeamLoop> h(saved);
+    andes::coro_checkpoint<FcTeamLoop> hc{};
+    cudaMemcpy(&hc, ck, sizeof(hc), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h.data(), hc.data, saved * sizeof(FcTeamLoop), cudaMemcpyDeviceToHost);
+    std::vector<int> seen(64, 0);
+    bool ok_ids = true;
+    for (auto& s : h) { if (s.seed < 64) ++seen[s.seed]; else ok_ids = false; }
+    for (int c : seen) if (c != 1) ok_ids = false;
+    unsigned long long v[4]; fc_coro_read(v);
+    printf("coro_team_checkpoint: saved=%u (expect 64, each entry once: %s) lost=%u done=%llu (expect 0)\n",
+           saved, ok_ids ? "yes" : "no", lost, v[2]);
+    andes::coro_checkpoint<FcTeamLoop>::destroy(ck);
+    src.destroy();
+    FcExecutor::free_on_device(ex);
+    return (saved == 64 && ok_ids && lost == 0 && v[2] == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// 7. recurse .block<32>(): FORK_AS into 4 branches, each YIELD_AS twice
+//    (cg tile<4> and light tile<8> work between), then rank 0 contributes 1.
+struct FcTeamRec : andes::coro_state { uint32_t step, root; };
+struct FcCoroTeamRec {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, FcTeamRec st) const {
+        const uint32_t lane = ctx.get_block_rank();
+        if (lane == 0) atomicAdd(&fc_coro_slices, 1ull);
+        ANDES_CORO_BEGIN(st);
+            ANDES_CORO_FORK_AS(ctx, st, 4, FcCoroTeamRec);
+            for (st.step = 0; st.step < 2; ++st.step) {
+                {
+                    auto tile = ctx.template get_tile_team<4>();
+                    uint32_t v = 1;
+                    for (uint32_t o = 2; o; o >>= 1) v += tile.shfl_down(v, o);
+                    if (tile.shfl(v, 0) != 4) atomicAdd(&fc_bad, 1ull);
+                    auto lt = ctx.template get_light_tile_team<8>();
+                    if (lt.shfl(lane, 0) != (lane / 8) * 8) atomicAdd(&fc_bad, 1ull);
+                }
+                ANDES_CORO_YIELD_AS(ctx, st, FcCoroTeamRec{}, st);
+            }
+            if (lane == 0) atomicAdd(&fc_coro_done, 1ull);
+        ANDES_CORO_END();
+        if (lane != 0) ctx.kill_task();
+        return wrap((uint64_t)1);
+    }
+};
+
+int test_fc_coro_team_recurse() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    fc_team_reset();
+    auto f = flow(ex).recurse(FcCoroTeamRec{}).block<32>().reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    auto h = f.submit(FcTeamRec{});
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const uint64_t total = h.get();
+    unsigned long long v[4]; fc_coro_read(v);
+    const auto bad = fc_read(fc_bad);
+    printf("coro_team_recurse: reduced=%llu (expect 4) done=%llu (expect 4) runs=%llu (expect 13) bad=%llu\n",
+           (unsigned long long)total, v[2], v[3], bad);
+    FcExecutor::free_on_device(ex);
+    return (total == 4 && v[2] == 4 && v[3] == 13 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}

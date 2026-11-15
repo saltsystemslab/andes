@@ -5253,7 +5253,11 @@ public:
                     } else {
                         using TPCleanT = std::remove_reference_t<TaskPathType>;
                         using FlowTaskCleanT = std::remove_reference_t<decltype(*this)>;
-                        typename TPCleanT::template RecurseContext<FlowTaskCleanT> rctx{ctx};
+                        using SelfT = typename ::andes::recurse_self_of<std::decay_t<decltype(holder)>>::type;
+                        typename TPCleanT::template RecurseContext<FlowTaskCleanT, SelfT> rctx = [&] {
+                            if constexpr (std::is_void_v<SelfT>) return typename TPCleanT::template RecurseContext<FlowTaskCleanT, SelfT>{ctx};
+                            else return typename TPCleanT::template RecurseContext<FlowTaskCleanT, SelfT>{ctx, &holder.lambda};
+                        }();
                         // Lever B: seed the saturation width from the recurse
                         // holder's compile-time value at the first (top-level)
                         // invocation; ctx.subtask propagates it to every child.
@@ -5286,7 +5290,9 @@ public:
                         // in and force the contribution (override kill_task).
                         if constexpr (_RRI_disp::has_reduce) {
                             if (rctx._did_fold) {
-                                r = andes::fold_into_result<typename _RRI_disp::R>(r, rctx._fold_acc);
+                                r = rctx.filter_passed   // a killed node contributes only its folded children
+                                  ? andes::fold_into_result<typename _RRI_disp::R>(r, rctx._fold_acc)
+                                  : andes::fold_acc_as_result<typename _RRI_disp::R>(r, rctx._fold_acc);
                                 rctx.filter_passed = true;
                             }
                         }

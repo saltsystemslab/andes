@@ -41,6 +41,11 @@ are not yet tagged in git, so the version headings below are not links.
   checkpointing (`YIELD_OR_SAVE` / `SAVE_IF_STOPPING`, `andes::coro_checkpoint`).
   In `.block<N>()` stages every macro is team-collective (one continuation per
   task, rank 0's state, broadcast decisions).
+- Coroutine macros work in `.recurse()` functors (re-enqueue via the running
+  functor); coroutine subtasks never fold under `.saturate()`.
+- Fix: under `.saturate()` folding, a node that called `kill_task()` no longer
+  contributes its own return value (only its folded children), matching the
+  unfolded result.
 - Frontier contexts gain `get_light_tile_team<N>()` and
   `get_full_block_team<N>()` (the latter for `.block<executor block size>()`).
 - `andes::deadline` device-clock deadline values.

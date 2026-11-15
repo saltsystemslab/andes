@@ -48,6 +48,13 @@ int test_fc_coro_team_race_await();
 int test_fc_coro_full_block_team();
 int test_fc_coro_team_checkpoint();
 int test_fc_coro_team_recurse();
+// The full macro set in recurse (with and without .saturate() folding).
+int test_fc_coro_recurse_fork();
+int test_fc_coro_recurse_join();
+int test_fc_coro_recurse_await_checkpoint();
+int test_fc_coro_recurse_team_join();
+// A folded recurse node that called kill_task() contributes only its children.
+int test_fc_fold_respects_kill();
 // andes::deadline device helper.
 int test_fc_deadline_helper();
 // andes::warp utilities.

@@ -139,6 +139,8 @@ Each yield saves the resume point, re-enqueues the task with `st` (nothing when 
 
 The same header also forks and joins: `ANDES_CORO_FORK` / `ANDES_CORO_FORK_EACH` (stateful fork; `ANDES_CORO_FORK_AS` in recurse), `ANDES_CORO_SPAWN` / `ANDES_CORO_SPAWN_ANY` + `ANDES_CORO_JOIN` + `ANDES_CORO_RETURN` (fork-join with results, and races with `andes::coro_lost`), `ANDES_CORO_AWAIT`, and `ANDES_CORO_YIELD_OR_SAVE` / `ANDES_CORO_SAVE_IF_STOPPING` with `andes::coro_checkpoint` for save-and-resume on a stop. `examples/coro_features.cu` demonstrates each one; the header comment lists them all.
 
+**Recurse.** Every macro also works in a `.recurse()` functor: re-enqueueing schedules the running functor again as a subtask, so the functor is never named. A suspended task contributes nothing downstream; the copy that finishes the body returns the value the reduce sees. Coroutine subtasks never fold under `.saturate()` (each fork / spawn / resume is a real task); for a plain divide-and-conquer reduction, recurse + reduce + `.saturate()` stays faster.
+
 **Teams (`.block<N>()`).** The N threads of a task run the coroutine together, and every macro is team-collective:
 
 - All N threads must reach each macro, as with a cooperative-groups `sync()`.

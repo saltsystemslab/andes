@@ -1324,3 +1324,268 @@ int test_fc_coro_team_recurse() {
     FcExecutor::free_on_device(ex);
     return (total == 4 && v[2] == 4 && v[3] == 13 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
 }
+
+// ---------------------------------------------------------------------------
+// The full coroutine macro set in recurse (re-enqueue = the running functor as
+// a subtask via ctx.respawn / ctx.yield_self), with and without .saturate()
+// folding (folded subtrees run the coroutine inline).
+// ---------------------------------------------------------------------------
+// 8-queens with plain YIELD, FORK_EACH and FORK; each solution contributes 1.
+struct FcRecQ : andes::coro_state { uint32_t row, cols, d1, d2; };
+struct FcCoroRecQueens {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, FcRecQ st) const {
+        ANDES_CORO_BEGIN(st);
+            ANDES_CORO_YIELD(ctx, st);                                  // resume once before searching
+            while (st.row < 8) {
+                if (st.row == 0) {
+                    ANDES_CORO_FORK(ctx, st, 8);                        // column = branch
+                } else {
+                    ANDES_CORO_FORK_EACH(ctx, st, ~(st.cols | st.d1 | st.d2) & 0xFFu);
+                }
+                {
+                    const uint32_t bit = 1u << st.branch;
+                    if ((st.cols | st.d1 | st.d2) & bit) { ctx.kill_task(); return wrap((uint64_t)0); }
+                    st.cols |= bit; st.d1 = (st.d1 | bit) << 1; st.d2 = (st.d2 | bit) >> 1; ++st.row;
+                }
+            }
+            return wrap((uint64_t)1);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap((uint64_t)0);
+    }
+};
+
+template <bool Sat>
+static uint64_t fc_run_rec_queens() {
+    auto* ex = fc_make_executor();
+    uint64_t total = 0;
+    if constexpr (Sat) {
+        auto f = flow(ex).recurse(FcCoroRecQueens{}).template saturate<64>().reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+        auto h = f.submit(FcRecQ{}); ex->launch_tasks(); cudaDeviceSynchronize(); total = h.get();
+    } else {
+        auto f = flow(ex).recurse(FcCoroRecQueens{}).reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+        auto h = f.submit(FcRecQ{}); ex->launch_tasks(); cudaDeviceSynchronize(); total = h.get();
+    }
+    FcExecutor::free_on_device(ex);
+    return total;
+}
+
+int test_fc_coro_recurse_fork() {
+    fc_ensure_allocator();
+    fc_team_reset();
+    const uint64_t a = fc_run_rec_queens<false>(), b = fc_run_rec_queens<true>();
+    printf("coro_recurse_fork: 8-queens=%llu, with saturate<64> fold=%llu (expect 92)\n",
+           (unsigned long long)a, (unsigned long long)b);
+    return (a == 92 && b == 92) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// fib(15) fork-join in recurse: SPAWN / JOIN / RETURN to the root out pointer;
+// the leaves also contribute 1 each to a downstream sum (fib(16) = 987 leaves).
+struct FcRecFib : andes::coro_state { uint32_t n; andes::coro_join<uint64_t, 2> join; };
+struct FcCoroRecFib {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, FcRecFib st) const {
+        ANDES_CORO_BEGIN(st);
+            if (st.n < 2) {
+                ::andes::coro_detail::deliver(ctx, st, (uint64_t)st.n);   // result to the parent ...
+                return wrap((uint64_t)1);                                // ... and 1 to the reduce
+            }
+            { FcRecFib a{}; a.n = st.n - 1; ANDES_CORO_SPAWN(ctx, st, a); }
+            { FcRecFib b{}; b.n = st.n - 2; ANDES_CORO_SPAWN(ctx, st, b); }
+            ANDES_CORO_JOIN(ctx, st);
+            ANDES_CORO_RETURN(ctx, st, st.join.result[0] + st.join.result[1]);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap((uint64_t)0);
+    }
+};
+
+template <bool Sat>
+static void fc_run_rec_fib(uint64_t& fib, uint64_t& leaves) {
+    auto* ex = fc_make_executor();
+    uint64_t* d_out; cudaMalloc(&d_out, 8); cudaMemset(d_out, 0, 8);
+    FcRecFib root{}; root.n = 15;
+    coro_set_root_out(root, d_out);
+    if constexpr (Sat) {
+        auto f = flow(ex).recurse(FcCoroRecFib{}).template saturate<32>().reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+        auto h = f.submit(root); ex->launch_tasks(); cudaDeviceSynchronize(); leaves = h.get();
+    } else {
+        auto f = flow(ex).recurse(FcCoroRecFib{}).reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+        auto h = f.submit(root); ex->launch_tasks(); cudaDeviceSynchronize(); leaves = h.get();
+    }
+    cudaMemcpy(&fib, d_out, 8, cudaMemcpyDeviceToHost); cudaFree(d_out);
+    FcExecutor::free_on_device(ex);
+}
+
+int test_fc_coro_recurse_join() {
+    fc_ensure_allocator();
+    fc_team_reset();
+    uint64_t f0 = 0, l0 = 0, f1 = 0, l1 = 0;
+    fc_run_rec_fib<false>(f0, l0);
+    fc_run_rec_fib<true>(f1, l1);
+    printf("coro_recurse_join: fib(15)=%llu leaves=%llu; saturate<32> fold: fib=%llu leaves=%llu (expect 610 / 987)\n",
+           (unsigned long long)f0, (unsigned long long)l0, (unsigned long long)f1, (unsigned long long)l1);
+    return (f0 == 610 && l0 == 987 && f1 == 610 && l1 == 987) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// AWAIT and checkpointing in recurse: 8 consumers await a producer's value;
+// then 64 chains are stopped mid-run and each is saved exactly once.
+inline __device__ andes::coro_promise<uint32_t> fc_rec_promise;
+static __global__ void fc_rec_promise_reset() { fc_rec_promise.value = 0; fc_rec_promise.is_ready = 0; }
+struct FcRecAw : andes::coro_state { uint32_t role, i; };
+struct FcCoroRecAwait {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, FcRecAw st) const {
+        ANDES_CORO_BEGIN(st);
+            if (st.role == 0) {                                          // root: 1 producer + 8 consumers
+                for (st.i = 0; st.i < 9; ++st.i) { FcRecAw c{}; c.role = st.i == 0 ? 1 : 2; ctx.subtask(FcCoroRecAwait{}, c); }
+                ctx.kill_task();
+                return wrap((uint64_t)0);
+            }
+            if (st.role == 1) {                                          // producer: 20 slices, then publish
+                for (st.i = 0; st.i < 20; ++st.i) ANDES_CORO_YIELD(ctx, st);
+                fc_rec_promise.set(4242u);
+                ctx.kill_task();
+                return wrap((uint64_t)0);
+            }
+            ANDES_CORO_AWAIT(ctx, st, fc_rec_promise.ready());
+            if (fc_rec_promise.get() != 4242u) atomicAdd(&fc_bad, 1ull);
+            return wrap((uint64_t)1);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap((uint64_t)0);
+    }
+};
+struct FcCoroRecCkpt {
+    andes::coro_checkpoint<FcRecAw>* ck;
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, FcRecAw st) const {
+        if (st.role == 0) {
+            for (uint32_t c = 0; c < 64; ++c) { FcRecAw w{}; w.role = 1; w.i = c; ctx.subtask(*this, w); }
+            ctx.kill_task();
+            return wrap((uint64_t)0);
+        }
+        ANDES_CORO_SAVE_IF_STOPPING(ctx, st, ck);
+        if (atomicAdd(&fc_coro_slices, 1ull) + 1 == 300) ctx.request_stop();
+        ANDES_CORO_BEGIN(st);
+            for (;;) {
+                fc_spin_ns(200);
+                ANDES_CORO_YIELD_OR_SAVE(ctx, st, ck);
+            }
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap((uint64_t)0);
+    }
+};
+
+int test_fc_coro_recurse_await_checkpoint() {
+    fc_ensure_allocator();
+    fc_team_reset(); fc_rec_promise_reset<<<1, 1>>>(); cudaDeviceSynchronize();
+    uint64_t consumers = 0;
+    {
+        auto* ex = fc_make_executor();
+        auto f = flow(ex).recurse(FcCoroRecAwait{}).reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+        auto h = f.submit(FcRecAw{}); ex->launch_tasks(); cudaDeviceSynchronize(); consumers = h.get();
+        FcExecutor::free_on_device(ex);
+    }
+    auto* ck = andes::coro_checkpoint<FcRecAw>::create(4096);
+    uint32_t saved = 0, lost = 0; bool once = true;
+    {
+        auto* ex = fc_make_executor();
+        auto src = stop_source::create();
+        auto f = flow(ex).recurse(FcCoroRecCkpt{ck}).reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+        f.set_stop_token(src);
+        auto h = f.submit(FcRecAw{}); ex->launch_tasks(); cudaDeviceSynchronize(); (void)h;
+        saved = andes::coro_checkpoint<FcRecAw>::saved(ck, &lost);
+        andes::coro_checkpoint<FcRecAw> hc{};
+        cudaMemcpy(&hc, ck, sizeof(hc), cudaMemcpyDeviceToHost);
+        std::vector<FcRecAw> hs(saved);
+        cudaMemcpy(hs.data(), hc.data, saved * sizeof(FcRecAw), cudaMemcpyDeviceToHost);
+        std::vector<int> seen(64, 0);
+        for (auto& s : hs) { if (s.i < 64) ++seen[s.i]; else once = false; }
+        for (int c : seen) if (c != 1) once = false;
+        src.destroy();
+        FcExecutor::free_on_device(ex);
+    }
+    andes::coro_checkpoint<FcRecAw>::destroy(ck);
+    const auto bad = fc_read(fc_bad);
+    printf("coro_recurse_await_checkpoint: consumers=%llu (expect 8) saved=%u (expect 64, each once: %s) lost=%u bad=%llu\n",
+           (unsigned long long)consumers, saved, once ? "yes" : "no", lost, bad);
+    return (consumers == 8 && saved == 64 && once && lost == 0 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// block<32> recurse fork-join: fib(10) via SPAWN / JOIN / RETURN with team work.
+struct FcCoroRecTeamFib {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, FcRecFib st) const {
+        auto team = ctx.get_block_team();
+        const uint32_t lane = team.thread_rank();
+        ANDES_CORO_BEGIN(st);
+            if (st.n < 2) {
+                uint32_t v = (lane < st.n) ? 1u : 0u;
+                for (uint32_t o = 16; o; o >>= 1) v += team.shfl_down(v, o);
+                ANDES_CORO_RETURN(ctx, st, (uint64_t)team.shfl(v, 0));
+            }
+            { FcRecFib a{}; a.n = st.n - 1; ANDES_CORO_SPAWN(ctx, st, a); }
+            { FcRecFib b{}; b.n = st.n - 2; ANDES_CORO_SPAWN(ctx, st, b); }
+            ANDES_CORO_JOIN(ctx, st);
+            FC_TEAM_CHECK_UNIFORM(team, st.join.result[0]);
+            ANDES_CORO_RETURN(ctx, st, st.join.result[0] + st.join.result[1]);
+        ANDES_CORO_END();
+        ctx.kill_task();
+        return wrap((uint64_t)0);
+    }
+};
+
+int test_fc_coro_recurse_team_join() {
+    fc_ensure_allocator();
+    fc_team_reset();
+    auto* ex = fc_make_executor();
+    uint64_t* d_out; cudaMalloc(&d_out, 8); cudaMemset(d_out, 0, 8);
+    FcRecFib root{}; root.n = 10;
+    coro_set_root_out(root, d_out);
+    auto f = flow(ex).recurse(FcCoroRecTeamFib{}).block<32>().reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    auto h = f.submit(root); ex->launch_tasks(); cudaDeviceSynchronize();
+    const uint64_t contrib = h.get();
+    uint64_t got = 0; cudaMemcpy(&got, d_out, 8, cudaMemcpyDeviceToHost); cudaFree(d_out);
+    const auto bad = fc_read(fc_bad);
+    printf("coro_recurse_team_join: fib(10)=%llu (expect 55) reduce=%llu (expect 0) bad=%llu\n",
+           (unsigned long long)got, (unsigned long long)contrib, bad);
+    FcExecutor::free_on_device(ex);
+    return (got == 55 && contrib == 0 && bad == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// Folding respects kill_task: internal nodes spawn their children and kill
+// themselves (returning 0), leaves return 100 + depth. min over the tree must
+// be a leaf value with and without a fold.
+struct FcKillTree {
+    template <typename Ctx>
+    __device__ CudaTuple<uint64_t> operator()(Ctx& ctx, uint32_t depth) const {
+        if (depth == 10) return wrap((uint64_t)(100 + depth));
+        ctx.subtask(FcKillTree{}, depth + 1);
+        ctx.subtask(FcKillTree{}, depth + 1);
+        ctx.kill_task();
+        return wrap((uint64_t)0);
+    }
+};
+
+int test_fc_fold_respects_kill() {
+    fc_ensure_allocator();
+    uint64_t a = 0, b = 0;
+    {
+        auto* ex = fc_make_executor();
+        auto f = flow(ex).recurse(FcKillTree{}).reduce(andes::min_reducer<uint64_t>()).finalize_with_result();
+        auto h = f.submit(0u); ex->launch_tasks(); cudaDeviceSynchronize(); a = h.get();
+        FcExecutor::free_on_device(ex);
+    }
+    {
+        auto* ex = fc_make_executor();
+        auto f = flow(ex).recurse(FcKillTree{}).template saturate<16>().reduce(andes::min_reducer<uint64_t>()).finalize_with_result();
+        auto h = f.submit(0u); ex->launch_tasks(); cudaDeviceSynchronize(); b = h.get();
+        FcExecutor::free_on_device(ex);
+    }
+    printf("fold_respects_kill: min=%llu, with saturate<16> fold=%llu (expect 110)\n",
+           (unsigned long long)a, (unsigned long long)b);
+    return (a == 110 && b == 110) ? TEST_SUCCESS : TEST_FAILURE;
+}

@@ -122,12 +122,27 @@ __host__ inline unsigned long long heartbeat_splits(bool reset = true) {
 // round can end, and the remaining subtrees run in parallel next round.
 // The promoter pointer exists only in the promoting form, so the plain fold's
 // per-frame context is exactly {acc}.
+// The running recurse functor, so a coroutine body can re-enqueue itself
+// without naming its own type (utils/coro.cuh): held by RecurseContext.
+// Empty when Self is void.
+template<typename Self> struct recurse_self_slot { const Self* coro_self_ = nullptr; };
+template<> struct recurse_self_slot<void> {};
+
+// The functor a recurse holder invokes (void when it has no `lambda`).
+template<typename Holder, typename = void> struct recurse_self_of { using type = void; };
+template<typename Holder>
+struct recurse_self_of<Holder, std::void_t<decltype(std::declval<Holder&>().lambda)>> {
+    using type = std::decay_t<decltype(std::declval<Holder&>().lambda)>;
+};
+
+
 template<typename P> struct FoldPromoterSlot { P* promoter = nullptr; };
 template<> struct FoldPromoterSlot<void> {};
 
 template<typename E, typename Reducer, typename Promoter = void>
 struct SerialFoldCtx : FoldPromoterSlot<Promoter> {
     E acc;
+    bool killed_ = false;     // the body called kill_task(): its own value is not contributed
     __device__ SerialFoldCtx() : acc(fold_identity<Reducer, E>()) {}
     __device__ explicit SerialFoldCtx(Promoter* p) : acc(fold_identity<Reducer, E>()) { this->promoter = p; }
 
@@ -146,7 +161,9 @@ struct SerialFoldCtx : FoldPromoterSlot<Promoter> {
         subtask(func, args...);
     }
 
-    __device__ void kill_task() {}
+    // As in a real recurse task, a killed node contributes nothing itself (its
+    // folded children still do).
+    __device__ void kill_task() { killed_ = true; }
 
     // Stop-scope surface, so bodies that poll / yield also compile under a fold.
     // A folded subtree runs inline on one thread; it is not interrupted (the
@@ -182,6 +199,7 @@ struct SerialFoldCtx : FoldPromoterSlot<Promoter> {
 template<typename E, typename Reducer, typename SCtx, typename R>
 __device__ E serial_finish(const SCtx& sctx, const R& r) {
     using RT = std::decay_t<R>;
+    if (sctx.killed_) return sctx.acc;
     if constexpr (is_cuda_tuple<RT>::value) {
         if constexpr (RT::size() > 0)
             return fold_combine<Reducer, E>(sctx.acc, static_cast<E>(r.template get<0>()));
@@ -212,6 +230,22 @@ __device__ E serial_eval_promoting(Promoter* promoter, F func, Args... args) {
 // either a bare scalar (e.g. `uint64_t`) or a CudaTuple (e.g. `wrap(int)`);
 // both are handled. A multi-element or empty tuple has no single scalar slot to
 // fold into, so it is left untouched (such a shape never reduces meaningfully).
+// The folded subtree value alone, as the body's result type (a killed node that
+// folded: its children contribute, the node itself does not).
+template<typename Reducer, typename E, typename R>
+__device__ R fold_acc_as_result(const R& r, E acc) {
+    if constexpr (is_cuda_tuple<R>::value) {
+        if constexpr (R::size() == 1) {
+            using T0 = std::decay_t<decltype(r.template get<0>())>;
+            return wrap(static_cast<T0>(acc));
+        } else {
+            return r;
+        }
+    } else {
+        return static_cast<R>(acc);
+    }
+}
+
 template<typename Reducer, typename E, typename R>
 __device__ R fold_into_result(R r, E acc) {
     if constexpr (is_cuda_tuple<R>::value) {

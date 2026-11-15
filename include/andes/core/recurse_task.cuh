@@ -63,7 +63,7 @@ struct RecurseTask : GpuTaskBase {
         // call `ctx.subtask(...)`. Outside recurse the bare
         // TaskPathContext doesn't expose subtask, so user code that
         // misplaces a subtask call fails to compile.
-        auto ctx = task_path_ptr->make_recurse_context(this, allocator, round, tid, block_id);
+        auto ctx = task_path_ptr->make_recurse_context(this, &func, allocator, round, tid, block_id);
         // Recurse bodies start with fresh subtask state: per-tid count is 0;
         // chain is lazily allocated by the first ctx.subtask call. The
         // det_subtask_count/chain values copied by make_context (from the
@@ -94,7 +94,9 @@ struct RecurseTask : GpuTaskBase {
         // nodes are untouched — their children contribute independently.
         if constexpr (_RRI_run::has_reduce) {
             if (ctx._did_fold) {
-                result = andes::fold_into_result<typename _RRI_run::R>(result, ctx._fold_acc);
+                result = ctx.filter_passed   // a killed node contributes only its folded children
+                       ? andes::fold_into_result<typename _RRI_run::R>(result, ctx._fold_acc)
+                       : andes::fold_acc_as_result<typename _RRI_run::R>(result, ctx._fold_acc);
                 ctx.filter_passed = true;
             }
         }

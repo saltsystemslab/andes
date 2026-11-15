@@ -26,6 +26,11 @@ TEST(FlowControl, CoroTeamRaceAwait) { EXPECT_EQ(test_fc_coro_team_race_await(),
 TEST(FlowControl, CoroFullBlockTeam) { EXPECT_EQ(test_fc_coro_full_block_team(), TEST_SUCCESS); }
 TEST(FlowControl, CoroTeamCheckpoint) { EXPECT_EQ(test_fc_coro_team_checkpoint(), TEST_SUCCESS); }
 TEST(FlowControl, CoroTeamRecurse) { EXPECT_EQ(test_fc_coro_team_recurse(), TEST_SUCCESS); }
+TEST(FlowControl, CoroRecurseFork) { EXPECT_EQ(test_fc_coro_recurse_fork(), TEST_SUCCESS); }
+TEST(FlowControl, CoroRecurseJoin) { EXPECT_EQ(test_fc_coro_recurse_join(), TEST_SUCCESS); }
+TEST(FlowControl, CoroRecurseAwaitCheckpoint) { EXPECT_EQ(test_fc_coro_recurse_await_checkpoint(), TEST_SUCCESS); }
+TEST(FlowControl, CoroRecurseTeamJoin) { EXPECT_EQ(test_fc_coro_recurse_team_join(), TEST_SUCCESS); }
+TEST(FlowControl, FoldRespectsKill) { EXPECT_EQ(test_fc_fold_respects_kill(), TEST_SUCCESS); }
 TEST(FlowControl, DeadlineHelper)             { EXPECT_EQ(test_fc_deadline_helper(), TEST_SUCCESS); }
 TEST(FlowControl, WarpUtils)                  { EXPECT_EQ(test_fc_warp_utils(), TEST_SUCCESS); }
 TEST(FlowControl, OwnedSpan)                 { EXPECT_EQ(test_fc_owned_span(), TEST_SUCCESS); }

@@ -23,6 +23,7 @@
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/dims.cuh>
 #include <andes/core/serial_fold.cuh>   // SerialFoldCtx / serial_eval (Lever B recurse fold)
+#include <andes/utils/coro.cuh>          // coro_state (coroutine subtasks never fold)
 #include <cooperative_groups.h>
 #include <andes/utils/dims.cuh>
 #include <stdexcept>
@@ -858,7 +859,11 @@ public:
                 // for non-recurse->reduce flows) and at runtime by
                 // recurse_saturate!=0 (a flow without .saturate<W>() never folds
                 // — byte-identical path).
-                if constexpr (AllowFold && _RRI::has_reduce && block_size == 1) {
+                // A coroutine (a state derived from andes::coro_state) never folds: its
+                // suspensions, forks and join frames re-enqueue it as real tasks,
+                // and inline nesting of those frames would overflow the device stack.
+                if constexpr (AllowFold && _RRI::has_reduce && block_size == 1 &&
+                              !(std::is_base_of_v<andes::coro_state, std::decay_t<SubArgs>> || ...)) {
                     // recurse_saturate: 0xFFFFFFFF = .saturate() auto (fold on the
                     // executor's runtime knee latch); 0 = off (no coarsening);
                     // else = manual .saturate<W>() (fold at a fixed frontier width).
@@ -1102,10 +1107,23 @@ public:
     // That gives a COMPILE-TIME error on `ctx.subtask(...)` calls from
     // any non-recurse operator (the method literally doesn't exist on
     // TaskPathContext).
-    template<typename FlowTaskType>
-    struct RecurseContext : TaskPathContext<FlowTaskType> {
+    template<typename FlowTaskType, typename Self = void>
+    struct RecurseContext : TaskPathContext<FlowTaskType>, recurse_self_slot<Self> {
         using base = TaskPathContext<FlowTaskType>;
         using base::base;
+
+        __device__ RecurseContext(const base& b, const Self* self) : base(b) {
+            this->in_recurse = true;
+            this->coro_self_ = self;
+        }
+
+        // Coroutine hooks (utils/coro.cuh): re-enqueue the running functor with
+        // new state as a real subtask (coroutines never fold); yield_self is
+        // ctx.yield(self, state...).
+        template<typename... A, typename S = Self, std::enable_if_t<!std::is_void_v<S>, int> = 0>
+        __device__ void respawn(A... a) { this->template subtask_impl</*AllowFold=*/false>(*this->coro_self_, a...); }
+        template<typename... A, typename S = Self, std::enable_if_t<!std::is_void_v<S>, int> = 0>
+        __device__ bool yield_self(A... a) { return this->yield(*this->coro_self_, a...); }
 
         // Slice-copy from a base TaskPathContext. Used by the framework
         // to lift a regular ctx into a recurse-flavoured one for the
@@ -1131,6 +1149,11 @@ public:
     __device__ auto make_recurse_context(FlowTaskType* task, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) {
         auto base = make_context(task, allocator, round, tid, block_id);
         return RecurseContext<FlowTaskType>{base};
+    }
+    template<typename FlowTaskType, typename Self>
+    __device__ auto make_recurse_context(FlowTaskType* task, const Self* self, smem_allocator allocator, uint32_t round, uint64_t tid, uint32_t block_id = 0) {
+        auto base = make_context(task, allocator, round, tid, block_id);
+        return RecurseContext<FlowTaskType, Self>{base, self};
     }
 
 private:

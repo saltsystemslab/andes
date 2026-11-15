@@ -27,7 +27,8 @@
  *       }
  *   };
  *
- * Suspension points (frontier entries whose only argument is the state):
+ * Suspension points (a frontier entry or recurse functor whose only argument is
+ * the state; in recurse the macros re-enqueue the running functor as a subtask):
  *   ANDES_CORO_YIELD(ctx, st)            continue in a later round
  *   ANDES_CORO_FORK(ctx, st, k)          k copies continue here, st.branch = 0..k-1
  *   ANDES_CORO_FORK_EACH(ctx, st, mask)  one copy per set bit, st.branch = the bit index
@@ -41,7 +42,13 @@
  *   ANDES_CORO_SAVE_IF_STOPPING(ctx, st, ck)  at entry: save st to ck and end if stopping
  * General forms: ANDES_CORO_YIELD_AS(ctx, st, args...) = ctx.yield(args...) (any
  * frontier entry, or recurse with (Functor{}, st)), ANDES_CORO_FORK_AS(ctx, st,
- * k, Functor) for recurse.
+ * k, Functor) (recurse, forking into another functor).
+ *
+ * In recurse, a suspension kills the task, so the suspended copy contributes
+ * nothing downstream; the task that finishes the body returns the value the
+ * downstream stage (e.g. a reduce) sees. Coroutine subtasks never fold under
+ * .saturate() (each fork / spawn / resume is a real task); for a plain
+ * divide-and-conquer reduction, recurse + reduce + .saturate() stays faster.
  *
  * Rules (enforced by the compiler where it can):
  *   - Everything used after a suspension must live in the state struct; locals
@@ -189,8 +196,19 @@ struct frame {
 };
 constexpr unsigned int F_PARENT = 1u, F_WON = 2u;
 
+// Re-enqueue this coroutine with state s: a new frontier entry, or (recurse)
+// the running functor as a subtask via ctx.respawn.
 template <typename Ctx, typename State>
-__device__ inline void enqueue(Ctx& ctx, const State& s) { ctx.spawn(s); }
+__device__ inline void enqueue(Ctx& ctx, const State& s) {
+    if constexpr (requires { ctx.respawn(s); }) ctx.respawn(s);
+    else ctx.spawn(s);
+}
+// Yield with state s: ctx.yield(s) (frontier) or ctx.yield_self(s) (recurse).
+template <typename Ctx, typename State>
+__device__ inline bool yield_state(Ctx& ctx, const State& s) {
+    if constexpr (requires { ctx.yield_self(s); }) return ctx.yield_self(s);
+    else return ctx.yield(s);
+}
 
 template <typename State>
 __device__ inline void arrive_and_maybe_free(frame<State>* f) {
@@ -369,8 +387,13 @@ __device__ __forceinline__ bool team_bool(const Ctx& ctx, bool b) {
 
 // Team-collective wrappers behind the macros.
 template <typename Ctx, typename... A>
-__device__ __forceinline__ void yield(Ctx& ctx, A... a) {
+__device__ __forceinline__ void yield(Ctx& ctx, A... a) {       // explicit form: ctx.yield(a...)
     if (leader(ctx)) ctx.yield(a...);
+    else ctx.kill_task();
+}
+template <typename Ctx, typename State>
+__device__ __forceinline__ void yield_st(Ctx& ctx, const State& st) {
+    if (leader(ctx)) yield_state(ctx, st);
     else ctx.kill_task();
 }
 template <typename Ctx, typename State>
@@ -400,7 +423,7 @@ __device__ __forceinline__ void give_up(Ctx& ctx, const State& st) {
 }
 template <typename Ctx, typename State, typename Ck>
 __device__ __forceinline__ void yield_or_save(Ctx& ctx, const State& st, Ck* ck) {
-    if (leader(ctx)) { if (!ctx.yield(st)) ck->push(st); }
+    if (leader(ctx)) { if (!yield_state(ctx, st)) ck->push(st); }
     else ctx.kill_task();
 }
 template <typename Ctx, typename State, typename Ck>
@@ -436,7 +459,13 @@ __device__ inline bool coro_lost(const Ctx& ctx, const State& st) {
 #define ANDES_CORO_END() }
 
 /// Yield: continue on the next line in a later round.
-#define ANDES_CORO_YIELD(ctx, st) ANDES_CORO_YIELD_AS(ctx, st, st)
+#define ANDES_CORO_YIELD(ctx, st)                                                \
+    do {                                                                         \
+        (st).pc = __LINE__;                                                      \
+        ::andes::coro_detail::yield_st(ctx, st);                                 \
+        return {};                                                               \
+        case __LINE__:;                                                          \
+    } while (0)
 #define ANDES_CORO_YIELD_AS(ctx, st, ...)                                        \
     do {                                                                         \
         (st).pc = __LINE__;                                                      \
@@ -455,7 +484,7 @@ __device__ inline bool coro_lost(const Ctx& ctx, const State& st) {
             const uint32_t andes_fork_k_ = (uint32_t)(k);                        \
             for (uint32_t andes_b_ = 0; andes_b_ < andes_fork_k_; ++andes_b_) {   \
                 (st).branch = andes_b_;                                          \
-                (ctx).spawn(st);                                                 \
+                ::andes::coro_detail::enqueue(ctx, st);                          \
             }                                                                    \
         }                                                                        \
         (ctx).kill_task();                                                       \
@@ -473,7 +502,7 @@ __device__ inline bool coro_lost(const Ctx& ctx, const State& st) {
             while (andes_m_) {                                                   \
                 (st).branch = (uint32_t)(__ffs(andes_m_) - 1);                   \
                 andes_m_ &= andes_m_ - 1u;                                       \
-                (ctx).spawn(st);                                                 \
+                ::andes::coro_detail::enqueue(ctx, st);                          \
             }                                                                    \
         }                                                                        \
         (ctx).kill_task();                                                       \
@@ -531,7 +560,7 @@ __device__ inline bool coro_lost(const Ctx& ctx, const State& st) {
         (st).pc = __LINE__;                                                      \
         case __LINE__:                                                           \
         if (!::andes::coro_detail::team_bool(ctx, (cond))) {                    \
-            ::andes::coro_detail::yield(ctx, st);                                \
+            ::andes::coro_detail::yield_st(ctx, st);                             \
             return {};                                                           \
         }                                                                        \
     } while (0)

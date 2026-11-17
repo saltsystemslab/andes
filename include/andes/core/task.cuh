@@ -3863,6 +3863,19 @@ struct FlowTask : public GpuTaskBase {
     static constexpr bool has_sort_close = chain_is_sort_close<HolderChainType>();
     // [T|F]* REDUCE_BY_KEY [T|F]* CLOSE group -> produce + clear + insert + compact kernels.
     static constexpr bool has_rbk_close = chain_is_rbk_close<HolderChainType>();
+    // .scan() / .sort() / .reduce_by_key() exist only as whole-group kernels over
+    // the logical tasks of the enclosing for_each. A group that holds one of them
+    // but is not in the [T|F]* OP [T|F]* CLOSE form (e.g. every holder split into
+    // its own group by -DANDES_FUSION=0) has no implementation; it used to fail
+    // deep in the generic path (tuple_to_argpack). Say so up front instead.
+    static constexpr bool has_group_primitive = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        return ((HolderChainType::template holder_at<Is>::operation == operator_type::SCAN ||
+                 HolderChainType::template holder_at<Is>::operation == operator_type::SORT ||
+                 HolderChainType::template holder_at<Is>::operation == operator_type::REDUCE_BY_KEY) || ...);
+    }(std::make_index_sequence<HolderChainType::num_holders>{});
+    static_assert(!has_group_primitive || has_scan_close || has_sort_close || has_rbk_close,
+        ".scan() / .sort() / .reduce_by_key() must form one fused group with the stages up to its .close() "
+        "(block size 1). They are not available under -DANDES_FUSION=0.");
     // The next group is the flow's last and holds only CLOSE_PASSTHROUGH (it just
     // frees the close metadata), and no SUBFLOW / DEVICE_SUBFLOW is in the path.
     static constexpr bool next_is_terminal_passthrough = [] {

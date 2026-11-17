@@ -716,6 +716,22 @@ struct ComputeIntermediateResultImpl<Context, operator_type::AGGREGATE_BY_KEY, H
     using type = CudaTuple<table_type*>;
 };
 
+// Whole-group primitives (scan / sort / reduce_by_key): same output types as
+// ComputeHolderOutput (flow_types.cuh). Without these the trace failed with an
+// incomplete type for any flow in which one of them follows another group.
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SCAN, Holder, Args...> {
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
+};
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SORT, Holder, Args...> {
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
+};
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::REDUCE_BY_KEY, Holder, Args...> {
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
+};
+
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResult {
     using type = typename ComputeIntermediateResultImpl<Context, Holder::operation, Holder, Args...>::type;

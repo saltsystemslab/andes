@@ -184,6 +184,79 @@ static int count_mismatches_f32(const char* name, const std::vector<float>& got,
 // Scan
 // ============================================================================
 
+// Scan / sort after a preceding group in the same flow (regression: the flow's
+// type trace had no SCAN / SORT case, so these failed to compile).
+struct SpawnFixed {
+    uint64_t n;
+    template <class C> __device__ DIMS<1> operator()(C&) const { return DIMS<1>((uint32_t)n); }
+};
+struct PrepPlusOne {
+    const uint32_t* in; uint32_t* tmp;
+    template <class C> __device__ CudaTuple<> operator()(C& c) const { tmp[c.get_task_id()] = in[c.get_task_id()] + 1u; return wrap(); }
+};
+struct LoadTmp {
+    const uint32_t* tmp;
+    template <class C> __device__ CudaTuple<uint32_t> operator()(C& c) const { return wrap(tmp[c.get_task_id()]); }
+};
+
+extern "C" int test_scan_after_group_u32(uint64_t n) {
+    TestExecutor* e = scan_sort_executor();
+    if (!e) return -1;
+    std::vector<uint32_t> h_in(n), h_out;
+    for (uint64_t i = 0; i < n; ++i) h_in[i] = hash32(i, 29) & 0xffu;
+    uint32_t *d_in = nullptr, *d_out = nullptr, *d_tmp = nullptr;
+    if (copy_in(&d_in, &d_out, h_in, n, 0xff)) return -1;
+    SS_CK(cudaMalloc(&d_tmp, n * sizeof(uint32_t)));
+
+    auto f = flow(e)
+                 .for_each(SpawnFixed{n})
+                 .transform(PrepPlusOne{d_in, d_tmp})
+                 .close()
+                 .for_each(SpawnFixed{n})
+                 .transform(LoadTmp{d_tmp})
+                 .scan(andes::sum_reducer<uint32_t>())
+                 .transform(WriteExcl<uint32_t>{d_out})
+                 .close()
+                 .finalize();
+    f.submit();
+    if (run_and_copy_out(e, d_in, d_out, h_out, n)) return -1;
+    SS_CK(cudaFree(d_tmp));
+
+    std::vector<uint32_t> want(n);
+    uint32_t acc = 0;
+    for (uint64_t i = 0; i < n; ++i) { want[i] = acc; acc += h_in[i] + 1u; }
+    return count_mismatches("scan_after_group_u32", h_out, want, n);
+}
+
+extern "C" int test_sort_after_group_u32(uint64_t n) {
+    TestExecutor* e = scan_sort_executor();
+    if (!e) return -1;
+    std::vector<uint32_t> h_in(n), h_out;
+    for (uint64_t i = 0; i < n; ++i) h_in[i] = hash32(i, 31);
+    uint32_t *d_in = nullptr, *d_out = nullptr, *d_tmp = nullptr;
+    if (copy_in(&d_in, &d_out, h_in, n, 0xff)) return -1;
+    SS_CK(cudaMalloc(&d_tmp, n * sizeof(uint32_t)));
+
+    auto f = flow(e)
+                 .for_each(SpawnFixed{n})
+                 .transform(PrepPlusOne{d_in, d_tmp})
+                 .close()
+                 .for_each(SpawnFixed{n})
+                 .transform(LoadTmp{d_tmp})
+                 .sort()
+                 .transform(WriteSorted<uint32_t>{d_out})
+                 .close()
+                 .finalize();
+    f.submit();
+    if (run_and_copy_out(e, d_in, d_out, h_out, n)) return -1;
+    SS_CK(cudaFree(d_tmp));
+
+    std::vector<uint32_t> want(n);
+    for (uint64_t i = 0; i < n; ++i) want[i] = h_in[i] + 1u;
+    std::sort(want.begin(), want.end());
+    return count_mismatches("sort_after_group_u32", h_out, want, n);
+}
+
 extern "C" int test_scan_sum_u32(uint64_t n) {
     TestExecutor* e = scan_sort_executor();
     if (!e) return -1;
@@ -386,3 +459,84 @@ extern "C" int test_sort_filtered_u32(uint64_t n) {
     std::copy(kept.begin(), kept.end(), want.begin());
     return count_mismatches("sort_filtered_u32", h_out, want, n);
 }
+
+// ---- reduce_by_key -----------------------------------------------------
+// keys[i] = (mode 2 && i % 5 == 0) ? 0xFFFFFFFF (the table's empty sentinel bits)
+//           : hash & ((1 << kbits) - 1);  value = (hash >> 24) & 7.
+struct RbkLoad {
+    const uint32_t* keys; const uint32_t* vals;
+    template <class C> __device__ CudaTuple<uint32_t, uint32_t> operator()(C& c) const {
+        const uint64_t i = c.get_task_id();
+        return wrap(keys[i], vals[i]);
+    }
+};
+struct RbkKeepEven {
+    template <class C> __device__ bool operator()(C&, uint32_t k, uint32_t) const { return (k & 1u) == 0u; }
+};
+struct RbkWrite {
+    uint32_t* ok; uint32_t* ov;
+    template <class C> __device__ CudaTuple<> operator()(C& c, uint32_t k, uint32_t v) const {
+        ok[c.get_task_id()] = k; ov[c.get_task_id()] = v;
+        return wrap();
+    }
+};
+
+static int rbk_check(const char* name, const std::vector<uint32_t>& hk, const std::vector<uint32_t>& hv, bool keep_even,
+                     uint32_t* d_ok, uint32_t* d_ov, uint64_t cap) {
+    std::vector<std::pair<uint32_t, uint32_t>> want;
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> kv;
+        kv.reserve(hk.size());
+        for (size_t i = 0; i < hk.size(); ++i) if (!keep_even || (hk[i] & 1u) == 0u) kv.push_back({hk[i], hv[i]});
+        std::sort(kv.begin(), kv.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        for (auto& p : kv) { if (!want.empty() && want.back().first == p.first) want.back().second += p.second; else want.push_back(p); }
+    }
+    if (want.size() > cap) return -1;
+    std::vector<uint32_t> ok(want.size()), ov(want.size());
+    if (!want.empty()) {
+        SS_CK(cudaMemcpy(ok.data(), d_ok, want.size() * 4, cudaMemcpyDeviceToHost));
+        SS_CK(cudaMemcpy(ov.data(), d_ov, want.size() * 4, cudaMemcpyDeviceToHost));
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> got(want.size());
+    for (size_t i = 0; i < want.size(); ++i) got[i] = {ok[i], ov[i]};
+    std::sort(got.begin(), got.end());
+    int bad = 0;
+    for (size_t i = 0; i < want.size(); ++i) bad += got[i] != want[i];
+    if (bad) fprintf(stderr, "%s: %d of %zu distinct keys wrong\n", name, bad, want.size());
+    return bad;
+}
+
+static int run_rbk(const char* name, uint64_t n, uint32_t kbits, int mode, bool keep_even) {
+    TestExecutor* e = scan_sort_executor();
+    if (!e) return -1;
+    const uint32_t mask = kbits >= 32 ? 0xFFFFFFFFu : ((1u << kbits) - 1u);
+    std::vector<uint32_t> hk(n), hv(n);
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint32_t h = hash32(i, 41);
+        hk[i] = (mode == 2 && i % 5 == 0) ? 0xFFFFFFFFu : (h & mask);
+        hv[i] = (h >> 24) & 7u;
+    }
+    const uint64_t cap = n ? n : 1;
+    uint32_t *d_k = nullptr, *d_v = nullptr, *d_ok = nullptr, *d_ov = nullptr;
+    SS_CK(cudaMalloc(&d_k, cap * 4)); SS_CK(cudaMalloc(&d_v, cap * 4));
+    SS_CK(cudaMalloc(&d_ok, cap * 4)); SS_CK(cudaMalloc(&d_ov, cap * 4));
+    if (n) { SS_CK(cudaMemcpy(d_k, hk.data(), n * 4, cudaMemcpyHostToDevice)); SS_CK(cudaMemcpy(d_v, hv.data(), n * 4, cudaMemcpyHostToDevice)); }
+    if (keep_even) {
+        auto f = flow(e).for_each(SpawnFixed{n}).transform(RbkLoad{d_k, d_v}).filter(RbkKeepEven{})
+                     .reduce_by_key(andes::sum_reducer<uint32_t>()).transform(RbkWrite{d_ok, d_ov}).close().finalize();
+        f.submit(); e->launch_tasks();
+    } else {
+        auto f = flow(e).for_each(SpawnFixed{n}).transform(RbkLoad{d_k, d_v})
+                     .reduce_by_key(andes::sum_reducer<uint32_t>()).transform(RbkWrite{d_ok, d_ov}).close().finalize();
+        f.submit(); e->launch_tasks();
+    }
+    SS_CK(cudaDeviceSynchronize());
+    const int bad = rbk_check(name, hk, hv, keep_even, d_ok, d_ov, cap);
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_ok); cudaFree(d_ov);
+    return bad;
+}
+
+extern "C" int test_rbk_sum_few_keys(uint64_t n)     { return run_rbk("rbk_sum_few_keys", n, 6, 0, false); }
+extern "C" int test_rbk_sum_many_keys(uint64_t n)    { return run_rbk("rbk_sum_many_keys", n, 22, 0, false); }
+extern "C" int test_rbk_sum_sentinel_key(uint64_t n) { return run_rbk("rbk_sum_sentinel_key", n, 12, 2, false); }
+extern "C" int test_rbk_filtered_sum(uint64_t n)     { return run_rbk("rbk_filtered_sum", n, 12, 0, true); }

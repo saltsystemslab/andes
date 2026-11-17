@@ -1684,6 +1684,12 @@ static __device__ ScanScratchCache andes_scan_cache = {nullptr, 0ull, 0u, 0u};
 #define ANDES_SCAN_ITEMS_4B 24
 #endif
 #endif
+#ifndef ANDES_SCAN_PRODUCE_SPLIT
+#define ANDES_SCAN_PRODUCE_SPLIT 1
+#endif
+#ifndef ANDES_SCAN_DOWN_SPLIT
+#define ANDES_SCAN_DOWN_SPLIT 1
+#endif
 template<typename T>
 __host__ __device__ constexpr uint32_t scan_items_per_thread() {
     return sizeof(T) >= 16 ? 4u : (sizeof(T) >= 8 ? 8u : (uint32_t)ANDES_SCAN_ITEMS_4B);   // tile buffer ~16 KB at 256 threads
@@ -1834,8 +1840,18 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
             else val = reducer_t::default_value();
         }
         v[j] = val;
+#if !ANDES_SCAN_PRODUCE_SPLIT
         tilebuf[scan_pad(j * BT + t)] = val;
+#endif
     }
+#if ANDES_SCAN_PRODUCE_SPLIT
+    // Stage the tile only after every producer ran: a user functor reads through
+    // generic pointers, which may alias shared memory, so a tile store between two
+    // producers pins the next producer's global load behind it and the IPT loads
+    // serialize (measured: produce ~21K cycles/block vs ~1.4K for the block scan).
+#pragma unroll
+    for (uint32_t j = 0; j < IPT; ++j) tilebuf[scan_pad(j * BT + t)] = v[j];
+#endif
     __syncthreads();
     ANDES_SCAN_DIAG_MARK(0);
 
@@ -1977,12 +1993,27 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
     bool have_first = false;
     unsigned int first_idx = 0xffffffffu;
     close_output first_result{};
+#if ANDES_SCAN_DOWN_SPLIT
+    // Read every element's prefix from the tile before any downstream functor
+    // runs (same aliasing reason as the produce split: a user store through a
+    // generic pointer would otherwise order each following shared load behind it).
+    T ex[IPT];
+#pragma unroll
+    for (uint32_t j = 0; j < IPT; ++j) {
+        const uint32_t idx = j * BT + t;
+        ex[j] = combine(tile_prefix, combine(s_thread_prefix[idx / IPT], tilebuf[scan_pad(idx)]));
+    }
+#endif
 #pragma unroll
     for (uint32_t j = 0; j < IPT; ++j) {
         const uint64_t lt = base + (uint64_t)j * BT + t;
         if (lt < n_logical_tasks && (alive_mask & (1u << j))) {
             const uint32_t idx = j * BT + t;
+#if ANDES_SCAN_DOWN_SPLIT
+            const T excl_j = ex[j];
+#else
             const T excl_j = combine(tile_prefix, combine(s_thread_prefix[idx / IPT], tilebuf[scan_pad(idx)]));
+#endif
             LCtx ctx{allocator, executor, lt, 0};
             bool alive = true;
             auto post_args = make_arg_pack(excl_j, v[j]);
@@ -2800,25 +2831,37 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
     constexpr uint32_t HIPT = ANDES_SORT_HIST_IPT;
     for (uint64_t base = (uint64_t)blockIdx.x * sort_bt * HIPT; base < n; base += (uint64_t)gridDim.x * sort_bt * HIPT) {
         uint32_t u[HIPT];
+        uint32_t uv[PAYLOAD ? HIPT : 1];
         uint32_t live = 0;
+        // Every producer first, then the key / value / mask stores: a global store
+        // between two producers would order the next producer's (possibly aliasing)
+        // user load behind it, serializing the HIPT loads (same fix as .scan()).
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k) {
             const uint64_t lt = base + (uint64_t)k * sort_bt + t;     // warp-contiguous: one mask word per warp
             bool alive = false;
             u[k] = 0;
+            if constexpr (PAYLOAD) uv[k] = 0;
             if (lt < n) {
                 LCtx ctx{allocator, executor, lt, 0};
                 alive = true;
                 const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
                 u[k] = kv.x;
-                b.keys[0][lt] = kv.x;
-                if constexpr (PAYLOAD) b.vals[0][lt] = kv.y;
-            }
-            if constexpr (has_filter) {
-                const unsigned am = __ballot_sync(0xffffffffu, alive);
-                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+                if constexpr (PAYLOAD) uv[k] = kv.y;
             }
             if (alive) live |= 1u << k;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k) {
+            const uint64_t lt = base + (uint64_t)k * sort_bt + t;
+            if (lt < n) {
+                b.keys[0][lt] = u[k];
+                if constexpr (PAYLOAD) b.vals[0][lt] = uv[k];
+            }
+            if constexpr (has_filter) {
+                const unsigned am = __ballot_sync(0xffffffffu, (live >> k) & 1u);
+                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+            }
         }
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k)
@@ -2952,25 +2995,37 @@ __global__ void typed_sort_fused_kernel(KArgs kargs, ExecutorType* executor, uin
         for (uint64_t i = (uint64_t)c * zper + t; i < (uint64_t)(c + 1) * zper && i < status_words; i += sort_bt) b.status[i] = 0ull;
         const uint64_t base = (uint64_t)c * CHUNK;
         uint32_t u[HIPT];
+        uint32_t uv[PAYLOAD ? HIPT : 1];
         uint32_t live = 0;
+        // Every producer first, then the key / value / mask stores: a global store
+        // between two producers would order the next producer's (possibly aliasing)
+        // user load behind it, serializing the HIPT loads (same fix as .scan()).
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k) {
             const uint64_t lt = base + (uint64_t)k * sort_bt + t;     // warp-contiguous: one mask word per warp
             bool alive = false;
             u[k] = 0;
+            if constexpr (PAYLOAD) uv[k] = 0;
             if (lt < n) {
                 LCtx ctx{allocator, executor, lt, 0};
                 alive = true;
                 const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
                 u[k] = kv.x;
-                b.keys[0][lt] = kv.x;
-                if constexpr (PAYLOAD) b.vals[0][lt] = kv.y;
-            }
-            if constexpr (has_filter) {
-                const unsigned am = __ballot_sync(0xffffffffu, alive);
-                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+                if constexpr (PAYLOAD) uv[k] = kv.y;
             }
             if (alive) live |= 1u << k;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k) {
+            const uint64_t lt = base + (uint64_t)k * sort_bt + t;
+            if (lt < n) {
+                b.keys[0][lt] = u[k];
+                if constexpr (PAYLOAD) b.vals[0][lt] = uv[k];
+            }
+            if constexpr (has_filter) {
+                const unsigned am = __ballot_sync(0xffffffffu, (live >> k) & 1u);
+                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+            }
         }
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k)
@@ -3547,20 +3602,29 @@ __global__ void typed_rbk_produce_kernel(KArgs kargs, ExecutorType* executor, ui
     const uint64_t n_tiles = (n + rbk_tile - 1) / rbk_tile;
     for (uint64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
         const uint64_t base = tile * rbk_tile;
-#pragma unroll 1
+        // Every producer of the tile first (keys / values in registers), then the
+        // shared-memory inserts: an insert between two producers would order the next
+        // producer's (possibly aliasing) user load behind it (same fix as .scan()).
+        uint32_t kbs[IPT]; V vs[IPT]; uint32_t live = 0;
+#pragma unroll
         for (uint32_t j = 0; j < IPT; ++j) {
             const uint64_t lt = base + (uint64_t)j * rbk_bt + t;      // striped: coalesced user access
+            kbs[j] = 0; vs[j] = V{};
             if (lt >= n) continue;
             LCtx ctx{allocator, executor, lt, 0};
             bool alive = true;
-            uint32_t kb = 0; V v{};
             if constexpr (S == 0) {
-                kb = rbk_key_bits(local_args.template get<0>()); v = (V)local_args.template get<1>();
+                kbs[j] = rbk_key_bits(local_args.template get<0>()); vs[j] = (V)local_args.template get<1>();
             } else {
                 auto r = run_holder_chain_filtered<0, S>(kargs.holder_chain, ctx, local_args, alive);
-                if (alive) { kb = rbk_key_bits(r.template get<0>()); v = (V)r.template get<1>(); }
+                if (alive) { kbs[j] = rbk_key_bits(r.template get<0>()); vs[j] = (V)r.template get<1>(); }
             }
-            if (!alive) continue;
+            if (alive) live |= 1u << j;
+        }
+#pragma unroll 1
+        for (uint32_t j = 0; j < IPT; ++j) {
+            if (!((live >> j) & 1u)) continue;
+            const uint32_t kb = kbs[j]; const V v = vs[j];
             {   // distinct-count sketch: register = top 8 hash bits, rank = leading zeros of the rest + 1
                 const uint32_t h = rbk_hash(kb);
                 atomicMax(&s_hll[h >> 24], (uint32_t)__clz((h << 8) | 0x80u) + 1u);

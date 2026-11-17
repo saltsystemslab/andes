@@ -14,6 +14,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <type_traits>
 #include <andes/utils/global_allocator.cuh>
 #include <andes/utils/warp_atomic.cuh>
 // gpu_error/log.cuh is NOT included: Andes never uses the device log, and its
@@ -74,6 +75,11 @@ constexpr uint32_t numberOfBits(uint64_t x) {
 template <typename T, uint64_t min_items = 64, uint64_t max_items = (1ull << 26), bool Published = false>
 struct ConcurrentVector {
     using my_type = ConcurrentVector<T, min_items, max_items, Published>;
+    // Element type in member signatures. The flow type tracer can name (and
+    // argument-dependent lookup can implicitly instantiate) ConcurrentVector<void>
+    // for an aggregate whose element type is not yet known; `T&` would be
+    // ill-formed there, so void maps to a placeholder that is never used.
+    using elem_t = std::conditional_t<std::is_void_v<T>, unsigned char, T>;
     static_assert(min_items >= 1, "ConcurrentVector: min_items must be positive");
     
     static constexpr uint32_t n_directory = (numberOfBits(max_items-1) + 1 - numberOfBits(min_items-1));
@@ -195,7 +201,7 @@ struct ConcurrentVector {
     }
 
     /// Copies slot i into `out` if it is published; returns whether it was.
-    __device__ bool try_read(uint64_t i, T& out) const {
+    __device__ bool try_read(uint64_t i, elem_t& out) const {
         if (i >= published_size()) return false;
         out = const_cast<my_type*>(this)->operator[](i);
         return true;
@@ -210,18 +216,18 @@ struct ConcurrentVector {
         return n > from ? n : from;
     }
 
-    __device__ uint64_t push_back(const T& item) { return push_impl<false>(item); }
+    __device__ uint64_t push_back(const elem_t& item) { return push_impl<false>(item); }
 
     /// Append and publish: once this returns, every slot up to and including
     /// this one is visible to published_size() / try_read() readers.
-    __device__ uint64_t push_back_published(const T& item) {
+    __device__ uint64_t push_back_published(const elem_t& item) {
         static_assert(Published, "push_back_published() needs ConcurrentVector<..., Published = true>");
         return push_impl<true>(item);
     }
 
 private:
     template <bool Publish>
-    __device__ uint64_t push_impl(const T& item) {
+    __device__ uint64_t push_impl(const elem_t& item) {
         // Warp-aggregated reservation, grouped by vector address.
         const uint32_t active = __activemask();
         const uint32_t peers = __match_any_sync(active, (unsigned long long)this);
@@ -342,7 +348,7 @@ public:
         return items_done;
     }
     
-    __device__ T& operator[](uint64_t my_index) {
+    __device__ elem_t& operator[](uint64_t my_index) {
         uint64_t directory_index = get_directory_index(my_index);
         uint64_t local_index = get_local_position(my_index, directory_index);
         return directory[directory_index][local_index];

@@ -1428,6 +1428,17 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
 #endif
 }
 
+
+/// Dynamic-smem reservation for a wave / frontier launched by this flow: the flow's
+/// declared size (.smem<N>(), incl. 0) when set, else the executor default.
+/// Same rule as the typed kernels (eff_smem); a wave whose body never calls
+/// ctx.allocate() can declare .smem<0>() and launch without the reservation.
+template<typename TP>
+__device__ __forceinline__ uint32_t wave_launch_smem(uint32_t executor_smem) {
+    constexpr uint32_t declared = std::remove_reference_t<TP>::declared_smem;
+    return declared == flow_smem_unset ? executor_smem : declared;
+}
+
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, uint32_t n_blocks_launched) {
     ANDES_KOCC(2);
@@ -3980,6 +3991,48 @@ struct FlowTask : public GpuTaskBase {
         }
     }();
 
+    // ANDES_REDUCE_CHAIN: may a typed REDUCE stage tail-launch its result
+    // continuation (EXTRACT_REDUCER_RESULT ...) instead of deferring it to the
+    // holder queue? The holder drain runs only after the whole round, i.e. after
+    // EVERY kernel that could commit into the reducer; a tail launch waits only for
+    // this grid tree. So the reducer must have exactly one contributor launch, and
+    // nothing may be waiting on it besides the flow's own future:
+    //   * every op of the flow is one of BUILD_METADATA / FOR_EACH / TRANSFORM /
+    //     FILTER / REDUCE / EXTRACT_REDUCER_RESULT / CLOSE_PASSTHROUGH (no subflow,
+    //     device subflow, while, recurse, frontier, wave, deterministic reduce or
+    //     aggregate -- none of those can feed or hold this reducer), and
+    //   * the flow has exactly one FOR_EACH: the one-task seed group spawns one task,
+    //     whose single typed launch is the reducer's only contributor;
+    //   * the continuation group spawns nothing (no FOR_EACH) and runs at block 1,
+    //     so its one-thread tail kernel needs no executor round.
+    // Runtime half (launch_custom_kernel): no parent reducer / carry.
+    static constexpr bool reduce_chain_path_op_ok(operator_type op) {
+        return op == operator_type::BUILD_METADATA || op == operator_type::FOR_EACH ||
+               op == operator_type::TRANSFORM || op == operator_type::FILTER ||
+               op == operator_type::REDUCE || op == operator_type::EXTRACT_REDUCER_RESULT ||
+               op == operator_type::CLOSE_PASSTHROUGH;
+    }
+    static constexpr bool reduce_tail_chainable = [] {
+        using TP = std::remove_reference_t<TaskPathType>;
+        if constexpr (!ANDES_REDUCE_CHAIN || TaskIndex + 1 >= TP::task_count) {
+            return false;
+        } else {
+            using lc_chain = typename ConvertTupleToHolderChain<typename TP::injected_chain_type>::type;
+            constexpr bool path_ok = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return (reduce_chain_path_op_ok(lc_chain::template holder_at<Is>::operation) && ...);
+            }(std::make_index_sequence<lc_chain::num_holders>{});
+            constexpr size_t n_for_each = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((lc_chain::template holder_at<Is>::operation == operator_type::FOR_EACH ? size_t(1) : size_t(0)) + ... + size_t(0));
+            }(std::make_index_sequence<lc_chain::num_holders>{});
+            using NG = std::decay_t<decltype(std::declval<typename TP::fused_groups_type>().template get<TaskIndex + 1>())>;
+            using NHC = decltype(HolderChain(std::declval<NG>()));
+            constexpr bool next_spawns = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((NHC::template holder_at<Is>::operation == operator_type::FOR_EACH) || ...);
+            }(std::make_index_sequence<NHC::num_holders>{});
+            return path_ok && n_for_each == 1 && !next_spawns && NHC::template holder_at<0>::block_size == 1u;
+        }
+    }();
+
     /// CDP: launch a typed kernel from device code
     __device__ void launch_custom_kernel(void* executor_ptr, uint32_t round, uint64_t n_logical_tasks, uint32_t n_blocks, uint32_t smem_bytes) override {
         if constexpr (has_valid_executor<TaskPathType>::value) {
@@ -4022,9 +4075,42 @@ struct FlowTask : public GpuTaskBase {
                 if (this->reducer_ptr != nullptr) {
                     this->reducer_ptr->try_finalize();
                 }
-                auto* next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                    make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true);
-                if (next) executor->defer(next);
+                // ANDES_REDUCE_CHAIN: tail-launch the result continuation instead of
+                // parking it for the holder drain (see reduce_tail_chainable). Only a
+                // single-contributor reducer qualifies: the tail launch waits for THIS
+                // grid tree, whereas the drain waits for the whole round.
+                bool chained = false;
+                if constexpr (reduce_tail_chainable) {
+                    if (this->parent_reducer_ptr == nullptr && this->carry_ptr == nullptr &&
+                        executor->try_take_inline_launch(round)) {
+                        unsigned int* chain_slot_busy = nullptr;
+                        void* slot = this->task_path_ptr->claim_chain_slot(&chain_slot_busy);
+                        auto* next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
+                            nullptr, slot);
+                        if (slot != nullptr && static_cast<void*>(next) != slot) { atomicExch(chain_slot_busy, 0u); chain_slot_busy = nullptr; }
+                        if (next != nullptr) {
+                            next->inline_slots_held = (uint8_t)(1u + this->inline_slots_held);
+                            // The continuation spawns nothing, so (unlike a close-stage chain) a
+                            // run-mode seed need not start the controller for it; a running
+                            // controller waits for chain_pending before ending the run.
+                            atomicAdd(&executor->chain_pending, 1u);
+                            __threadfence();
+                            typed_chain_continue_kernel<executor_type><<<1, 1, executor->smem_bytes, cudaStreamTailLaunch>>>(
+                                next, executor, round, chain_slot_busy);
+                            ANDES_STATS_INC(stats_cdp_launches);
+                            ANDES_FPROF_COUNT(K_INLINE_LAUNCH);
+                            chained = true;
+                        } else if (chain_slot_busy != nullptr) {
+                            atomicExch(chain_slot_busy, 0u);
+                        }
+                    }
+                }
+                if (!chained) {
+                    auto* next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true);
+                    if (next) executor->defer(next);
+                }
             }
         } else if constexpr (has_scan_close) {
             constexpr size_t S = scan_holder_index<HolderChainType>();
@@ -5460,7 +5546,7 @@ public:
                                 this->future_ptr,
                                 this->carry_ptr,
                                 this->parent_reducer_ptr,
-                                ctx.executor->smem_bytes);
+                                wave_launch_smem<TP>(ctx.executor->smem_bytes));
                         }
                     }
                     ctx.filter_passed = false;
@@ -5489,7 +5575,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.executor->smem_bytes);
+                            wave_launch_smem<TP>(ctx.executor->smem_bytes));
                     }
                 }
 
@@ -5565,7 +5651,7 @@ public:
                                 this->future_ptr,
                                 this->carry_ptr,
                                 this->parent_reducer_ptr,
-                                ctx.executor->smem_bytes);
+                                wave_launch_smem<TP>(ctx.executor->smem_bytes));
                         }
                     }
                     ctx.filter_passed = false;
@@ -5595,7 +5681,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.executor->smem_bytes);
+                            wave_launch_smem<TP>(ctx.executor->smem_bytes));
                     }
                 }
 

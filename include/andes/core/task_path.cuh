@@ -291,6 +291,25 @@ public:
         }
     }();
 
+    // Seed-kernel inline path for a TERMINAL flow whose only group ends in a
+    // WAVE: the handler just launches the iteration (logical task 0, block thread
+    // 0, no ctx.allocate()), so the seed kernel runs it instead of paying a
+    // controller round plus a generic process_tasks_kernel for one launch. With
+    // no continuation, nothing is submitted after the seed, so no controller is
+    // needed. (Monadic inputs are excluded at the seed: an empty Maybe submits a
+    // skip task. Frontiers are excluded: their tasks can yield back.)
+    static constexpr bool seed_inline_wave_safe = [] {
+        using Group0 = std::decay_t<decltype(std::declval<fused_groups_type>().template get<0>())>;
+        constexpr size_t last_idx = Group0::size() - 1;
+        using LastHolder = std::decay_t<decltype(std::declval<Group0>().template get<last_idx>())>;
+        if constexpr (task_count != 1 || LastHolder::operation != operator_type::WAVE) {
+            return false;
+        } else {
+            return group_holders_inline_safe<Group0>(std::make_index_sequence<last_idx>{})
+                && group_block_uniform<Group0>(std::make_index_sequence<Group0::size()>{});
+        }
+    }();
+
     // Store the original flow's holder chain type for type computation
     using original_holder_chain_type = typename FlowType::holder_chain_type;
     

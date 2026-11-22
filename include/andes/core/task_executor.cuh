@@ -2025,6 +2025,12 @@ public:
     /// Blocks until the run started by launch_tasks_async() has drained, then
     /// finalizes result handles (get()/try_get() are valid after this returns).
     __host__ void wait(){
+        // Finalize any tracked handle whose device future the kernel never
+        // wrote — flip was_skipped=true so the host can distinguish "kernel
+        // ran with no terminal reached" from "kernel hasn't run yet". One
+        // asynchronous kernel queued behind the run (no per-handle blocking
+        // copies); the synchronize below covers it.
+        ActiveHandleManager::instance().finalize_all();
         cudaDeviceSynchronize();
 #ifdef ANDES_FLOW_PROFILE
         double _fp_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fprof_launch_t0()).count();
@@ -2034,13 +2040,7 @@ public:
             printf("Executor launch error: %s\n", cudaGetErrorString(err));
         }
 
-        // Finalize any tracked handle whose device future the kernel never
-        // wrote — flip was_skipped=true so the host can distinguish "kernel
-        // ran with no terminal reached" from "kernel hasn't run yet". Done
-        // before clear() so we walk the still-populated list.
-        ActiveHandleManager::instance().finalize_all();
-
-        // Clear handles after tasks complete
+        // Clear handles after tasks complete (finalized above)
         ActiveHandleManager::instance().clear();
 
 #ifdef ANDES_STATS

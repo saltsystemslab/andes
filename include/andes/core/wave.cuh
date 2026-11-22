@@ -565,7 +565,15 @@ __global__ void wave_kernel(
 #ifndef ANDES_WAVE_SINGLE_VIA_MULTI
 #define ANDES_WAVE_SINGLE_VIA_MULTI 1
 #endif
-struct WaveStep { uint32_t fn; uint32_t n; };
+// Grid cap of a lean wave phase kernel (blocks); beyond it the phase grid-strides.
+#ifndef ANDES_WAVE_PHASE_MAX_BLOCKS
+#define ANDES_WAVE_PHASE_MAX_BLOCKS 0x7FFFFFFFu
+#endif
+// One schedule step: run function `fn` with `n` threads (n == 0: stop). With
+// `pause`, the issuer ends the current batch after this phase and evaluates the
+// next step only once every issued phase has completed -- so a light schedule
+// may read results at that point (issue ahead, then check).
+struct WaveStep { uint32_t fn; uint32_t n; bool pause = false; };
 
 template<typename... Fs>
 struct WavePhases {
@@ -721,8 +729,15 @@ __global__ void wave_multi_issuer(Ctrl* control) {
             control->sched_args[b] = a;
             control->sched_n[b]    = st.n;
             control->sched_fn[b]   = st.fn;
+            // Lean phase kernels get one block per task-group (grid-stride only
+            // past ANDES_WAVE_PHASE_MAX_BLOCKS): the executor-wide max_blocks()
+            // cap forced a grid-stride tail that cost ~5% on a 66k-block phase
+            // (PageRank, d4067). The phase kernel holds no per-block state, so
+            // extra blocks cost nothing. (The self-relaunching sync wave_kernel
+            // keeps max_blocks: its per-block cost grows with the grid.)
             const uint64_t nb = ((uint64_t)st.n + tpb - 1) / tpb;
-            control->sched_nb[b]   = nb < control->max_blocks ? (uint32_t)nb : control->max_blocks;
+            control->sched_nb[b]   = nb < ANDES_WAVE_PHASE_MAX_BLOCKS ? (uint32_t)nb : ANDES_WAVE_PHASE_MAX_BLOCKS;
+            if (st.pause) { ++b; break; }   // end the batch here; resume after it completes
         }
         control->args = a;          // where the next batch (or the continuation) resumes
         count = b;
@@ -740,7 +755,8 @@ __global__ void wave_multi_issuer(Ctrl* control) {
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             ((fn == Is ? (kfn = (void*)&wave_phase_kernel<Is, Ctrl, BlockSize>, true) : false) || ...);
         }(std::make_index_sequence<L>{});
-        void* buf = cudaGetParameterBufferV2(kfn, dim3(control->sched_nb[lane]), dim3(ExecBlockSize), control->smem_bytes);
+        const uint32_t nb = control->sched_nb[lane];
+        void* buf = cudaGetParameterBufferV2(kfn, dim3(nb), dim3(ExecBlockSize), control->smem_bytes);
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             ((fn == Is ? (new (buf) WavePhaseParams<AP, wave_phase_fn_t<Is, Ctrl>>{
                               control->sched_args[lane], control->sched_n[lane], control->smem_bytes,

@@ -87,6 +87,13 @@
 #ifndef ANDES_STAGE_CHAIN
 #define ANDES_STAGE_CHAIN 1
 #endif
+//   ANDES_REDUCE_CHAIN — a typed REDUCE whose reducer has exactly one contributor
+//     launch (single-FOR_EACH flow of plain ops, see FlowTask::reduce_tail_chainable)
+//     tail-launches its EXTRACT_REDUCER_RESULT continuation instead of parking it
+//     for a holder-queue drain round; from a run-mode seed no controller starts.
+#ifndef ANDES_REDUCE_CHAIN
+#define ANDES_REDUCE_CHAIN 1
+#endif
 // Continuation tasks up to this size live in a TaskPath chain slot (no malloc).
 #ifndef ANDES_CHAIN_SLOT_BYTES
 #define ANDES_CHAIN_SLOT_BYTES 512

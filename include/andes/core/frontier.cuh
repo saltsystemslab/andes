@@ -258,6 +258,9 @@ struct FrontierControlBlock {
     // num_sms × oversubscription cap) — this is num_sms × tasks/block, matching
     // the recurse frontier gate.
     uint32_t wave;
+    // Last-block-done ticket for rounds whose grid is small enough to run the
+    // controller step inline (see ANDES_FRONTIER_INLINE_CTRL_MAX_BLOCKS).
+    uint32_t blocks_done;
 };
 
 /**
@@ -561,14 +564,25 @@ __global__ void frontier_kernel(
  * @brief Controller kernel — runs after all frontier work threads complete.
  * Swaps buffers and relaunches, or creates continuation and frees resources.
  */
+// Rounds whose grid has at most this many blocks run the controller step in
+// the last block to finish (one ticket atomic per block), saving the dependent
+// hop through the separate one-thread controller kernel. Larger grids keep the
+// controller kernel: a per-block same-address ticket grows with the grid.
+#ifndef ANDES_FRONTIER_INLINE_CTRL_MAX_BLOCKS
+#define ANDES_FRONTIER_INLINE_CTRL_MAX_BLOCKS 1024u
+#endif
+
+// One controller step (one thread): swap buffers and tail-launch the next
+// round, or drain and free. Runs in frontier_controller; the work kernel only
+// carries the minimal steady-state relaunch (frontier_fast_relaunch) -- the
+// full step inlined there inflated its registers (80 -> 222 on karatsuba).
 template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
          uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
-__global__ void frontier_controller(
+__device__ void frontier_control_step(
     Lambda func,
     FrontierControlBlock<ArgPackType>* control
 ) {
-    ANDES_FPROF_SPAN(C_CTRL);   // profiled as framework (controller), not frontier work
     // Load everything first (independent loads overlap; this is one thread on
     // the critical path between every two rounds), then decide, then store.
     const uint32_t active = control->active;
@@ -650,6 +664,36 @@ __global__ void frontier_controller(
         for (uint32_t i = 0; i < control->n_pools; ++i) andes::global_free(control->pools[i]);
         andes::global_free(control);
     }
+}
+
+template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void frontier_controller(
+    Lambda func,
+    FrontierControlBlock<ArgPackType>* control
+) {
+    ANDES_FPROF_SPAN(C_CTRL);   // profiled as framework (controller), not frontier work
+    frontier_control_step<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
+                          TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(func, control);
+}
+
+// Tail-launch the next frontier round from the work kernel's last block. Out of
+// line: building the launch parameter buffer (incl. the functor) inline grew
+// the work kernel's registers (80 -> 222 on karatsuba_frontier).
+template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__device__ __noinline__ void frontier_relaunch(
+    const Lambda& func, FrontierControlBlock<ArgPackType>* control, uint32_t next_n, uint32_t round_info
+) {
+    uint32_t tpb = ExecBlockSize / BlockSize;
+    if (tpb == 0) tpb = 1;
+    const uint64_t units_per_block = (uint64_t)tpb * Grain;
+    frontier_kernel<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
+                    TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+        <<<(uint32_t)(((uint64_t)next_n + units_per_block - 1) / units_per_block),
+           ExecBlockSize, control->smem_bytes, cudaStreamTailLaunch>>>(func, control, next_n, round_info);
 }
 
 /**
@@ -790,8 +834,44 @@ __global__ void frontier_kernel(
         }
     }
 
-    // Tail-launch controller after ALL blocks complete
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
+    if (gridDim.x <= ANDES_FRONTIER_INLINE_CTRL_MAX_BLOCKS) {
+        // Small grid: the last block to finish runs the controller step itself
+        // (its tail launch of the next round still starts after this grid).
+        // Every thread fences its spawns before the block's ticket.
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const uint32_t ticket = atomicAdd(&control->blocks_done, 1u);
+            if (ticket == gridDim.x - 1) {
+                __threadfence();             // see every block's spawns / counts
+                control->blocks_done = 0u;
+                // Steady state (next round fits the held buffer, no growth, no
+                // carved segments, not stopped / draining): swap and relaunch
+                // here. Anything else goes through the controller kernel.
+                const uint32_t next_n = control->counts[next_b];
+                const bool fast = next_n > 0 && next_n <= cap && !control->grew &&
+                                  next_n <= control->limit[next_b] &&
+                                  !control->release_only && control->segs[active][1] == nullptr &&
+                                  !stop_detail::is_stopped(control->stop);
+                if (fast) {
+                    control->counts[active] = 0;
+                    control->limit[active] = 0xFFFFFFFFu;
+                    const uint32_t round_done = control->round + 1;
+                    control->round = round_done;
+                    control->active = next_b;
+                    frontier_relaunch<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
+                                      TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
+                        func, control, next_n, round_done & 0x7FFFFFFFu);
+                } else {
+                    frontier_controller<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
+                                        TaskPathType, ExecutorType, ContinuationIndex,
+                                        InitialArgsTuple>
+                        <<<1, 1, 0, cudaStreamTailLaunch>>>(func, control);
+                }
+            }
+        }
+    } else if (threadIdx.x == 0 && blockIdx.x == 0) {
+        // Large grid: tail-launch the controller after ALL blocks complete
         frontier_controller<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
                             TaskPathType, ExecutorType, ContinuationIndex,
                             InitialArgsTuple>
@@ -847,6 +927,7 @@ __device__ void launch_frontier(
     control->round = 0;
     control->release_only = 0;
     control->grew = 0;
+    control->blocks_done = 0;
     control->stop = stop_detail::task_path_stop(task_path);
     control->n_pools = 0;
     control->pool = nullptr; control->pool_cap = 0; control->pool_used = 0;

@@ -375,6 +375,7 @@ ConfigureTestExecutable(frontier_overflow_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/frontier_overflow_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/frontier_overflow_wrapper.cu
+    ${WRAPPER_DIR}/frontier_tiny_wrapper.cu
     ${GALLATIN_SRC})
 
 ConfigureTestExecutable(frontier_tests

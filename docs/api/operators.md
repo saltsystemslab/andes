@@ -785,7 +785,7 @@ auto frontier(Func func, CapacityFunc capacity_func)
 
 **Fusable:** No
 
-The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and an entry that still cannot be stored is spilled and appended to the next round instead of being dropped. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
+The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and when an entry still cannot be stored the round pauses, the buffer grows and the round resumes, so no entry is dropped or run twice. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
 
 **Context methods:**
 

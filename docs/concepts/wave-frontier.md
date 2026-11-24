@@ -179,17 +179,15 @@ The capacity is a sizing hint, not a hard limit. A round that spawns more entrie
 
 So a frontier can grow by up to that factor per round. A capacity that is a true upper bound (no round ever exceeds it) never allocates growth memory. Grown segments are kept for later rounds and freed with the frontier. Entries that fit the primary buffer take the same fast path as before.
 
-A round whose input times `ANDES_FRONTIER_GROWTH_FACTOR` exceeds the capacity hint gets growth room before it runs, even if no round has outgrown the hint yet.
+A round can still outrun its room: the first round that outgrows a capacity hint of at least `ANDES_FRONTIER_INITIAL_POOL_ENTRIES` has no growth room yet, one round can fan out by more than the growth factor, or a growth allocation can fail. Entries are then **never dropped and never run twice**. The round **pauses, grows and resumes**:
 
-A round can still outrun its room, for example when one round fans out by more than the growth factor, or when a growth allocation fails. Entries that cannot be stored are **not dropped**:
+1. **Pause.** In a round of more than `ANDES_FRONTIER_PAUSE_MIN_BLOCKS` (1024) blocks, every block claims its range of entries with one atomic ticket. The first store that does not fit sets a pause bit in that ticket, so every block that claims after it skips its range. The skipped ranges are exactly a suffix of the round. Smaller rounds start all their blocks at once, so they do not pause; their whole overflow goes to the spill.
+2. **Spill.** Entries already running finish normally. Children they spawn that do not fit go to a **spill list** on the CUDA device heap (Gallatin is not used, so the frontier kernel's registers are unchanged). The spill holds only what was in flight when the round paused. The executor makes sure the heap holds at least `ANDES_FRONTIER_SPILL_HEAP_BYTES` (256 MiB).
+3. **Grow and resume.** The controller grows the next buffer, outside the frontier kernel, and appends the spill to it. It then relaunches the **same round** from the first skipped entry. `round()`, `frontier_width()` and `get_task_id()` are what they would have been without the pause.
 
-- such an entry goes to the frontier's **spill list** (allocated from the CUDA device heap, not Gallatin, so the frontier kernel's registers are unchanged);
-- after the round, the controller grows the next round's buffer, outside the frontier kernel, and appends the spilled entries to it;
-- a spilled entry runs in the next round like any other entry, with the same `round()`, `frontier_width()` and continuation; only its slot index (`get_task_id()`) differs from the slot it reserved.
+`spawn()` / `write()` return `true` for a spilled entry. `andes::frontier_dropped()` stays 0; it is kept for compatibility. `andes::frontier_resumes()` (host) counts paused-and-resumed rounds. If the device heap cannot hold the spill of one paused round, or the controller cannot grow the buffer at all (device memory exhausted), the kernel prints a message and traps; it never loses work silently. The spill is bounded by the children of the entries in flight when the round paused: at most max(resident threads, 1024 blocks of entries) × children per entry.
 
-`spawn()` / `write()` return `true` for a spilled entry. `andes::frontier_dropped()` stays 0; it is kept for compatibility. Nothing is lost silently. If the device heap cannot hold a round's spill (raise `cudaLimitMallocHeapSize`), or the controller cannot grow the buffer for it, the kernel prints a message and traps.
-
-The spill path is out of line in the frontier kernel. Entries that fit the buffer take exactly the same path as before.
+The pause and spill paths are out of line. On the normal path, only blocks of rounds larger than 1024 blocks pay one ticket atomic and a `__syncthreads()`.
 
 A round holds at most 2^32 - 1 entries.
 
@@ -254,7 +252,7 @@ struct ScanOccurrences {
 | `frontier_width()` | Entries in the current round |
 | `round()` | Rounds completed before this one (0 for the seed round) |
 | `next_count()` | Slots reserved so far in the next round (a snapshot) |
-| `next_capacity()` | Entries the next round's buffer can hold: `0xFFFFFFFF` (unlimited) unless a growth allocation failed (entries past it are spilled and appended to the next round) |
+| `next_capacity()` | Entries the next round's buffer can hold: `0xFFFFFFFF` (unlimited) unless a growth allocation failed (past it the round pauses, grows and resumes) |
 | `initial_capacity()` | The capacity functor's value |
 | `spawn(args...)`, `spawn(DIMS<M>, args...)` | `bool`: stored (in the buffer or spilled) |
 | `reserve(n)`, `write(idx, args...)` | Base index / `bool`: stored |

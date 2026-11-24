@@ -1,5 +1,7 @@
-// Frontier overflow path: an entry the next buffer cannot hold is spilled and
-// appended to the next round instead of being dropped. Built with the frontier's
+// Frontier overflow path: when the next buffer cannot hold an entry, the round
+// pauses (blocks not yet started skip), the in-flight entries' children are
+// spilled, the controller grows the buffer, appends the spill and resumes the
+// same round. Nothing is dropped or run twice; rounds stay exact. Built with the frontier's
 // in-round growth room disabled (no growth pool before a round), so every wide
 // round MUST spill: node counts must be exact and andes::frontier_dropped()
 // must stay 0.
@@ -16,33 +18,37 @@ using namespace andes;
 using FoExecutor = Executor<GpuTaskBase*, 256>;
 
 __device__ unsigned long long fo_nodes = 0, fo_leaves = 0, fo_fired = 0, fo_bad = 0;
+__device__ uint32_t fo_D = 0;   // tree depth: a node of depth d must run in round D - d
 
 static void fo_init() {
     static bool init = false;
     if (!init) { andes_test_init_global_allocator(8ULL * 1024 * 1024 * 1024, 42); init = true; }
 }
 static FoExecutor* fo_exec() { fo_init(); return FoExecutor::generate_on_device(32, 1'000'000, 100'000ULL, 1024); }
+static void fo_set_depth(uint32_t d) { cudaMemcpyToSymbol(fo_D, &d, sizeof(d)); }
 static void fo_reset() {
     const unsigned long long z = 0;
     cudaMemcpyToSymbol(fo_nodes, &z, sizeof(z)); cudaMemcpyToSymbol(fo_leaves, &z, sizeof(z));
     cudaMemcpyToSymbol(fo_fired, &z, sizeof(z)); cudaMemcpyToSymbol(fo_bad, &z, sizeof(z));
     frontier_dropped(true);
+    frontier_resumes(true);
     cudaDeviceSynchronize();
 }
-struct FoCounts { unsigned long long nodes, leaves, fired, bad, dropped; };
+struct FoCounts { unsigned long long nodes, leaves, fired, bad, dropped, resumes; };
 static FoCounts fo_counts() {
     cudaDeviceSynchronize();
     FoCounts c{};
     cudaMemcpyFromSymbol(&c.nodes, fo_nodes, 8); cudaMemcpyFromSymbol(&c.leaves, fo_leaves, 8);
     cudaMemcpyFromSymbol(&c.fired, fo_fired, 8); cudaMemcpyFromSymbol(&c.bad, fo_bad, 8);
     c.dropped = frontier_dropped(true);
+    c.resumes = frontier_resumes(true);
     return c;
 }
 static int fo_check(const char* name, FoCounts c, unsigned long long nodes, unsigned long long leaves) {
     cudaError_t e = cudaGetLastError();
     const bool ok = e == cudaSuccess && c.nodes == nodes && c.leaves == leaves && c.dropped == 0 && c.bad == 0;
-    printf("[%s] nodes=%llu/%llu leaves=%llu/%llu dropped=%llu fired=%llu bad=%llu %s\n", name, c.nodes, nodes,
-           c.leaves, leaves, c.dropped, c.fired, c.bad, ok ? "OK" : "FAIL");
+    printf("[%s] nodes=%llu/%llu leaves=%llu/%llu dropped=%llu fired=%llu bad=%llu resumes=%llu %s\n", name, c.nodes, nodes,
+           c.leaves, leaves, c.dropped, c.fired, c.bad, c.resumes, ok ? "OK" : "FAIL");
     return ok ? FO_SUCCESS : FO_FAILURE;
 }
 static constexpr unsigned long long fo_pow4(uint32_t d) { unsigned long long r = 1; for (uint32_t i = 0; i < d; ++i) r *= 4; return r; }
@@ -55,6 +61,7 @@ struct FoTree {
     template<typename Ctx>
     __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t depth) const {
         atomicAdd(&fo_nodes, 1ull);
+        if (ctx.round() + depth != fo_D) atomicAdd(&fo_bad, 1ull);   // rounds stay exact
         if (depth == 0) atomicAdd(&fo_leaves, 1ull);
         else for (uint32_t k = 0; k < 4; ++k) if (!ctx.spawn(depth - 1)) atomicAdd(&fo_bad, 1ull);
         ctx.kill_task();
@@ -68,6 +75,7 @@ struct FoTeamTree {
         auto team = ctx.get_block_team();
         if (team.thread_rank() == 0) {
             atomicAdd(&fo_nodes, 1ull);
+            if (ctx.round() + depth != fo_D) atomicAdd(&fo_bad, 1ull);
             if (depth == 0) atomicAdd(&fo_leaves, 1ull);
             else for (uint32_t k = 0; k < 4; ++k) if (!ctx.spawn(depth - 1)) atomicAdd(&fo_bad, 1ull);
         }
@@ -162,20 +170,33 @@ struct FoStopTree {
 
 int test_frontier_overflow_wide() {
     auto* ex = fo_exec(); int rc = FO_SUCCESS;
-    for (uint32_t cap : {1u, 64u, 4096u}) {
-        fo_reset();
+    for (uint32_t cap : {1u, 10u, 64u, 4096u, 65536u}) {
+        fo_reset(); fo_set_depth(8);
         auto f = flow(ex).frontier(FoTree{}, FoCap{cap}).finalize();
         f.submit((uint32_t)8);
         ex->launch_tasks();
         char nm[64]; snprintf(nm, sizeof(nm), "overflow wide cap=%u", cap);
-        rc |= fo_check(nm, fo_counts(), fo_tree(8), fo_pow4(8));
+        const auto c = fo_counts();
+        rc |= fo_check(nm, c, fo_tree(8), fo_pow4(8));
+    }
+    // A round much wider than the GPU holds at once (4M children of 1M entries,
+    // 4096 blocks) with a 64-entry buffer: blocks that had not started when it
+    // spilled are skipped and the round resumes after the buffer grows.
+    {
+        fo_reset(); fo_set_depth(11);
+        auto f = flow(ex).frontier(FoTree{}, FoCap{64}).finalize();
+        f.submit((uint32_t)11);
+        ex->launch_tasks();
+        const auto c = fo_counts();
+        rc |= fo_check("overflow wide d11 cap=64", c, fo_tree(11), fo_pow4(11));
+        if (c.resumes == 0) { printf("  expected paused/resumed rounds FAIL\n"); rc = FO_FAILURE; }
     }
     FoExecutor::free_on_device(ex);
     return rc;
 }
 int test_frontier_overflow_team() {
     auto* ex = fo_exec();
-    fo_reset();
+    fo_reset(); fo_set_depth(6);
     auto f = flow(ex).frontier(FoTeamTree{}, FoCap{16}).block<32>().finalize();
     f.submit((uint32_t)6);
     ex->launch_tasks();

@@ -31,6 +31,9 @@
 #include <string>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/scoped_runtime.cuh>
+#ifndef ANDES_FRONTIER_SPILL_HEAP_BYTES
+#define ANDES_FRONTIER_SPILL_HEAP_BYTES (256ull << 20)   // see frontier.cuh (spill)
+#endif
 #include <andes/core/holder_queue.cuh>
 
 
@@ -1367,6 +1370,19 @@ public:
                 "initialized. Use `andes::runtime` (or create an `andes::scoped_runtime` / call "
                 "init_global_allocator / andes_init) before building an executor.\n");
             return nullptr;
+        }
+
+        // Frontier spill (frontier.cuh): a round whose next buffer cannot grow in
+        // time pauses and spills the children of its in-flight entries to the
+        // CUDA device heap. Make sure the heap can hold that. The limit can only
+        // grow before the first kernel that calls malloc; a failure is ignored.
+        {
+            size_t heap = 0;
+            if (cudaDeviceGetLimit(&heap, cudaLimitMallocHeapSize) == cudaSuccess &&
+                heap < (size_t)ANDES_FRONTIER_SPILL_HEAP_BYTES) {
+                if (cudaDeviceSetLimit(cudaLimitMallocHeapSize, (size_t)ANDES_FRONTIER_SPILL_HEAP_BYTES) != cudaSuccess)
+                    (void)cudaGetLastError();
+            }
         }
 
         my_type * host_version = gpu_error::get_host_version();

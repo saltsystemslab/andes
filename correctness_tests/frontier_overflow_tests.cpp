@@ -12,6 +12,12 @@ TEST(FrontierOverflow, Continuation) { EXPECT_EQ(test_frontier_overflow_continua
 TEST(FrontierOverflow, Yield) { EXPECT_EQ(test_frontier_overflow_yield(), FO_SUCCESS); }
 TEST(FrontierOverflow, Stop) { EXPECT_EQ(test_frontier_overflow_stop(), FO_SUCCESS); }
 
+TEST(FrontierTiny, GrowEveryRound) { EXPECT_EQ(test_frontier_tiny_grow_every_round(), FO_SUCCESS); }
+TEST(FrontierTiny, Wide) { EXPECT_EQ(test_frontier_tiny_wide(), FO_SUCCESS); }
+TEST(FrontierTiny, Burst) { EXPECT_EQ(test_frontier_tiny_burst(), FO_SUCCESS); }
+TEST(FrontierTiny, Accordion) { EXPECT_EQ(test_frontier_tiny_accordion(), FO_SUCCESS); }
+TEST(FrontierTiny, Reduce) { EXPECT_EQ(test_frontier_tiny_reduce(), FO_SUCCESS); }
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

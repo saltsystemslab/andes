@@ -264,29 +264,56 @@ struct FrontierControlBlock {
     }
     // Controller: make sure buffer b can grow to `want` entries this round
     // (a new, bigger pool when the current one's free space is short).
+    // Controller: make sure buffer b can grow to `want` entries this round
+    // (a new, bigger pool when the current one's free space is short). The
+    // estimate (2x the gap) can be short of the next whole segment; a round
+    // that then outgrows its room pauses / spills and the slow controller
+    // grows it exactly (ensure_growth_exact) -- nothing is lost, and this step,
+    // on the path between every two rounds, stays as it was.
     __device__ void ensure_growth(uint32_t b, unsigned long long want) {
         const unsigned long long have = backed(b);
         if (want <= have) return;
-        // Bytes of the segments still to carve to cover `want` entries. (The old
-        // estimate, 2x the gap, was short whenever the gap was small next to the
-        // next segment -- e.g. want slightly past the capacity needs a whole
-        // capacity-sized segment -- and the round then could not grow.)
+        // Segments are powers of two: carving up to `want` may take ~2x the gap.
+        const unsigned long long need = 2ull * (want - have) * sizeof(ArgPackType) + 16ull * FRONTIER_MAX_SEGS;
+        grow_pool(need);
+    }
+    // Slow controller (a round paused / spilled): room for exactly the segments
+    // still to carve up to `want`; if the doubled pool cannot be had, exactly
+    // that much.
+    __device__ __noinline__ void ensure_growth_exact(uint32_t b, unsigned long long want) {
+        const unsigned long long have = backed(b);
+        if (want <= have) return;
         uint32_t k0 = 1;
         while (k0 < FRONTIER_MAX_SEGS && frontier_detail::seg_valid(segs[b][k0])) ++k0;
         const uint32_t k1 = frontier_detail::seg_of(want - 1, capacity);
         unsigned long long need = 16ull * FRONTIER_MAX_SEGS;
         for (uint32_t k = k0; k <= k1 && k < FRONTIER_MAX_SEGS; ++k)
             need += (frontier_detail::seg_size(k, capacity) * sizeof(ArgPackType) + 15ull) & ~15ull;
+        if (!grow_pool(need) && pool != nullptr) {
+            // grow_pool kept the old pool: retry with exactly `need`.
+            if (n_pools < FRONTIER_MAX_POOLS) {
+                char* p = static_cast<char*>(andes::global_malloc(need));
+                if (p != nullptr) { pools[n_pools++] = p; pool = p; pool_cap = need; pool_used = 0; }
+            }
+        }
+    }
+    // A pool with `need` free bytes: true if one is there (now or newly allocated).
+    __device__ bool grow_pool(unsigned long long need) {
         const unsigned long long used = pool_used < pool_cap ? pool_used : pool_cap;
-        if (pool != nullptr && pool_cap - used >= need) return;
-        if (n_pools >= FRONTIER_MAX_POOLS) return;
+        if (pool != nullptr && pool_cap - used >= need) return true;
+        if (n_pools >= FRONTIER_MAX_POOLS) return false;
         unsigned long long cap = pool_cap * 2ull;
         if (cap < need) cap = need;
         char* p = static_cast<char*>(andes::global_malloc(cap));
-        if (p == nullptr && cap > need) { cap = need; p = static_cast<char*>(andes::global_malloc(cap)); }
-        if (p == nullptr) return;                 // keep the old pool; the round pauses / spills
+        if (p == nullptr) return false;           // keep the old pool; the round pauses / spills
         pools[n_pools++] = p;
         pool = p; pool_cap = cap; pool_used = 0;
+        return true;
+    }
+    // Drain: free the spill chunks (out of line; only when there were any).
+    __device__ __noinline__ void free_spill() {
+        for (uint32_t k = 0; k < FRONTIER_SPILL_CHUNKS; ++k)
+            if (frontier_detail::seg_valid(spill[k])) ::free(spill[k]);
     }
 
     // Continuation metadata
@@ -384,8 +411,11 @@ __global__ void spill_copy_kernel(FrontierControlBlock<ArgPackType>* control, ui
 // launch of the frontier). `more` = entries still to run that will write into
 // b (a resumed round), for growth headroom. Returns the new entry count.
 // Traps (never drops) if the buffer cannot grow.
+// Out of line: inlined into the controller it doubled the controller's code on
+// the critical path between rounds (measured +0.5% on fibonacci) for a path
+// that almost never runs.
 template<typename ArgPackType>
-__device__ uint32_t append_spill(FrontierControlBlock<ArgPackType>* control, uint32_t b, uint32_t more) {
+__device__ __noinline__ uint32_t append_spill(FrontierControlBlock<ArgPackType>* control, uint32_t b, uint32_t more) {
     uint32_t stored = control->counts[b];
     const uint32_t lim = control->limit[b];
     if (stored > lim) stored = lim;
@@ -404,14 +434,14 @@ __device__ uint32_t append_spill(FrontierControlBlock<ArgPackType>* control, uin
     const unsigned long long want = total + (unsigned long long)more * ANDES_FRONTIER_GROWTH_FACTOR;
     if (want > cap) {
         control->grew = 1u;
-        control->ensure_growth(b, want);
+        control->ensure_growth_exact(b, want);
     }
     if (total > cap && control->segment(b, seg_of(total - 1, cap)) == nullptr) {
         // The headroom did not fit: grow to exactly what this round holds.
         control->limit[b] = 0xFFFFFFFFu;
         for (uint32_t k = 1; k < FRONTIER_MAX_SEGS && control->segs[b][k] != nullptr; ++k)
             if (control->segs[b][k] == seg_failed<ArgPackType>()) control->segs[b][k] = nullptr;
-        control->ensure_growth(b, total);
+        control->ensure_growth_exact(b, total);
         if (control->segment(b, seg_of(total - 1, cap)) == nullptr) {
             printf("andes frontier: cannot grow the frontier to %llu entries (allocation failed; %u pools, "
                    "pool %llu/%llu bytes, entry %u bytes)\n", total, control->n_pools,
@@ -422,6 +452,24 @@ __device__ uint32_t append_spill(FrontierControlBlock<ArgPackType>* control, uin
     if (n_spill != 0u)
         spill_copy_kernel<ArgPackType><<<(n_spill + 255u) / 256u, 256, 0, cudaStreamTailLaunch>>>(control, b, stored, n_spill);
     return (uint32_t)total;
+}
+
+// Controller, end of a round that spilled (it did not pause, or nothing was
+// skipped): the next round is the `stored` prefix of buffer b plus the spill.
+// A stopped flow skips the spilled entries like the rest of the round.
+template<typename ArgPackType>
+__device__ __noinline__ uint32_t finish_spill(FrontierControlBlock<ArgPackType>* control, uint32_t b,
+                                              uint32_t stored, bool stopping) {
+    if (stopping) {
+        const uint32_t n_spill = control->spill_n;
+        if (!control->release_only) stop_detail::note_skipped(control->stop, n_spill);
+        if constexpr (pack_spans<ArgPackType>::value)
+            for (uint32_t i = 0; i < n_spill; ++i) release_spans(control->spilled(i));
+        control->spill_n = 0u;
+        return stored;
+    }
+    control->counts[b] = stored;
+    return append_spill(control, b, 0u);
 }
 }  // namespace frontier_detail
 
@@ -806,7 +854,8 @@ __global__ void frontier_kernel(
     Lambda func,
     FrontierControlBlock<ArgPackType>* control,
     uint32_t n_entries,
-    uint32_t round_info   // rounds completed before this one | (release-only round << 31)
+    uint32_t round_info,  // rounds completed before this one | (release-only round << 31)
+    uint32_t first_entry  // first entry of this launch (non-zero only when a paused round resumes)
 );
 
 /**
@@ -825,26 +874,22 @@ __global__ void frontier_kernel(
 // round, or drain and free. Runs in frontier_controller; the work kernel only
 // carries the minimal steady-state relaunch (frontier_fast_relaunch) -- the
 // full step inlined there inflated its registers (80 -> 222 on karatsuba).
+// Controller, paused round: resume it (returns true) or, when no unit was
+// skipped / the flow stopped, let the normal step finish it (false).
 template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
          uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
          size_t ContinuationIndex, typename InitialArgsTuple>
-__device__ void frontier_control_step(
-    Lambda func,
-    FrontierControlBlock<ArgPackType>* control
-) {
-    // Paused round (a store spilled; see FrontierControlBlock::ticket): grow
-    // the next buffer, append the spill to it and resume the SAME round from
-    // the first block that skipped. Nothing reruns, nothing is dropped.
-    {
+__device__ __noinline__ bool frontier_resume_paused(const Lambda& func, FrontierControlBlock<ArgPackType>* control) {
         const unsigned long long tk = control->ticket;
-        const uint32_t skipped = control->resume_ticket;
-        control->ticket = 0ull;
-        control->resume_ticket = 0xFFFFFFFFu;
+        const uint32_t skipped = (tk & FRONTIER_PAUSE_BIT) ? control->resume_ticket : 0xFFFFFFFFu;
+        if (tk != 0ull) control->ticket = 0ull;
+        if (skipped != 0xFFFFFFFFu) control->resume_ticket = 0xFFFFFFFFu;
         if ((tk & FRONTIER_PAUSE_BIT) && skipped != 0xFFFFFFFFu) {
             uint32_t tpb = ExecBlockSize / BlockSize;
             if (tpb == 0) tpb = 1;
-            const uint64_t upb = (BlockSize == 1) ? (uint64_t)tpb * Grain : (uint64_t)tpb;
-            const uint64_t resume_at = (uint64_t)control->resume_base + (uint64_t)skipped * upb;
+            const uint64_t upb = (BlockSize == 1) ? (uint64_t)tpb * Grain : (uint64_t)tpb;   // entries per block
+            const uint64_t upt = upb;                                                            // entries per ticket (a block)
+            const uint64_t resume_at = (uint64_t)control->resume_base + (uint64_t)skipped * upt;
             const uint32_t n_cur = control->cur_n;
             const uint32_t nb = control->active ^ 1;
             if (resume_at < n_cur && !control->release_only && !stop_detail::is_stopped(control->stop)) {
@@ -856,13 +901,49 @@ __device__ void frontier_control_step(
                 frontier_kernel<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
                                 TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
                     <<<(uint32_t)((remaining + upb - 1) / upb), ExecBlockSize, control->smem_bytes,
-                       cudaStreamTailLaunch>>>(func, control, n_cur, control->cur_round_info);
-                return;
+                       cudaStreamTailLaunch>>>(func, control, n_cur, control->cur_round_info, (uint32_t)resume_at);
+                return true;
             }
             if (resume_at < n_cur && stop_detail::is_stopped(control->stop))
                 stop_detail::note_skipped(control->stop, n_cur - resume_at);   // stopped: the rest is skipped
         }
-        control->resume_base = 0u;
+    return false;
+}
+
+template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void frontier_controller_slow(Lambda func, FrontierControlBlock<ArgPackType>* control);
+
+template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple, bool Slow = false>
+__device__ void frontier_control_step(
+    Lambda func,
+    FrontierControlBlock<ArgPackType>* control
+) {
+    if constexpr (!Slow) {
+        // A round that paused or spilled (rare) is finished by the slow
+        // controller, a kernel of its own, so this step -- one thread on the
+        // critical path between every two rounds -- stays exactly as lean as
+        // before (extra code here measurably slowed many-round frontiers).
+        const unsigned long long tk = control->ticket;
+        if ((tk & FRONTIER_PAUSE_BIT) || control->spill_n != 0u) {
+            frontier_controller_slow<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
+                                     TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
+                <<<1, 1, 0, cudaStreamTailLaunch>>>(func, control);
+            return;
+        }
+        if (tk != 0ull) control->ticket = 0ull;   // a wide round's ticket count
+    } else {
+        // Paused round (a store spilled; see FrontierControlBlock::ticket):
+        // grow the next buffer, append the spill to it and resume the SAME
+        // round from the first unit that skipped.
+        if (control->ticket != 0ull) {
+            if (frontier_resume_paused<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
+                                       TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(func, control))
+                return;
+        }
     }
     // Load everything first (independent loads overlap; this is one thread on
     // the critical path between every two rounds), then decide, then store.
@@ -888,11 +969,17 @@ __device__ void frontier_control_step(
     // Spilled entries (stores past the limit; see spill_store): every reserved
     // slot past the limit spilled, so the round's real entries are the stored
     // prefix plus the spill, which is appended to it below. Nothing is dropped.
-    const uint32_t n_spill = control->spill_n;
-    if (n_spill != 0u && next_n > lim) next_n = lim;
+    bool spilled = false;
+    if constexpr (Slow) {
+        if (control->spill_n != 0u) {
+            next_n = frontier_detail::finish_spill(control, next_idx, next_n > lim ? lim : next_n,
+                                                   release_only != 0u || stop_detail::is_stopped(stop));
+            spilled = true;
+        }
+    }
     // Clamp the next round to the slots that are actually held (only reserved,
     // never written slots can remain past the limit now).
-    if (next_n > lim) {
+    if (!spilled && next_n > lim) {
         const unsigned long long lost = (unsigned long long)(next_n - lim);
         atomicAdd(&frontier_dropped_total<0>, lost);
 #if defined(ANDES_DEBUG) || defined(ANDES_STATS)
@@ -901,18 +988,6 @@ __device__ void frontier_control_step(
 #endif
         andes_assert(false, "frontier dropped ", (unsigned)lost, " entries: growth allocation failed\n");
         next_n = lim;
-    }
-    if (n_spill != 0u) {
-        if (release_only || stop_detail::is_stopped(stop)) {
-            // Stopped: the spilled entries are skipped like the rest of the round.
-            if (!release_only) stop_detail::note_skipped(stop, n_spill);
-            if constexpr (frontier_detail::pack_spans<ArgPackType>::value)
-                for (uint32_t i = 0; i < n_spill; ++i) frontier_detail::release_spans(control->spilled(i));
-            control->spill_n = 0u;
-        } else {
-            control->counts[next_idx] = next_n;
-            next_n = frontier_detail::append_spill(control, next_idx, 0u);
-        }
     }
     control->round = round_done;
     // A stopped flow drains: no further rounds. (Entries holding owned_spans
@@ -944,13 +1019,12 @@ __device__ void frontier_control_step(
         uint64_t blocks_needed = ((uint64_t)next_n + units_per_block - 1) / units_per_block;
         uint32_t n_blocks = (uint32_t)blocks_needed;
 
-        control->cur_n = next_n;
-        control->cur_round_info = (round_done & 0x7FFFFFFFu) | (release_next ? 0x80000000u : 0u);
         frontier_kernel<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
                         TaskPathType, ExecutorType, ContinuationIndex,
                         InitialArgsTuple>
             <<<n_blocks, ExecBlockSize, control->smem_bytes,
-               cudaStreamTailLaunch>>>(func, control, next_n, control->cur_round_info);
+               cudaStreamTailLaunch>>>(func, control, next_n,
+                                       (round_done & 0x7FFFFFFFu) | (release_next ? 0x80000000u : 0u), 0u);
     } else {
         // Frontier drained — per-entry continuations already submitted during execution.
         // Just handle parent reducer decrement and cleanup.
@@ -958,8 +1032,7 @@ __device__ void frontier_control_step(
             atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
                 control->parent_reducer_ptr)->pending_defers, 1);
         }
-        for (uint32_t k = 0; k < FRONTIER_SPILL_CHUNKS; ++k)
-            if (frontier_detail::seg_valid(control->spill[k])) ::free(control->spill[k]);
+        if (control->spill[0] != nullptr) control->free_spill();   // chunk 0 is the first one carved
 
         // Free buffers, growth pools (every grown segment lives in one) and the control block
         for (uint32_t b = 0; b < 2; ++b) andes::global_free(control->buffers[b]);
@@ -980,6 +1053,16 @@ __global__ void frontier_controller(
                           TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(func, control);
 }
 
+// Controller for a round that paused or spilled (see frontier_control_step).
+template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
+         uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
+         size_t ContinuationIndex, typename InitialArgsTuple>
+__global__ void frontier_controller_slow(Lambda func, FrontierControlBlock<ArgPackType>* control) {
+    ANDES_FPROF_SPAN(C_CTRL);
+    frontier_control_step<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
+                          TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple, true>(func, control);
+}
+
 // Tail-launch the next frontier round from the work kernel's last block. Out of
 // line: building the launch parameter buffer (incl. the functor) inline grew
 // the work kernel's registers (80 -> 222 on karatsuba_frontier).
@@ -995,7 +1078,7 @@ __device__ __noinline__ void frontier_relaunch(
     frontier_kernel<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
                     TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>
         <<<(uint32_t)(((uint64_t)next_n + units_per_block - 1) / units_per_block),
-           ExecBlockSize, control->smem_bytes, cudaStreamTailLaunch>>>(func, control, next_n, round_info);
+           ExecBlockSize, control->smem_bytes, cudaStreamTailLaunch>>>(func, control, next_n, round_info, 0u);
 }
 
 /**
@@ -1010,7 +1093,8 @@ __global__ void frontier_kernel(
     Lambda func,
     FrontierControlBlock<ArgPackType>* control,
     uint32_t n_entries,
-    uint32_t round_info   // rounds completed before this one | (release-only round << 31)
+    uint32_t round_info,  // rounds completed before this one | (release-only round << 31)
+    uint32_t first_entry  // first entry of this launch (non-zero only when a paused round resumes)
 ) {
     ANDES_FPROF_SPAN(C_FRONT);
     extern __shared__ uint32_t smem[];
@@ -1030,19 +1114,10 @@ __global__ void frontier_kernel(
     using CtxT = std::conditional_t<kFold,
         FrontierFoldContext<BlockSize, ArgPackType, Fn, TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>,
         BaseCtx>;
-    CtxT ctx = [&]() -> CtxT {
-        if constexpr (kFold) {
-            return CtxT(BaseCtx{allocator, 0, 0, true,
-                                control, next_b, &control->counts[next_b], control->buffers[next_b], cap});
-        } else {
-            return BaseCtx{allocator, 0, 0, true,
-                           control, next_b, &control->counts[next_b], control->buffers[next_b], cap};
-        }
-    }();
-    Fn& body = [&]() -> Fn& {
-        if constexpr (kFold) return func.f;
-        else return func;
-    }();
+    // (No reference to the functor parameter is formed on the plain path: it
+    // would move the parameter into local memory, which costs every round.)
+    CtxT ctx{BaseCtx{allocator, 0, 0, true,
+                     control, next_b, &control->counts[next_b], control->buffers[next_b], cap}};
     auto entry = [&](uint64_t i) -> ArgPackType& { return i < cap ? cur_primary[i] : control->at_grown(active, i); };
     // After a stop, the controller runs one release-only round for entries that
     // hold owned_spans (stop checks themselves happen in the controller, at round
@@ -1068,7 +1143,7 @@ __global__ void frontier_kernel(
         ctx.round_          = round_info & 0x7FFFFFFFu;
     }
     if constexpr (kFold) {
-        ctx.fn_ = &body;
+        ctx.fn_ = &func.f;
         ctx.fold_now_ = ctx.saturated();
     }
 
@@ -1078,19 +1153,27 @@ __global__ void frontier_kernel(
     // Grids of at most ANDES_FRONTIER_PAUSE_MIN_BLOCKS blocks are not paused
     // (their blocks all start right away, so a pause would skip nothing): they
     // keep the plain blockIdx mapping and pay nothing.
+    // One ticket per block (per-warp tickets cost SSSP 2%: 8x the atomics on
+    // one address in its wide rounds).
     uint64_t vblock = blockIdx.x;
     if (gridDim.x > ANDES_FRONTIER_PAUSE_MIN_BLOCKS) {
         __shared__ unsigned long long s_frontier_ticket;
         if (threadIdx.x == 0) s_frontier_ticket = atomicAdd(&control->ticket, 1ull);
         __syncthreads();
         const unsigned long long t = s_frontier_ticket;
-        vblock = t & 0xFFFFFFFFull;
+        const uint64_t unit = (t & 0xFFFFFFFFull);
+        vblock = unit;
         if (t & FRONTIER_PAUSE_BIT) {
-            if (threadIdx.x == 0) atomicMin(&control->resume_ticket, (uint32_t)vblock);
+            if (threadIdx.x == 0) {
+                atomicMin(&control->resume_ticket, (uint32_t)unit);
+                // What the controller needs to resume this launch (same values from every skipped unit).
+                control->cur_n = n_entries;
+                control->cur_round_info = round_info;
+                control->resume_base = first_entry;
+            }
             n_entries = 0;   // skip: resumed later
         }
     }
-    const uint64_t first_entry = control->resume_base;
     uint64_t global_tid = vblock * (uint64_t)blockDim.x + threadIdx.x;
     if constexpr (bs == 1) {
         // Board batching: each thread processes Grain contiguous entries. The
@@ -1103,7 +1186,10 @@ __global__ void frontier_kernel(
             if (idx >= n_entries) break;
             ctx.my_tid = idx;
             ctx.filter_passed = true;   // reset per entry (kill_task clears it)
-            auto result = entry(idx).apply_with_context(body, ctx);
+            auto result = [&]() {
+                if constexpr (kFold) return entry(idx).apply_with_context(func.f, ctx);
+                else return entry(idx).apply_with_context(func, ctx);
+            }();
             if constexpr (frontier_detail::pack_spans<ArgPackType>::value)
                 frontier_detail::release_spans(entry(idx));   // the entry is consumed
 
@@ -1143,7 +1229,7 @@ __global__ void frontier_kernel(
             if (lt < n_entries && local_task < tasks_per_block) {
                 ctx.my_tid = lt;
                 ctx.filter_passed = true;
-                auto result = entry(lt).apply_with_context(body, ctx);
+                auto result = entry(lt).apply_with_context(func, ctx);   // block<N>: never a fold
 
                 // Only block_rank 0 creates continuation
                 if constexpr (ContinuationIndex < TaskPathType::task_count) {
@@ -1202,10 +1288,6 @@ __global__ void frontier_kernel(
                     const uint32_t round_done = control->round + 1;
                     control->round = round_done;
                     control->active = next_b;
-                    control->ticket = 0ull;              // never paused here (a spill is not fast)
-                    control->resume_base = 0u;
-                    control->cur_n = next_n;
-                    control->cur_round_info = round_done & 0x7FFFFFFFu;
                     frontier_relaunch<Lambda, BlockSize, ArgPackType, ExecBlockSize, Grain,
                                       TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>(
                         func, control, next_n, round_done & 0x7FFFFFFFu);
@@ -1329,13 +1411,13 @@ __device__ void launch_frontier(
                         TaskPathType, ExecutorType,
                         ContinuationIndex, InitialArgsTuple>
             <<<n_blocks, ebs, smem_bytes, cudaStreamFireAndForget>>>(
-                KL{func}, control, 1, 0u);
+                KL{func}, control, 1, 0u, 0u);
     } else {
     frontier_kernel<Lambda, BlockSize, AP, ebs, Grain,
                     TaskPathType, ExecutorType,
                     ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ebs, smem_bytes, cudaStreamFireAndForget>>>(
-            func, control, 1, 0u);
+            func, control, 1, 0u, 0u);
     }
 }
 

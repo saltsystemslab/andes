@@ -450,6 +450,19 @@ public:
             using type = RecurseReduceInfo<typename FT::task_path_type, FT::task_index + 1>;
         };
         using _RRI = typename rri_of<FlowTaskType>::type;
+        // Close fold (recurse -> close, no reducer): see RecurseCloseInfo in
+        // task.cuh and SerialCloseCtx in serial_fold.cuh. Compile-time false for
+        // every flow that is not recurse.saturate*() -> close.
+        template<typename FT, typename = void> struct rci_of { static constexpr bool value = false; };
+        template<typename FT> struct rci_of<FT,
+            std::void_t<typename FT::task_path_type::fused_groups_type>> {
+            static constexpr bool value =
+                RecurseCloseInfo<std::remove_reference_t<typename FT::task_path_type>, FT::task_index + 1>::has_close;
+        };
+        static constexpr bool _close_fold = rci_of<FlowTaskType>::value;
+        // Close fold: this task already submitted the close arrival of a folded
+        // node (later folded arrivals are redundant joins).
+        bool _fold_arrived = false;
         typename _RRI::E _fold_acc{};   // subtree fold accumulator (identity-init in run)
         // True once this body folded ≥1 child inline. A folding node carries the
         // folded subtree sum and MUST contribute it, so we force filter_passed
@@ -834,6 +847,32 @@ public:
                  :                                      false;
         }
 
+        // Close fold: a folded node `r` was not killed, so it arrives at the
+        // close. The first such arrival of this task submits the close task for
+        // it, exactly as that node's own RecurseTask would have (RecurseTask::
+        // run); later ones are dropped (CLOSE keeps only one arrival's args).
+        template<typename R>
+        __device__ void fold_close_arrive(const R& r) {
+            if constexpr (!std::is_void_v<FlowTaskType> && !std::is_same_v<ExecutorType, void>) {
+                if (_fold_arrived) return;
+                _fold_arrived = true;
+                constexpr size_t continuation = FlowTaskType::task_index + 1;
+                using TPc = std::remove_reference_t<typename FlowTaskType::task_path_type>;
+                using IAT = typename FlowTaskType::initial_args_tuple;
+                if constexpr (continuation < TPc::task_count) {
+                    auto result_pack = make_arg_pack(r);
+                    auto* next = current_task->task_path_ptr->template createNextTask<continuation, IAT>(
+                        result_pack,
+                        current_task->reducer_ptr,
+                        current_task->future_ptr,
+                        current_task->carry_ptr,
+                        current_task->parent_reducer_ptr,
+                        false);
+                    if (next != nullptr) executor->submit(next, round);
+                }
+            }
+        }
+
         // Cooperative yield inside a .recurse() functor: end this task now and
         // continue it later as a subtask `func(state...)` (a new task in a later
         // round), so long-running recursive work runs in slices and other tasks
@@ -889,11 +928,13 @@ public:
                     bool _fold = (recurse_saturate == 0xFFFFFFFFu) ? auto_saturated
                                : (recurse_saturate != 0)           ? (recurse_frontier >= recurse_saturate)
                                :                                      false;
-#if ANDES_RECURSE_HEARTBEAT_NS > 0
+                    // With a heartbeat or a depth cap (ANDES_FOLD_MAX_DEPTH) the fold
+                    // carries this context, to spawn past the cap / after a split.
+#if ANDES_RECURSE_HEARTBEAT_NS > 0 || ANDES_FOLD_MAX_DEPTH > 0
                     if (_fold && !heartbeat_split()) {
                         _fold_acc = andes::fold_combine<typename _RRI::R, typename _RRI::E>(
                             _fold_acc,
-                            andes::serial_eval_promoting<typename _RRI::E, typename _RRI::R>(this, func, sub_args...));
+                            andes::serial_eval_promoting<typename _RRI::E, typename _RRI::R>(this, 0u, func, sub_args...));
                         _did_fold = true;
                         return;
                     }
@@ -906,6 +947,26 @@ public:
                         return;
                     }
 #endif
+                }
+                // Close fold (recurse -> close, no reducer): same saturation
+                // trigger, but the child's subtree is walked inline with an
+                // explicit stack and only its close arrival is kept (see
+                // SerialCloseCtx). Never for coroutines or monadic results.
+                if constexpr (AllowFold && _close_fold && block_size == 1 &&
+                              !(std::is_base_of_v<andes::coro_state, std::decay_t<SubArgs>> || ...)) {
+                    using _SC = andes::SerialCloseCtx<TaskPathContext, F, SubArgs...>;
+                    using _RT = decltype(std::declval<const typename _SC::Pack&>().apply_with_context(
+                        std::declval<F>(), std::declval<_SC&>()));
+                    if constexpr (!andes::close_fold_result_monadic<_RT>()) {
+                        bool _fold = (recurse_saturate == 0xFFFFFFFFu) ? auto_saturated
+                                   : (recurse_saturate != 0)           ? (recurse_frontier >= recurse_saturate)
+                                   :                                      false;
+                        if (_fold && !heartbeat_split()) {
+                            _SC sctx(this);
+                            sctx.run(typename _SC::Item(func, typename _SC::Pack(sub_args...)));
+                            return;
+                        }
+                    }
                 }
                 constexpr size_t continuation = FlowTaskType::task_index + 1;
                 using TP = typename FlowTaskType::task_path_type;

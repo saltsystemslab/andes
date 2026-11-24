@@ -577,6 +577,37 @@ int test_fc_recurse_heartbeat() {
     return (total == (1u << 20) && splits > 0) ? TEST_SUCCESS : TEST_FAILURE;
 }
 
+// The same heartbeat promotion for a close fold (recurse -> close, no reducer):
+// the work is a leaf counter, every node is killed.
+inline __device__ unsigned long long fc_hb_leaves = 0;
+struct FcHbCloseTree {
+    template <typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t depth) const {
+        fc_spin_ns(100);
+        if (depth == 0) atomicAdd(&fc_hb_leaves, 1ull);
+        else { ctx.subtask(FcHbCloseTree{}, depth - 1); ctx.subtask(FcHbCloseTree{}, depth - 1); }
+        ctx.kill_task();
+        return wrap();
+    }
+};
+
+int test_fc_recurse_heartbeat_close() {
+    fc_ensure_allocator();
+    auto* ex = fc_make_executor();
+    heartbeat_splits(true);
+    const unsigned long long z = 0;
+    cudaMemcpyToSymbol(fc_hb_leaves, &z, sizeof(z));
+    auto f = flow(ex).recurse(FcHbCloseTree{}).template saturate<1024>().close().finalize();
+    f.submit((uint32_t)20);
+    ex->launch_tasks();
+    cudaDeviceSynchronize();
+    const auto leaves = fc_read(fc_hb_leaves);
+    const auto splits = heartbeat_splits(true);
+    printf("recurse_heartbeat_close: leaves=%llu (expect %u) splits=%llu\n", leaves, 1u << 20, splits);
+    FcExecutor::free_on_device(ex);
+    return (leaves == (1u << 20) && splits > 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
 // Regression: a legacy accumulator reducer (atomic operator(), no static
 // combine) under .saturate<1024>(). It used to be folded through a LOCAL
 // instance (atomics on local memory) and returned 1024 instead of 2^depth.

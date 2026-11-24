@@ -15,6 +15,7 @@ TEST(FlowControl, StopSubflow)                { EXPECT_EQ(test_fc_stop_subflow()
 TEST(FlowControl, FrontierYield)              { EXPECT_EQ(test_fc_frontier_yield(), TEST_SUCCESS); }
 TEST(FlowControl, RecurseYield)               { EXPECT_EQ(test_fc_recurse_yield(), TEST_SUCCESS); }
 TEST(FlowControl, RecurseHeartbeat)           { EXPECT_EQ(test_fc_recurse_heartbeat(), TEST_SUCCESS); }
+TEST(FlowControl, RecurseHeartbeatClose)      { EXPECT_EQ(test_fc_recurse_heartbeat_close(), TEST_SUCCESS); }
 TEST(FlowControl, SaturateLegacyReducer)      { EXPECT_EQ(test_fc_saturate_legacy_reducer(), TEST_SUCCESS); }
 TEST(FlowControl, CoroFrontier)               { EXPECT_EQ(test_fc_coro_frontier(), TEST_SUCCESS); }
 TEST(FlowControl, CoroRecurse)                { EXPECT_EQ(test_fc_coro_recurse(), TEST_SUCCESS); }

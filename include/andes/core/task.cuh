@@ -821,6 +821,46 @@ struct RecurseReduceInfo<TaskPath, CI, true> {
     using E = typename holder_fold_api<H>::E;
 };
 
+// ── Close fold: recurse -> close continuation detection ────────────────────
+// The recurse at fused group CI-1 close-folds (serial_fold.cuh, SerialCloseCtx)
+// when
+//   - its continuation group CI is a lone CLOSE (CLOSE is non-fusable, so a
+//     group whose first holder is CLOSE is exactly [CLOSE]; a transform/filter
+//     between the recurse and the close lands in that group and disables the
+//     fold, since those would then have to run per node),
+//   - the flow has no deterministic_reduce / deterministic_aggregate (their
+//     per-subtask view slots are allocated by every ctx.subtask), and
+//   - the recurse holder was given a .saturate (compile-time Saturate != 0), so
+//     recurse -> close flows without one compile exactly as before.
+template<typename H, typename = void>
+struct holder_saturate_width : std::integral_constant<uint32_t, 0u> {};
+template<typename H>
+struct holder_saturate_width<H, std::void_t<decltype(H::saturate)>>
+    : std::integral_constant<uint32_t, (uint32_t)H::saturate> {};
+
+template<typename TaskPath, size_t CI,
+         bool InRange = (CI >= 1 && CI < TaskPath::fused_groups_type::size())>
+struct RecurseCloseInfo {
+    static constexpr bool has_close = false;
+};
+
+template<typename TaskPath, size_t CI>
+struct RecurseCloseInfo<TaskPath, CI, true> {
+    using H = typename ContinuationHolder0<TaskPath, CI>::type;
+    using RG = std::decay_t<decltype(std::declval<typename TaskPath::fused_groups_type>().template get<CI - 1>())>;
+    using RHC = decltype(HolderChain(std::declval<RG>()));
+    using RH = typename RHC::template holder_at<RHC::num_holders - 1>;
+    using LC = typename ConvertTupleToHolderChain<typename TaskPath::injected_chain_type>::type;
+    static constexpr bool no_det =
+        FindDeterministicReduceIndex<LC, 0, LC::num_holders>::value >= LC::num_holders &&
+        FindDeterministicAggregateIndex<LC, 0, LC::num_holders>::value >= LC::num_holders;
+    static constexpr bool has_close =
+        H::operation == operator_type::CLOSE &&
+        RH::operation == operator_type::RECURSE &&
+        holder_saturate_width<RH>::value != 0u &&
+        no_det;
+};
+
 template<typename HolderChainType>
 struct LastHolderIsFastReduce {
     static constexpr size_t N = HolderChainType::num_holders;

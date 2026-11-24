@@ -32,6 +32,7 @@ int test_fc_frontier_yield();
 int test_fc_recurse_yield();
 // Heartbeat promotion of folded recursion keeps results exact and splits.
 int test_fc_recurse_heartbeat();
+int test_fc_recurse_heartbeat_close();
 // .saturate() with a legacy (atomic, no static combine) reducer stays exact.
 int test_fc_saturate_legacy_reducer();
 // Stackless coroutine in a frontier: three phases resume where they yielded.

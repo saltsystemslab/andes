@@ -216,12 +216,13 @@ ConfigureTestExecutable(deterministic_reduce_tests
     ${WRAPPER_DIR}/deterministic_reduce_wrapper.cu
     ${GALLATIN_SRC})
 
-# Recurse->reduce coarsening lever (.saturate<W>(), "Lever B"): result must be
+# Recurse coarsening lever (.saturate<W>(), "Lever B", reduce and close folds): result must be
 # invariant to the coarsening width.
 ConfigureTestExecutable(saturate_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/saturate_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/saturate_wrapper.cu
+    ${WRAPPER_DIR}/saturate_deep_wrapper.cu
     ${GALLATIN_SRC})
 
 # Runtime equivalence of automatic fusion (long fused chain vs. a fusion-broken

@@ -885,8 +885,8 @@ These attach to the preceding operator.
 | Modifier | Applies to | Effect |
 |---|---|---|
 | `.tune_fusion()` | a fusable op after a `.block_range<>()` op | During `.submit_autotune()`, use the same block size as the preceding tunable op, so the two stay fused. No effect otherwise. |
-| `.saturate<W>()` | `recurse` | Once `W` recursive tasks are live in a round, `ctx.subtask` evaluates each child's subtree inline on one thread (folding it into the detected reducer) instead of spawning. The functor is unchanged. |
-| `.saturate()` | `recurse` | Same, with the width detected at run time. Only valid when the recurse body does not depend on per-task identity such as `ctx.get_task_id()`. |
+| `.saturate<W>()` | `recurse` | Once `W` recursive tasks are live in a round, `ctx.subtask` evaluates each child's subtree inline on one thread instead of spawning. The functor is unchanged. Folds when the recurse is followed by `.reduce(R)` with a static-combine reducer (the subtree's values are combined with `R::combine`) or directly by `.close()` (no reducer; see [Coarsening](#coarsening-saturate)). Other continuations take the ordinary spawn path. |
+| `.saturate()` | `recurse` | Same, with the width detected at run time. Only valid when the recurse body does not depend on per-task identity such as `ctx.get_task_id()` (folded nodes see `0`). |
 | `.saturate_range<Min, Max>()` | `recurse` | Make the saturation width an autotuning axis. |
 | `.grain<G>()` | `frontier` (block size 1) | Each frontier thread processes `G` consecutive entries, so `G` times fewer blocks are launched. |
 
@@ -934,6 +934,16 @@ rt.launch_tasks();
 - `ctx.subtask(Functor{}, args...)` — spawn a child task with the given functor and arguments.
 
 The functor passes itself (or any other compatible functor) to `subtask`; each child re-enters the recurse stage. See [`correctness_tests/static_test_lib/recurse_wrapper.cu`](https://github.com/SaltSystemsLab/andes/blob/main/correctness_tests/static_test_lib/recurse_wrapper.cu) for additional patterns (no-op, fixed-fanout, depth-bounded).
+
+### Coarsening (`.saturate`)
+
+With `.saturate<W>()` / `.saturate()` on the recurse, once the GPU is saturated `ctx.subtask` runs the child's subtree inline on the calling thread instead of spawning a task per node. Two continuations fold:
+
+- **`.reduce(R)`** where `R` has a static `combine` (the `sum_reducer` family): the subtree is evaluated by serial recursion and contributes `R::combine` of its node values once. The recursion uses the device stack (`cudaLimitStackSize`); for recursions of unbounded depth set `ANDES_FOLD_MAX_DEPTH` (default 0 = off): past that many inline levels a child is spawned as a task instead, so the fold stays within the stack.
+- **`.close()` directly after the recurse** (no reducer): node values are not consumed individually, so only side effects and the close's join matter. The subtree is walked iteratively with a small per-thread stack of pending children (no device-stack recursion, so arbitrarily deep searches fold). Every node body still runs exactly once; killed nodes arrive nowhere; the close fires if and only if some node arrives, forwarding the args of one arriving node (as it does unfolded: the close keeps one arrival). Stages after the close run once, as before.
+
+The close fold applies when the recurse body runs with block size 1 and the flow has no `deterministic_reduce` / `deterministic_aggregate`. A child is pushed onto the fold stack when it has the same functor and argument types as the folded subtree's root and the stack has room (`ANDES_FOLD_STACK_BYTES`, default 1024 bytes, at most 64 entries); otherwise (another functor type, a full stack, a `DIMS<M>` fan-out, a heartbeat split) it is spawned as a real task, which folds again on its own. Not folded: coroutine states (`andes::coro_state`), recursions returning a monadic value (`Maybe<T>`), and a recurse followed by `transform` / `filter` before the close (those would have to run per node). Under a fold, `ctx.get_task_id()` / `ctx.get_tid()` are `0`, `ctx.saturated()` is `true`, `ctx.yield(F{}, args...)` continues inline, and a stop requested on the flow's scope ends the folded subtree between nodes. `andes::is_fold_ctx_v<Ctx>` is true when a body runs inline under a fold. The body must compile against the fold context, which provides `subtask`, `kill_task`, `yield`, `saturated`, the stop-scope calls, `get_tid` / `get_task_id` and `get_block_rank`.
+
 
 ---
 

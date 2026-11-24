@@ -40,4 +40,10 @@ int test_saturate_reduce_fold();          // recurse -> reduce(sum_reducer) fold
 int test_saturate_deep_reduce();          // 100k chain / skewed tree, reduce fold (depth cap)
 int test_saturate_deep_close();           // 1M chain / skewed tree, close fold (iterative)
 
+// frontier .saturate fold
+int test_saturate_frontier_tree();        // 4-ary tree, W none/1/64/1024/auto
+int test_saturate_frontier_deep_chain();  // 100k chain folded in the seed round
+int test_saturate_frontier_reduce();      // frontier -> reduce under the fold
+int test_saturate_frontier_stop();        // stop scope under the fold
+
 #endif // SATURATE_WRAPPER_H

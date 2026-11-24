@@ -370,6 +370,13 @@ ConfigureTestExecutable(device_flow_tests
     ${WRAPPER_DIR}/device_flow_wrapper.cu
     ${GALLATIN_SRC})
 
+# Frontier overflow (spill + append to the next round, no drops).
+ConfigureTestExecutable(frontier_overflow_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/frontier_overflow_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/frontier_overflow_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(frontier_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/frontier_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -534,6 +541,7 @@ gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
+gtest_discover_tests(frontier_overflow_tests)
 gtest_discover_tests(flow_control_tests)
 gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
@@ -589,6 +597,7 @@ add_dependencies(all_tests
     with_timer_tests
     device_flow_tests
     frontier_tests
+    frontier_overflow_tests
     flow_control_tests
     dynamic_hash_table_tests
     singleton_multi_tu_tests

@@ -562,3 +562,129 @@ int test_saturate_deep_close() {
            sc_deep_close_case<2>("deep close w2", 5000, 100000) |
            sc_deep_close_case<0xFFFFFFFFu>("deep close auto", 2000, 1000);
 }
+
+// ── frontier .saturate: automatic fold ─────────────────────────────────────
+// Once a round is saturated, ctx.spawn() runs the child on this thread right
+// after the spawning entry (depth first) instead of writing it to the next
+// buffer. Side effects and continuations must match the unfolded run; the
+// deepest round reached shows the fold happened.
+__device__ unsigned int sf_max_round = 0;
+struct SfCap { template<typename... A> __device__ uint32_t operator()(A...) const { return 1u << 16; } };
+struct SfTree {
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t depth) const {
+        atomicAdd(&sc_nodes, 1ull);
+        atomicMax(&sf_max_round, ctx.round());
+        if (depth == 0) atomicAdd(&sc_leaves, 1ull);
+        else for (uint32_t k = 0; k < kFan; ++k) ctx.spawn(depth - 1);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+struct SfChain {
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t n) const {
+        atomicAdd(&sc_nodes, 1ull);
+        atomicMax(&sf_max_round, ctx.round());
+        if (n > 0) ctx.spawn(n - 1); else atomicAdd(&sc_leaves, 1ull);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+struct SfLeafOne {
+    template<typename Ctx>
+    __device__ uint64_t operator()(Ctx& ctx, uint32_t depth) const {
+        atomicAdd(&sc_nodes, 1ull);
+        if (depth == 0) { atomicAdd(&sc_leaves, 1ull); return 1ull; }
+        for (uint32_t k = 0; k < kFan; ++k) ctx.spawn(depth - 1);
+        ctx.kill_task();
+        return 0ull;
+    }
+};
+template<unsigned long long StopAt>
+struct SfStopTree {
+    template<typename Ctx>
+    __device__ CudaTuple<> operator()(Ctx& ctx, uint32_t depth) const {
+        const unsigned long long c = atomicAdd(&sc_nodes, 1ull) + 1;
+        if (c == StopAt) ctx.request_stop();
+        if (depth == 0) atomicAdd(&sc_leaves, 1ull);
+        else for (uint32_t k = 0; k < kFan; ++k) ctx.spawn(depth - 1);
+        ctx.kill_task();
+        return wrap();
+    }
+};
+static unsigned sf_round() { unsigned v = 0; cudaMemcpyFromSymbol(&v, sf_max_round, 4); return v; }
+static void sf_reset() { const unsigned z = 0; cudaMemcpyToSymbol(sf_max_round, &z, 4); sc_reset(); }
+
+template<uint32_t W>
+static int sf_tree_case(const char* name, uint32_t depth, bool expect_fold) {
+    auto* ex = sc_make_executor();
+    if (!ex) return TEST_FAILURE;
+    sf_reset();
+    auto f = sc_saturate<W>(flow(ex).frontier(SfTree{}, SfCap{})).finalize();
+    f.submit(depth);
+    ex->launch_tasks();
+    const auto c = sc_counts();
+    const unsigned r = sf_round();
+    ScExecutor::free_on_device(ex);
+    int rc = sc_check(name, c, sc_tree_nodes(depth), sc_pow(kFan, depth), false);
+    printf("  deepest round=%u (unfolded: %u)\n", r, depth);
+    if (expect_fold && r >= depth) rc = TEST_FAILURE;
+    if (!expect_fold && W == 0u && r != depth) rc = TEST_FAILURE;
+    return rc;
+}
+int test_saturate_frontier_tree() {
+    return sf_tree_case<0>("frontier baseline", 9, false) | sf_tree_case<1>("frontier w1", 9, true) |
+           sf_tree_case<64>("frontier w64", 9, true) | sf_tree_case<1024>("frontier w1024", 9, true) |
+           sf_tree_case<0xFFFFFFFFu>("frontier auto", 10, false);
+}
+int test_saturate_frontier_deep_chain() {
+    auto* ex = sc_make_executor();
+    if (!ex) return TEST_FAILURE;
+    sf_reset();
+    auto f = flow(ex).frontier(SfChain{}, SfCap{}).template saturate<1>().finalize();
+    f.submit((uint32_t)100000);
+    ex->launch_tasks();
+    const auto c = sc_counts();
+    const unsigned r = sf_round();
+    ScExecutor::free_on_device(ex);
+    int rc = sc_check("frontier deep chain w1", c, 100001ull, 1ull, false);
+    printf("  deepest round=%u (want 0: folded in the seed round)\n", r);
+    return (rc == TEST_SUCCESS && r == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+template<uint32_t W>
+static int sf_reduce_case(const char* name) {
+    auto* ex = sc_make_executor();
+    if (!ex) return TEST_FAILURE;
+    sf_reset();
+    auto h = sc_saturate<W>(flow(ex).frontier(SfLeafOne{}, SfCap{})).reduce(sum_reducer<uint64_t>())
+                 .finalize_with_result().submit((uint32_t)8);
+    ex->launch_tasks();
+    const uint64_t v = h.get();
+    const auto c = sc_counts();
+    ScExecutor::free_on_device(ex);
+    int rc = sc_check(name, c, sc_tree_nodes(8), sc_pow(kFan, 8), false);
+    if (v != sc_pow(kFan, 8)) { printf("  sum=%llu FAIL\n", (unsigned long long)v); rc = TEST_FAILURE; }
+    return rc;
+}
+int test_saturate_frontier_reduce() {
+    return sf_reduce_case<0>("frontier->reduce baseline") | sf_reduce_case<16>("frontier->reduce w16") |
+           sf_reduce_case<1>("frontier->reduce w1");
+}
+int test_saturate_frontier_stop() {
+    auto* ex = sc_make_executor();
+    if (!ex) return TEST_FAILURE;
+    sf_reset();
+    auto tok = stop_source::create();
+    auto f = flow(ex).frontier(SfStopTree<5000>{}, SfCap{}).template saturate<64>().finalize();
+    f.set_stop_token(tok);
+    f.submit((uint32_t)10);
+    ex->launch_tasks();
+    const auto c = sc_counts();
+    const bool was = tok.stopped();
+    tok.destroy();
+    ScExecutor::free_on_device(ex);
+    const bool ok = was && c.nodes >= 5000 && c.nodes < sc_tree_nodes(10);
+    printf("[frontier stop w64] nodes=%llu stopped=%d %s\n", c.nodes, (int)was, ok ? "OK" : "FAIL");
+    return ok ? TEST_SUCCESS : TEST_FAILURE;
+}

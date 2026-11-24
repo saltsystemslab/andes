@@ -89,6 +89,22 @@ TEST(SaturateTest, DeepClose) {
     EXPECT_EQ(test_saturate_deep_close(), TEST_SUCCESS);
 }
 
+TEST(SaturateTest, FrontierTree) {
+    EXPECT_EQ(test_saturate_frontier_tree(), TEST_SUCCESS);
+}
+
+TEST(SaturateTest, FrontierDeepChain) {
+    EXPECT_EQ(test_saturate_frontier_deep_chain(), TEST_SUCCESS);
+}
+
+TEST(SaturateTest, FrontierReduce) {
+    EXPECT_EQ(test_saturate_frontier_reduce(), TEST_SUCCESS);
+}
+
+TEST(SaturateTest, FrontierStop) {
+    EXPECT_EQ(test_saturate_frontier_stop(), TEST_SUCCESS);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

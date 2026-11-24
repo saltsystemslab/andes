@@ -69,6 +69,9 @@ struct ReducerMetadataBase;
 // unwritten or unbacked slot.
 static constexpr uint32_t FRONTIER_MAX_SEGS = 33;   // C * 2^32 > any u32 index
 static constexpr uint32_t FRONTIER_MAX_POOLS = 48;
+// Spill list (overflow path): chunk k holds FRONTIER_SPILL_BASE << k entries.
+static constexpr uint32_t FRONTIER_SPILL_BASE = 4096;
+static constexpr uint32_t FRONTIER_SPILL_CHUNKS = 20;
 #ifndef ANDES_FRONTIER_GROWTH_FACTOR
 #define ANDES_FRONTIER_GROWTH_FACTOR 4
 #endif
@@ -138,6 +141,24 @@ __device__ __forceinline__ void retain_spans(const ArgPack<A...>& p, int times) 
 }
 }  // namespace frontier_detail
 
+// A frontier with .saturate (block size 1, not a coroutine) launches its
+// kernels with the functor wrapped in fold_fn, which selects the folding
+// context (FrontierFoldContext) at compile time; every other frontier keeps its
+// functor type and kernels exactly as before.
+namespace frontier_detail {
+template <typename F> struct fold_fn { F f; };
+template <typename F> struct is_fold_fn : std::false_type {};
+template <typename F> struct is_fold_fn<fold_fn<F>> : std::true_type {};
+template <typename F> struct fold_inner { using type = F; };
+template <typename F> struct fold_inner<fold_fn<F>> { using type = F; };
+template <typename F> __device__ __forceinline__ const F& inner_fn(const F& f) { return f; }
+template <typename F> __device__ __forceinline__ const F& inner_fn(const fold_fn<F>& f) { return f.f; }
+}  // namespace frontier_detail
+
+#ifndef ANDES_FOLD_STACK_BYTES
+#define ANDES_FOLD_STACK_BYTES 1024
+#endif
+
 template<typename ArgPackType>
 struct FrontierControlBlock {
     ArgPackType* buffers[2];          // primary segment of each buffer (== segs[b][0])
@@ -204,10 +225,10 @@ struct FrontierControlBlock {
     // Out of line on purpose: inlined into every write/spawn it slowed sssp's
     // hot neighbor loop by 8% (d4067), although it is almost never taken.
     __device__ __noinline__ bool store_grown(uint32_t b, uint64_t idx, const ArgPackType& v) {
-        if (idx >= *reinterpret_cast<volatile uint32_t*>(&limit[b])) { frontier_detail::release_spans(v); return false; }
+        if (idx >= *reinterpret_cast<volatile uint32_t*>(&limit[b])) return spill_store(v);
         const uint32_t k = frontier_detail::seg_of(idx, capacity);
         ArgPackType* seg = segment(b, k);
-        if (seg == nullptr) { frontier_detail::release_spans(v); return false; }
+        if (seg == nullptr) return spill_store(v);
         seg[idx - frontier_detail::seg_start(k, capacity)] = v;
         return true;
     }
@@ -261,7 +282,63 @@ struct FrontierControlBlock {
     // Last-block-done ticket for rounds whose grid is small enough to run the
     // controller step inline (see ANDES_FRONTIER_INLINE_CTRL_MAX_BLOCKS).
     uint32_t blocks_done;
+    // Spill (the overflow path): an entry the next buffer cannot store (the
+    // buffer could not grow in time) goes to a spill list instead of being
+    // dropped; the controller appends the spilled entries to the next round.
+    // The list is chunked (chunk k holds FRONTIER_SPILL_BASE << k entries) and
+    // its chunks are allocated with the CUDA device heap (malloc), not
+    // Gallatin: the spill path lives in the frontier kernel, and Gallatin's
+    // allocation path would raise every frontier kernel's registers (measured
+    // 62 -> 166 on fibonacci, karatsuba +6% time) although it never runs.
+    ArgPackType* spill[FRONTIER_SPILL_CHUNKS];
+    uint32_t spill_n;                 // entries spilled this round
+
+    __device__ __noinline__ ArgPackType* spill_chunk(uint32_t k) {
+        using namespace frontier_detail;
+        ArgPackType** slot = &spill[k];
+        ArgPackType* p = seg_load(slot);
+        if (seg_valid(p)) return p;
+        if (p == nullptr &&
+            atomicCAS(reinterpret_cast<unsigned long long*>(slot), 0ull,
+                      reinterpret_cast<unsigned long long>(seg_busy<ArgPackType>())) == 0ull) {
+            p = static_cast<ArgPackType*>(::malloc(sizeof(ArgPackType) * ((size_t)FRONTIER_SPILL_BASE << k)));
+            if (p == nullptr) p = seg_failed<ArgPackType>();
+            __threadfence();
+            atomicExch(reinterpret_cast<unsigned long long*>(slot), reinterpret_cast<unsigned long long>(p));
+        } else {
+            while ((p = seg_load(slot)) == seg_busy<ArgPackType>()) __nanosleep(64);
+        }
+        return seg_valid(p) ? p : nullptr;
+    }
+    // Spill entry v. Never drops it: if the device heap cannot hold the spill
+    // the kernel reports and traps (raise cudaLimitMallocHeapSize).
+    __device__ __noinline__ bool spill_store(const ArgPackType& v) {
+        const uint32_t i = atomicAdd(&spill_n, 1u);
+        const uint32_t k = 31u - (uint32_t)__clz(i / FRONTIER_SPILL_BASE + 1u);
+        const uint32_t off = i - FRONTIER_SPILL_BASE * ((1u << k) - 1u);
+        ArgPackType* c = (k < FRONTIER_SPILL_CHUNKS) ? spill_chunk(k) : nullptr;
+        if (c == nullptr) {
+            printf("andes frontier: cannot spill entry %u (device heap exhausted; raise cudaLimitMallocHeapSize)\n", i);
+            __trap();
+        }
+        c[off] = v;
+        return true;
+    }
+    // Spilled entry i (controller / copy kernel).
+    __device__ ArgPackType& spilled(uint32_t i) {
+        const uint32_t k = 31u - (uint32_t)__clz(i / FRONTIER_SPILL_BASE + 1u);
+        return spill[k][i - FRONTIER_SPILL_BASE * ((1u << k) - 1u)];
+    }
 };
+
+namespace frontier_detail {
+// Controller: append the n spilled entries to buffer b at [base, base + n).
+template<typename ArgPackType>
+__global__ void spill_copy_kernel(FrontierControlBlock<ArgPackType>* control, uint32_t b, uint32_t base, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) control->at(b, (uint64_t)base + i) = control->spilled(i);
+}
+}  // namespace frontier_detail
 
 /**
  * @brief Lightweight context for frontier functors.
@@ -549,6 +626,93 @@ struct FrontierContext {
     }
 };
 
+/**
+ * @brief Context of a frontier with .saturate (block size 1): automatic fold.
+ *
+ * Once the round is saturated (FrontierContext::saturated()), a single-entry
+ * ctx.spawn(args...) does not write the child to the next buffer: it pushes it
+ * on a small per-thread stack (ANDES_FOLD_STACK_BYTES), and the thread runs the
+ * stacked entries (depth first) right after the spawning entry returns, before
+ * its next round entry. A full stack sends the child to the next buffer as
+ * usual. Each folded entry runs exactly as a spawned one would (its own
+ * kill_task, continuation, owned_span release), only on this thread and in
+ * this round. yield(), spawn(DIMS<M>) (children told apart by slot index) and
+ * reserve()/write() never fold.
+ *
+ * A folded entry sees the round of the entry that spawned it: round(),
+ * frontier_width(), saturated() and get_task_id() (the spawning round entry's
+ * index) are those of that entry. A stop drops the pending folded entries.
+ */
+template<uint32_t BlockSize, typename ArgPackType, typename Fn, typename TaskPathType,
+         typename ExecutorType, size_t ContinuationIndex, typename InitialArgsTuple>
+struct FrontierFoldContext : FrontierContext<BlockSize, ArgPackType> {
+    using Base = FrontierContext<BlockSize, ArgPackType>;
+    static constexpr uint32_t K = [] {
+        constexpr size_t n = (size_t)ANDES_FOLD_STACK_BYTES / sizeof(ArgPackType);
+        return (uint32_t)(n < 1 ? 1 : (n > 64 ? 64 : n));
+    }();
+
+    Fn* fn_ = nullptr;
+    bool fold_now_ = false;    // this round is saturated: spawn() folds
+    uint32_t sp_ = 0;
+    alignas(ArgPackType) unsigned char stk_[K * sizeof(ArgPackType)];
+
+    __device__ explicit FrontierFoldContext(const Base& b) : Base(b) {}
+
+    __device__ ArgPackType* slot(uint32_t i) { return reinterpret_cast<ArgPackType*>(stk_) + i; }
+
+    // Continuation of a folded entry that was not killed, as frontier_kernel
+    // does for a round entry.
+    template<typename R>
+    __device__ void emit(const R& result) {
+        if constexpr (ContinuationIndex < TaskPathType::task_count) {
+            auto* tp = reinterpret_cast<TaskPathType*>(this->control->task_path);
+            auto* exec = reinterpret_cast<ExecutorType*>(this->control->executor);
+            auto result_pack = make_arg_pack(result);
+            auto* next_task = tp->template createNextTask<ContinuationIndex, InitialArgsTuple>(
+                result_pack,
+                reinterpret_cast<ReducerMetadataBase*>(this->control->reducer_ptr),
+                this->control->future_ptr,
+                this->control->carry_ptr,
+                reinterpret_cast<ReducerMetadataBase*>(this->control->parent_reducer_ptr),
+                false);
+            if (next_task != nullptr) exec->submit(next_task, 0);
+        }
+    }
+
+    // Run the stacked entries (after a round entry returned).
+    __device__ void drain() {
+        while (sp_ > 0) {
+            if (this->stop_requested()) {
+                stop_detail::note_skipped(this->control->stop, sp_);
+                for (uint32_t i = 0; i < sp_; ++i) {
+                    frontier_detail::release_spans(*slot(i));
+                    slot(i)->~ArgPackType();
+                }
+                sp_ = 0;
+                return;
+            }
+            ArgPackType e = *slot(--sp_);
+            slot(sp_)->~ArgPackType();
+            this->filter_passed = true;
+            auto result = e.apply_with_context(*fn_, *this);
+            if constexpr (frontier_detail::pack_spans<ArgPackType>::value) frontier_detail::release_spans(e);
+            if (this->filter_passed) emit(result);
+        }
+    }
+
+    template<typename... NewArgs>
+    __device__ bool spawn(NewArgs... new_args) {
+        if (fold_now_ && sp_ < K) {
+            new (slot(sp_++)) ArgPackType(make_arg_pack(new_args...));
+            return true;
+        }
+        return Base::spawn(new_args...);
+    }
+    template<uint32_t M, typename... NewArgs>
+    __device__ bool spawn(DIMS<M> dims, NewArgs... new_args) { return Base::spawn(dims, new_args...); }
+};
+
 // Forward declaration for mutual recursion
 template<typename Lambda, uint32_t BlockSize, typename ArgPackType,
          uint32_t ExecBlockSize, uint32_t Grain, typename TaskPathType, typename ExecutorType,
@@ -604,8 +768,16 @@ __device__ void frontier_control_step(
         for (uint32_t k = 1; k < FRONTIER_MAX_SEGS && control->segs[active][k] != nullptr; ++k)   // carved in order
             if (control->segs[active][k] == frontier_detail::seg_failed<ArgPackType>()) control->segs[active][k] = nullptr;
 
-    // Clamp the next round to the slots that are actually held. Reserved slots
-    // past the limit (the frontier could not grow) are dropped work.
+    // Spilled entries (stores past the limit; see spill_store): every reserved
+    // slot past the limit spilled, so the round's real entries are the stored
+    // prefix plus the spill, which is appended to it below. Nothing is dropped.
+    const uint32_t n_spill = control->spill_n;
+    if (n_spill != 0u) {
+        control->spill_n = 0u;
+        if (next_n > lim) next_n = lim;
+    }
+    // Clamp the next round to the slots that are actually held (only reserved,
+    // never written slots can remain past the limit now).
     if (next_n > lim) {
         const unsigned long long lost = (unsigned long long)(next_n - lim);
         atomicAdd(&frontier_dropped_total<0>, lost);
@@ -615,6 +787,39 @@ __device__ void frontier_control_step(
 #endif
         andes_assert(false, "frontier dropped ", (unsigned)lost, " entries: growth allocation failed\n");
         next_n = lim;
+    }
+    if (n_spill != 0u) {
+        if (release_only || stop_detail::is_stopped(stop)) {
+            // Stopped: the spilled entries are skipped like the rest of the round.
+            if (!release_only) stop_detail::note_skipped(stop, n_spill);
+            if constexpr (frontier_detail::pack_spans<ArgPackType>::value)
+                for (uint32_t i = 0; i < n_spill; ++i) frontier_detail::release_spans(control->spilled(i));
+        } else {
+            // Append the spill to the next round: make buffer next_idx hold
+            // next_n + n_spill entries (growing it here, outside the frontier
+            // kernel), then copy it in with a tail launch, which completes
+            // before the round launched below.
+            control->limit[next_idx] = 0xFFFFFFFFu;
+            for (uint32_t k = 1; k < FRONTIER_MAX_SEGS && control->segs[next_idx][k] != nullptr; ++k)
+                if (control->segs[next_idx][k] == frontier_detail::seg_failed<ArgPackType>()) control->segs[next_idx][k] = nullptr;
+            const unsigned long long total = (unsigned long long)next_n + n_spill;
+            if (total > 0xFFFFFFFFull) {
+                printf("andes frontier: round %u would exceed 2^32 entries\n", round_done);
+                __trap();
+            }
+            if (total > cap) {
+                grew = 1u; control->grew = 1u;
+                control->ensure_growth(next_idx, total);
+                if (control->segment(next_idx, frontier_detail::seg_of(total - 1, cap)) == nullptr) {
+                    printf("andes frontier: cannot hold %llu entries in round %u (growth allocation failed)\n",
+                           total, round_done);
+                    __trap();
+                }
+            }
+            frontier_detail::spill_copy_kernel<ArgPackType>
+                <<<(n_spill + 255u) / 256u, 256, 0, cudaStreamTailLaunch>>>(control, next_idx, next_n, n_spill);
+            next_n = (uint32_t)total;
+        }
     }
     control->round = round_done;
     // A stopped flow drains: no further rounds. (Entries holding owned_spans
@@ -629,10 +834,12 @@ __device__ void frontier_control_step(
         else next_n = 0;
     }
     // Growth headroom for the round about to run (it writes into the buffer just
-    // consumed, `active`) -- only once a round has actually outgrown the primary
-    // capacity, so frontiers whose capacity is an upper bound never allocate.
+    // consumed, `active`): once a round has outgrown the primary capacity, or
+    // when this round could (GROWTH_FACTOR x its entries exceeds the capacity),
+    // so a frontier whose capacity is a true upper bound with room to spare
+    // never allocates. A round that still outgrows its room spills (above).
     if (next_n > cap && !grew) { grew = 1u; control->grew = 1u; }
-    if (grew && next_n > 0 && !release_next)
+    if ((grew || (unsigned long long)next_n * ANDES_FRONTIER_GROWTH_FACTOR > cap) && next_n > 0 && !release_next)
         control->ensure_growth(active, (unsigned long long)next_n * ANDES_FRONTIER_GROWTH_FACTOR);
     if (next_n > 0) {
         // Swap and relaunch
@@ -658,6 +865,8 @@ __device__ void frontier_control_step(
             atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
                 control->parent_reducer_ptr)->pending_defers, 1);
         }
+        for (uint32_t k = 0; k < FRONTIER_SPILL_CHUNKS; ++k)
+            if (frontier_detail::seg_valid(control->spill[k])) ::free(control->spill[k]);
 
         // Free buffers, growth pools (every grown segment lives in one) and the control block
         for (uint32_t b = 0; b < 2; ++b) andes::global_free(control->buffers[b]);
@@ -721,10 +930,26 @@ __global__ void frontier_kernel(
 
     const uint32_t cap = control->capacity;
     ArgPackType* const cur_primary = control->buffers[active];
-    FrontierContext<BlockSize, ArgPackType> ctx{
-        allocator, 0, 0, true,
-        control, next_b, &control->counts[next_b], control->buffers[next_b], cap
-    };
+    // A frontier with .saturate runs with the folding context (fold_fn functor).
+    constexpr bool kFold = frontier_detail::is_fold_fn<Lambda>::value;
+    using Fn = typename frontier_detail::fold_inner<Lambda>::type;
+    using BaseCtx = FrontierContext<BlockSize, ArgPackType>;
+    using CtxT = std::conditional_t<kFold,
+        FrontierFoldContext<BlockSize, ArgPackType, Fn, TaskPathType, ExecutorType, ContinuationIndex, InitialArgsTuple>,
+        BaseCtx>;
+    CtxT ctx = [&]() -> CtxT {
+        if constexpr (kFold) {
+            return CtxT(BaseCtx{allocator, 0, 0, true,
+                                control, next_b, &control->counts[next_b], control->buffers[next_b], cap});
+        } else {
+            return BaseCtx{allocator, 0, 0, true,
+                           control, next_b, &control->counts[next_b], control->buffers[next_b], cap};
+        }
+    }();
+    Fn& body = [&]() -> Fn& {
+        if constexpr (kFold) return func.f;
+        else return func;
+    }();
     auto entry = [&](uint64_t i) -> ArgPackType& { return i < cap ? cur_primary[i] : control->at_grown(active, i); };
     // After a stop, the controller runs one release-only round for entries that
     // hold owned_spans (stop checks themselves happen in the controller, at round
@@ -749,6 +974,10 @@ __global__ void frontier_kernel(
         ctx.saturate        = control->saturate;
         ctx.round_          = round_info & 0x7FFFFFFFu;
     }
+    if constexpr (kFold) {
+        ctx.fn_ = &body;
+        ctx.fold_now_ = ctx.saturated();
+    }
 
     uint64_t global_tid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
     if constexpr (bs == 1) {
@@ -762,7 +991,7 @@ __global__ void frontier_kernel(
             if (idx >= n_entries) break;
             ctx.my_tid = idx;
             ctx.filter_passed = true;   // reset per entry (kill_task clears it)
-            auto result = entry(idx).apply_with_context(func, ctx);
+            auto result = entry(idx).apply_with_context(body, ctx);
             if constexpr (frontier_detail::pack_spans<ArgPackType>::value)
                 frontier_detail::release_spans(entry(idx));   // the entry is consumed
 
@@ -785,6 +1014,8 @@ __global__ void frontier_kernel(
                     }
                 }
             }
+            // Folding frontier: run the children this entry folded.
+            if constexpr (kFold) ctx.drain();
         }
     } else {
         uint32_t tasks_per_block = blockDim.x / bs;
@@ -800,7 +1031,7 @@ __global__ void frontier_kernel(
             if (lt < n_entries && local_task < tasks_per_block) {
                 ctx.my_tid = lt;
                 ctx.filter_passed = true;
-                auto result = entry(lt).apply_with_context(func, ctx);
+                auto result = entry(lt).apply_with_context(body, ctx);
 
                 // Only block_rank 0 creates continuation
                 if constexpr (ContinuationIndex < TaskPathType::task_count) {
@@ -849,7 +1080,10 @@ __global__ void frontier_kernel(
                 // carved segments, not stopped / draining): swap and relaunch
                 // here. Anything else goes through the controller kernel.
                 const uint32_t next_n = control->counts[next_b];
+                // (A round that could outgrow the capacity goes through the
+                // controller, which provisions growth room for it.)
                 const bool fast = next_n > 0 && next_n <= cap && !control->grew &&
+                                  (unsigned long long)next_n * ANDES_FRONTIER_GROWTH_FACTOR <= cap &&
                                   next_n <= control->limit[next_b] &&
                                   !control->release_only && control->segs[active][1] == nullptr &&
                                   !stop_detail::is_stopped(control->stop);
@@ -928,6 +1162,8 @@ __device__ void launch_frontier(
     control->release_only = 0;
     control->grew = 0;
     control->blocks_done = 0;
+    for (uint32_t k = 0; k < FRONTIER_SPILL_CHUNKS; ++k) control->spill[k] = nullptr;
+    control->spill_n = 0;
     control->stop = stop_detail::task_path_stop(task_path);
     control->n_pools = 0;
     control->pool = nullptr; control->pool_cap = 0; control->pool_used = 0;
@@ -966,11 +1202,23 @@ __device__ void launch_frontier(
     if (tpb == 0) tpb = 1;
     uint32_t n_blocks = 1;
 
+    // .saturate on a single-thread, non-coroutine frontier: automatic fold
+    // (FrontierFoldContext), selected by the fold_fn functor wrapper.
+    constexpr bool fold = Saturate != 0u && BlockSize == 1u && !frontier_detail::pack_is_coro<AP>::value;
+    if constexpr (fold) {
+        using KL = frontier_detail::fold_fn<Lambda>;
+        frontier_kernel<KL, BlockSize, AP, ebs, Grain,
+                        TaskPathType, ExecutorType,
+                        ContinuationIndex, InitialArgsTuple>
+            <<<n_blocks, ebs, smem_bytes, cudaStreamFireAndForget>>>(
+                KL{func}, control, 1, 0u);
+    } else {
     frontier_kernel<Lambda, BlockSize, AP, ebs, Grain,
                     TaskPathType, ExecutorType,
                     ContinuationIndex, InitialArgsTuple>
         <<<n_blocks, ebs, smem_bytes, cudaStreamFireAndForget>>>(
             func, control, 1, 0u);
+    }
 }
 
 } // namespace andes

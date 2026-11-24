@@ -179,12 +179,17 @@ The capacity is a sizing hint, not a hard limit. A round that spawns more entrie
 
 So a frontier can grow by up to that factor per round. A capacity that is a true upper bound (no round ever exceeds it) never allocates growth memory. Grown segments are kept for later rounds and freed with the frontier. Entries that fit the primary buffer take the same fast path as before.
 
-If a growth allocation fails (the Gallatin pool is exhausted), the entries that cannot be stored are **dropped and counted**, never read:
+A round whose input times `ANDES_FRONTIER_GROWTH_FACTOR` exceeds the capacity hint gets growth room before it runs, even if no round has outgrown the hint yet.
 
-- `write()` / `spawn()` return `false` for an entry that was not stored;
-- the next round is clamped to the stored entries, so it never reads a missing slot;
-- `andes::frontier_dropped()` (host) returns the number of dropped entries since the last call;
-- under `ANDES_DEBUG` the controller asserts, and under `ANDES_DEBUG` or `ANDES_STATS` it prints a warning.
+A round can still outrun its room, for example when one round fans out by more than the growth factor, or when a growth allocation fails. Entries that cannot be stored are **not dropped**:
+
+- such an entry goes to the frontier's **spill list** (allocated from the CUDA device heap, not Gallatin, so the frontier kernel's registers are unchanged);
+- after the round, the controller grows the next round's buffer, outside the frontier kernel, and appends the spilled entries to it;
+- a spilled entry runs in the next round like any other entry, with the same `round()`, `frontier_width()` and continuation; only its slot index (`get_task_id()`) differs from the slot it reserved.
+
+`spawn()` / `write()` return `true` for a spilled entry. `andes::frontier_dropped()` stays 0; it is kept for compatibility. Nothing is lost silently. If the device heap cannot hold a round's spill (raise `cudaLimitMallocHeapSize`), or the controller cannot grow the buffer for it, the kernel prints a message and traps.
+
+The spill path is out of line in the frontier kernel. Entries that fit the buffer take exactly the same path as before.
 
 A round holds at most 2^32 - 1 entries.
 
@@ -249,16 +254,27 @@ struct ScanOccurrences {
 | `frontier_width()` | Entries in the current round |
 | `round()` | Rounds completed before this one (0 for the seed round) |
 | `next_count()` | Slots reserved so far in the next round (a snapshot) |
-| `next_capacity()` | Entries the next round can hold: `0xFFFFFFFF` (unlimited) unless a growth allocation failed |
+| `next_capacity()` | Entries the next round's buffer can hold: `0xFFFFFFFF` (unlimited) unless a growth allocation failed (entries past it are spilled and appended to the next round) |
 | `initial_capacity()` | The capacity functor's value |
-| `spawn(args...)`, `spawn(DIMS<M>, args...)` | `bool`: stored |
+| `spawn(args...)`, `spawn(DIMS<M>, args...)` | `bool`: stored (in the buffer or spilled) |
 | `reserve(n)`, `write(idx, args...)` | Base index / `bool`: stored |
 | `try_reserve(n, base)`, `reserve_team(team, n)`, `try_reserve_team(team, n, base)` | See above |
 | `stop_requested()`, `request_stop()`, `get_stop_reason()`, `get_stop_token()` | Stop scope of the flow (see [Stop Scopes](stop-scopes.md)) |
 | `yield(args...)` | End this entry and continue it in the next round from `args` (nothing if a stop is pending) |
-| `undersaturated()`, `saturated()` | Round width vs `.saturate()` (coarsening) |
+| `undersaturated()`, `saturated()` | Round width vs `.saturate()` (coarsening; with `.saturate()`, `spawn()` also folds automatically, see below) |
 | `allocate(n)`, `allocate(n, team)` | Shared-memory scratch |
 | `kill_task()` | No continuation for this entry |
+
+### Automatic fold (`.saturate`)
+
+On a single-thread (`block` size 1), non-coroutine frontier, `.saturate<W>()` / `.saturate()` makes coarsening automatic. Once a round is saturated (`ctx.saturated()`: at least `W` entries, or about one GPU wave for `.saturate()`), `ctx.spawn(args...)` does not write the child to the next buffer. It pushes the child on a small per-thread stack (`ANDES_FOLD_STACK_BYTES`), and the thread runs the stacked children depth first right after the spawning entry returns, before its next round entry. When the stack is full, the child goes to the next buffer as usual.
+
+- A folded entry runs exactly as a spawned one would: its own `kill_task`, continuation and `owned_span` release. It sees the spawning entry's `round()`, `frontier_width()`, `saturated()` and `get_task_id()`.
+- `yield()`, `spawn(DIMS<M>, ...)` (whose children are told apart by their slot index) and `reserve()` / `write()` never fold.
+- A stop drops the pending folded entries (counted as skipped).
+- `.block<N>()` frontiers and coroutine entries do not fold; for them `.saturate` only sets the `saturated()` / `undersaturated()` signals.
+
+The same fold-safety rule as `recurse` applies. Folding turns breadth-first rounds into a local depth-first walk, so it is only valid for searches where the order does not matter: trees, DAG-free expansions, or idempotent re-visits.
 
 ### Variable-length entries: `owned_span`
 

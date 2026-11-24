@@ -1,0 +1,14 @@
+#ifndef FRONTIER_OVERFLOW_WRAPPER_H
+#define FRONTIER_OVERFLOW_WRAPPER_H
+constexpr int FO_SUCCESS = 0;
+constexpr int FO_FAILURE = 1;
+// Frontier overflow (spill + append to the next round, no in-round growth
+// room): exact counts, zero drops.
+int test_frontier_overflow_wide();          // 4-ary tree, caps 1 / 64 / 4096
+int test_frontier_overflow_team();          // block<32> frontier
+int test_frontier_overflow_dims_write();    // spawn(DIMS<M>) and reserve()+write()
+int test_frontier_overflow_unbalanced();    // unbalanced binomial tree vs host DFS
+int test_frontier_overflow_continuation();  // -> reduce (exact sum), -> close -> transform (once)
+int test_frontier_overflow_yield();         // yield through the overflow path
+int test_frontier_overflow_stop();          // stop scope with overflow tasks
+#endif

@@ -785,7 +785,7 @@ auto frontier(Func func, CapacityFunc capacity_func)
 
 **Fusable:** No
 
-The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and entries that cannot be stored when growth fails are dropped and counted (`andes::frontier_dropped()`), never read. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
+The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and an entry that still cannot be stored is spilled and appended to the next round instead of being dropped. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
 
 **Context methods:**
 
@@ -887,6 +887,7 @@ These attach to the preceding operator.
 | `.tune_fusion()` | a fusable op after a `.block_range<>()` op | During `.submit_autotune()`, use the same block size as the preceding tunable op, so the two stay fused. No effect otherwise. |
 | `.saturate<W>()` | `recurse` | Once `W` recursive tasks are live in a round, `ctx.subtask` evaluates each child's subtree inline on one thread instead of spawning. The functor is unchanged. Folds when the recurse is followed by `.reduce(R)` with a static-combine reducer (the subtree's values are combined with `R::combine`) or directly by `.close()` (no reducer; see [Coarsening](#coarsening-saturate)). Other continuations take the ordinary spawn path. |
 | `.saturate()` | `recurse` | Same, with the width detected at run time. Only valid when the recurse body does not depend on per-task identity such as `ctx.get_task_id()` (folded nodes see `0`). |
+| `.saturate<W>()` / `.saturate()` | `frontier` (block size 1) | Once a round holds `W` entries (or about one GPU wave), `ctx.spawn` runs the child on the spawning thread right after the entry instead of writing it to the next buffer (see [Wave & Frontier](../concepts/wave-frontier.md#automatic-fold-saturate)). |
 | `.saturate_range<Min, Max>()` | `recurse` | Make the saturation width an autotuning axis. |
 | `.grain<G>()` | `frontier` (block size 1) | Each frontier thread processes `G` consecutive entries, so `G` times fewer blocks are launched. |
 

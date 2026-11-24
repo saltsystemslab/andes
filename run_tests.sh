@@ -92,6 +92,7 @@ TEST_TARGETS=(
     "recurse_tests"
     "device_flow_tests"
     "frontier_tests"
+    "frontier_overflow_tests"
     "flow_control_tests"
     "dynamic_hash_table_tests"
     "singleton_multi_tu_tests"

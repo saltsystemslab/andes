@@ -17,6 +17,7 @@ TEST(FrontierTiny, Wide) { EXPECT_EQ(test_frontier_tiny_wide(), FO_SUCCESS); }
 TEST(FrontierTiny, Burst) { EXPECT_EQ(test_frontier_tiny_burst(), FO_SUCCESS); }
 TEST(FrontierTiny, Accordion) { EXPECT_EQ(test_frontier_tiny_accordion(), FO_SUCCESS); }
 TEST(FrontierTiny, Reduce) { EXPECT_EQ(test_frontier_tiny_reduce(), FO_SUCCESS); }
+TEST(FrontierTiny, GrowWarning) { EXPECT_EQ(test_frontier_tiny_grow_warning(), FO_SUCCESS); }
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

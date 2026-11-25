@@ -93,6 +93,7 @@ TEST_TARGETS=(
     "device_flow_tests"
     "frontier_tests"
     "frontier_overflow_tests"
+    "frontier_warn_off_tests"
     "flow_control_tests"
     "dynamic_hash_table_tests"
     "singleton_multi_tu_tests"

@@ -104,6 +104,11 @@ struct WaveControlBlock {
     // once it stops, the selector / schedule reports 0, so no further waves are
     // issued (already-issued phases of the current batch still run).
     stop_state* stop = nullptr;
+    // Executor round of the task that launched the wave. The wave (a chain of
+    // tail launches under that task) completes before the executor's next
+    // round, so its continuation is submitted for exactly that round -- the
+    // queue the next round runs, as a task of the launching round would.
+    uint32_t launch_round = 0;
 
     // Per-batch schedule, filled by the enqueuer's lane 0 (sequential selector
     // eval) and read by all 32 lanes (parallel launch issue). Global (not smem)
@@ -240,7 +245,7 @@ __device__ void wave_finalize(WaveControlBlock<ArgPackType>* control, ArgPackTyp
             reinterpret_cast<ReducerMetadataBase*>(control->reducer_ptr),
             control->future_ptr, control->carry_ptr,
             reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr), true);
-        if (next != nullptr) exec->submit(next, 0);
+        if (next != nullptr) exec->submit(next, control->launch_round);
     } else {
         if (control->future_ptr != nullptr) {
             using FutureT = typename ArgPackToDeviceFuture<ArgPackType>::type;
@@ -395,7 +400,7 @@ __device__ void wave_handle_selector(
                 reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr),
                 true);
             if (next != nullptr) {
-                exec->submit(next, 0);
+                exec->submit(next, control->launch_round);
             }
         } else {
             // Wave is the terminal stage of its flow chain. Mirror what
@@ -787,7 +792,8 @@ __device__ void launch_multi_wave(
     TaskPathType* task_path, ExecutorType* executor,
     ArgPack<Args...> initial_args,
     ReducerMetadataBase* reducer_ptr, void* future_ptr, void* carry_ptr,
-    ReducerMetadataBase* parent_reducer_ptr, uint32_t smem_bytes, uint32_t n_threads = 0)
+    ReducerMetadataBase* parent_reducer_ptr, uint32_t smem_bytes, uint32_t n_threads = 0,
+    uint32_t launch_round = 0)
 {
     using AP = ArgPack<Args...>;
     using Ctrl = MultiWaveControl<Phases, Sched, AP>;
@@ -806,6 +812,7 @@ __device__ void launch_multi_wave(
     control->smem_bytes = smem_bytes;
     control->max_blocks = executor->max_blocks();
     control->is_batch_tail = false;
+    control->launch_round = launch_round;
     __threadfence();
     wave_multi_issuer<Ctrl, BlockSize, ExecutorType::ExecutorBlockSize, TaskPathType, ExecutorType,
                       ContinuationIndex, InitialArgsTuple>
@@ -825,7 +832,8 @@ __device__ void launch_wave_single(
     void* future_ptr,
     void* carry_ptr,
     ReducerMetadataBase* parent_reducer_ptr,
-    uint32_t smem_bytes
+    uint32_t smem_bytes,
+    uint32_t launch_round
 );
 
 template<size_t ContinuationIndex, typename InitialArgsTuple,
@@ -841,14 +849,15 @@ __device__ void launch_wave(
     void* future_ptr,
     void* carry_ptr,
     ReducerMetadataBase* parent_reducer_ptr,
-    uint32_t smem_bytes
+    uint32_t smem_bytes,
+    uint32_t launch_round = 0
 ) {
     if constexpr (is_wave_phases<Lambda>::value) {
         // The schedule decides every phase, including the first (n_threads unused).
         (void)n_threads;
         launch_multi_wave<ContinuationIndex, InitialArgsTuple, Lambda, Selector, BlockSize, TaskPathType, ExecutorType>(
             func, selector, task_path, executor, initial_args,
-            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes);
+            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes, 0u, launch_round);
     } else if constexpr (ANDES_WAVE_SINGLE_VIA_MULTI && !is_wave_sync<Selector>::value) {
         // Light / static selector: lean phase kernel + batched issuer (the
         // functor's kernel carries no selector or batch-issue code).
@@ -858,11 +867,11 @@ __device__ void launch_wave(
                           BlockSize, TaskPathType, ExecutorType>(
             WavePhases<Lambda>{CudaTuple<Lambda>(func)}, WaveSingleSchedule<Selector>{selector},
             task_path, executor, initial_args,
-            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes, n_threads);
+            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes, n_threads, launch_round);
     } else {
         launch_wave_single<ContinuationIndex, InitialArgsTuple, Lambda, Selector, BlockSize, TaskPathType, ExecutorType>(
             func, selector, task_path, executor, n_threads, initial_args,
-            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes);
+            reducer_ptr, future_ptr, carry_ptr, parent_reducer_ptr, smem_bytes, launch_round);
     }
 }
 
@@ -879,7 +888,8 @@ __device__ void launch_wave_single(
     void* future_ptr,
     void* carry_ptr,
     ReducerMetadataBase* parent_reducer_ptr,
-    uint32_t smem_bytes
+    uint32_t smem_bytes,
+    uint32_t launch_round
 ) {
     using AP = ArgPack<Args...>;
     using WCB = WaveControlBlock<AP>;
@@ -899,6 +909,7 @@ __device__ void launch_wave_single(
     control->smem_bytes = smem_bytes;
     control->max_blocks = executor->max_blocks();
     control->is_batch_tail = true;  // first wave always re-batches
+    control->launch_round = launch_round;
 
     constexpr uint32_t bs = BlockSize;
     constexpr uint32_t ebs = ExecutorType::ExecutorBlockSize;

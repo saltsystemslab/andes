@@ -18,4 +18,6 @@ int test_frontier_tiny_wide();              // 4-ary d11: 1M-entry rounds pause 
 int test_frontier_tiny_burst();             // fan-out 64 per round
 int test_frontier_tiny_accordion();         // grow, shrink to a chain, grow again
 int test_frontier_tiny_reduce();            // continuation sees every leaf once
+int test_frontier_tiny_grow_warning();      // one host warning when a frontier outgrows its capacity, none otherwise
+int test_frontier_grow_warning_off();       // ANDES_FRONTIER_GROW_WARN=0: no warning (frontier_warn_off_tests)
 #endif

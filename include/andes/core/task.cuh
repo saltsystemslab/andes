@@ -902,6 +902,75 @@ struct LastHolderIsFastReduce {
 };
 
 
+// ── Close arrivals: can more than one task enter a close's group? ────────────
+// A close's CloseMetadata is built by the BUILD_METADATA at the start of its
+// segment; every task that carries it into the close's group is an arrival.
+// Between that builder and the close, TRANSFORM / FILTER / monadic adapters /
+// CARRY / READD keep the task count, one FOR_EACH turns one task into one child
+// task (with many logical tasks), and a WAVE hands one continuation per launch.
+// Anything else (a second FOR_EACH, RECURSE, FRONTIER, WHILE, SUBFLOW, ...)
+// can bring several tasks into the close's group under the SAME metadata. The
+// typed CLOSE kernel path picks its winner inside one task (logical task 0 /
+// the first alive element) and forwards that task's continuation
+// unconditionally, so it is exact only for single-arrival closes; a
+// multi-arrival close must take the generic path, whose per-thread
+// CloseMetadata::try_finalize() + deferred continuation is the documented
+// single-winner join.
+template<typename H, typename = void>
+struct holder_builds_close_meta : std::false_type {};
+template<typename H>
+struct holder_builds_close_meta<H, std::void_t<decltype(H::meta_type)>>
+    : std::bool_constant<H::operation == operator_type::BUILD_METADATA && H::meta_type == metadata_type::CLOSE> {};
+
+__host__ __device__ constexpr bool close_arrival_keeps_tasks(operator_type op) {
+    return op == operator_type::TRANSFORM || op == operator_type::FILTER ||
+           op == operator_type::BUILD_METADATA || op == operator_type::CARRY ||
+           op == operator_type::READD || op == operator_type::UNWRAP_PRESENT ||
+           op == operator_type::UNWRAP_OR || op == operator_type::WRAP_IN ||
+           op == operator_type::WAVE;
+}
+
+template<typename TaskPath, size_t GroupIndex>
+struct CloseGroupMultiArrival {
+    using TP = std::remove_reference_t<TaskPath>;
+    using LC = typename ConvertTupleToHolderChain<typename TP::injected_chain_type>::type;
+    template<size_t G>
+    static constexpr size_t group_size() {
+        using FG = std::decay_t<decltype(std::declval<typename TP::fused_groups_type>().template get<G>())>;
+        return decltype(HolderChain(std::declval<FG>()))::num_holders;
+    }
+    static constexpr size_t first_holder = []<size_t... Gs>(std::index_sequence<Gs...>) constexpr {
+        return (size_t{0} + ... + group_size<Gs>());
+    }(std::make_index_sequence<GroupIndex>{});
+    static constexpr size_t close_index = first_holder + group_size<GroupIndex>() - 1;   // the group's last holder
+    // Ops of the injected chain, and which are close-metadata builders.
+    static constexpr auto ops = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        struct A { operator_type op[sizeof...(Is) + 1]; bool builder[sizeof...(Is) + 1]; } a{};
+        ((a.op[Is] = LC::template holder_at<Is>::operation,
+          a.builder[Is] = holder_builds_close_meta<typename LC::template holder_at<Is>>::value), ...);
+        return a;
+    }(std::make_index_sequence<LC::num_holders>{});
+    static constexpr bool compute() {
+        size_t b = close_index;
+        while (b > 0) { --b; if (ops.builder[b]) break; }
+        if (!ops.builder[b]) return false;           // no close metadata: nothing to share
+        uint32_t for_each = 0;
+        for (size_t i = b + 1; i < close_index; ++i) {
+            if (ops.op[i] == operator_type::FOR_EACH) { if (++for_each > 1) return true; }
+            else if (!close_arrival_keeps_tasks(ops.op[i])) return true;
+        }
+        return false;
+    }
+    static constexpr bool value = compute();
+};
+// Only groups of a real TaskPath are checked (tracing / stub tasks: false).
+template<typename TP, size_t G, typename = void>
+struct CloseMultiArrivalOf : std::false_type {};
+template<typename TP, size_t G>
+struct CloseMultiArrivalOf<TP, G, std::void_t<typename std::remove_reference_t<TP>::injected_chain_type,
+                                              typename std::remove_reference_t<TP>::fused_groups_type>>
+    : std::bool_constant<CloseGroupMultiArrival<TP, G>::value> {};
+
 // Whether a group's holder chain takes the CLOSE-ending typed fast path: last
 // holder is CLOSE and every earlier holder is a typed middle op (TRANSFORM /
 // FILTER). Mirrors FlowTask::has_close_ending, factored out so the ANDES_STATS
@@ -3996,10 +4065,13 @@ struct FlowTask : public GpuTaskBase {
         if constexpr (HolderChainType::num_holders > 0) {
             if constexpr (HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation != operator_type::CLOSE)
                 return false;
-            return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
-                return ((is_typed_kernel_middle_op(
-                    HolderChainType::template holder_at<Is>::operation)) && ...);
-            }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
+            else if constexpr (CloseMultiArrivalOf<TaskPathType, TaskIndex>::value)   // see CloseGroupMultiArrival
+                return false;
+            else
+                return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                    return ((is_typed_kernel_middle_op(
+                        HolderChainType::template holder_at<Is>::operation)) && ...);
+                }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
         }
         return false;
     }();
@@ -5586,7 +5658,7 @@ public:
                                 this->future_ptr,
                                 this->carry_ptr,
                                 this->parent_reducer_ptr,
-                                wave_launch_smem<TP>(ctx.executor->smem_bytes));
+                                wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                         }
                     }
                     ctx.filter_passed = false;
@@ -5615,7 +5687,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            wave_launch_smem<TP>(ctx.executor->smem_bytes));
+                            wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                     }
                 }
 
@@ -5691,7 +5763,7 @@ public:
                                 this->future_ptr,
                                 this->carry_ptr,
                                 this->parent_reducer_ptr,
-                                wave_launch_smem<TP>(ctx.executor->smem_bytes));
+                                wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                         }
                     }
                     ctx.filter_passed = false;
@@ -5721,7 +5793,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            wave_launch_smem<TP>(ctx.executor->smem_bytes));
+                            wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                     }
                 }
 
@@ -8076,7 +8148,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.is_first
+                            true   // the close's one continuation is its first task
                         );
                         andes_assert(next_task != nullptr, "global_malloc returned nullptr for CLOSE monadic continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
@@ -8108,7 +8180,7 @@ public:
                         if (has_consumer && ctx.my_tid == 0 && ctx.block_id == 0) {
                             auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                                 current_args, this->reducer_ptr, this->future_ptr, this->carry_ptr,
-                                this->parent_reducer_ptr, ctx.is_first);
+                                this->parent_reducer_ptr, true);
                             andes_assert(next_task != nullptr, "global_malloc returned nullptr for metadata-free CLOSE continuation (TaskIndex=", TaskIndex, ")\n");
                             ctx.executor->defer(next_task);
                         }
@@ -8136,7 +8208,7 @@ public:
                         this->future_ptr,
                         this->carry_ptr,
                         this->parent_reducer_ptr,
-                        ctx.is_first
+                        true   // the close's one continuation is its first task (guaranteed_first closes downstream)
                     );
                     andes_assert(next_task != nullptr, "global_malloc returned nullptr for CLOSE continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                     ctx.executor->defer(next_task);

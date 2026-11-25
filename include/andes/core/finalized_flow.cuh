@@ -668,24 +668,11 @@ struct ComputeIntermediateResultImpl<Context, operator_type::WAVE, Holder, Args.
         CudaTuple<Args...>>;
 };
 
+// The frontier hands each surviving entry's RESULT to the next stage (see the
+// ComputeHolderOutput specialization in flow_types.cuh).
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::FRONTIER, Holder, Args...> {
-    static constexpr bool single_monadic_arg =
-        sizeof...(Args) == 1
-        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
-
-    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
-    struct UnwrapOne { using type = T; };
-    template<typename T>
-    struct UnwrapOne<T, true> {
-        using type = typename ::andes::monad_traits<
-            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
-    };
-
-    using type = std::conditional_t<
-        single_monadic_arg,
-        CudaTuple<typename UnwrapOne<Args>::type...>,
-        CudaTuple<Args...>>;
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
 };
 
 template<typename Context, typename Holder, typename... Args>

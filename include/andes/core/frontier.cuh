@@ -34,6 +34,7 @@
 #include <andes/utils/stop_token.cuh>
 #include <andes/utils/owned_span.cuh>
 #include <andes/utils/coro.cuh>
+#include <andes/utils/frontier_grow_warn.cuh>
 
 namespace andes {
 
@@ -357,6 +358,14 @@ struct FrontierControlBlock {
     uint32_t resume_base;             // first entry of this launch of the round
     uint32_t cur_n;                   // entries of the round being run
     uint32_t cur_round_info;          // its round_info (kernel argument)
+    // Executor round of the task that launched the frontier. The frontier (a
+    // chain of tail launches under that task) completes before the executor's
+    // next round, so per-entry continuations are submitted for that round --
+    // the queue the next round runs. (They used to go to round 0's queue: for a
+    // frontier launched in a round not divisible by 3 they then ran rounds
+    // later, after a close's continuation had already freed its metadata, and
+    // each late batch closed again.)
+    uint32_t launch_round;
 
     __device__ __noinline__ ArgPackType* spill_chunk(uint32_t k) {
         using namespace frontier_detail;
@@ -436,6 +445,7 @@ __device__ __noinline__ uint32_t append_spill(FrontierControlBlock<ArgPackType>*
         control->grew = 1u;
         control->ensure_growth_exact(b, want);
     }
+    if (total > cap) frontier_warn::note_grew();
     if (total > cap && control->segment(b, seg_of(total - 1, cap)) == nullptr) {
         // The headroom did not fit: grow to exactly what this round holds.
         control->limit[b] = 0xFFFFFFFFu;
@@ -809,7 +819,7 @@ struct FrontierFoldContext : FrontierContext<BlockSize, ArgPackType> {
                 this->control->carry_ptr,
                 reinterpret_cast<ReducerMetadataBase*>(this->control->parent_reducer_ptr),
                 false);
-            if (next_task != nullptr) exec->submit(next_task, 0);
+            if (next_task != nullptr) exec->submit(next_task, this->control->launch_round);
         }
     }
 
@@ -1005,7 +1015,7 @@ __device__ void frontier_control_step(
     // consumed, `active`) -- only once a round has actually outgrown the primary
     // capacity, so frontiers whose capacity is an upper bound never allocate.
     // (The first round that outgrows it pauses and spills instead; see above.)
-    if (next_n > cap && !grew) { grew = 1u; control->grew = 1u; }
+    if (next_n > cap && !grew) { grew = 1u; control->grew = 1u; frontier_warn::note_grew(); }
     if (grew && next_n > 0 && !release_next)
         control->ensure_growth(active, (unsigned long long)next_n * ANDES_FRONTIER_GROWTH_FACTOR);
     if (next_n > 0) {
@@ -1208,7 +1218,7 @@ __global__ void frontier_kernel(
                         reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr),
                         false);
                     if (next_task != nullptr) {
-                        exec->submit(next_task, 0);
+                        exec->submit(next_task, control->launch_round);
                     }
                 }
             }
@@ -1246,7 +1256,7 @@ __global__ void frontier_kernel(
                             reinterpret_cast<ReducerMetadataBase*>(control->parent_reducer_ptr),
                             false);
                         if (next_task != nullptr) {
-                            exec->submit(next_task, 0);
+                            exec->submit(next_task, control->launch_round);
                         }
                     }
                 }
@@ -1328,7 +1338,8 @@ __device__ void launch_frontier(
     void* future_ptr,
     void* carry_ptr,
     ReducerMetadataBase* parent_reducer_ptr,
-    uint32_t smem_bytes
+    uint32_t smem_bytes,
+    uint32_t launch_round = 0
 ) {
     using AP = ArgPack<Args...>;
     using FCB = FrontierControlBlock<AP>;
@@ -1364,6 +1375,7 @@ __device__ void launch_frontier(
     control->resume_base = 0u;
     control->cur_n = 1u;
     control->cur_round_info = 0u;
+    control->launch_round = launch_round;
     control->stop = stop_detail::task_path_stop(task_path);
     control->n_pools = 0;
     control->pool = nullptr; control->pool_cap = 0; control->pool_used = 0;

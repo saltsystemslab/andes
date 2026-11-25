@@ -450,7 +450,12 @@ struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize>, Context, Ar
     using type = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, CudaTuple<Args...>>;
 };
 
-// Specialization for FRONTIER: same monadic treatment as WAVE.
+// Specialization for FRONTIER: same monadic treatment of the INPUT as WAVE,
+// but the output is the functor's result: each surviving entry hands its
+// return value (make_arg_pack(result), frontier_kernel) to the next stage. (It
+// used to be declared as the frontier's input args: a close after a frontier
+// then sized its metadata for the args while storing the result -- a larger
+// result overran the close's winner flag and the close fired again.)
 template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, uint32_t Saturate, uint32_t Grain, typename Context, typename... Args>
 struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize, Saturate, Grain>, Context, Args...> {
     using OuterTuple = CudaTuple<Args...>;
@@ -467,7 +472,13 @@ struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize, S
         using ok = typename filter_signature_dispatch<monadic_ok, Lambda, Context, U...>::ok;
     };
     using _signature_check = typename dispatch<EffectiveTuple>::ok;
-    using type = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, CudaTuple<Args...>>;
+    using CallTuple = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, PreUnwrap>;
+    template<typename Tup> struct result_of;
+    template<typename... U>
+    struct result_of<CudaTuple<U...>> {
+        using type = typename EnsureCudaTuple<std::decay_t<std::invoke_result_t<Lambda&, Context&, U...>>>::type;
+    };
+    using type = typename result_of<CallTuple>::type;
 };
 
 // Specialization for AGGREGATE: returns ConcurrentVector*

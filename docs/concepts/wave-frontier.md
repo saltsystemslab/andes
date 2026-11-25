@@ -187,6 +187,8 @@ A round can still outrun its room: the first round that outgrows a capacity hint
 
 `spawn()` / `write()` return `true` for a spilled entry. `andes::frontier_dropped()` stays 0; it is kept for compatibility. `andes::frontier_resumes()` (host) counts paused-and-resumed rounds. If the device heap cannot hold the spill of one paused round, or the controller cannot grow the buffer at all (device memory exhausted), the kernel prints a message and traps; it never loses work silently. The spill is bounded by the children of the entries in flight when the round paused: at most max(resident threads, 1024 blocks of entries) × children per entry.
 
+When a frontier outgrows its capacity hint, the host prints one warning after the run (`ANDES_FRONTIER_GROW_WARN`, on by default): a capacity that holds the widest round avoids growth and pauses.
+
 The pause and spill paths are out of line. On the normal path, only blocks of rounds larger than 1024 blocks pay one ticket atomic and a `__syncthreads()`.
 
 A round holds at most 2^32 - 1 entries.

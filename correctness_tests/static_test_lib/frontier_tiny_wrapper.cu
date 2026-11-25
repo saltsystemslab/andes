@@ -169,3 +169,22 @@ int test_frontier_tiny_reduce() {
     FtExecutor::free_on_device(ex);
     return rc;
 }
+
+struct FtBigCap { template<typename... A> __device__ uint32_t operator()(A...) const { return 1u << 17; } };
+
+// ANDES_FRONTIER_GROW_WARN (default on): one host warning per launch in which a
+// frontier outgrew its configured capacity; none when the capacity holds.
+int test_frontier_tiny_grow_warning() {
+    auto* ex = ft_exec(); int rc = FO_SUCCESS;
+    const unsigned long long w0 = frontier_grow_warnings();
+    ft_reset(16);
+    { auto f = flow(ex).frontier(FtTree<2>{}, FtCap{}).finalize(); f.submit((uint32_t)16); ex->launch_tasks(); }
+    const unsigned long long w1 = frontier_grow_warnings();
+    ft_reset(16);
+    { auto f = flow(ex).frontier(FtTree<2>{}, FtBigCap{}).finalize(); f.submit((uint32_t)16); ex->launch_tasks(); }
+    const unsigned long long w2 = frontier_grow_warnings();
+    printf("[grow warning] tiny capacity: %llu warning(s) (want 1); capacity 2^17: %llu (want 0)\n", w1 - w0, w2 - w1);
+    if (w1 - w0 != 1 || w2 != w1) rc = FO_FAILURE;
+    FtExecutor::free_on_device(ex);
+    return rc;
+}

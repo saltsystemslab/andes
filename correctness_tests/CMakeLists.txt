@@ -291,6 +291,7 @@ ConfigureTestExecutable(close_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/close_wrapper.cu
+    ${WRAPPER_DIR}/close_join_wrapper.cu
     ${GALLATIN_SRC})
 
 # andes::runtime: executor + allocator from one memory budget, flow(rt).
@@ -371,6 +372,13 @@ ConfigureTestExecutable(device_flow_tests
     ${GALLATIN_SRC})
 
 # Frontier overflow (spill + append to the next round, no drops).
+# ANDES_FRONTIER_GROW_WARN=0 (compile-time, so its own binary).
+ConfigureTestExecutable(frontier_warn_off_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/frontier_warn_off_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/frontier_warn_off_wrapper.cu
+    ${GALLATIN_SRC})
+
 ConfigureTestExecutable(frontier_overflow_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/frontier_overflow_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
@@ -543,6 +551,7 @@ gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
 gtest_discover_tests(frontier_overflow_tests)
+gtest_discover_tests(frontier_warn_off_tests)
 gtest_discover_tests(flow_control_tests)
 gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
@@ -599,6 +608,7 @@ add_dependencies(all_tests
     device_flow_tests
     frontier_tests
     frontier_overflow_tests
+    frontier_warn_off_tests
     flow_control_tests
     dynamic_hash_table_tests
     singleton_multi_tu_tests

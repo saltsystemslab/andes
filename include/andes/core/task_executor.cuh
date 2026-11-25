@@ -35,6 +35,7 @@
 #define ANDES_FRONTIER_SPILL_HEAP_BYTES (256ull << 20)   // see frontier.cuh (spill)
 #endif
 #include <andes/core/holder_queue.cuh>
+#include <andes/utils/frontier_grow_warn.cuh>
 
 
 // Default per-block dynamic shared memory the executor reserves for
@@ -1372,6 +1373,8 @@ public:
             return nullptr;
         }
 
+        frontier_warn::init();   // "frontier outgrew its capacity" warning flag (ANDES_FRONTIER_GROW_WARN)
+
         // Frontier spill (frontier.cuh): a round whose next buffer cannot grow in
         // time pauses and spills the children of its in-flight entries to the
         // CUDA device heap. Make sure the heap can hold that. The limit can only
@@ -2058,6 +2061,7 @@ public:
 
         // Clear handles after tasks complete (finalized above)
         ActiveHandleManager::instance().clear();
+        frontier_warn::check_and_clear();   // one warning if a frontier outgrew its capacity
 
 #ifdef ANDES_STATS
         if (!::andes::fprof::quiet()) print_stats(this);

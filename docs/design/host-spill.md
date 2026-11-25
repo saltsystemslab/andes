@@ -178,7 +178,7 @@ below). Host-side init and teardown are single-threaded like the device pool's.
 All runs on d4067: RTX PRO 6000 Blackwell Server, 188 SMs, 95 GiB, PCIe Gen5
 x16 (idles at Gen1), driver 580.105.08 open module, CUDA 12.8. The node has
 1007 GiB RAM, about 738 GiB available, 3.5 TB local NVMe on `/tmp` (xfs, 652 GB
-free). Probe sources are in `/Users/hunter/work/projects/andes_hostspill_probe/`
+free). Probe sources are kept outside this repository
 (`probe.cu`, `probe2.cu`, `alias_test.cu`). Built with direct nvcc
 (`-O3 -arch=sm_120 -rdc`) against Gallatin `f65a085`. Jobs 12101608 and
 12101658. Another user job and one of ours (`sat59ab`) shared the node, so

@@ -821,6 +821,46 @@ struct RecurseReduceInfo<TaskPath, CI, true> {
     using E = typename holder_fold_api<H>::E;
 };
 
+// ── Close fold: recurse -> close continuation detection ────────────────────
+// The recurse at fused group CI-1 close-folds (serial_fold.cuh, SerialCloseCtx)
+// when
+//   - its continuation group CI is a lone CLOSE (CLOSE is non-fusable, so a
+//     group whose first holder is CLOSE is exactly [CLOSE]; a transform/filter
+//     between the recurse and the close lands in that group and disables the
+//     fold, since those would then have to run per node),
+//   - the flow has no deterministic_reduce / deterministic_aggregate (their
+//     per-subtask view slots are allocated by every ctx.subtask), and
+//   - the recurse holder was given a .saturate (compile-time Saturate != 0), so
+//     recurse -> close flows without one compile exactly as before.
+template<typename H, typename = void>
+struct holder_saturate_width : std::integral_constant<uint32_t, 0u> {};
+template<typename H>
+struct holder_saturate_width<H, std::void_t<decltype(H::saturate)>>
+    : std::integral_constant<uint32_t, (uint32_t)H::saturate> {};
+
+template<typename TaskPath, size_t CI,
+         bool InRange = (CI >= 1 && CI < TaskPath::fused_groups_type::size())>
+struct RecurseCloseInfo {
+    static constexpr bool has_close = false;
+};
+
+template<typename TaskPath, size_t CI>
+struct RecurseCloseInfo<TaskPath, CI, true> {
+    using H = typename ContinuationHolder0<TaskPath, CI>::type;
+    using RG = std::decay_t<decltype(std::declval<typename TaskPath::fused_groups_type>().template get<CI - 1>())>;
+    using RHC = decltype(HolderChain(std::declval<RG>()));
+    using RH = typename RHC::template holder_at<RHC::num_holders - 1>;
+    using LC = typename ConvertTupleToHolderChain<typename TaskPath::injected_chain_type>::type;
+    static constexpr bool no_det =
+        FindDeterministicReduceIndex<LC, 0, LC::num_holders>::value >= LC::num_holders &&
+        FindDeterministicAggregateIndex<LC, 0, LC::num_holders>::value >= LC::num_holders;
+    static constexpr bool has_close =
+        H::operation == operator_type::CLOSE &&
+        RH::operation == operator_type::RECURSE &&
+        holder_saturate_width<RH>::value != 0u &&
+        no_det;
+};
+
 template<typename HolderChainType>
 struct LastHolderIsFastReduce {
     static constexpr size_t N = HolderChainType::num_holders;
@@ -861,6 +901,75 @@ struct LastHolderIsFastReduce {
     static constexpr bool value = check<N>::value;
 };
 
+
+// ── Close arrivals: can more than one task enter a close's group? ────────────
+// A close's CloseMetadata is built by the BUILD_METADATA at the start of its
+// segment; every task that carries it into the close's group is an arrival.
+// Between that builder and the close, TRANSFORM / FILTER / monadic adapters /
+// CARRY / READD keep the task count, one FOR_EACH turns one task into one child
+// task (with many logical tasks), and a WAVE hands one continuation per launch.
+// Anything else (a second FOR_EACH, RECURSE, FRONTIER, WHILE, SUBFLOW, ...)
+// can bring several tasks into the close's group under the SAME metadata. The
+// typed CLOSE kernel path picks its winner inside one task (logical task 0 /
+// the first alive element) and forwards that task's continuation
+// unconditionally, so it is exact only for single-arrival closes; a
+// multi-arrival close must take the generic path, whose per-thread
+// CloseMetadata::try_finalize() + deferred continuation is the documented
+// single-winner join.
+template<typename H, typename = void>
+struct holder_builds_close_meta : std::false_type {};
+template<typename H>
+struct holder_builds_close_meta<H, std::void_t<decltype(H::meta_type)>>
+    : std::bool_constant<H::operation == operator_type::BUILD_METADATA && H::meta_type == metadata_type::CLOSE> {};
+
+__host__ __device__ constexpr bool close_arrival_keeps_tasks(operator_type op) {
+    return op == operator_type::TRANSFORM || op == operator_type::FILTER ||
+           op == operator_type::BUILD_METADATA || op == operator_type::CARRY ||
+           op == operator_type::READD || op == operator_type::UNWRAP_PRESENT ||
+           op == operator_type::UNWRAP_OR || op == operator_type::WRAP_IN ||
+           op == operator_type::WAVE;
+}
+
+template<typename TaskPath, size_t GroupIndex>
+struct CloseGroupMultiArrival {
+    using TP = std::remove_reference_t<TaskPath>;
+    using LC = typename ConvertTupleToHolderChain<typename TP::injected_chain_type>::type;
+    template<size_t G>
+    static constexpr size_t group_size() {
+        using FG = std::decay_t<decltype(std::declval<typename TP::fused_groups_type>().template get<G>())>;
+        return decltype(HolderChain(std::declval<FG>()))::num_holders;
+    }
+    static constexpr size_t first_holder = []<size_t... Gs>(std::index_sequence<Gs...>) constexpr {
+        return (size_t{0} + ... + group_size<Gs>());
+    }(std::make_index_sequence<GroupIndex>{});
+    static constexpr size_t close_index = first_holder + group_size<GroupIndex>() - 1;   // the group's last holder
+    // Ops of the injected chain, and which are close-metadata builders.
+    static constexpr auto ops = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        struct A { operator_type op[sizeof...(Is) + 1]; bool builder[sizeof...(Is) + 1]; } a{};
+        ((a.op[Is] = LC::template holder_at<Is>::operation,
+          a.builder[Is] = holder_builds_close_meta<typename LC::template holder_at<Is>>::value), ...);
+        return a;
+    }(std::make_index_sequence<LC::num_holders>{});
+    static constexpr bool compute() {
+        size_t b = close_index;
+        while (b > 0) { --b; if (ops.builder[b]) break; }
+        if (!ops.builder[b]) return false;           // no close metadata: nothing to share
+        uint32_t for_each = 0;
+        for (size_t i = b + 1; i < close_index; ++i) {
+            if (ops.op[i] == operator_type::FOR_EACH) { if (++for_each > 1) return true; }
+            else if (!close_arrival_keeps_tasks(ops.op[i])) return true;
+        }
+        return false;
+    }
+    static constexpr bool value = compute();
+};
+// Only groups of a real TaskPath are checked (tracing / stub tasks: false).
+template<typename TP, size_t G, typename = void>
+struct CloseMultiArrivalOf : std::false_type {};
+template<typename TP, size_t G>
+struct CloseMultiArrivalOf<TP, G, std::void_t<typename std::remove_reference_t<TP>::injected_chain_type,
+                                              typename std::remove_reference_t<TP>::fused_groups_type>>
+    : std::bool_constant<CloseGroupMultiArrival<TP, G>::value> {};
 
 // Whether a group's holder chain takes the CLOSE-ending typed fast path: last
 // holder is CLOSE and every earlier holder is a typed middle op (TRANSFORM /
@@ -1428,6 +1537,17 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
 #endif
 }
 
+
+/// Dynamic-smem reservation for a wave / frontier launched by this flow: the flow's
+/// declared size (.smem<N>(), incl. 0) when set, else the executor default.
+/// Same rule as the typed kernels (eff_smem); a wave whose body never calls
+/// ctx.allocate() can declare .smem<0>() and launch without the reservation.
+template<typename TP>
+__device__ __forceinline__ uint32_t wave_launch_smem(uint32_t executor_smem) {
+    constexpr uint32_t declared = std::remove_reference_t<TP>::declared_smem;
+    return declared == flow_smem_unset ? executor_smem : declared;
+}
+
 template<typename KArgs, typename ExecutorType>
 __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, uint32_t n_blocks_launched) {
     ANDES_KOCC(2);
@@ -1684,6 +1804,12 @@ static __device__ ScanScratchCache andes_scan_cache = {nullptr, 0ull, 0u, 0u};
 #define ANDES_SCAN_ITEMS_4B 24
 #endif
 #endif
+#ifndef ANDES_SCAN_PRODUCE_SPLIT
+#define ANDES_SCAN_PRODUCE_SPLIT 1
+#endif
+#ifndef ANDES_SCAN_DOWN_SPLIT
+#define ANDES_SCAN_DOWN_SPLIT 1
+#endif
 template<typename T>
 __host__ __device__ constexpr uint32_t scan_items_per_thread() {
     return sizeof(T) >= 16 ? 4u : (sizeof(T) >= 8 ? 8u : (uint32_t)ANDES_SCAN_ITEMS_4B);   // tile buffer ~16 KB at 256 threads
@@ -1834,8 +1960,18 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
             else val = reducer_t::default_value();
         }
         v[j] = val;
+#if !ANDES_SCAN_PRODUCE_SPLIT
         tilebuf[scan_pad(j * BT + t)] = val;
+#endif
     }
+#if ANDES_SCAN_PRODUCE_SPLIT
+    // Stage the tile only after every producer ran: a user functor reads through
+    // generic pointers, which may alias shared memory, so a tile store between two
+    // producers pins the next producer's global load behind it and the IPT loads
+    // serialize (measured: produce ~21K cycles/block vs ~1.4K for the block scan).
+#pragma unroll
+    for (uint32_t j = 0; j < IPT; ++j) tilebuf[scan_pad(j * BT + t)] = v[j];
+#endif
     __syncthreads();
     ANDES_SCAN_DIAG_MARK(0);
 
@@ -1977,12 +2113,27 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
     bool have_first = false;
     unsigned int first_idx = 0xffffffffu;
     close_output first_result{};
+#if ANDES_SCAN_DOWN_SPLIT
+    // Read every element's prefix from the tile before any downstream functor
+    // runs (same aliasing reason as the produce split: a user store through a
+    // generic pointer would otherwise order each following shared load behind it).
+    T ex[IPT];
+#pragma unroll
+    for (uint32_t j = 0; j < IPT; ++j) {
+        const uint32_t idx = j * BT + t;
+        ex[j] = combine(tile_prefix, combine(s_thread_prefix[idx / IPT], tilebuf[scan_pad(idx)]));
+    }
+#endif
 #pragma unroll
     for (uint32_t j = 0; j < IPT; ++j) {
         const uint64_t lt = base + (uint64_t)j * BT + t;
         if (lt < n_logical_tasks && (alive_mask & (1u << j))) {
             const uint32_t idx = j * BT + t;
+#if ANDES_SCAN_DOWN_SPLIT
+            const T excl_j = ex[j];
+#else
             const T excl_j = combine(tile_prefix, combine(s_thread_prefix[idx / IPT], tilebuf[scan_pad(idx)]));
+#endif
             LCtx ctx{allocator, executor, lt, 0};
             bool alive = true;
             auto post_args = make_arg_pack(excl_j, v[j]);
@@ -2800,25 +2951,37 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
     constexpr uint32_t HIPT = ANDES_SORT_HIST_IPT;
     for (uint64_t base = (uint64_t)blockIdx.x * sort_bt * HIPT; base < n; base += (uint64_t)gridDim.x * sort_bt * HIPT) {
         uint32_t u[HIPT];
+        uint32_t uv[PAYLOAD ? HIPT : 1];
         uint32_t live = 0;
+        // Every producer first, then the key / value / mask stores: a global store
+        // between two producers would order the next producer's (possibly aliasing)
+        // user load behind it, serializing the HIPT loads (same fix as .scan()).
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k) {
             const uint64_t lt = base + (uint64_t)k * sort_bt + t;     // warp-contiguous: one mask word per warp
             bool alive = false;
             u[k] = 0;
+            if constexpr (PAYLOAD) uv[k] = 0;
             if (lt < n) {
                 LCtx ctx{allocator, executor, lt, 0};
                 alive = true;
                 const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
                 u[k] = kv.x;
-                b.keys[0][lt] = kv.x;
-                if constexpr (PAYLOAD) b.vals[0][lt] = kv.y;
-            }
-            if constexpr (has_filter) {
-                const unsigned am = __ballot_sync(0xffffffffu, alive);
-                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+                if constexpr (PAYLOAD) uv[k] = kv.y;
             }
             if (alive) live |= 1u << k;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k) {
+            const uint64_t lt = base + (uint64_t)k * sort_bt + t;
+            if (lt < n) {
+                b.keys[0][lt] = u[k];
+                if constexpr (PAYLOAD) b.vals[0][lt] = uv[k];
+            }
+            if constexpr (has_filter) {
+                const unsigned am = __ballot_sync(0xffffffffu, (live >> k) & 1u);
+                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+            }
         }
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k)
@@ -2952,25 +3115,37 @@ __global__ void typed_sort_fused_kernel(KArgs kargs, ExecutorType* executor, uin
         for (uint64_t i = (uint64_t)c * zper + t; i < (uint64_t)(c + 1) * zper && i < status_words; i += sort_bt) b.status[i] = 0ull;
         const uint64_t base = (uint64_t)c * CHUNK;
         uint32_t u[HIPT];
+        uint32_t uv[PAYLOAD ? HIPT : 1];
         uint32_t live = 0;
+        // Every producer first, then the key / value / mask stores: a global store
+        // between two producers would order the next producer's (possibly aliasing)
+        // user load behind it, serializing the HIPT loads (same fix as .scan()).
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k) {
             const uint64_t lt = base + (uint64_t)k * sort_bt + t;     // warp-contiguous: one mask word per warp
             bool alive = false;
             u[k] = 0;
+            if constexpr (PAYLOAD) uv[k] = 0;
             if (lt < n) {
                 LCtx ctx{allocator, executor, lt, 0};
                 alive = true;
                 const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
                 u[k] = kv.x;
-                b.keys[0][lt] = kv.x;
-                if constexpr (PAYLOAD) b.vals[0][lt] = kv.y;
-            }
-            if constexpr (has_filter) {
-                const unsigned am = __ballot_sync(0xffffffffu, alive);
-                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+                if constexpr (PAYLOAD) uv[k] = kv.y;
             }
             if (alive) live |= 1u << k;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < HIPT; ++k) {
+            const uint64_t lt = base + (uint64_t)k * sort_bt + t;
+            if (lt < n) {
+                b.keys[0][lt] = u[k];
+                if constexpr (PAYLOAD) b.vals[0][lt] = uv[k];
+            }
+            if constexpr (has_filter) {
+                const unsigned am = __ballot_sync(0xffffffffu, (live >> k) & 1u);
+                if (lane == 0 && lt < n) b.mask[lt >> 5] = am;
+            }
         }
 #pragma unroll
         for (uint32_t k = 0; k < HIPT; ++k)
@@ -3547,20 +3722,29 @@ __global__ void typed_rbk_produce_kernel(KArgs kargs, ExecutorType* executor, ui
     const uint64_t n_tiles = (n + rbk_tile - 1) / rbk_tile;
     for (uint64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
         const uint64_t base = tile * rbk_tile;
-#pragma unroll 1
+        // Every producer of the tile first (keys / values in registers), then the
+        // shared-memory inserts: an insert between two producers would order the next
+        // producer's (possibly aliasing) user load behind it (same fix as .scan()).
+        uint32_t kbs[IPT]; V vs[IPT]; uint32_t live = 0;
+#pragma unroll
         for (uint32_t j = 0; j < IPT; ++j) {
             const uint64_t lt = base + (uint64_t)j * rbk_bt + t;      // striped: coalesced user access
+            kbs[j] = 0; vs[j] = V{};
             if (lt >= n) continue;
             LCtx ctx{allocator, executor, lt, 0};
             bool alive = true;
-            uint32_t kb = 0; V v{};
             if constexpr (S == 0) {
-                kb = rbk_key_bits(local_args.template get<0>()); v = (V)local_args.template get<1>();
+                kbs[j] = rbk_key_bits(local_args.template get<0>()); vs[j] = (V)local_args.template get<1>();
             } else {
                 auto r = run_holder_chain_filtered<0, S>(kargs.holder_chain, ctx, local_args, alive);
-                if (alive) { kb = rbk_key_bits(r.template get<0>()); v = (V)r.template get<1>(); }
+                if (alive) { kbs[j] = rbk_key_bits(r.template get<0>()); vs[j] = (V)r.template get<1>(); }
             }
-            if (!alive) continue;
+            if (alive) live |= 1u << j;
+        }
+#pragma unroll 1
+        for (uint32_t j = 0; j < IPT; ++j) {
+            if (!((live >> j) & 1u)) continue;
+            const uint32_t kb = kbs[j]; const V v = vs[j];
             {   // distinct-count sketch: register = top 8 hash bits, rank = leading zeros of the rest + 1
                 const uint32_t h = rbk_hash(kb);
                 atomicMax(&s_hll[h >> 24], (uint32_t)__clz((h << 8) | 0x80u) + 1u);
@@ -3799,6 +3983,19 @@ struct FlowTask : public GpuTaskBase {
     static constexpr bool has_sort_close = chain_is_sort_close<HolderChainType>();
     // [T|F]* REDUCE_BY_KEY [T|F]* CLOSE group -> produce + clear + insert + compact kernels.
     static constexpr bool has_rbk_close = chain_is_rbk_close<HolderChainType>();
+    // .scan() / .sort() / .reduce_by_key() exist only as whole-group kernels over
+    // the logical tasks of the enclosing for_each. A group that holds one of them
+    // but is not in the [T|F]* OP [T|F]* CLOSE form (e.g. every holder split into
+    // its own group by -DANDES_FUSION=0) has no implementation; it used to fail
+    // deep in the generic path (tuple_to_argpack). Say so up front instead.
+    static constexpr bool has_group_primitive = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+        return ((HolderChainType::template holder_at<Is>::operation == operator_type::SCAN ||
+                 HolderChainType::template holder_at<Is>::operation == operator_type::SORT ||
+                 HolderChainType::template holder_at<Is>::operation == operator_type::REDUCE_BY_KEY) || ...);
+    }(std::make_index_sequence<HolderChainType::num_holders>{});
+    static_assert(!has_group_primitive || has_scan_close || has_sort_close || has_rbk_close,
+        ".scan() / .sort() / .reduce_by_key() must form one fused group with the stages up to its .close() "
+        "(block size 1). They are not available under -DANDES_FUSION=0.");
     // The next group is the flow's last and holds only CLOSE_PASSTHROUGH (it just
     // frees the close metadata), and no SUBFLOW / DEVICE_SUBFLOW is in the path.
     static constexpr bool next_is_terminal_passthrough = [] {
@@ -3868,10 +4065,13 @@ struct FlowTask : public GpuTaskBase {
         if constexpr (HolderChainType::num_holders > 0) {
             if constexpr (HolderChainType::template holder_at<HolderChainType::num_holders - 1>::operation != operator_type::CLOSE)
                 return false;
-            return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
-                return ((is_typed_kernel_middle_op(
-                    HolderChainType::template holder_at<Is>::operation)) && ...);
-            }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
+            else if constexpr (CloseMultiArrivalOf<TaskPathType, TaskIndex>::value)   // see CloseGroupMultiArrival
+                return false;
+            else
+                return []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                    return ((is_typed_kernel_middle_op(
+                        HolderChainType::template holder_at<Is>::operation)) && ...);
+                }(std::make_index_sequence<HolderChainType::num_holders - 1>{});
         }
         return false;
     }();
@@ -3900,6 +4100,48 @@ struct FlowTask : public GpuTaskBase {
                          lc_chain::template holder_at<Is>::operation == operator_type::DEVICE_SUBFLOW) || ...);
             }(std::make_index_sequence<lc_chain::num_holders>{});
             return ops_ok && NHC::template holder_at<0>::block_size == 1u && !path_has_subflow;
+        }
+    }();
+
+    // ANDES_REDUCE_CHAIN: may a typed REDUCE stage tail-launch its result
+    // continuation (EXTRACT_REDUCER_RESULT ...) instead of deferring it to the
+    // holder queue? The holder drain runs only after the whole round, i.e. after
+    // EVERY kernel that could commit into the reducer; a tail launch waits only for
+    // this grid tree. So the reducer must have exactly one contributor launch, and
+    // nothing may be waiting on it besides the flow's own future:
+    //   * every op of the flow is one of BUILD_METADATA / FOR_EACH / TRANSFORM /
+    //     FILTER / REDUCE / EXTRACT_REDUCER_RESULT / CLOSE_PASSTHROUGH (no subflow,
+    //     device subflow, while, recurse, frontier, wave, deterministic reduce or
+    //     aggregate -- none of those can feed or hold this reducer), and
+    //   * the flow has exactly one FOR_EACH: the one-task seed group spawns one task,
+    //     whose single typed launch is the reducer's only contributor;
+    //   * the continuation group spawns nothing (no FOR_EACH) and runs at block 1,
+    //     so its one-thread tail kernel needs no executor round.
+    // Runtime half (launch_custom_kernel): no parent reducer / carry.
+    static constexpr bool reduce_chain_path_op_ok(operator_type op) {
+        return op == operator_type::BUILD_METADATA || op == operator_type::FOR_EACH ||
+               op == operator_type::TRANSFORM || op == operator_type::FILTER ||
+               op == operator_type::REDUCE || op == operator_type::EXTRACT_REDUCER_RESULT ||
+               op == operator_type::CLOSE_PASSTHROUGH;
+    }
+    static constexpr bool reduce_tail_chainable = [] {
+        using TP = std::remove_reference_t<TaskPathType>;
+        if constexpr (!ANDES_REDUCE_CHAIN || TaskIndex + 1 >= TP::task_count) {
+            return false;
+        } else {
+            using lc_chain = typename ConvertTupleToHolderChain<typename TP::injected_chain_type>::type;
+            constexpr bool path_ok = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return (reduce_chain_path_op_ok(lc_chain::template holder_at<Is>::operation) && ...);
+            }(std::make_index_sequence<lc_chain::num_holders>{});
+            constexpr size_t n_for_each = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((lc_chain::template holder_at<Is>::operation == operator_type::FOR_EACH ? size_t(1) : size_t(0)) + ... + size_t(0));
+            }(std::make_index_sequence<lc_chain::num_holders>{});
+            using NG = std::decay_t<decltype(std::declval<typename TP::fused_groups_type>().template get<TaskIndex + 1>())>;
+            using NHC = decltype(HolderChain(std::declval<NG>()));
+            constexpr bool next_spawns = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
+                return ((NHC::template holder_at<Is>::operation == operator_type::FOR_EACH) || ...);
+            }(std::make_index_sequence<NHC::num_holders>{});
+            return path_ok && n_for_each == 1 && !next_spawns && NHC::template holder_at<0>::block_size == 1u;
         }
     }();
 
@@ -3945,9 +4187,42 @@ struct FlowTask : public GpuTaskBase {
                 if (this->reducer_ptr != nullptr) {
                     this->reducer_ptr->try_finalize();
                 }
-                auto* next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
-                    make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true);
-                if (next) executor->defer(next);
+                // ANDES_REDUCE_CHAIN: tail-launch the result continuation instead of
+                // parking it for the holder drain (see reduce_tail_chainable). Only a
+                // single-contributor reducer qualifies: the tail launch waits for THIS
+                // grid tree, whereas the drain waits for the whole round.
+                bool chained = false;
+                if constexpr (reduce_tail_chainable) {
+                    if (this->parent_reducer_ptr == nullptr && this->carry_ptr == nullptr &&
+                        executor->try_take_inline_launch(round)) {
+                        unsigned int* chain_slot_busy = nullptr;
+                        void* slot = this->task_path_ptr->claim_chain_slot(&chain_slot_busy);
+                        auto* next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                            make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true,
+                            nullptr, slot);
+                        if (slot != nullptr && static_cast<void*>(next) != slot) { atomicExch(chain_slot_busy, 0u); chain_slot_busy = nullptr; }
+                        if (next != nullptr) {
+                            next->inline_slots_held = (uint8_t)(1u + this->inline_slots_held);
+                            // The continuation spawns nothing, so (unlike a close-stage chain) a
+                            // run-mode seed need not start the controller for it; a running
+                            // controller waits for chain_pending before ending the run.
+                            atomicAdd(&executor->chain_pending, 1u);
+                            __threadfence();
+                            typed_chain_continue_kernel<executor_type><<<1, 1, executor->smem_bytes, cudaStreamTailLaunch>>>(
+                                next, executor, round, chain_slot_busy);
+                            ANDES_STATS_INC(stats_cdp_launches);
+                            ANDES_FPROF_COUNT(K_INLINE_LAUNCH);
+                            chained = true;
+                        } else if (chain_slot_busy != nullptr) {
+                            atomicExch(chain_slot_busy, 0u);
+                        }
+                    }
+                }
+                if (!chained) {
+                    auto* next = this->task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
+                        make_arg_pack(), this->reducer_ptr, this->future_ptr, this->carry_ptr, this->parent_reducer_ptr, true);
+                    if (next) executor->defer(next);
+                }
             }
         } else if constexpr (has_scan_close) {
             constexpr size_t S = scan_holder_index<HolderChainType>();
@@ -5383,7 +5658,7 @@ public:
                                 this->future_ptr,
                                 this->carry_ptr,
                                 this->parent_reducer_ptr,
-                                ctx.executor->smem_bytes);
+                                wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                         }
                     }
                     ctx.filter_passed = false;
@@ -5412,7 +5687,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.executor->smem_bytes);
+                            wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                     }
                 }
 
@@ -5488,7 +5763,7 @@ public:
                                 this->future_ptr,
                                 this->carry_ptr,
                                 this->parent_reducer_ptr,
-                                ctx.executor->smem_bytes);
+                                wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                         }
                     }
                     ctx.filter_passed = false;
@@ -5518,7 +5793,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.executor->smem_bytes);
+                            wave_launch_smem<TP>(ctx.executor->smem_bytes), ctx.round);
                     }
                 }
 
@@ -7873,7 +8148,7 @@ public:
                             this->future_ptr,
                             this->carry_ptr,
                             this->parent_reducer_ptr,
-                            ctx.is_first
+                            true   // the close's one continuation is its first task
                         );
                         andes_assert(next_task != nullptr, "global_malloc returned nullptr for CLOSE monadic continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                         ctx.executor->defer(next_task);
@@ -7905,7 +8180,7 @@ public:
                         if (has_consumer && ctx.my_tid == 0 && ctx.block_id == 0) {
                             auto* next_task = task_path_ptr->template createNextTask<TaskIndex + 1, InitialArgsTuple>(
                                 current_args, this->reducer_ptr, this->future_ptr, this->carry_ptr,
-                                this->parent_reducer_ptr, ctx.is_first);
+                                this->parent_reducer_ptr, true);
                             andes_assert(next_task != nullptr, "global_malloc returned nullptr for metadata-free CLOSE continuation (TaskIndex=", TaskIndex, ")\n");
                             ctx.executor->defer(next_task);
                         }
@@ -7933,7 +8208,7 @@ public:
                         this->future_ptr,
                         this->carry_ptr,
                         this->parent_reducer_ptr,
-                        ctx.is_first
+                        true   // the close's one continuation is its first task (guaranteed_first closes downstream)
                     );
                     andes_assert(next_task != nullptr, "global_malloc returned nullptr for CLOSE continuation (TaskIndex=", TaskIndex, "); allocator likely exhausted\n");
                     ctx.executor->defer(next_task);

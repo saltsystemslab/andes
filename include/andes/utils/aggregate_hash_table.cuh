@@ -111,20 +111,27 @@ struct AggregateHashTable {
     __device__ uint64_t hash1(const Key& key) const { return hash1_cap(key, capacity); }
     __device__ uint64_t hash2(const Key& key) const { return hash2_cap(key, capacity); }
 
+    // Spin-wait polls use atomic RMWs, not plain/acquire loads: a load-polling
+    // waiter in the same warp as the owner can starve it (intra-warp hang).
+    __device__ static unsigned int poll_u32(unsigned int* p) { return atomicOr(p, 0u); }
+
     // Spin until a slot's just-claimed value vector becomes visible.
     __device__ ValueVector* spin_get_vec(ValueVector** slot) const {
         ValueVector* vec = gpu_error::load_acquire(slot);
         while (vec == nullptr) {
             __nanosleep(64);
-            vec = gpu_error::load_acquire(slot);
+            vec = reinterpret_cast<ValueVector*>(
+                atomicOr(reinterpret_cast<unsigned long long*>(slot), 0ull));
         }
+        __threadfence();   // acquire: the vector's contents published before the slot
         return vec;
     }
 
     __device__ void insert_or_append(const Key& key, const Value& value) {
         while (true) {
             // 1. Don't start while a resize is in progress.
-            while (gpu_error::load_acquire(&resize_state) != 0u) { __nanosleep(64); }
+            while (poll_u32(&resize_state) != 0u) { __nanosleep(64); }
+            __threadfence();
 
             // 2. Register as an active prober, then re-check: a resize may have
             //    started between the wait above and our increment. The fence
@@ -219,7 +226,8 @@ struct AggregateHashTable {
     __device__ void try_resize(uint64_t observed_cap) {
         // Elect a single resize winner; losers wait it out and let the caller retry.
         if (atomicCAS(&resize_state, 0u, 1u) != 0u) {
-            while (gpu_error::load_acquire(&resize_state) != 0u) { __nanosleep(64); }
+            while (poll_u32(&resize_state) != 0u) { __nanosleep(64); }
+            __threadfence();
             return;
         }
         // Someone already grew the table past what we observed — nothing to do.
@@ -231,7 +239,8 @@ struct AggregateHashTable {
         // Order our resize_state=1 before reading active_probers so we can't miss
         // a prober that already registered against the current table.
         __threadfence();
-        while (gpu_error::load_acquire(&active_probers) != 0u) { __nanosleep(64); }
+        while (poll_u32(&active_probers) != 0u) { __nanosleep(64); }
+        __threadfence();
 
         // Now quiescent: no prober is touching `table`. Build the new array.
         Entry*   old_t   = table;

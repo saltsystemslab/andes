@@ -668,24 +668,11 @@ struct ComputeIntermediateResultImpl<Context, operator_type::WAVE, Holder, Args.
         CudaTuple<Args...>>;
 };
 
+// The frontier hands each surviving entry's RESULT to the next stage (see the
+// ComputeHolderOutput specialization in flow_types.cuh).
 template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::FRONTIER, Holder, Args...> {
-    static constexpr bool single_monadic_arg =
-        sizeof...(Args) == 1
-        && (... && ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<Args>>>);
-
-    template<typename T, bool = ::andes::is_monadic_v<std::remove_cv_t<std::remove_reference_t<T>>>>
-    struct UnwrapOne { using type = T; };
-    template<typename T>
-    struct UnwrapOne<T, true> {
-        using type = typename ::andes::monad_traits<
-            std::remove_cv_t<std::remove_reference_t<T>>>::value_type;
-    };
-
-    using type = std::conditional_t<
-        single_monadic_arg,
-        CudaTuple<typename UnwrapOne<Args>::type...>,
-        CudaTuple<Args...>>;
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
 };
 
 template<typename Context, typename Holder, typename... Args>
@@ -714,6 +701,22 @@ struct ComputeIntermediateResultImpl<Context, operator_type::AGGREGATE_BY_KEY, H
     using kv = ExtractKeyValue<result_type>;
     using table_type = typename AggregateByKeyMetadata<typename kv::key_type, typename kv::value_type>::table_type;
     using type = CudaTuple<table_type*>;
+};
+
+// Whole-group primitives (scan / sort / reduce_by_key): same output types as
+// ComputeHolderOutput (flow_types.cuh). Without these the trace failed with an
+// incomplete type for any flow in which one of them follows another group.
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SCAN, Holder, Args...> {
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
+};
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SORT, Holder, Args...> {
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
+};
+template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::REDUCE_BY_KEY, Holder, Args...> {
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
 };
 
 template<typename Context, typename Holder, typename... Args>
@@ -889,6 +892,9 @@ __device__ __forceinline__ void submit_seed_body(
     using RawArgsTuple = typename ArgPackType::as_tuple_type;
     using InitialArgsTuple = typename UnwrapFutureTypes<RawArgsTuple>::type;
 
+    constexpr bool seed_inline = TaskPathType::first_group_inline_safe ||
+        (TaskPathType::seed_inline_wave_safe && !::andes::cuda_tuple_first_is_monadic_v<InitialArgsTuple>);
+
     // Thread 0 builds the seed task; all block threads then cooperate to run
     // Group 0 inline. This kernel is launched <<<1, N>>> where N ==
     // first_group_block_size when the first group is inline-safe (else 1).
@@ -909,7 +915,7 @@ __device__ __forceinline__ void submit_seed_body(
         GpuTaskBase* seed = nullptr;
         s_seed_in_place = 0u;
 #if ANDES_SEED_IN_PLACE
-        if constexpr (TaskPathType::first_group_inline_safe) {
+        if constexpr (seed_inline) {
             using seed_t = typename SeedTaskType<TaskPathType, InitialArgsTuple, ArgPackType>::type;
             if (atomicCAS(&andes_seed_task_busy<seed_task_bytes<seed_t>()>, 0u, 1u) == 0u) {
                 seed = task_path->template createNextTaskInPlace<0, InitialArgsTuple>(
@@ -928,7 +934,7 @@ __device__ __forceinline__ void submit_seed_body(
     GpuTaskBase* first_task = s_first_task;
     if (first_task == nullptr) return;
 
-    if constexpr (TaskPathType::first_group_inline_safe) {
+    if constexpr (seed_inline) {
         // Group 0 is a setup prefix ending in for_each (setup transforms/filters
         // + metadata + the for_each spawn) — run it inline here instead of
         // paying a full executor round. Run it across all block_size threads
@@ -1267,7 +1273,7 @@ private:
             "inline launch runs every Group-0 holder at first_group_block_size; "
             "an inline-safe first group must be block-uniform");
         constexpr uint32_t kInlineThreads =
-            FinalTaskPathType::first_group_inline_safe
+            (FinalTaskPathType::first_group_inline_safe || FinalTaskPathType::seed_inline_wave_safe)
                 ? FinalTaskPathType::first_group_block_size : 1u;
         launch_seed_kernel(d_final_path, executor, initial_args, handle.get_device_future(), kInlineThreads);
         // No cudaDeviceSynchronize: like FinalizedFlow::submit, the seed kernel
@@ -1452,7 +1458,7 @@ public:
             "inline launch runs every Group-0 holder at first_group_block_size; "
             "an inline-safe first group must be block-uniform");
         constexpr uint32_t kInlineThreads =
-            TaskPathType::first_group_inline_safe
+            (TaskPathType::first_group_inline_safe || TaskPathType::seed_inline_wave_safe)
                 ? TaskPathType::first_group_block_size : 1u;
         launch_seed_kernel(device_task_path.get(), executor, initial_args, (DeviceFuture<>*)nullptr, kInlineThreads);
         // No cudaDeviceSynchronize here: this kernel and launch_tasks'
@@ -1503,7 +1509,7 @@ public:
             "inline launch runs every Group-0 holder at first_group_block_size; "
             "an inline-safe first group must be block-uniform");
         constexpr uint32_t kInlineThreads =
-            TaskPathType::first_group_inline_safe
+            (TaskPathType::first_group_inline_safe || TaskPathType::seed_inline_wave_safe)
                 ? TaskPathType::first_group_block_size : 1u;
         launch_seed_kernel(device_task_path.get(), executor, initial_args, handle.get_device_future(), kInlineThreads);
         cudaDeviceSynchronize();

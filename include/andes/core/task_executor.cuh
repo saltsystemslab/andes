@@ -31,7 +31,11 @@
 #include <string>
 #include <andes/utils/smem_allocator.cuh>
 #include <andes/utils/scoped_runtime.cuh>
+#ifndef ANDES_FRONTIER_SPILL_HEAP_BYTES
+#define ANDES_FRONTIER_SPILL_HEAP_BYTES (256ull << 20)   // see frontier.cuh (spill)
+#endif
 #include <andes/core/holder_queue.cuh>
+#include <andes/utils/frontier_grow_warn.cuh>
 
 
 // Default per-block dynamic shared memory the executor reserves for
@@ -1369,6 +1373,21 @@ public:
             return nullptr;
         }
 
+        frontier_warn::init();   // "frontier outgrew its capacity" warning flag (ANDES_FRONTIER_GROW_WARN)
+
+        // Frontier spill (frontier.cuh): a round whose next buffer cannot grow in
+        // time pauses and spills the children of its in-flight entries to the
+        // CUDA device heap. Make sure the heap can hold that. The limit can only
+        // grow before the first kernel that calls malloc; a failure is ignored.
+        {
+            size_t heap = 0;
+            if (cudaDeviceGetLimit(&heap, cudaLimitMallocHeapSize) == cudaSuccess &&
+                heap < (size_t)ANDES_FRONTIER_SPILL_HEAP_BYTES) {
+                if (cudaDeviceSetLimit(cudaLimitMallocHeapSize, (size_t)ANDES_FRONTIER_SPILL_HEAP_BYTES) != cudaSuccess)
+                    (void)cudaGetLastError();
+            }
+        }
+
         my_type * host_version = gpu_error::get_host_version();
 
         gpu_error::device_alloc_failed() = false;
@@ -2025,6 +2044,12 @@ public:
     /// Blocks until the run started by launch_tasks_async() has drained, then
     /// finalizes result handles (get()/try_get() are valid after this returns).
     __host__ void wait(){
+        // Finalize any tracked handle whose device future the kernel never
+        // wrote — flip was_skipped=true so the host can distinguish "kernel
+        // ran with no terminal reached" from "kernel hasn't run yet". One
+        // asynchronous kernel queued behind the run (no per-handle blocking
+        // copies); the synchronize below covers it.
+        ActiveHandleManager::instance().finalize_all();
         cudaDeviceSynchronize();
 #ifdef ANDES_FLOW_PROFILE
         double _fp_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fprof_launch_t0()).count();
@@ -2034,14 +2059,9 @@ public:
             printf("Executor launch error: %s\n", cudaGetErrorString(err));
         }
 
-        // Finalize any tracked handle whose device future the kernel never
-        // wrote — flip was_skipped=true so the host can distinguish "kernel
-        // ran with no terminal reached" from "kernel hasn't run yet". Done
-        // before clear() so we walk the still-populated list.
-        ActiveHandleManager::instance().finalize_all();
-
-        // Clear handles after tasks complete
+        // Clear handles after tasks complete (finalized above)
         ActiveHandleManager::instance().clear();
+        frontier_warn::check_and_clear();   // one warning if a frontier outgrew its capacity
 
 #ifdef ANDES_STATS
         if (!::andes::fprof::quiet()) print_stats(this);

@@ -99,7 +99,7 @@ struct Solve {
 | `frontier` | `ctx.yield(args...)` | a new entry with these args in the next round |
 | `recurse` | `ctx.yield(Functor{}, args...)` | a subtask `Functor{}(args...)` |
 
-`yield` returns `true` if the task was rescheduled and implies `kill_task()`: the resumed task carries the work's eventual result downstream. With `.saturate()` coarsening active, a recurse `yield` may run inline like any `ctx.subtask`.
+`yield` returns `true` if the task was rescheduled and implies `kill_task()`: the resumed task carries the work's eventual result downstream. With `.saturate()` coarsening active, a recurse `yield` may run inline like any `ctx.subtask`. A recurse folded into a `.close()` (no reducer) checks the flow's stop scope between the nodes of a folded subtree, so a stop also ends an inline subtree early; a fold into a reduce runs its subtree to completion.
 
 `andes::time_slice(budget_ns, check_every = 1)` reads the clock only every `check_every` calls of `expired()`; `should_yield(ctx)` also checks `ctx.stop_requested()`.
 

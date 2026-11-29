@@ -84,3 +84,35 @@ TEST_F(ForEachTest, ForEachMillionFanout) {
 TEST_F(ForEachTest, ForEachZeroDimsNoClose) {
     EXPECT_EQ(test_foreach_zero_dims_no_close(), TEST_SUCCESS);
 }
+
+TEST_F(ForEachTest, Coords2DTypedReduce) {
+    EXPECT_EQ(test_foreach_2d_coords_typed_reduce(), TEST_SUCCESS);
+}
+
+TEST_F(ForEachTest, Coords3DTypedReduce) {
+    EXPECT_EQ(test_foreach_3d_coords_typed_reduce(), TEST_SUCCESS);
+}
+
+TEST_F(ForEachTest, Coords2DInSubflow) {
+    EXPECT_EQ(test_foreach_2d_coords_in_subflow(), TEST_SUCCESS);
+}
+
+TEST_F(ForEachTest, NoFuseRuntime) {
+    EXPECT_EQ(test_foreach_no_fuse_runtime(), TEST_SUCCESS);
+}
+
+TEST_F(ForEachTest, PartitionBy) {
+    EXPECT_EQ(test_foreach_partition_by(), TEST_SUCCESS);
+}
+
+TEST_F(ForEachTest, Coords2DSort) {
+    EXPECT_EQ(test_coords_2d_sort(), TEST_SUCCESS);
+}
+
+TEST_F(ForEachTest, Coords3DScan) {
+    EXPECT_EQ(test_coords_3d_scan(), TEST_SUCCESS);
+}
+
+TEST_F(ForEachTest, Coords2DReduceByKey) {
+    EXPECT_EQ(test_coords_2d_reduce_by_key(), TEST_SUCCESS);
+}

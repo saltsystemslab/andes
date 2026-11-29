@@ -1211,6 +1211,116 @@ struct FlowContext {
 };
 
 
+namespace detail {
+// .no_fuse() wraps the operation's functor in no_fuse_fn<F>: a transparent
+// forwarder (same callability, same results) whose *type* marks the operation
+// as isolated from fusion. Marking through the functor type rather than a new
+// lambda_holder parameter keeps every lambda_holder specialization matching and
+// survives the other modifiers (.block<N>() etc.), which carry the functor type.
+template <typename F>
+struct no_fuse_fn {
+    F f;
+    template <typename... A>
+    __host__ __device__ auto operator()(A&&... a) const -> decltype(f(static_cast<A&&>(a)...)) {
+        return f(static_cast<A&&>(a)...);
+    }
+};
+template <typename T> struct is_no_fuse_fn : std::false_type {};
+template <typename F> struct is_no_fuse_fn<no_fuse_fn<F>> : std::true_type {};
+
+// Holder trait: true for an operation marked .no_fuse(). Holders without the
+// member (function_holder, frontier/wave holders, ...) are never isolated.
+template <typename H, typename = void> struct holder_no_fuse : std::false_type {};
+template <typename H> struct holder_no_fuse<H, std::void_t<decltype(H::no_fuse)>> : std::bool_constant<H::no_fuse> {};
+} // namespace detail
+
+// ---- .partition_by<I>() / .partition_by<T>() --------------------------------
+// One task per element of a flow argument: for_each(size of that argument) then
+// a transform that replaces the argument with its element for this task. Every
+// other argument is carried through unchanged.
+namespace detail {
+// Pick the argument by position...
+template <size_t I>
+struct partition_by_index {
+    template <typename... A>
+    static constexpr size_t index() {
+        static_assert(I < sizeof...(A), "partition_by<I>(): I is past the last flow argument");
+        return I;
+    }
+};
+// ...or by type (exactly one argument may have that type, after decay).
+template <typename T>
+struct partition_by_type {
+    template <typename... A>
+    static constexpr size_t index() {
+        constexpr bool m[] = {std::is_same_v<std::decay_t<A>, std::decay_t<T>>..., false};
+        size_t n = 0, at = 0;
+        for (size_t k = 0; k < sizeof...(A); ++k) if (m[k]) { ++n; at = k; }
+        if (n != 1) return (size_t)-1;
+        return at;
+    }
+};
+template <size_t I, typename... A>
+using partition_arg_t = pack_element_t<I, std::decay_t<A>...>;
+template <typename C>
+using partition_elem_t = std::decay_t<decltype(std::declval<const C&>()[(uint64_t)0])>;
+
+template <size_t K, typename A0, typename... A>
+__host__ __device__ __forceinline__ const auto& partition_get(const A0& a0, const A&... a) {
+    if constexpr (K == 0) return a0;
+    else return partition_get<K - 1>(a...);
+}
+
+template <size_t I, typename Seq, typename... A> struct partition_out;
+template <size_t I, size_t... K, typename... A>
+struct partition_out<I, std::index_sequence<K...>, A...> {
+    using type = CudaTuple<std::conditional_t<K == I, partition_elem_t<partition_arg_t<I, A...>>,
+                                              partition_arg_t<K, A...>>...>;
+};
+
+template <typename Sel, typename... A>
+constexpr size_t partition_index() {
+    constexpr size_t I = Sel::template index<A...>();
+    static_assert(I != (size_t)-1,
+                  "partition_by<T>(): exactly one flow argument must have type T; "
+                  "none or several do (e.g. two List<int64_t, 1>). "
+                  "Use partition_by<I>() to pick by position");
+    return I == (size_t)-1 ? 0 : I;   // 0 after the assert: no follow-on errors
+}
+
+// for_each step: how many elements the chosen argument has.
+template <typename Sel>
+struct partition_size_fn {
+    template <typename Ctx, typename... A>
+    __device__ DIMS<1> operator()(Ctx&, const A&... a) const {
+        constexpr size_t I = partition_index<Sel, A...>();
+        return DIMS<1>((uint64_t)partition_get<I>(a...).size());
+    }
+};
+
+// transform step: swap the chosen argument for element ctx.get_task_id().
+template <typename Sel>
+struct partition_pick_fn {
+    template <typename Ctx, typename... A>
+    __device__ auto operator()(Ctx& ctx, const A&... a) const
+        -> typename partition_out<partition_index<Sel, A...>(), std::index_sequence_for<A...>, A...>::type {
+        return pick(ctx.get_task_id(), std::index_sequence_for<A...>{}, a...);
+    }
+    template <size_t... K, typename... A>
+    __device__ static auto pick(uint64_t tid, std::index_sequence<K...>, const A&... a)
+        -> typename partition_out<partition_index<Sel, A...>(), std::index_sequence<K...>, A...>::type {
+        constexpr size_t I = partition_index<Sel, A...>();
+        using Out = typename partition_out<I, std::index_sequence<K...>, A...>::type;
+        return Out(pick_one<K == I>(tid, partition_get<K>(a...))...);
+    }
+    template <bool Take, typename C>
+    __device__ static auto pick_one(uint64_t tid, const C& c) {
+        if constexpr (Take) return partition_elem_t<C>(c[tid]);
+        else return c;
+    }
+};
+}  // namespace detail
+
 // Constexpr helpers for fusion checks
 template<typename H1, typename H2>
 constexpr bool can_fuse() {
@@ -1229,9 +1339,12 @@ struct CanFuse {
     static constexpr bool value = can_fuse<H1, H2>();
 };
 
+// Used only by the fusion grouping, to decide whether a non-fusable H2 may be
+// absorbed into H1's group as its terminator: block sizes must match, and H2
+// must not be marked .no_fuse() (an isolated op always gets its own task).
 template<typename H1, typename H2>
 struct SizesMatch {
-    static constexpr bool value = sizes_match<H1, H2>();
+    static constexpr bool value = sizes_match<H1, H2>() && !detail::holder_no_fuse<H2>::value;
 };
 
 // Builder that holds the operation and allows setting block
@@ -1277,10 +1390,13 @@ struct sort_spec {};
 // this holder's block_size to match the most recent preceding tunable holder
 // (its "lead"). Used via `.tune_fusion()` on the flow to keep adjacent fusable
 // ops sharing a block size — preserving fusion across the sweep.
+
 template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0, bool TiedToPrev = false, uint32_t Saturate = 0, uint32_t MinSaturate = 0, uint32_t MaxSaturate = 0>
 struct lambda_holder {
     static constexpr operator_type operation = op;
-    static constexpr bool fusable = can_fuse && (ANDES_FUSION != 0);
+    /// Marked .no_fuse(): runs as its own task (fuses neither forward nor as a terminator).
+    static constexpr bool no_fuse = detail::is_no_fuse_fn<LambdaType>::value;
+    static constexpr bool fusable = can_fuse && !no_fuse && (ANDES_FUSION != 0);
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
     using context_tag = task_path_context_tag;
@@ -2599,8 +2715,9 @@ public:
     /**
      * @brief Stable ascending sort of the logical tasks of the enclosing for_each by key.
      *
-     * The ops before `.sort()` produce one 32-bit key per task (unsigned int, int or
-     * float), or a `(key, value)` pair with a 4-byte trivially copyable value; the ops
+     * The ops before `.sort()` produce one key per task -- 32-bit (unsigned int, int,
+     * float) or 64-bit (uint64_t, int64_t, double; 8 radix passes instead of 4) -- or a
+     * `(key, value)` pair with a 4-byte trivially copyable value; the ops
      * after it run once per surviving key with `(sorted_position, key)` or
      * `(sorted_position, key, value)`, and `ctx.get_task_id()` there is the sorted
      * position. Equal keys keep logical-task order; filtered-out tasks are dropped. LSD radix sort (8-bit digits,
@@ -3160,6 +3277,45 @@ public:
         return modify_last_holder_tied();
     }
 
+    /// Keep the preceding .transform() / .filter() out of fusion: it runs as its
+    /// own task instead of being merged into one kernel with its neighbours —
+    /// it fuses neither with the op after it nor into the group before it.
+    /// Nothing else changes (block size, autotune and tie settings are kept).
+    ///
+    ///   flow(rt).transform(A{}).transform(B{}).no_fuse().transform(C{})
+    ///   // tasks: [A] [B] [C]   (without .no_fuse(): one fused task [A B C])
+    __host__ __device__ auto no_fuse() {
+        static_assert(sizeof...(Holders) > 0, "Cannot no_fuse on empty flow");
+        return modify_last_holder_no_fuse();
+    }
+
+    /// One task per element of a flow argument; the argument becomes that
+    /// element, every other argument is carried along. The argument needs
+    /// `.size()` and `operator[]` (aoc/andes lists, device spans, fixed arrays...).
+    ///
+    ///   // submit(ranges, items): (List<Range>, List<Item>)
+    ///   flow(rt).partition_by<Ranges>()   // tasks: (Range, List<Item>)
+    ///           .partition_by<Items>()    // tasks: (Range, Item): every pair
+    ///           .filter(Contains{}).reduce(sum)
+    ///
+    /// partition_by<T>() picks the one argument of type T; partition_by<I>()
+    /// picks argument I. Same as .for_each(size).transform(element): one
+    /// fan-out, and the element pick fuses with the ops after it. An empty
+    /// argument spawns nothing (the for_each is .may_be_empty()).
+    template <size_t I>
+    __host__ __device__ auto partition_by() {
+        return partition_by_impl<detail::partition_by_index<I>>();
+    }
+    template <typename T>
+    __host__ __device__ auto partition_by() {
+        return partition_by_impl<detail::partition_by_type<T>>();
+    }
+    template <typename Sel>
+    __host__ __device__ auto partition_by_impl() {
+        return for_each(for_each_builder(detail::partition_size_fn<Sel>{}).may_be_empty())
+            .transform(detail::partition_pick_fn<Sel>{});
+    }
+
     /// Recurse coarsening SATURATION width for automatic coarsening (Lever B).
     /// Fully automatic: once the live recurse frontier (# concurrent recursive
     /// tasks this round) reaches `W`, ctx.subtask folds each child's subtree
@@ -3355,6 +3511,50 @@ private:
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, resolved, Min, Max>(holder.lambda);
             } else {
                 return holder;
+            }
+        } else {
+            return holder;
+        }
+    }
+
+    // Helper to mark the last holder as .no_fuse() (wraps its functor).
+    __host__ __device__ auto modify_last_holder_no_fuse() {
+        return modify_last_impl_no_fuse(std::index_sequence_for<Holders...>{});
+    }
+
+    template<size_t... Is>
+    __host__ __device__ auto modify_last_impl_no_fuse(std::index_sequence<Is...>) {
+        constexpr size_t last_idx = sizeof...(Holders) - 1;
+        return flow<ExecutorType, decltype(modify_holder_no_fuse<Is, last_idx>(holders.template get<Is>()))...>(
+            executor, modify_holder_no_fuse<Is, last_idx>(holders.template get<Is>())...
+        );
+    }
+
+    template<size_t Idx, size_t LastIdx, typename H>
+    __host__ __device__ auto modify_holder_no_fuse(H holder) {
+        if constexpr (Idx == LastIdx) {
+            constexpr bool is_transform_or_filter =
+                H::operation == operator_type::TRANSFORM || H::operation == operator_type::FILTER;
+            static_assert(is_transform_or_filter,
+                "\n\n================================================================================\n"
+                "ERROR: .no_fuse() applies to the .transform() or .filter() right before it.\n"
+                "--------------------------------------------------------------------------------\n"
+                "Other operators either never fuse (for_each, reduce, close, subflow, ...) or are\n"
+                "whole-group primitives (scan, sort, reduce_by_key).\n"
+                "================================================================================\n");
+            if constexpr (!is_transform_or_filter) {
+                return holder;
+            } else if constexpr (!requires { holder.lambda; }) {
+                static_assert(requires { holder.lambda; },
+                    ".no_fuse() needs a functor or lambda .transform()/.filter(), not a function-pointer one");
+                return holder;
+            } else if constexpr (H::no_fuse) {
+                return holder;   // already marked
+            } else {
+                using F = std::decay_t<decltype(holder.lambda)>;
+                return lambda_holder<detail::no_fuse_fn<F>, H::operation, H::fusable,
+                    H::metadata_slot, H::block_size, H::min_block, H::max_block, H::is_tied,
+                    H::saturate, H::min_saturate, H::max_saturate>(detail::no_fuse_fn<F>{holder.lambda});
             }
         } else {
             return holder;

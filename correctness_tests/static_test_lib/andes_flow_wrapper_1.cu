@@ -186,6 +186,49 @@ int test_flow_two_transforms_chain() {
     return (result1 == 6 && result2 == 11) ? 1 : 0;
 }
 
+// .no_fuse(): the marked op gets its own group (task) — it neither fuses with
+// the op after it nor joins the group before it as a terminator.
+int test_fusion_no_fuse_isolates() {
+    // [T, T.no_fuse(), T] -> 3 groups of size 1 (without no_fuse: 1 group of 3)
+    auto f1 = [] __host__ __device__ (int x) { return x * 2; };
+    auto f2 = [] __host__ __device__ (int x) { return x + 1; };
+    auto f3 = [] __host__ __device__ (int x) { return x - 1; };
+    auto chain = flow<void>{nullptr}.transform(f1).transform(f2).no_fuse().transform(f3).to_chain();
+    auto fused = fusion(chain);
+    const bool shape = fused.size() == 3 && fused.template get<0>().size() == 1 &&
+                       fused.template get<1>().size() == 1 && fused.template get<2>().size() == 1;
+    // the wrapped functor still computes the same thing
+    auto& marked = chain.template get<1>();
+    using H0 = std::decay_t<decltype(chain.template get<0>())>;
+    using H1 = std::decay_t<decltype(chain.template get<1>())>;
+    const bool same = marked.lambda(6) == 7 && H1::no_fuse && !H0::no_fuse && !H1::fusable;
+    return (shape && same) ? 1 : 0;
+}
+
+int test_fusion_no_fuse_not_terminator() {
+    // [T, T, F.no_fuse(), T, R] -> [T T] [F] [T R]: the marked filter is not
+    // absorbed as the first group's terminator; the reduce still terminates its group.
+    auto f1 = [] __host__ __device__ (int x) { return x * 2; };
+    auto f2 = [] __host__ __device__ (int x) { return x + 1; };
+    auto keep = [] __host__ __device__ (int x) { return x % 2 == 0; };
+    auto f4 = [] __host__ __device__ (int x) { return x * 3; };
+    auto chain = flow<void>{nullptr}.transform(f1).transform(f2).filter(keep).no_fuse()
+                     .transform(f4).reduce(FusionTestReducerStub{}).to_chain();
+    auto fused = fusion(chain);
+    return (fused.size() == 3 && fused.template get<0>().size() == 2 &&
+            fused.template get<1>().size() == 1 && fused.template get<2>().size() == 2) ? 1 : 0;
+}
+
+int test_fusion_no_fuse_idempotent() {
+    auto f1 = [] __host__ __device__ (int x) { return x * 2; };
+    auto f2 = [] __host__ __device__ (int x) { return x + 1; };
+    auto once  = flow<void>{nullptr}.transform(f1).no_fuse().transform(f2).to_chain();
+    auto twice = flow<void>{nullptr}.transform(f1).no_fuse().no_fuse().transform(f2).to_chain();
+    using T1 = std::decay_t<decltype(once.template get<0>())>;
+    using T2 = std::decay_t<decltype(twice.template get<0>())>;
+    return (std::is_same_v<T1, T2> && fusion(once).size() == 2 && fusion(twice).size() == 2) ? 1 : 0;
+}
+
 int test_fusion_all_true() {
     // Pattern: [T, T, T] -> Expected: 1 group of size 3
     auto f1 = [] __host__ __device__ (int x) { return x * 2; };

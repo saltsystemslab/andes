@@ -323,6 +323,8 @@ For most divide-and-conquer patterns, `.recurse(...)` is the better choice — i
 ### Fusion rules
 `transform`, `filter` (and the monadic `wrap_in` / `unwrap_*` steps, `scan`, `sort`, `reduce_by_key`) fuse with their neighbours. Any `for_each`, `reduce`, `aggregate`, `subflow`, `while_loop`, `recurse`, `wave` or `frontier` creates a task boundary.
 
+To force a boundary after one `transform` / `filter`, append `.no_fuse()`. The marked op then runs as its own task: `flow(rt).for_each(S{}).transform(A{}).no_fuse().transform(B{})` runs `[A] [B]`, not `[A B]`. This is per-task ordering, not a global barrier. If a stage must see every write of the previous one, split it into two flows with `launch_tasks()` between them.
+
 ### Block size modifier
 `.block<N>()` applies to the **preceding** operation. Operations with different block sizes do not fuse:
 

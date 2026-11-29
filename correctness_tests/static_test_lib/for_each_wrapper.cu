@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <array>
+#include <vector>
 // ANDES_SPLIT_OK — this source is reviewed safe to compile multiple times.
 //   * helper __global__ kernels are `static` (internal linkage)
 //   * allocator init is `inline` with function-local static
@@ -957,4 +960,441 @@ int test_foreach_million_fanout() {
     TestExecutor::free_on_device(executor);
     
     return (result == 499501000ULL) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// Multi-dimensional get_coords() on the typed (fast-reduce / close) kernels.
+//
+// Regression: typed kernels used to hand functors a context whose get_coords()
+// was just the flat task id, so with a DIMS<N>, N > 1, fan-out ctx.get_coords()[1]
+// read past a one-element array. Found via a for_each(DIMS<2>(n, n)) ->
+// filter(c[0] < c[1]) -> reduce(max) inside a subflow returning wrong maxima.
+// Expected values come from DIMS::get_dims_from_tid on the host, the same
+// definition the generic FlowTask::run path uses.
+// ============================================================================
+
+#include <andes/operations/lambda_reducer.cuh>
+
+struct Dims2Fan {
+    uint64_t a, b;
+    template <typename C>
+    __device__ DIMS<2> operator()(C&, uint64_t) const { return DIMS<2>(a, b); }
+};
+struct Dims3Fan {
+    template <typename C>
+    __device__ DIMS<3> operator()(C&, uint64_t) const { return DIMS<3>(5, 7, 11); }
+};
+struct CoordsOrdered {
+    template <typename C>
+    __device__ bool operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return c[0] < c[1];
+    }
+};
+struct CoordsKey2 {
+    template <typename C>
+    __device__ uint64_t operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return c[0] * 1000 + c[1];
+    }
+};
+struct CoordsKey3 {
+    template <typename C>
+    __device__ uint64_t operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return c[0] * 1000000 + c[1] * 1000 + c[2] + 1;
+    }
+};
+// outer task t -> inner fan-out size n_t = 4 + t
+struct OuterFan {
+    template <typename C>
+    __device__ DIMS<1> operator()(C&, uint64_t n) const { return DIMS<1>(n); }
+};
+struct OuterSize {
+    template <typename C>
+    __device__ uint64_t operator()(C& ctx, uint64_t) const { return 4 + ctx.get_task_id(); }
+};
+struct InnerSquare {
+    template <typename C>
+    __device__ DIMS<2> operator()(C&, uint64_t n) const { return DIMS<2>(n, n); }
+};
+struct InnerKey {   // with c0 < c1, the max of c0 * 100 + c1 is (n-2) * 100 + (n-1)
+    template <typename C>
+    __device__ uint64_t operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return c[0] * 100 + c[1];
+    }
+};
+
+static TestExecutor* coords_executor() {
+    ensure_foreach_allocator();
+    return TestExecutor::generate_on_device(20, 10000, 100, 1024);
+}
+
+int test_foreach_2d_coords_typed_reduce() {
+    TestExecutor* executor = coords_executor();
+    if (executor == nullptr) return TEST_FAILURE;
+    const uint64_t A = 23, B = 37;   // non-square: catches swapped axes
+    auto f = flow(executor)
+                 .for_each(Dims2Fan{A, B})
+                 .filter(CoordsOrdered{})
+                 .transform(CoordsKey2{})
+                 .reduce(andes::sum_reducer<uint64_t>())
+                 .finalize_with_result();
+    auto h = f.submit((uint64_t)0);
+    executor->launch_tasks();
+    const uint64_t got = h.get();
+
+    DIMS<2> d(A, B);
+    uint64_t want = 0;
+    for (uint64_t t = 0; t < A * B; ++t) {
+        auto c = d.get_dims_from_tid(t);
+        if (c[0] < c[1]) want += c[0] * 1000 + c[1];
+    }
+    printf("2d coords typed reduce: got %llu want %llu\n", (unsigned long long)got, (unsigned long long)want);
+    TestExecutor::free_on_device(executor);
+    return got == want ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_foreach_3d_coords_typed_reduce() {
+    TestExecutor* executor = coords_executor();
+    if (executor == nullptr) return TEST_FAILURE;
+    auto f = flow(executor)
+                 .for_each(Dims3Fan{})
+                 .transform(CoordsKey3{})
+                 .reduce(andes::sum_reducer<uint64_t>())
+                 .finalize_with_result();
+    auto h = f.submit((uint64_t)0);
+    executor->launch_tasks();
+    const uint64_t got = h.get();
+
+    DIMS<3> d(5, 7, 11);
+    uint64_t want = 0;
+    for (uint64_t t = 0; t < 5 * 7 * 11; ++t) {
+        auto c = d.get_dims_from_tid(t);
+        want += c[0] * 1000000 + c[1] * 1000 + c[2] + 1;
+    }
+    printf("3d coords typed reduce: got %llu want %llu\n", (unsigned long long)got, (unsigned long long)want);
+    TestExecutor::free_on_device(executor);
+    return got == want ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_foreach_2d_coords_in_subflow() {
+    TestExecutor* executor = coords_executor();
+    if (executor == nullptr) return TEST_FAILURE;
+    auto inner = flow(executor)
+                     .for_each(InnerSquare{})
+                     .filter(CoordsOrdered{})
+                     .transform(InnerKey{})
+                     .reduce(andes::max_reducer<uint64_t>());
+    auto f = flow(executor)
+                 .for_each(OuterFan{})
+                 .transform(OuterSize{})
+                 .subflow(inner)
+                 .reduce(andes::sum_reducer<uint64_t>())
+                 .finalize_with_result();
+    const uint64_t outer = 30;
+    auto h = f.submit(outer);
+    executor->launch_tasks();
+    const uint64_t got = h.get();
+    uint64_t want = 0;
+    for (uint64_t t = 0; t < outer; ++t) { const uint64_t n = 4 + t; want += (n - 2) * 100 + (n - 1); }
+    printf("2d coords in subflow: got %llu want %llu\n", (unsigned long long)got, (unsigned long long)want);
+    TestExecutor::free_on_device(executor);
+    return got == want ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// .no_fuse() at runtime: same results as the fused flow, with the marked ops
+// running as their own tasks (incl. .no_fuse() followed by .block<32>()).
+// ============================================================================
+
+struct NfSpawn {
+    template <typename C>
+    __device__ DIMS<1> operator()(C&, uint64_t n) const { return DIMS<1>(n); }
+};
+struct NfTid {
+    template <typename C>
+    __device__ uint64_t operator()(C& ctx, uint64_t) const { return ctx.get_task_id(); }
+};
+struct NfAddOne {
+    template <typename C>
+    __device__ uint64_t operator()(C&, uint64_t x) const { return x + 1; }
+};
+struct NfEven {
+    template <typename C>
+    __device__ bool operator()(C&, uint64_t x) const { return (x & 1) == 0; }
+};
+struct NfTriple {
+    template <typename C>
+    __device__ uint64_t operator()(C&, uint64_t x) const { return x * 3; }
+};
+
+int test_foreach_no_fuse_runtime() {
+    TestExecutor* executor = coords_executor();
+    if (executor == nullptr) return TEST_FAILURE;
+    const uint64_t n = 100000;
+    uint64_t want = 0;
+    for (uint64_t t = 0; t < n; ++t) { const uint64_t v = t + 1; if ((v & 1) == 0) want += v * 3; }
+
+    auto fused = flow(executor).for_each(NfSpawn{}).transform(NfTid{}).transform(NfAddOne{})
+                     .filter(NfEven{}).transform(NfTriple{})
+                     .reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    auto split = flow(executor).for_each(NfSpawn{}).transform(NfTid{}).transform(NfAddOne{}).no_fuse()
+                     .filter(NfEven{}).transform(NfTriple{}).no_fuse().block<32>()
+                     .reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    auto h1 = fused.submit(n);
+    auto h2 = split.submit(n);
+    executor->launch_tasks();
+    const uint64_t g1 = h1.get(), g2 = h2.get();
+    printf("no_fuse runtime: fused %llu, split %llu, want %llu\n",
+           (unsigned long long)g1, (unsigned long long)g2, (unsigned long long)want);
+    TestExecutor::free_on_device(executor);
+    return (g1 == want && g2 == want) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// .partition_by<T>() / .partition_by<I>(): one task per element of a flow
+// argument; other arguments carried. Twice = every (range, item) pair.
+// ============================================================================
+
+struct PbRange { int64_t lo, hi; };
+template <typename T>
+struct PbSpan {
+    const T* data; uint64_t n;
+    __host__ __device__ uint64_t size() const { return n; }
+    __host__ __device__ const T& operator[](uint64_t i) const { return data[i]; }
+};
+using PbRanges = PbSpan<PbRange>;
+using PbItems  = PbSpan<int64_t>;
+
+struct PbContains {
+    template <typename C>
+    __device__ bool operator()(C&, PbRange r, int64_t x) const { return r.lo <= x && x <= r.hi; }
+};
+struct PbOne {
+    template <typename C>
+    __device__ uint64_t operator()(C&, PbRange, int64_t) const { return 1; }
+};
+struct PbScaled {   // (int64_t item, uint64_t scale) after partition_by<0>()
+    template <typename C>
+    __device__ uint64_t operator()(C&, int64_t x, uint64_t scale) const { return (uint64_t)x * scale; }
+};
+
+template <typename T>
+static PbSpan<T> pb_upload(const std::vector<T>& v) {
+    T* d = nullptr;
+    if (!v.empty()) {
+        cudaMalloc(&d, v.size() * sizeof(T));
+        cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice);
+    }
+    return PbSpan<T>{d, (uint64_t)v.size()};
+}
+
+int test_foreach_partition_by() {
+    TestExecutor* executor = coords_executor();
+    if (executor == nullptr) return TEST_FAILURE;
+
+    std::vector<PbRange> hr;
+    std::vector<int64_t> hi;
+    for (int64_t k = 0; k < 37; ++k) hr.push_back({k * 7, k * 7 + (k % 5) * 3});
+    for (int64_t k = 0; k < 500; ++k) hi.push_back((k * 131) % 300);
+    uint64_t want_pairs = 0, want_scaled = 0;
+    for (auto& r : hr) for (auto x : hi) want_pairs += (r.lo <= x && x <= r.hi);
+    for (auto x : hi) want_scaled += (uint64_t)x * 3;
+
+    PbRanges dr = pb_upload(hr);
+    PbItems  di = pb_upload(hi);
+    PbItems  empty{nullptr, 0};
+
+    // by type, twice: (ranges, items) -> (range, items) -> (range, item)
+    auto pairs = flow(executor).partition_by<PbRanges>().partition_by<PbItems>()
+                     .filter(PbContains{}).transform(PbOne{})
+                     .reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    // by position, carrying a scalar: (items, scale) -> (item, scale)
+    auto scaled = flow(executor).partition_by<0>().transform(PbScaled{})
+                      .reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+    // an empty argument spawns nothing
+    auto none = flow(executor).partition_by<PbRanges>().partition_by<PbItems>()
+                    .transform(PbOne{})
+                    .reduce(andes::sum_reducer<uint64_t>()).finalize_with_result();
+
+    auto h1 = pairs.submit(dr, di);
+    auto h2 = scaled.submit(di, (uint64_t)3);
+    auto h3 = none.submit(dr, empty);
+    executor->launch_tasks();
+    const uint64_t g1 = h1.get(), g2 = h2.get();
+    const uint64_t g3 = h3.was_skipped() ? 0 : h3.get();
+    printf("partition_by: pairs %llu (want %llu), scaled %llu (want %llu), empty %llu\n",
+           (unsigned long long)g1, (unsigned long long)want_pairs,
+           (unsigned long long)g2, (unsigned long long)want_scaled, (unsigned long long)g3);
+    cudaFree((void*)dr.data); cudaFree((void*)di.data);
+    TestExecutor::free_on_device(executor);
+    return (g1 == want_pairs && g2 == want_scaled && g3 == 0) ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+// ============================================================================
+// DIMS<N> coordinates inside the typed scan / sort / reduce_by_key kernels:
+// keys and values are built from ctx.get_coords(), so flat ids would fail.
+// ============================================================================
+
+struct CoordSortKey32 {   // (b-1-col)*1000 + row: sorted order is a known permutation
+    uint64_t b;
+    template <typename C>
+    __device__ uint32_t operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return (uint32_t)((b - 1 - c[1]) * 1000 + c[0]);
+    }
+};
+struct CoordSortKey64 {   // 64-bit key: column in the hi word, row in the lo word
+    uint64_t b;
+    template <typename C>
+    __device__ uint64_t operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return ((uint64_t)(b - 1 - c[1]) << 32) | (uint64_t)c[0];
+    }
+};
+template <typename K>
+struct WriteAtPos {
+    K* out;
+    template <typename C>
+    __device__ CudaTuple<> operator()(C&, uint64_t pos, K k) const { out[pos] = k; return wrap(); }
+};
+
+template <typename K, typename KeyF>
+static int coords_sort_case(uint64_t a, uint64_t b) {
+    TestExecutor* executor = coords_executor();
+    if (executor == nullptr) return TEST_FAILURE;
+    const uint64_t n = a * b;
+    K* d_out = nullptr;
+    cudaMalloc(&d_out, n * sizeof(K));
+    cudaMemset(d_out, 0, n * sizeof(K));
+    auto f = flow(executor)
+                 .for_each(Dims2Fan{a, b})
+                 .transform(KeyF{b})
+                 .sort()
+                 .transform(WriteAtPos<K>{d_out})
+                 .close()
+                 .finalize();
+    f.submit((uint64_t)0);
+    executor->launch_tasks();
+    std::vector<K> got(n), want(n);
+    cudaMemcpy(got.data(), d_out, n * sizeof(K), cudaMemcpyDeviceToHost);
+    DIMS<2> d(a, b);
+    for (uint64_t t = 0; t < n; ++t) {
+        auto c = d.get_dims_from_tid(t);
+        if constexpr (sizeof(K) == 8) want[t] = ((uint64_t)(b - 1 - c[1]) << 32) | (uint64_t)c[0];
+        else want[t] = (K)((b - 1 - c[1]) * 1000 + c[0]);
+    }
+    std::sort(want.begin(), want.end());
+    uint64_t bad = 0;
+    for (uint64_t i = 0; i < n; ++i) bad += got[i] != want[i];
+    printf("coords sort %ux%u key%d: %llu mismatches\n", (unsigned)a, (unsigned)b, (int)(8 * sizeof(K)),
+           (unsigned long long)bad);
+    cudaFree(d_out);
+    TestExecutor::free_on_device(executor);
+    return bad == 0 ? TEST_SUCCESS : TEST_FAILURE;
+}
+
+int test_coords_2d_sort() {
+    int rc = TEST_SUCCESS;
+    // 13x17 = 221 keys: single-block sort; 97x113 = 10961: multi-kernel passes
+    if (coords_sort_case<uint32_t, CoordSortKey32>(13, 17) != TEST_SUCCESS) rc = TEST_FAILURE;
+    if (coords_sort_case<uint32_t, CoordSortKey32>(97, 113) != TEST_SUCCESS) rc = TEST_FAILURE;
+    if (coords_sort_case<uint64_t, CoordSortKey64>(13, 17) != TEST_SUCCESS) rc = TEST_FAILURE;
+    if (coords_sort_case<uint64_t, CoordSortKey64>(97, 113) != TEST_SUCCESS) rc = TEST_FAILURE;
+    return rc;
+}
+
+struct Dims3FanN {
+    uint64_t x, y, z;
+    template <typename C>
+    __device__ DIMS<3> operator()(C&, uint64_t) const { return DIMS<3>(x, y, z); }
+};
+struct CoordScanVal {
+    template <typename C>
+    __device__ uint64_t operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return c[0] * 1000000 + c[1] * 1000 + c[2];
+    }
+};
+struct WriteExclAtTid {
+    uint64_t* out;
+    template <typename C>
+    __device__ CudaTuple<> operator()(C& ctx, uint64_t excl, uint64_t) const { out[ctx.get_task_id()] = excl; return wrap(); }
+};
+
+int test_coords_3d_scan() {
+    int rc = TEST_SUCCESS;
+    for (auto dims : {std::array<uint64_t, 3>{5, 7, 11}, std::array<uint64_t, 3>{40, 45, 50}}) {   // 385 / 90000 tasks
+        TestExecutor* executor = coords_executor();
+        if (executor == nullptr) return TEST_FAILURE;
+        const uint64_t n = dims[0] * dims[1] * dims[2];
+        uint64_t* d_out = nullptr;
+        cudaMalloc(&d_out, n * sizeof(uint64_t));
+        auto f = flow(executor)
+                     .for_each(Dims3FanN{dims[0], dims[1], dims[2]})
+                     .transform(CoordScanVal{})
+                     .scan(andes::sum_reducer<uint64_t>())
+                     .transform(WriteExclAtTid{d_out})
+                     .close()
+                     .finalize();
+        f.submit((uint64_t)0);
+        executor->launch_tasks();
+        std::vector<uint64_t> got(n);
+        cudaMemcpy(got.data(), d_out, n * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+        DIMS<3> d(dims[0], dims[1], dims[2]);
+        uint64_t acc = 0, bad = 0;
+        for (uint64_t t = 0; t < n; ++t) {
+            bad += got[t] != acc;
+            auto c = d.get_dims_from_tid(t);
+            acc += c[0] * 1000000 + c[1] * 1000 + c[2];
+        }
+        printf("coords scan %llu tasks: %llu mismatches\n", (unsigned long long)n, (unsigned long long)bad);
+        if (bad) rc = TEST_FAILURE;
+        cudaFree(d_out);
+        TestExecutor::free_on_device(executor);
+    }
+    return rc;
+}
+
+struct CoordColRow {   // (key = column, value = row + 1)
+    template <typename C>
+    __device__ CudaTuple<uint32_t, uint32_t> operator()(C& ctx, uint64_t) const {
+        const auto c = ctx.get_coords();
+        return wrap((uint32_t)c[1], (uint32_t)(c[0] + 1));
+    }
+};
+struct WriteByKey {
+    uint32_t* out;
+    template <typename C>
+    __device__ CudaTuple<> operator()(C&, uint32_t key, uint32_t sum) const { out[key] = sum; return wrap(); }
+};
+
+int test_coords_2d_reduce_by_key() {
+    TestExecutor* executor = coords_executor();
+    if (executor == nullptr) return TEST_FAILURE;
+    const uint64_t a = 211, b = 97;                      // per column: 1 + 2 + ... + a
+    uint32_t* d_out = nullptr;
+    cudaMalloc(&d_out, b * sizeof(uint32_t));
+    cudaMemset(d_out, 0, b * sizeof(uint32_t));
+    auto f = flow(executor)
+                 .for_each(Dims2Fan{a, b})
+                 .transform(CoordColRow{})
+                 .reduce_by_key(andes::sum_reducer<uint32_t>())
+                 .transform(WriteByKey{d_out})
+                 .close()
+                 .finalize();
+    f.submit((uint64_t)0);
+    executor->launch_tasks();
+    std::vector<uint32_t> got(b);
+    cudaMemcpy(got.data(), d_out, b * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    const uint32_t want = (uint32_t)(a * (a + 1) / 2);
+    uint64_t bad = 0;
+    for (uint64_t k = 0; k < b; ++k) bad += got[k] != want;
+    printf("coords reduce_by_key %ux%u: %llu bad columns (want %u, col0 %u)\n", (unsigned)a, (unsigned)b,
+           (unsigned long long)bad, want, got[0]);
+    cudaFree(d_out);
+    TestExecutor::free_on_device(executor);
+    return bad == 0 ? TEST_SUCCESS : TEST_FAILURE;
 }

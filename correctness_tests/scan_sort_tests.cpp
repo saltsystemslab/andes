@@ -92,6 +92,32 @@ TEST_P(SortTests, FilteredU32) {
            "rest untouched (n=" << n << ")";
 }
 
+TEST_P(SortTests, U64) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_u64(n), 0) << "uint64 sort mismatch vs std::sort at n=" << n;
+}
+
+TEST_P(SortTests, I64) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_i64(n), 0) << "int64 sort (negatives) mismatch vs std::sort at n=" << n;
+}
+
+TEST_P(SortTests, F64) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_f64(n), 0) << "double sort mismatch (bitwise) vs std::sort at n=" << n;
+}
+
+TEST_P(SortTests, FilteredU64) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_filtered_u64(n), 0) << "filter(odd) -> uint64 sort mismatch at n=" << n;
+}
+
+TEST_P(SortTests, KeyValueU64Stable) {
+    const uint64_t n = GetParam();
+    EXPECT_EQ(test_sort_kv_u64(n), 0)
+        << "(uint64 key, uint32 index) sort must match std::stable_sort (keys and values) at n=" << n;
+}
+
 // 5120 is the single-kernel / multi-pass boundary.
 INSTANTIATE_TEST_SUITE_P(Sizes, SortTests,
     ::testing::Values(1ull, 2ull, 255ull, 5120ull, 5121ull, 20000ull,

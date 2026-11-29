@@ -1061,13 +1061,25 @@ struct LightTileTeam {
     }
 };
 
+namespace detail {
+// The producing for_each's fan-out sizes, carried by KernelArgs and LightCtx
+// so typed kernels can answer get_coords() for DIMS<N>, N > 1. Empty for 1-D
+// fan-outs (empty-base optimization: zero bytes), so 1-D kernels are unchanged.
+// A plain array, not DIMS<N>: DIMS has a user-provided copy constructor and
+// device-side (CDP) launches only accept trivially copyable arguments.
+template <uint32_t N>
+struct FanoutSizes { uint64_t coord_sizes[N]; };
+template <>
+struct FanoutSizes<1> {};
+} // namespace detail
+
 // Lightweight context for typed kernels — minimal register footprint.
 // Templated on the executor type so we can expose defer_free without a vtable
 // indirection: typed kernels already carry the executor pointer as a kernel
 // argument, so storing one extra pointer in LightCtx is the cheapest possible
 // way to forward defer_free to the per-executor queue.
-template<uint32_t BS, typename ExecutorType = void>
-struct LightCtx {
+template<uint32_t BS, typename ExecutorType = void, uint32_t NDIMS = 1>
+struct LightCtx : detail::FanoutSizes<NDIMS> {
     // Held BY VALUE, not by reference: smem_allocator is an 8-byte POD (base_off
     // + capacity) whose only mutable state — the bump offset — lives in shared
     // memory (shared_base()[0]), NOT in the struct. base_off/capacity are
@@ -1083,17 +1095,32 @@ struct LightCtx {
     bool filter_passed = true;
     static constexpr uint32_t block_size = BS;
 
+    // Not an aggregate any more (it has a base), so keep the brace-init shape
+    // every typed kernel uses: LCtx ctx{allocator, executor, tid, block_rank}.
+    __device__ LightCtx(smem_allocator a, ExecutorType* e, uint64_t t, uint32_t rank)
+        : alloc(a), executor(e), tid(t), block_rank_val(rank) {}
+
     __device__ uint64_t get_task_id() const { return tid; }
     __device__ uint64_t get_tid() const { return tid; }
     __device__ uint32_t get_block_rank() const { return block_rank_val; }
 
-    // Single-dim coords for the typed-kernel path. The typed kernel is only
-    // dispatched for fused groups whose for_each producer flattens its DIMS<N>
-    // input into a logical_tid index, so returning DIMS<1>{tid} matches what
-    // TaskPathContext::get_coords() would yield for the common case. Multi-dim
-    // for_each fan-outs go through the heavy FlowTask::run path, where the
-    // TaskPathContext::get_coords() variant unpacks the per-task DIMS<N>.
-    __device__ auto get_coords() const { return DIMS<1>{tid}; }
+    // Coordinates of this task in the producing for_each's fan-out, matching
+    // TaskPathContext::get_coords() on the generic path: the flat task id for a
+    // 1-D fan-out, and coord_dims.get_dims_from_tid(tid) for DIMS<N>, N > 1.
+    __device__ auto get_coords() const {
+        if constexpr (NDIMS == 1) return DIMS<1>{tid};
+        else return max_dims().get_dims_from_tid(tid);
+    }
+    __device__ auto get_max_coords() const {
+        if constexpr (NDIMS == 1) return DIMS<1>{0};
+        else return max_dims();
+    }
+private:
+    __device__ DIMS<NDIMS> max_dims() const {
+        return [&]<size_t... I>(std::index_sequence<I...>) { return DIMS<NDIMS>(this->coord_sizes[I]...); }(
+            std::make_index_sequence<NDIMS>{});
+    }
+public:
 
     // Default block-wide cooperative team: a cooperative_groups tile spanning
     // the whole block. General-purpose — sub-partitionable into warp tiles and
@@ -1229,8 +1256,8 @@ struct LightCtx {
 };
 
 // POD struct for typed kernels — no vtable, decoupled from FlowTask
-template<typename HolderChainType, typename TaskPathType, uint32_t BS, size_t TIdx, typename InitialArgsTuple, typename... Args>
-struct KernelArgs {
+template<typename HolderChainType, typename TaskPathType, uint32_t BS, size_t TIdx, typename InitialArgsTuple, uint32_t NDims, typename... Args>
+struct KernelArgs : detail::FanoutSizes<NDims> {   // coord_sizes: the producing for_each's fan-out (N > 1 only)
     ArgPack<Args...> args;
     HolderChainType holder_chain;
     TaskPathType* task_path_ptr;
@@ -1239,11 +1266,19 @@ struct KernelArgs {
     void* carry_ptr;
     ReducerMetadataBase* parent_reducer_ptr;
     static constexpr uint32_t block_size = BS;
+    static constexpr uint32_t n_dims = NDims;
     static constexpr size_t task_index = TIdx;
     using initial_args_tuple = InitialArgsTuple;
     using holder_chain_type_alias = HolderChainType;
     using task_path_type = TaskPathType;
 };
+
+/// Copy the producing for_each's fan-out sizes (DIMS<N>, N > 1) into a kernel's
+/// LightCtx so ctx.get_coords() returns N-d coordinates. No-op for 1-D fan-outs.
+template<typename KArgs, typename C>
+__device__ __forceinline__ void set_fanout_sizes(C& ctx, const KArgs& kargs) {
+    if constexpr (KArgs::n_dims > 1) { for (uint32_t d = 0; d < KArgs::n_dims; ++d) ctx.coord_sizes[d] = kargs.coord_sizes[d]; }
+}
 
 /// Compile-time: compute the ArgPack output type of running holders [I..Stop) starting from InputArgPack.
 template<size_t I, size_t Stop, typename HolderChainType, typename InputArgPack, typename = void>
@@ -1447,7 +1482,7 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
     struct _CtEnd { __device__ ~_CtEnd() { if (blockIdx.x == 0 && threadIdx.x == 0) ANDES_CTRL_STAMP(21); } } _ct_end;
 #endif
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS, ExecutorType>;
+    using LCtx = LightCtx<BS, ExecutorType, KArgs::n_dims>;
 
     extern __shared__ uint32_t smem[];
     // Allocator capacity must match the launch reservation chosen in
@@ -1482,6 +1517,7 @@ typed_run_kernel(KArgs kargs, ExecutorType* executor, uint64_t n_logical_tasks, 
         if constexpr (BS > 1) { valid = true; ctx_tid = logical_tid; }
         else { valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block); ctx_tid = valid ? logical_tid : 0; }
         LCtx ctx{allocator, executor, ctx_tid, block_rank};
+        if constexpr (KArgs::n_dims > 1) { for (uint32_t d = 0; d < KArgs::n_dims; ++d) ctx.coord_sizes[d] = kargs.coord_sizes[d]; }
         if (valid) {
             run_typed_close_task<KArgs, ExecutorType>(
                 kargs, ctx, local_args, logical_tid, block_rank, close_dest);
@@ -1511,7 +1547,7 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
     ANDES_KOCC(1);
     ANDES_FPROF_SPAN(C_TYPED);
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS, ExecutorType>;
+    using LCtx = LightCtx<BS, ExecutorType, KArgs::n_dims>;
 
     const uint64_t logical_tid = blockIdx.x;   // one logical task per CUDA block
     if (logical_tid >= n_logical_tasks) return;
@@ -1527,6 +1563,7 @@ __global__ void typed_run_close_blockwise(KArgs kargs, ExecutorType* executor, u
 #endif
     const uint32_t block_rank = threadIdx.x;   // blockDim.x == BS (BlockSize>1)
     LCtx ctx{allocator, executor, logical_tid, block_rank};
+    if constexpr (KArgs::n_dims > 1) { for (uint32_t d = 0; d < KArgs::n_dims; ++d) ctx.coord_sizes[d] = kargs.coord_sizes[d]; }
     run_typed_close_task<KArgs, ExecutorType>(
         kargs, ctx, kargs.args, logical_tid, block_rank, close_dest);
 #ifdef ANDES_STATS
@@ -1557,7 +1594,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
     using reducer_wrapper_type = typename HCT::template holder_at<N_HOLDERS - 1>::lambda_type;
     using value_type = typename reducer_wrapper_type::value_type;
     constexpr uint32_t BS = KArgs::block_size;
-    using LCtx = LightCtx<BS, ExecutorType>;
+    using LCtx = LightCtx<BS, ExecutorType, KArgs::n_dims>;
 
     // Detect the standalone-reduce case: the holder chain contains only the
     // reducer (no upstream transform fused in). This happens when an upstream
@@ -1604,6 +1641,7 @@ __global__ void typed_reduce_kernel(KArgs kargs, ExecutorType* executor, uint64_
         bool valid = (logical_tid < n_logical_tasks && local_task_id < tasks_per_cuda_block);
         if (valid) {
             LCtx ctx{allocator, executor, logical_tid, block_rank};
+            if constexpr (KArgs::n_dims > 1) { for (uint32_t d = 0; d < KArgs::n_dims; ++d) ctx.coord_sizes[d] = kargs.coord_sizes[d]; }
             if constexpr (first_is_reducer) {
                 // Standalone reduce: args already hold the per-task value(s).
                 // Pull the value out directly and combine, without invoking the
@@ -1903,7 +1941,7 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
     constexpr uint32_t IPT = scan_items_per_thread<T>();
     constexpr uint32_t BS = KArgs::block_size;
     static_assert(BS == 1, ".scan() currently supports block size 1 only");
-    using LCtx = LightCtx<BS, ExecutorType>;
+    using LCtx = LightCtx<BS, ExecutorType, KArgs::n_dims>;
     namespace cg = cooperative_groups;
 
     const uint32_t BT = blockDim.x;
@@ -1945,6 +1983,7 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
         T val = reducer_t::default_value();
         if (lt < n_logical_tasks) {
             LCtx ctx{allocator, executor, lt, 0};
+            set_fanout_sizes(ctx, kargs);
             bool alive = true;
             if constexpr (S == 0) {
                 val = (T)local_args.template get<0>();
@@ -2135,6 +2174,7 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
             const T excl_j = combine(tile_prefix, combine(s_thread_prefix[idx / IPT], tilebuf[scan_pad(idx)]));
 #endif
             LCtx ctx{allocator, executor, lt, 0};
+            set_fanout_sizes(ctx, kargs);
             bool alive = true;
             auto post_args = make_arg_pack(excl_j, v[j]);
             auto result = run_holder_chain_filtered<S + 1, run_count>(kargs.holder_chain, ctx, post_args, alive);
@@ -2169,7 +2209,7 @@ __global__ void typed_scan_kernel(KArgs kargs, ExecutorType* executor, uint64_t 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SORT: stable LSD radix sort (8-bit digits, 4 passes) of a [T|F]* SORT [T|F]* CLOSE
+// SORT: stable LSD radix sort (8-bit digits, 4 passes; 8 for 64-bit keys) of a [T|F]* SORT [T|F]* CLOSE
 // group. Each logical task produces one 32-bit key (uint32 / int32 / float) with the
 // holders before the SORT; the holders after it run once per surviving key, in any
 // order, with (sorted_position, key) -- ctx.get_task_id() is the sorted position.
@@ -2234,22 +2274,54 @@ constexpr uint32_t sort_tile = sort_bt * sort_ipt;
 constexpr uint32_t sort_sbuf = sort_tile > sort_nw * sort_radix ? sort_tile : sort_nw * sort_radix;
 static_assert(sort_ipt <= 32, "valid-item masks are 32-bit");
 
-/// Order-preserving map of a key to uint32 (and back).
-template<typename K> struct sort_key_traits { static constexpr bool supported = false; };
+/// Order-preserving map of a key to uint32 / uint64 (and back). `wide` keys (64-bit)
+/// sort in 8 passes over (lo, hi) words: lo digits in passes 0..3, hi digits in 4..7,
+/// the other word moving with the key like a payload.
+template<typename K> struct sort_key_traits { static constexpr bool supported = false; static constexpr bool wide = false; };
 template<> struct sort_key_traits<unsigned int> {
     static constexpr bool supported = true;
+    static constexpr bool wide = false;
     __device__ static uint32_t to(unsigned int k) { return k; }
     __device__ static unsigned int from(uint32_t u) { return u; }
 };
 template<> struct sort_key_traits<int> {
     static constexpr bool supported = true;
+    static constexpr bool wide = false;
     __device__ static uint32_t to(int k) { return (uint32_t)k ^ 0x80000000u; }
     __device__ static int from(uint32_t u) { return (int)(u ^ 0x80000000u); }
 };
 template<> struct sort_key_traits<float> {
     static constexpr bool supported = true;
+    static constexpr bool wide = false;
     __device__ static uint32_t to(float k) { const uint32_t u = __float_as_uint(k); return u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u); }
     __device__ static float from(uint32_t u) { return __uint_as_float(u ^ ((u >> 31) ? 0x80000000u : 0xffffffffu)); }
+};
+template<typename U64> struct sort_key_traits_u64 {
+    static constexpr bool supported = true;
+    static constexpr bool wide = true;
+    __device__ static uint64_t to(U64 k) { return (uint64_t)k; }
+    __device__ static U64 from(uint64_t u) { return (U64)u; }
+};
+template<typename I64> struct sort_key_traits_i64 {
+    static constexpr bool supported = true;
+    static constexpr bool wide = true;
+    __device__ static uint64_t to(I64 k) { return (uint64_t)k ^ 0x8000000000000000ull; }
+    __device__ static I64 from(uint64_t u) { return (I64)(u ^ 0x8000000000000000ull); }
+};
+template<> struct sort_key_traits<unsigned long> : std::conditional_t<sizeof(unsigned long) == 8, sort_key_traits_u64<unsigned long>, sort_key_traits<void>> {};
+template<> struct sort_key_traits<unsigned long long> : sort_key_traits_u64<unsigned long long> {};
+template<> struct sort_key_traits<long> : std::conditional_t<sizeof(long) == 8, sort_key_traits_i64<long>, sort_key_traits<void>> {};
+template<> struct sort_key_traits<long long> : sort_key_traits_i64<long long> {};
+template<> struct sort_key_traits<double> {
+    static constexpr bool supported = true;
+    static constexpr bool wide = true;
+    __device__ static uint64_t to(double k) {
+        const uint64_t u = (uint64_t)__double_as_longlong(k);
+        return u ^ ((u >> 63) ? 0xffffffffffffffffull : 0x8000000000000000ull);
+    }
+    __device__ static double from(uint64_t u) {
+        return __longlong_as_double((long long)(u ^ ((u >> 63) ? 0x8000000000000000ull : 0xffffffffffffffffull)));
+    }
 };
 
 /// Locate the (single) SORT holder of a group; num_holders if absent.
@@ -2279,34 +2351,36 @@ constexpr bool chain_is_sort_close() {
 }
 
 struct SortScratchHeader {
-    unsigned int exit_ctr[5];       // produce kernel, passes 0..3
-    unsigned int tile_ctr[4];       // dynamic tile ids per pass
+    unsigned int exit_ctr[9];       // produce kernel, passes 0..3 (0..7 for 64-bit keys)
+    unsigned int tile_ctr[8];       // dynamic tile ids per pass
     uint32_t n;                     // logical tasks (keys produced)
     uint32_t n_alive;               // keys that passed the upstream filters
     uint32_t cached;                // 1 = andes_sort_cache buffer (release lock), 0 = private (free)
     uint32_t zero_status;           // fresh memory: the produce kernel clears the status words
     uint32_t epoch;                 // pass p tags its status words with epoch + p
     uint32_t payload;               // 1 = a 4-byte value rides with each key (vals[2] present)
+    uint32_t wide;                  // 1 = 64-bit keys: hi words in khi[2], 8 passes, 8 x 256 digit counters
     // fused single-grid path (ANDES_SORT_FUSED): [0] produce chunk dispenser, [1] chunks
     // whose histogram is flushed, [2] digit offsets ready, [3..6] tiles done of passes 0..3,
     // [7] blocks exited
     unsigned int fz[8];
 };
-struct SortBufs { uint32_t* ghist; uint32_t* goff; uint32_t* mask; uint32_t* keys[2]; uint32_t* vals[2]; unsigned long long* status; };
+struct SortBufs { uint32_t* ghist; uint32_t* goff; uint32_t* mask; uint32_t* keys[2]; uint32_t* vals[2]; uint32_t* khi[2]; unsigned long long* status; };
 static __device__ unsigned int andes_sort_epoch = 0;
 static __device__ ScanScratchCache andes_sort_cache = {nullptr, 0ull, 0u};
 
 __host__ __device__ inline uint64_t sort_status_words(uint64_t n) { return ((n + sort_tile - 1) / sort_tile) * sort_radix; }
-__host__ __device__ inline uint64_t sort_scratch_bytes(uint64_t n, bool payload) {
-    return scan_align16(sizeof(SortScratchHeader)) + 2 * 4096 + scan_align16((n + 31) / 32 * 4) +
-           (payload ? 4 : 2) * scan_align16(n * 4) + sort_status_words(n) * 8;
+__host__ __device__ inline uint64_t sort_scratch_bytes(uint64_t n, bool payload, bool wide = false) {
+    return scan_align16(sizeof(SortScratchHeader)) + 2 * (wide ? 8192 : 4096) + scan_align16((n + 31) / 32 * 4) +
+           ((payload ? 4 : 2) + (wide ? 2 : 0)) * scan_align16(n * 4) + sort_status_words(n) * 8;
 }
 __device__ inline SortBufs sort_bufs(SortScratchHeader* h) {
     char* p = reinterpret_cast<char*>(h) + scan_align16(sizeof(SortScratchHeader));
     const uint64_t n = h->n;
     SortBufs b;
-    b.ghist = reinterpret_cast<uint32_t*>(p); p += 4096;
-    b.goff = reinterpret_cast<uint32_t*>(p); p += 4096;
+    const uint32_t hist_bytes = h->wide ? 8192u : 4096u;
+    b.ghist = reinterpret_cast<uint32_t*>(p); p += hist_bytes;
+    b.goff = reinterpret_cast<uint32_t*>(p); p += hist_bytes;
     b.mask = reinterpret_cast<uint32_t*>(p); p += scan_align16((n + 31) / 32 * 4);
     b.keys[0] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
     b.keys[1] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
@@ -2314,6 +2388,11 @@ __device__ inline SortBufs sort_bufs(SortScratchHeader* h) {
     if (h->payload) {
         b.vals[0] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
         b.vals[1] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
+    }
+    b.khi[0] = b.khi[1] = nullptr;
+    if (h->wide) {
+        b.khi[0] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
+        b.khi[1] = reinterpret_cast<uint32_t*>(p); p += scan_align16(n * 4);
     }
     b.status = reinterpret_cast<unsigned long long*>(p);
     return b;
@@ -2324,8 +2403,8 @@ __device__ inline void sort_release_scratch(SortScratchHeader* scr) {
 }
 /// One thread: take the shared sort scratch (or a private one if a concurrent sort holds
 /// it) for n keys, reset its counters, tag a fresh epoch and zero the digit histograms.
-__device__ inline SortScratchHeader* sort_scratch_acquire(uint64_t n, bool payload) {
-    const uint64_t bytes = sort_scratch_bytes(n, payload);
+__device__ inline SortScratchHeader* sort_scratch_acquire(uint64_t n, bool payload, bool wide = false) {
+    const uint64_t bytes = sort_scratch_bytes(n, payload, wide);
     SortScratchHeader* scr = nullptr;
     uint32_t cached = 0, fresh = 1;
     if (atomicCAS(&andes_sort_cache.busy, 0u, 1u) == 0u) {     // own the cache
@@ -2345,15 +2424,18 @@ __device__ inline SortScratchHeader* sort_scratch_acquire(uint64_t n, bool paylo
     }
     if (!scr) { scr = static_cast<SortScratchHeader*>(andes::global_malloc(bytes)); fresh = 1; }
     andes_assert(scr != nullptr, "sort: scratch allocation failed (", bytes, " bytes)\n");
-    for (int i = 0; i < 5; ++i) scr->exit_ctr[i] = 0;
-    for (int i = 0; i < 4; ++i) scr->tile_ctr[i] = 0;
+    for (int i = 0; i < 9; ++i) scr->exit_ctr[i] = 0;
+    for (int i = 0; i < 8; ++i) scr->tile_ctr[i] = 0;
     for (int i = 0; i < 8; ++i) scr->fz[i] = 0;
     scr->n = (uint32_t)n; scr->n_alive = 0; scr->cached = cached; scr->payload = payload ? 1u : 0u;
-    unsigned int ep = (atomicAdd(&andes_sort_epoch, 4u) + 4u) & 0x3ffffffcu;
-    if (ep == 0) { ep = 4; fresh = 1; }                       // tag wrapped: clear stale words
+    scr->wide = wide ? 1u : 0u;
+    // pass p tags its status words with epoch + p: 8 tags per sort (64-bit keys use all 8)
+    unsigned int ep = (atomicAdd(&andes_sort_epoch, 8u) + 8u) & 0x3ffffff8u;
+    if (ep == 0) { ep = 8; fresh = 1; }                       // tag wrapped: clear stale words
     scr->epoch = ep; scr->zero_status = fresh;
     uint4* gh = reinterpret_cast<uint4*>(reinterpret_cast<char*>(scr) + scan_align16(sizeof(SortScratchHeader)));
-    for (int i = 0; i < 256; ++i) gh[i] = make_uint4(0u, 0u, 0u, 0u);   // 4 x 256 digit counters
+    const int gh_words = wide ? 512 : 256;                  // 4 (8) x 256 digit counters
+    for (int i = 0; i < gh_words; ++i) gh[i] = make_uint4(0u, 0u, 0u, 0u);
     __threadfence();
     return scr;
 }
@@ -2471,7 +2553,7 @@ __device__ __forceinline__ uint32_t sort_onesweep_tile(SortSmem& sm, uint32_t ti
                                                        uint32_t (&rank)[sort_ipt], uint32_t& valid) {
     const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
     constexpr uint32_t p = P;
-    constexpr uint32_t shift = 8u * P;
+    constexpr uint32_t shift = 8u * (P & 3u);                    // digit within the word (64-bit: passes 4..7 = hi word)
 #ifdef ANDES_SORT_DIAG
     long long _sort_t = clock64();
     if (t == 0 && p < 3) atomicAdd(&andes_sort_phase[4], 1ull);
@@ -2571,10 +2653,14 @@ __device__ __forceinline__ void sort_stage_values(SortSmem& sm, const uint32_t* 
 
 /// One tile of a middle pass 0..2 (no user code): keys[P&1] -> keys[(P+1)&1]; pass 0 of a
 /// filtered chain (MASKED) drops the dead keys. Caller has set sm.tile = tile (block-uniform).
-template<uint32_t P, bool MASKED, bool PAYLOAD, bool COH = false>
+template<uint32_t P, bool MASKED, bool PAYLOAD, bool COH = false, bool WIDE = false>
 __device__ __forceinline__ void sort_pass_tile(SortSmem& sm, const SortBufs& b, uint32_t tile, uint32_t n_in, uint32_t epoch) {
+    // 64-bit keys: passes 0..3 take digits from the lo words (keys), 4..7 from the hi
+    // words (khi); the other word moves with the key like a payload.
+    constexpr bool HI = WIDE && P >= 4;
+    uint32_t* const* dig = HI ? b.khi : b.keys;
     uint32_t rank[sort_ipt], valid;
-    const uint32_t staged = sort_onesweep_tile<P, MASKED, COH>(sm, tile, b.keys[P & 1], n_in, b.mask,
+    const uint32_t staged = sort_onesweep_tile<P, MASKED, COH>(sm, tile, dig[P & 1], n_in, b.mask,
                                                          b.goff + P * sort_radix, b.status, epoch, rank, valid);
 #ifdef ANDES_SORT_CHECK_STAGE
     {   // debug: every staged key must sit inside its digit's run [doff[d], doff[d+1])
@@ -2596,7 +2682,7 @@ __device__ __forceinline__ void sort_pass_tile(SortSmem& sm, const SortBufs& b, 
         if (threadIdx.x == 0) s_bad = 0;
         __syncthreads();
         for (uint32_t i = threadIdx.x; i < staged; i += sort_bt) {
-            const uint32_t kk = sm.buf[i], d = (kk >> (8u * P)) & 255u;
+            const uint32_t kk = sm.buf[i], d = (kk >> (8u * (P & 3u))) & 255u;
             const uint32_t lo = sm.doff[d], hi = d == 255 ? sm.tvalid : sm.doff[d + 1];
             if (i < lo || i >= hi) {
                 if (atomicAdd(&s_bad, 1u) < 2u)
@@ -2609,9 +2695,9 @@ __device__ __forceinline__ void sort_pass_tile(SortSmem& sm, const SortBufs& b, 
 #ifdef ANDES_SORT_DIAG
     const long long _sc_t = clock64();
 #endif
-    uint32_t* dst = b.keys[(P + 1) & 1];
-    constexpr uint32_t shift = 8u * P;
-    uint32_t dpos[PAYLOAD ? sort_ipt : 1];
+    uint32_t* dst = dig[(P + 1) & 1];
+    constexpr uint32_t shift = 8u * (P & 3u);
+    uint32_t dpos[(PAYLOAD || WIDE) ? sort_ipt : 1];
 #pragma unroll
     for (uint32_t k = 0; k < sort_ipt; ++k) {
         const uint32_t i = k * sort_bt + threadIdx.x;
@@ -2619,7 +2705,20 @@ __device__ __forceinline__ void sort_pass_tile(SortSmem& sm, const SortBufs& b, 
             const uint32_t kk = sm.buf[i]; const uint32_t d = (kk >> shift) & 255u;
             const uint32_t g = sm.gbase[d] + (i - sm.doff[d]);
             dst[g] = kk;
-            if constexpr (PAYLOAD) dpos[k] = g;
+            if constexpr (PAYLOAD || WIDE) dpos[k] = g;
+        }
+    }
+    if constexpr (WIDE) {                                          // the key's other word
+        uint32_t* const* other = HI ? b.keys : b.khi;
+        const uint32_t base = sm.tile * sort_tile;
+        const bool fast = !MASKED && staged == sort_tile;
+        if (fast) sort_stage_values<true, COH>(sm, other[P & 1], base, rank, valid);
+        else sort_stage_values<false, COH>(sm, other[P & 1], base, rank, valid);
+        uint32_t* dsto = other[(P + 1) & 1];
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) {
+            const uint32_t i = k * sort_bt + threadIdx.x;
+            if (i < staged) dsto[dpos[k]] = sm.buf[i];
         }
     }
     if constexpr (PAYLOAD) {
@@ -2641,7 +2740,7 @@ __device__ __forceinline__ void sort_pass_tile(SortSmem& sm, const SortBufs& b, 
 }
 
 /// Middle pass 0..2 as its own grid (one tile per block).
-template<typename ExecutorType, uint32_t P, bool MASKED, bool PAYLOAD>
+template<typename ExecutorType, uint32_t P, bool MASKED, bool PAYLOAD, bool WIDE = false>
 #if ANDES_SORT_PASS_MAXNREG
 __global__ void __maxnreg__(PAYLOAD ? ANDES_SORT_PASS_MAXNREG_KV : ANDES_SORT_PASS_MAXNREG) sort_pass_kernel(SortScratchHeader* scr) {
 #else
@@ -2656,9 +2755,16 @@ __global__ void sort_pass_kernel(SortScratchHeader* scr) {
     const uint32_t n_in = P == 0 ? scr->n : scr->n_alive;
     if (threadIdx.x == 0) sm.tile = atomicAdd(&scr->tile_ctr[P], 1u);
     __syncthreads();
-    sort_pass_tile<P, MASKED, PAYLOAD>(sm, b, sm.tile, n_in, scr->epoch + P);
+    sort_pass_tile<P, MASKED, PAYLOAD, false, WIDE>(sm, b, sm.tile, n_in, scr->epoch + P);
     ANDES_SORT_DIAG_END(1 + p);
     ANDES_SORT_OCC_EXIT();
+}
+
+/// Tail-launch middle passes P .. LastP in order (pass 0 MASKED when M0).
+template<typename ExecutorType, uint32_t P, uint32_t LastP, bool M0, bool PAYLOAD, bool WIDE>
+__device__ __forceinline__ void sort_launch_passes(SortScratchHeader* scr, uint32_t tiles0, uint32_t tiles) {
+    sort_pass_kernel<ExecutorType, P, (P == 0 && M0), PAYLOAD, WIDE><<<P == 0 ? tiles0 : tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
+    if constexpr (P < LastP) sort_launch_passes<ExecutorType, P + 1, LastP, M0, PAYLOAD, WIDE>(scr, tiles0, tiles);
 }
 
 /// Close forward for the sort kernels: the lowest surviving sorted position in each block
@@ -2702,7 +2808,10 @@ struct SortKV {
     using key_type = typename upstream_elem<R, 0>::type;
     using value_type = typename std::conditional_t<n == 2, upstream_elem<R, 1>, type_identity_t_<sort_no_value>>::type;
     static constexpr bool has_value = (n == 2);
-    static_assert(sort_key_traits<key_type>::supported, ".sort() keys must be 32-bit: unsigned int, int or float");
+    static_assert(sort_key_traits<key_type>::supported,
+                  ".sort() keys must be 32- or 64-bit integers or floating point: "
+                  "unsigned int, int, float, uint64_t, int64_t or double");
+    static constexpr bool wide = sort_key_traits<key_type>::wide;   // 64-bit key: 8 passes
     static_assert(!has_value || (sizeof(value_type) == 4 && std::is_trivially_copyable_v<value_type>),
                   ".sort() values must be 4-byte trivially copyable types");
 };
@@ -2716,31 +2825,37 @@ template<typename V> __device__ __forceinline__ V sort_val_from(uint32_t u) {
 }
 
 /// Runs the upstream holders [0, S) for logical task lt; returns the mapped key and value bits.
+/// 32-bit keys: uint2 (key, value). 64-bit keys: uint3 (key lo, value, key hi).
 template<typename KArgs, typename LCtx, size_t S, typename ArgsT>
-__device__ __forceinline__ uint2 sort_produce_one(KArgs& kargs, LCtx& ctx, ArgsT& local_args, bool& alive) {
+__device__ __forceinline__ auto sort_produce_one(KArgs& kargs, LCtx& ctx, ArgsT& local_args, bool& alive) {
     using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, ArgsT>;
     using K = typename KV::key_type;
-    auto pack = [&](auto& r) -> uint2 {
+    using Bits = std::conditional_t<KV::wide, uint3, uint2>;
+    auto mk = [](auto kb, uint32_t vb) -> Bits {
+        if constexpr (KV::wide) return make_uint3((uint32_t)kb, vb, (uint32_t)((uint64_t)kb >> 32));
+        else return make_uint2(kb, vb);
+    };
+    auto pack = [&](auto& r) -> Bits {
         using R = std::decay_t<decltype(r)>;
         if constexpr (is_arg_pack_v<R> || is_cuda_tuple<R>::value) {
             uint32_t vb = 0u;
             if constexpr (KV::has_value) vb = sort_val_bits(r.template get<1>());
-            return make_uint2(sort_key_traits<K>::to(r.template get<0>()), vb);
+            return mk(sort_key_traits<K>::to(r.template get<0>()), vb);
         } else {
-            return make_uint2(sort_key_traits<K>::to(r), 0u);
+            return mk(sort_key_traits<K>::to(r), 0u);
         }
     };
     if constexpr (S == 0) {
         return pack(local_args);
     } else {
         auto r = run_holder_chain_filtered<0, S>(kargs.holder_chain, ctx, local_args, alive);
-        return alive ? pack(r) : make_uint2(0u, 0u);
+        return alive ? pack(r) : Bits{};
     }
 }
 
 /// Runs the downstream holders on (pos, key[, value]) and tracks this thread's close candidate.
-template<typename KArgs, typename LCtx, size_t S, size_t RunCount, typename KV, typename CloseOutput>
-__device__ __forceinline__ void sort_downstream_one(KArgs& kargs, LCtx& ctx, uint64_t pos, uint32_t u, uint32_t vb,
+template<typename KArgs, typename LCtx, size_t S, size_t RunCount, typename KV, typename CloseOutput, typename KeyBits>
+__device__ __forceinline__ void sort_downstream_one(KArgs& kargs, LCtx& ctx, uint64_t pos, KeyBits u, uint32_t vb,
                                                     bool& have_first, uint32_t& first_idx, CloseOutput& first_result) {
     using K = typename KV::key_type;
     bool alive = true;
@@ -2764,7 +2879,7 @@ __global__ void typed_sort_small_kernel(KArgs kargs, ExecutorType* executor, uin
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t S = sort_holder_index<HCT>();
     constexpr size_t run_count = HCT::num_holders - 1;
-    using LCtx = LightCtx<1, ExecutorType>;
+    using LCtx = LightCtx<1, ExecutorType, KArgs::n_dims>;
     __shared__ SortSmem sm;
     __shared__ unsigned int s_win;
     extern __shared__ uint32_t smem[];
@@ -2773,6 +2888,7 @@ __global__ void typed_sort_small_kernel(KArgs kargs, ExecutorType* executor, uin
     using args_t = std::decay_t<decltype(local_args)>;
     using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
     constexpr bool PAYLOAD = KV::has_value;
+    constexpr bool WIDE = KV::wide;
     using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
     const uint32_t t = threadIdx.x, lane = t & 31u, w = t >> 5;
     const uint32_t wbase = w * 32u * sort_ipt;
@@ -2780,23 +2896,34 @@ __global__ void typed_sort_small_kernel(KArgs kargs, ExecutorType* executor, uin
     ANDES_SORT_DIAG_BEGIN(5);
     uint32_t key[sort_ipt], rank[sort_ipt], valid = 0;
     uint32_t val[PAYLOAD ? sort_ipt : 1];
+    uint32_t khi[WIDE ? sort_ipt : 1];                            // 64-bit keys: hi words
 #pragma unroll
     for (uint32_t k = 0; k < sort_ipt; ++k) {
         const uint32_t pos = wbase + k * 32u + lane;
         key[k] = 0;
         if constexpr (PAYLOAD) val[k] = 0;
+        if constexpr (WIDE) khi[k] = 0;
         if (pos < n) {
             LCtx ctx{allocator, executor, pos, 0};
+            set_fanout_sizes(ctx, kargs);
             bool alive = true;
-            const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
+            const auto kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
             key[k] = kv.x;
             if constexpr (PAYLOAD) val[k] = kv.y;
+            if constexpr (WIDE) khi[k] = kv.z;
             if (alive) valid |= 1u << k;
         }
     }
     uint32_t n_alive = 0;
-    for (uint32_t p = 0; p < 4; ++p) {
-        const uint32_t cnt = sort_rank_early<false>(key, valid, 8u * p, sm.buf, sm.doff, sm.wsum, rank, [](uint32_t) {});
+    constexpr uint32_t n_pass = WIDE ? 8u : 4u;
+    for (uint32_t p = 0; p < n_pass; ++p) {
+        uint32_t cnt;
+        if constexpr (WIDE) {
+            cnt = p < 4 ? sort_rank_early<false>(key, valid, 8u * (p & 3u), sm.buf, sm.doff, sm.wsum, rank, [](uint32_t) {})
+                        : sort_rank_early<false>(khi, valid, 8u * (p & 3u), sm.buf, sm.doff, sm.wsum, rank, [](uint32_t) {});
+        } else {
+            cnt = sort_rank_early<false>(key, valid, 8u * p, sm.buf, sm.doff, sm.wsum, rank, [](uint32_t) {});
+        }
         if (t == sort_radix - 1) sm.tvalid = sm.doff[t] + cnt;
         __syncthreads();
         n_alive = sm.tvalid;
@@ -2812,6 +2939,17 @@ __global__ void typed_sort_small_kernel(KArgs kargs, ExecutorType* executor, uin
             if (pos < n_alive) valid |= 1u << k;
         }
         __syncthreads();
+        if constexpr (WIDE) {
+#pragma unroll
+            for (uint32_t k = 0; k < sort_ipt; ++k) if ((old_valid >> k) & 1u) sm.buf[rank[k]] = khi[k];
+            __syncthreads();
+#pragma unroll
+            for (uint32_t k = 0; k < sort_ipt; ++k) {
+                const uint32_t pos = wbase + k * 32u + lane;
+                khi[k] = pos < n_alive ? sm.buf[pos] : 0u;
+            }
+            __syncthreads();
+        }
         if constexpr (PAYLOAD) {
 #pragma unroll
             for (uint32_t k = 0; k < sort_ipt; ++k) if ((old_valid >> k) & 1u) sm.buf[rank[k]] = val[k];
@@ -2830,9 +2968,14 @@ __global__ void typed_sort_small_kernel(KArgs kargs, ExecutorType* executor, uin
         if ((valid >> k) & 1u) {
             const uint32_t pos = wbase + k * 32u + lane;
             LCtx ctx{allocator, executor, pos, 0};
+            set_fanout_sizes(ctx, kargs);
             uint32_t vb = 0u;
             if constexpr (PAYLOAD) vb = val[k];
-            sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, key[k], vb, have_first, first_idx, first_result);
+            if constexpr (WIDE)
+                sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, ((uint64_t)khi[k] << 32) | key[k], vb,
+                                                                  have_first, first_idx, first_result);
+            else
+                sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, key[k], vb, have_first, first_idx, first_result);
         }
     }
     sort_close_forward(kargs, close_dest, have_first, first_idx, first_result, &s_win);
@@ -2848,7 +2991,7 @@ __global__ void typed_sort_final_kernel(KArgs kargs, ExecutorType* executor, Sor
     using HCT = typename KArgs::holder_chain_type_alias;
     constexpr size_t S = sort_holder_index<HCT>();
     constexpr size_t run_count = HCT::num_holders - 1;
-    using LCtx = LightCtx<1, ExecutorType>;
+    using LCtx = LightCtx<1, ExecutorType, KArgs::n_dims>;
     __shared__ SortSmem sm;
     __shared__ unsigned int s_win;
     extern __shared__ uint32_t smem[];
@@ -2856,18 +2999,27 @@ __global__ void typed_sort_final_kernel(KArgs kargs, ExecutorType* executor, Sor
     using args_t = std::decay_t<decltype(kargs.args)>;
     using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
     constexpr bool PAYLOAD = KV::has_value;
+    constexpr bool WIDE = KV::wide;
+    constexpr uint32_t LAST = WIDE ? 7u : 3u;                    // last pass: top digit (of the hi word for 64-bit keys)
     using close_output = typename CloseOutputType<0, run_count, HCT, args_t>::type;
     if (threadIdx.x == 0) s_win = 0xffffffffu;
     ANDES_SORT_DIAG_BEGIN(4);
     const SortBufs b = sort_bufs(scr);
     uint32_t rank[sort_ipt], valid;
-    if (threadIdx.x == 0) sm.tile = atomicAdd(&scr->tile_ctr[3], 1u);
+    if (threadIdx.x == 0) sm.tile = atomicAdd(&scr->tile_ctr[LAST], 1u);
     __syncthreads();
-    const uint32_t staged = sort_onesweep_tile<3, false>(sm, sm.tile, b.keys[1], scr->n_alive, nullptr, b.goff + 3 * sort_radix,
-                                                         b.status, scr->epoch + 3, rank, valid);
-    uint32_t kreg[sort_ipt], vreg[PAYLOAD ? sort_ipt : 1];
+    const uint32_t staged = sort_onesweep_tile<LAST, false>(sm, sm.tile, WIDE ? b.khi[1] : b.keys[1], scr->n_alive, nullptr,
+                                                            b.goff + LAST * sort_radix, b.status, scr->epoch + LAST, rank, valid);
+    uint32_t kreg[sort_ipt], vreg[PAYLOAD ? sort_ipt : 1], lreg[WIDE ? sort_ipt : 1];
 #pragma unroll
     for (uint32_t k = 0; k < sort_ipt; ++k) { const uint32_t i = k * sort_bt + threadIdx.x; kreg[k] = i < staged ? sm.buf[i] : 0u; }
+    if constexpr (WIDE) {                                        // the lo words, in the same order
+        const uint32_t base = sm.tile * sort_tile;
+        if (staged == sort_tile) sort_stage_values<true>(sm, b.keys[1], base, rank, valid);
+        else sort_stage_values<false>(sm, b.keys[1], base, rank, valid);
+#pragma unroll
+        for (uint32_t k = 0; k < sort_ipt; ++k) { const uint32_t i = k * sort_bt + threadIdx.x; lreg[k] = i < staged ? sm.buf[i] : 0u; }
+    }
     if constexpr (PAYLOAD) {
         const uint32_t base = sm.tile * sort_tile;
         if (staged == sort_tile) sort_stage_values<true>(sm, b.vals[1], base, rank, valid);
@@ -2883,9 +3035,14 @@ __global__ void typed_sort_final_kernel(KArgs kargs, ExecutorType* executor, Sor
             const uint32_t kk = kreg[k]; const uint32_t d = kk >> 24;
             const uint64_t pos = (uint64_t)sm.gbase[d] + (i - sm.doff[d]);
             LCtx ctx{allocator, executor, pos, 0};
+            set_fanout_sizes(ctx, kargs);
             uint32_t vb = 0u;
             if constexpr (PAYLOAD) vb = vreg[k];
-            sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, kk, vb, have_first, first_idx, first_result);
+            if constexpr (WIDE)
+                sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, ((uint64_t)kk << 32) | lreg[k], vb,
+                                                                  have_first, first_idx, first_result);
+            else
+                sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, kk, vb, have_first, first_idx, first_result);
         }
     }
     sort_close_forward(kargs, close_dest, have_first, first_idx, first_result, &s_win);
@@ -2893,7 +3050,7 @@ __global__ void typed_sort_final_kernel(KArgs kargs, ExecutorType* executor, Sor
     ANDES_SORT_DIAG_END(4);
     if (threadIdx.x == 0) {
         __threadfence();
-        if (atomicAdd(&scr->exit_ctr[4], 1u) == gridDim.x - 1) sort_release_scratch(scr);
+        if (atomicAdd(&scr->exit_ctr[LAST + 1], 1u) == gridDim.x - 1) sort_release_scratch(scr);
     }
 }
 
@@ -2911,12 +3068,22 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
     constexpr bool has_filter = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
         return ((HCT::template holder_at<Is>::operation == operator_type::FILTER) || ... || false);
     }(std::make_index_sequence<S>{});
-    using LCtx = LightCtx<1, ExecutorType>;
-    constexpr bool PAYLOAD = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, std::decay_t<decltype(kargs.args)>>::has_value;
+    using LCtx = LightCtx<1, ExecutorType, KArgs::n_dims>;
+    using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, std::decay_t<decltype(kargs.args)>>;
+    constexpr bool PAYLOAD = KV::has_value;
+    constexpr bool WIDE = KV::wide;
+    constexpr uint32_t NP = WIDE ? 8u : 4u;                      // digit passes
+    // Tail-launch passes 0 .. NP-2 (pass 0 MASKED when filtered) and the final pass, in order.
+    auto launch_passes = [&](uint32_t tiles0, uint32_t tiles, auto masked0) {
+        constexpr bool M0 = decltype(masked0)::value;
+        sort_launch_passes<ExecutorType, 0, NP - 2, M0, PAYLOAD, WIDE>(scr, tiles0, tiles);
+        typed_sort_final_kernel<KArgs, ExecutorType><<<tiles, sort_bt, user_smem, cudaStreamTailLaunch>>>(
+            kargs, executor, scr, close_dest, user_smem);
+    };
     // CUB-style private histogram copies: lane % PARTS picks the copy, so the 32 lanes
     // of a warp hit at most 32/PARTS-way contended counters per bin
     constexpr uint32_t PARTS = ANDES_SORT_HIST_PARTS;
-    __shared__ uint32_t s_hist[4 * sort_radix * PARTS];
+    __shared__ uint32_t s_hist[NP * sort_radix * PARTS];
     __shared__ uint32_t s_wsum[sort_nw];
     __shared__ unsigned int s_last;
     extern __shared__ uint32_t smem[];
@@ -2932,18 +3099,14 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
         // They still run in order, after this whole grid (incl. the offset scan) exits.
         if (blockIdx.x == 0 && t == 0) {
             const uint32_t tiles = (uint32_t)((n + sort_tile - 1) / sort_tile);
-            sort_pass_kernel<ExecutorType, 0, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
-            sort_pass_kernel<ExecutorType, 1, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
-            sort_pass_kernel<ExecutorType, 2, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
-            typed_sort_final_kernel<KArgs, ExecutorType><<<tiles, sort_bt, user_smem, cudaStreamTailLaunch>>>(
-                kargs, executor, scr, close_dest, user_smem);
+            launch_passes(tiles, tiles, std::false_type{});
         }
     }
     if (scr->zero_status) {
         const uint64_t words = sort_status_words(n);
         for (uint64_t i = (uint64_t)blockIdx.x * sort_bt + t; i < words; i += (uint64_t)gridDim.x * sort_bt) b.status[i] = 0ull;
     }
-    for (uint32_t i = t; i < 4 * sort_radix * PARTS; i += sort_bt) s_hist[i] = 0;
+    for (uint32_t i = t; i < NP * sort_radix * PARTS; i += sort_bt) s_hist[i] = 0;
     __syncthreads();
     const uint32_t part = lane % PARTS;
     // HIPT items per thread per tile: all producers (and their loads) first, then the
@@ -2952,6 +3115,7 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
     for (uint64_t base = (uint64_t)blockIdx.x * sort_bt * HIPT; base < n; base += (uint64_t)gridDim.x * sort_bt * HIPT) {
         uint32_t u[HIPT];
         uint32_t uv[PAYLOAD ? HIPT : 1];
+        uint32_t uh[WIDE ? HIPT : 1];             // 64-bit keys: hi words
         uint32_t live = 0;
         // Every producer first, then the key / value / mask stores: a global store
         // between two producers would order the next producer's (possibly aliasing)
@@ -2962,12 +3126,15 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
             bool alive = false;
             u[k] = 0;
             if constexpr (PAYLOAD) uv[k] = 0;
+            if constexpr (WIDE) uh[k] = 0;
             if (lt < n) {
                 LCtx ctx{allocator, executor, lt, 0};
+                set_fanout_sizes(ctx, kargs);
                 alive = true;
-                const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
+                const auto kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
                 u[k] = kv.x;
                 if constexpr (PAYLOAD) uv[k] = kv.y;
+                if constexpr (WIDE) uh[k] = kv.z;
             }
             if (alive) live |= 1u << k;
         }
@@ -2977,6 +3144,7 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
             if (lt < n) {
                 b.keys[0][lt] = u[k];
                 if constexpr (PAYLOAD) b.vals[0][lt] = uv[k];
+                if constexpr (WIDE) b.khi[0][lt] = uh[k];
             }
             if constexpr (has_filter) {
                 const unsigned am = __ballot_sync(0xffffffffu, (live >> k) & 1u);
@@ -2988,10 +3156,15 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
             if ((live >> k) & 1u) {
 #pragma unroll
                 for (uint32_t p = 0; p < 4; ++p) atomicAdd(&s_hist[(p * sort_radix + ((u[k] >> (8u * p)) & 255u)) * PARTS + part], 1u);
+                if constexpr (WIDE) {
+#pragma unroll
+                    for (uint32_t p = 0; p < 4; ++p)
+                        atomicAdd(&s_hist[((4 + p) * sort_radix + ((uh[k] >> (8u * p)) & 255u)) * PARTS + part], 1u);
+                }
             }
     }
     __syncthreads();
-    for (uint32_t i = t; i < 4 * sort_radix; i += sort_bt) {
+    for (uint32_t i = t; i < NP * sort_radix; i += sort_bt) {
         uint32_t c = 0;
 #pragma unroll
         for (uint32_t q = 0; q < PARTS; ++q) c += s_hist[i * PARTS + q];
@@ -3006,7 +3179,7 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
     __threadfence();
     // Last block: exclusive scan of each pass's histogram -> global digit offsets.
     uint32_t total = 0;
-    for (uint32_t p = 0; p < 4; ++p) {
+    for (uint32_t p = 0; p < NP; ++p) {
         const uint32_t v = __ldcg(&b.ghist[p * sort_radix + t]);
         uint32_t x = v;
 #pragma unroll
@@ -3030,11 +3203,7 @@ __global__ void typed_sort_produce_kernel(KArgs kargs, ExecutorType* executor, u
         } else {
             const uint32_t tiles0 = (uint32_t)((n + sort_tile - 1) / sort_tile);
             const uint32_t tiles = (uint32_t)(((uint64_t)total + sort_tile - 1) / sort_tile);
-            sort_pass_kernel<ExecutorType, 0, has_filter, PAYLOAD><<<tiles0, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
-            sort_pass_kernel<ExecutorType, 1, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
-            sort_pass_kernel<ExecutorType, 2, false, PAYLOAD><<<tiles, sort_bt, 0, cudaStreamTailLaunch>>>(scr);
-            typed_sort_final_kernel<KArgs, ExecutorType><<<tiles, sort_bt, user_smem, cudaStreamTailLaunch>>>(
-                kargs, executor, scr, close_dest, user_smem);
+            launch_passes(tiles0, tiles, std::integral_constant<bool, has_filter>{});
         }
     }
 }
@@ -3078,7 +3247,7 @@ __global__ void typed_sort_fused_kernel(KArgs kargs, ExecutorType* executor, uin
     constexpr bool has_filter = []<size_t... Is>(std::index_sequence<Is...>) constexpr {
         return ((HCT::template holder_at<Is>::operation == operator_type::FILTER) || ... || false);
     }(std::make_index_sequence<S>{});
-    using LCtx = LightCtx<1, ExecutorType>;
+    using LCtx = LightCtx<1, ExecutorType, KArgs::n_dims>;
     using args_t = std::decay_t<decltype(kargs.args)>;
     using KV = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
     constexpr bool PAYLOAD = KV::has_value;
@@ -3128,6 +3297,7 @@ __global__ void typed_sort_fused_kernel(KArgs kargs, ExecutorType* executor, uin
             if constexpr (PAYLOAD) uv[k] = 0;
             if (lt < n) {
                 LCtx ctx{allocator, executor, lt, 0};
+                set_fanout_sizes(ctx, kargs);
                 alive = true;
                 const uint2 kv = sort_produce_one<KArgs, LCtx, S>(kargs, ctx, local_args, alive);
                 u[k] = kv.x;
@@ -3243,6 +3413,7 @@ __global__ void typed_sort_fused_kernel(KArgs kargs, ExecutorType* executor, uin
                 const uint32_t kk = kreg[k]; const uint32_t d = kk >> 24;
                 const uint64_t pos = (uint64_t)sm.gbase[d] + (i - sm.doff[d]);
                 LCtx ctx{allocator, executor, pos, 0};
+                set_fanout_sizes(ctx, kargs);
                 uint32_t vb = 0u;
                 if constexpr (PAYLOAD) vb = vreg[k];
                 sort_downstream_one<KArgs, LCtx, S, run_count, KV>(kargs, ctx, pos, kk, vb, have_first, first_idx, first_result);
@@ -3513,7 +3684,7 @@ __global__ void typed_rbk_segreduce_kernel(KArgs kargs, ExecutorType* executor, 
     constexpr size_t run_count = HCT::num_holders - 1;
     using Red = typename HCT::template holder_at<S>::lambda_type;
     using V = typename Red::value_type;
-    using LCtx = LightCtx<1, ExecutorType>;
+    using LCtx = LightCtx<1, ExecutorType, KArgs::n_dims>;
     using args_t = std::decay_t<decltype(kargs.args)>;
     using KV = RbkKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
     using K = typename KV::key_type;
@@ -3532,6 +3703,7 @@ __global__ void typed_rbk_segreduce_kernel(KArgs kargs, ExecutorType* executor, 
     bool have_first = false; uint32_t first_idx = 0xffffffffu; close_output first_result{};
     auto downstream = [&](uint32_t idx, uint32_t kb, V v) {
         LCtx ctx{allocator, executor, idx, 0};
+        set_fanout_sizes(ctx, kargs);
         bool alive = true;
         auto post_args = make_arg_pack(rbk_key_from<K>(kb), v);
         auto result = run_holder_chain_filtered<S + 1, run_count>(kargs.holder_chain, ctx, post_args, alive);
@@ -3671,7 +3843,7 @@ __global__ void typed_rbk_produce_kernel(KArgs kargs, ExecutorType* executor, ui
     constexpr size_t S = rbk_holder_index<HCT>();
     using Red = typename HCT::template holder_at<S>::lambda_type;
     using V = typename Red::value_type;
-    using LCtx = LightCtx<1, ExecutorType>;
+    using LCtx = LightCtx<1, ExecutorType, KArgs::n_dims>;
     using args_t = std::decay_t<decltype(kargs.args)>;
     using KV = RbkKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
     constexpr uint32_t rbk_tile = rbk_tile_for<V>(), rbk_slots = rbk_slots_for<V>(), IPT = rbk_tile / rbk_bt;
@@ -3732,6 +3904,7 @@ __global__ void typed_rbk_produce_kernel(KArgs kargs, ExecutorType* executor, ui
             kbs[j] = 0; vs[j] = V{};
             if (lt >= n) continue;
             LCtx ctx{allocator, executor, lt, 0};
+            set_fanout_sizes(ctx, kargs);
             bool alive = true;
             if constexpr (S == 0) {
                 kbs[j] = rbk_key_bits(local_args.template get<0>()); vs[j] = (V)local_args.template get<1>();
@@ -3874,7 +4047,7 @@ __global__ void typed_rbk_compact_kernel(KArgs kargs, ExecutorType* executor, Rb
     constexpr size_t run_count = HCT::num_holders - 1;
     using Red = typename HCT::template holder_at<S>::lambda_type;
     using V = typename Red::value_type;
-    using LCtx = LightCtx<1, ExecutorType>;
+    using LCtx = LightCtx<1, ExecutorType, KArgs::n_dims>;
     using args_t = std::decay_t<decltype(kargs.args)>;
     using KV = RbkKV<std::decay_t<decltype(kargs.holder_chain)>, S, LCtx, args_t>;
     using K = typename KV::key_type;
@@ -3891,6 +4064,7 @@ __global__ void typed_rbk_compact_kernel(KArgs kargs, ExecutorType* executor, Rb
     bool have_first = false; uint32_t first_idx = 0xffffffffu; close_output first_result{};
     auto downstream = [&](uint32_t idx, uint32_t kb, V v) {
         LCtx ctx{allocator, executor, idx, 0};
+        set_fanout_sizes(ctx, kargs);
         bool alive = true;
         auto post_args = make_arg_pack(rbk_key_from<K>(kb), v);
         auto result = run_holder_chain_filtered<S + 1, run_count>(kargs.holder_chain, ctx, post_args, alive);
@@ -4154,8 +4328,9 @@ struct FlowTask : public GpuTaskBase {
         // For BS>1, launch with BS so __syncthreads() covers the full cooperative group.
         uint32_t block_sz = (BlockSize == 1) ? executor_type::ExecutorBlockSize : BlockSize;
 
-        using KArgs = KernelArgs<HolderChainType, std::remove_reference_t<TaskPathType>, BlockSize, TaskIndex, InitialArgsTuple, Args...>;
+        using KArgs = KernelArgs<HolderChainType, std::remove_reference_t<TaskPathType>, BlockSize, TaskIndex, InitialArgsTuple, N_DIMS, Args...>;
         KArgs kargs{
+            {},   // detail::FanoutSizes base: filled below for multi-dim fan-outs
             this->args,
             this->holder_chain,
             this->task_path_ptr,
@@ -4164,6 +4339,8 @@ struct FlowTask : public GpuTaskBase {
             this->carry_ptr,
             this->parent_reducer_ptr
         };
+        if constexpr (N_DIMS > 1)
+            for (uint32_t d = 0; d < N_DIMS; ++d) kargs.coord_sizes[d] = this->dims.dimensions[d];
 
         if constexpr (has_fast_reduce) {
             using reducer_wrapper_type = typename HolderChainType::template holder_at<HolderChainType::num_holders - 1>::lambda_type;
@@ -4413,19 +4590,26 @@ struct FlowTask : public GpuTaskBase {
                 ANDES_FPROF_COUNT(K_TYPED_LAUNCH);
             } else if (n_logical_tasks > 0) {
                 constexpr size_t S_ = sort_holder_index<HolderChainType>();
-                constexpr bool payload = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S_, LightCtx<1, executor_type>,
-                                                std::decay_t<decltype(kargs.args)>>::has_value;
-                SortScratchHeader* scr = sort_scratch_acquire(n_logical_tasks, payload);
+                using SortKV_ = SortKV<std::decay_t<decltype(kargs.holder_chain)>, S_, LightCtx<1, executor_type, KArgs::n_dims>,
+                                       std::decay_t<decltype(kargs.args)>>;
+                constexpr bool payload = SortKV_::has_value;
+                constexpr bool wide = SortKV_::wide;
+                SortScratchHeader* scr = sort_scratch_acquire(n_logical_tasks, payload, wide);
                 const uint64_t want = (n_logical_tasks + sort_bt * ANDES_SORT_HIST_IPT - 1) / (sort_bt * ANDES_SORT_HIST_IPT);
                 const uint64_t cap_blocks = (uint64_t)executor->num_sms * 16u;
                 const uint32_t blocks = (uint32_t)(want < cap_blocks ? want : cap_blocks);
                 const uint64_t work = (n_logical_tasks + sort_tile - 1) / sort_tile;
-                if (ANDES_SORT_FUSED && work <= (uint64_t)executor->num_sms * ANDES_SORT_FUSED_MAX_TILES_PER_SM) {
-                    const uint64_t fcap = (uint64_t)executor->num_sms * ANDES_SORT_FUSED_BPS;
-                    const uint32_t fblocks = (uint32_t)(work < fcap ? work : fcap);
-                    typed_sort_fused_kernel<KArgs, executor_type><<<fblocks, sort_bt, eff_smem, cudaStreamFireAndForget>>>(
-                        kargs, executor, n_logical_tasks, scr, close_dest, eff_smem);
-                } else {
+                bool launched = false;
+                if constexpr (!wide) {           // the single-grid fused path is 32-bit keys only
+                    if (ANDES_SORT_FUSED && work <= (uint64_t)executor->num_sms * ANDES_SORT_FUSED_MAX_TILES_PER_SM) {
+                        const uint64_t fcap = (uint64_t)executor->num_sms * ANDES_SORT_FUSED_BPS;
+                        const uint32_t fblocks = (uint32_t)(work < fcap ? work : fcap);
+                        typed_sort_fused_kernel<KArgs, executor_type><<<fblocks, sort_bt, eff_smem, cudaStreamFireAndForget>>>(
+                            kargs, executor, n_logical_tasks, scr, close_dest, eff_smem);
+                        launched = true;
+                    }
+                }
+                if (!launched) {
                     typed_sort_produce_kernel<KArgs, executor_type><<<blocks, sort_bt, eff_smem, cudaStreamFireAndForget>>>(
                         kargs, executor, n_logical_tasks, scr, close_dest, eff_smem);
                 }

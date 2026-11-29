@@ -496,7 +496,7 @@ rt.launch_tasks();
 
 ## sort()
 
-Stable ascending sort of the logical tasks of the enclosing `for_each` by a 32-bit key.
+Stable ascending sort of the logical tasks of the enclosing `for_each` by a 32- or 64-bit key.
 
 **Signature:**
 ```cpp
@@ -505,7 +505,7 @@ auto sort()
 
 **Fusable:** Yes (within its group)
 
-The stage before `.sort()` returns a key (`unsigned int`, `int` or `float`) or a `(key, value)` pair whose value is a 4-byte trivially copyable type. The stages after it run once per surviving task with `(sorted_position, key)` or `(sorted_position, key, value)`; `sorted_position` is a `uint64_t`, and `ctx.get_task_id()` there also returns the sorted position. Equal keys keep their logical-task order, and filtered-out tasks are dropped. The implementation is an LSD radix sort with 8-bit digits; inputs that fit one tile sort in a single kernel.
+The stage before `.sort()` returns a key or a `(key, value)` pair whose value is a 4-byte trivially copyable type. Keys are 32-bit (`unsigned int`, `int`, `float`) or 64-bit (`uint64_t`, `int64_t`, `double`); the key type is taken from that stage's return type. 64-bit keys take 8 radix passes instead of 4 (and skip the single-grid fused path), so they cost roughly twice as much. The stages after it run once per surviving task with `(sorted_position, key)` or `(sorted_position, key, value)`; `sorted_position` is a `uint64_t`, and `ctx.get_task_id()` there also returns the sorted position. Equal keys keep their logical-task order, and filtered-out tasks are dropped. The implementation is an LSD radix sort with 8-bit digits; inputs that fit one tile sort in a single kernel.
 
 Current restrictions: block size 1, and the sort's group must end in `.close()`.
 
@@ -718,6 +718,39 @@ auto flow1 = flow(rt)
 
 !!! note "Fusion impact"
     Operations with different block sizes do not fuse — they run as separate tasks. If you want a fused `transform → filter → transform` chain to launch as one kernel, give them the same `.block<N>()` (or leave them all at the default).
+
+---
+
+## no_fuse()
+
+Run the preceding `transform` or `filter` as its own task. It doesn't fuse with the op after it, and it doesn't join the group before it.
+
+**Signature:**
+```cpp
+auto no_fuse()
+```
+
+**Example:**
+```cpp
+// Without no_fuse: one fused task [A B C].
+// With it: [A] [B] [C]. Each is its own task, so a task's B runs in a
+// later kernel launch than its A (and C later than B).
+auto f = flow(rt)
+    .for_each(Spawn{})
+    .transform(A{})
+    .transform(B{}).no_fuse()
+    .transform(C{})
+    .reduce(andes::sum_reducer<int64_t>());
+```
+
+Use it to keep a heavy or divergent stage out of a fused kernel, or to separate a stage that writes shared memory from the stage that reads it.
+
+!!! warning "Not a global barrier"
+    `no_fuse()` orders each task's stages, but a fan-out large enough to span several rounds can have some A's still running while other tasks' B's start. If a stage must see **every** write of the previous stage (for example, neighbour cells in a grid), put the stages in two flows with a `launch_tasks()` between them.
+
+- Applies to `transform` and `filter` only. Any other op is already a task boundary, and using it there is a `static_assert`.
+- It composes with `.block<N>()` / `.block_range<>()` / `.saturate()` in either order. Calling it twice is the same as calling it once.
+- Each extra task costs one queue round trip, so use it only where the ordering matters.
 
 ---
 

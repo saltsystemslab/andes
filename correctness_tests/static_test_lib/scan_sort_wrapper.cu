@@ -540,3 +540,135 @@ extern "C" int test_rbk_sum_few_keys(uint64_t n)     { return run_rbk("rbk_sum_f
 extern "C" int test_rbk_sum_many_keys(uint64_t n)    { return run_rbk("rbk_sum_many_keys", n, 22, 0, false); }
 extern "C" int test_rbk_sum_sentinel_key(uint64_t n) { return run_rbk("rbk_sum_sentinel_key", n, 12, 2, false); }
 extern "C" int test_rbk_filtered_sum(uint64_t n)     { return run_rbk("rbk_filtered_sum", n, 12, 0, true); }
+
+// ============================================================================
+// Sort: 64-bit keys (8 radix passes over lo/hi words)
+// ============================================================================
+
+template <class T>
+static int count_mismatches_bits64(const char* name, const std::vector<T>& got, const std::vector<T>& want, uint64_t n) {
+    static_assert(sizeof(T) == 8, "64-bit keys");
+    std::vector<uint64_t> g(n), w(n);
+    if (n) { memcpy(g.data(), got.data(), n * 8); memcpy(w.data(), want.data(), n * 8); }
+    return count_mismatches(name, g, w, n);
+}
+
+extern "C" int test_sort_u64(uint64_t n) {
+    std::vector<uint64_t> h_in(n), h_out;
+    for (uint64_t i = 0; i < n; ++i) h_in[i] = hash64(i, 17);
+    if (n > 6) {
+        h_in[n / 2] = h_in[1]; h_in[n - 1] = h_in[0];             // duplicates
+        h_in[2] = 0x00000001ffffffffull; h_in[3] = 0x0000000200000000ull;   // differ across the word boundary
+        h_in[4] = 0; h_in[5] = ~0ull;
+    }
+    if (device_sort(h_in, h_out, n)) return -1;
+    std::vector<uint64_t> want(h_in);
+    std::sort(want.begin(), want.end());
+    return count_mismatches("sort_u64", h_out, want, n);
+}
+
+extern "C" int test_sort_i64(uint64_t n) {
+    std::vector<int64_t> h_in(n), h_out;
+    for (uint64_t i = 0; i < n; ++i) { const uint64_t x = hash64(i, 53); memcpy(&h_in[i], &x, 8); }
+    if (n > 4) { h_in[0] = INT64_MIN; h_in[1] = INT64_MAX; h_in[2] = 0; h_in[3] = -1; h_in[4] = (int64_t)1 << 32; }
+    if (device_sort(h_in, h_out, n)) return -1;
+    std::vector<int64_t> want(h_in);
+    std::sort(want.begin(), want.end());
+    return count_mismatches_bits64("sort_i64", h_out, want, n);
+}
+
+extern "C" int test_sort_f64(uint64_t n) {
+    std::vector<double> h_in(n), h_out;
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t x = hash64(i, 99);
+        h_in[i] = ((int64_t)(x % 2000001ull) - 1000000) * 0.37e-3 + (double)(x >> 40) * 1e-12;
+    }
+    if (n > 2) { h_in[0] = 0.0; h_in[1] = -1.0e300; h_in[2] = 1.0e300; }
+    if (device_sort(h_in, h_out, n)) return -1;
+    std::vector<double> want(h_in);
+    std::sort(want.begin(), want.end());
+    return count_mismatches_bits64("sort_f64", h_out, want, n);
+}
+
+extern "C" int test_sort_filtered_u64(uint64_t n) {
+    TestExecutor* e = scan_sort_executor();
+    if (!e) return -1;
+    std::vector<uint64_t> h_in(n), h_out;
+    for (uint64_t i = 0; i < n; ++i) h_in[i] = hash64(i, 61);
+    uint64_t *d_in = nullptr, *d_out = nullptr;
+    if (copy_in(&d_in, &d_out, h_in, n, 0xab)) return -1;
+
+    auto f = flow(e)
+                 .for_each(SpawnN<uint64_t>{})
+                 .transform(LoadIn<uint64_t>{})
+                 .filter(KeepOdd<uint64_t>{})
+                 .sort()
+                 .transform(WriteSorted<uint64_t>{d_out})
+                 .close()
+                 .finalize();
+    f.submit((const uint64_t*)d_in, (int)n);
+    if (run_and_copy_out(e, d_in, d_out, h_out, n)) return -1;
+
+    std::vector<uint64_t> kept;
+    for (uint64_t i = 0; i < n; ++i) if (h_in[i] & 1u) kept.push_back(h_in[i]);
+    std::sort(kept.begin(), kept.end());
+    std::vector<uint64_t> want(n, 0xababababababababull);
+    std::copy(kept.begin(), kept.end(), want.begin());
+    return count_mismatches("sort_filtered_u64", h_out, want, n);
+}
+
+// (key, value) with 64-bit keys: value = logical index, heavy duplicates in both
+// words, so a stable sort fixes the exact output order.
+struct LoadKV64 {
+    template <class C>
+    __device__ CudaTuple<uint64_t, uint32_t> operator()(C& c, const uint64_t* in, int) const {
+        return wrap(in[c.get_task_id()], (uint32_t)c.get_task_id());
+    }
+};
+struct WriteKV64 {
+    uint64_t* out_k;
+    uint32_t* out_v;
+    template <class C>
+    __device__ CudaTuple<> operator()(C&, uint64_t pos, uint64_t k, uint32_t v) const {
+        out_k[pos] = k;
+        out_v[pos] = v;
+        return wrap();
+    }
+};
+
+extern "C" int test_sort_kv_u64(uint64_t n) {
+    TestExecutor* e = scan_sort_executor();
+    if (!e) return -1;
+    std::vector<uint64_t> h_in(n), h_k;
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t x = hash64(i, 77);
+        h_in[i] = ((x & 7ull) << 40) | ((x >> 8) & 3ull);          // 32 distinct keys spread over both words
+    }
+    uint64_t *d_in = nullptr, *d_k = nullptr;
+    uint32_t* d_v = nullptr;
+    if (copy_in(&d_in, &d_k, h_in, n, 0)) return -1;
+    SS_CK(cudaMalloc(&d_v, n * sizeof(uint32_t)));
+    SS_CK(cudaMemset(d_v, 0xff, n * sizeof(uint32_t)));
+
+    auto f = flow(e)
+                 .for_each(SpawnN<uint64_t>{})
+                 .transform(LoadKV64{})
+                 .sort()
+                 .transform(WriteKV64{d_k, d_v})
+                 .close()
+                 .finalize();
+    f.submit((const uint64_t*)d_in, (int)n);
+    std::vector<uint32_t> h_v(n);
+    if (run_and_copy_out(e, d_in, d_k, h_k, n)) return -1;
+    SS_CK(cudaMemcpy(h_v.data(), d_v, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    SS_CK(cudaFree(d_v));
+
+    std::vector<uint32_t> idx(n);
+    for (uint64_t i = 0; i < n; ++i) idx[i] = (uint32_t)i;
+    std::stable_sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) { return h_in[a] < h_in[b]; });
+    std::vector<uint64_t> want_k(n);
+    for (uint64_t i = 0; i < n; ++i) want_k[i] = h_in[idx[i]];
+    int bad = count_mismatches("sort_kv_u64 keys", h_k, want_k, n);
+    bad += count_mismatches("sort_kv_u64 values (stability)", h_v, idx, n);
+    return bad;
+}

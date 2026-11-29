@@ -42,6 +42,13 @@ int test_sort_f32(uint64_t n);
 // for_each(n) -> load -> filter(odd) -> sort -> write: out[0, n_odd) = sorted
 // odd keys, out[n_odd, n) untouched
 int test_sort_filtered_u32(uint64_t n);
+// 64-bit keys (8 radix passes): full random bits, signed, double, filtered, and
+// (key, value) stability with duplicates spread across both words
+int test_sort_u64(uint64_t n);
+int test_sort_i64(uint64_t n);
+int test_sort_f64(uint64_t n);
+int test_sort_filtered_u64(uint64_t n);
+int test_sort_kv_u64(uint64_t n);
 
 // ---- reduce_by_key ------------------------------------------------------
 // for_each(n) -> load (key, value) [-> filter(even key)] -> reduce_by_key(sum<u32>)

@@ -54,6 +54,21 @@ CPMAddPackage(
   GIT_TAG f65a085414527c95c7197b724c90cb9740f105dc
 )
 
+# gpustr: the GPU string library custring/make_string are built on. A parent
+# project (e.g. Andes) may already provide the target; otherwise use
+# GPUSTR_SOURCE_DIR, a sibling ../gpu_strings checkout, or fetch it.
+if(NOT TARGET gpustr)
+  set(GPUSTR_SOURCE_DIR "" CACHE PATH "Local gpu_strings checkout (empty: sibling ../gpu_strings, else fetch)")
+  if(NOT GPUSTR_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../gpu_strings/include/gpustr/gpustr.hpp")
+    set(GPUSTR_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../gpu_strings")
+  endif()
+  if(GPUSTR_SOURCE_DIR)
+    add_subdirectory("${GPUSTR_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_deps/gpustr-build")
+  else()
+    CPMAddPackage(NAME gpustr GIT_REPOSITORY git@github.com:saltsystemslab/gpu_strings.git GIT_TAG main)
+  endif()
+endif()
+
 ## Package Target
 add_library(gpu_error INTERFACE)
 
@@ -61,7 +76,7 @@ target_include_directories(gpu_error INTERFACE
                            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
                            $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(gpu_error INTERFACE gallatin)
+target_link_libraries(gpu_error INTERFACE gallatin gpustr)
 
 
 option(LINFO "Add lineInfo for NSight Compute profiling" OFF)

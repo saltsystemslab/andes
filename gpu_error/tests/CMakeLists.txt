@@ -14,3 +14,5 @@ ConfigureGPUErrExecutable(assertion_throughput_test "${CMAKE_CURRENT_SOURCE_DIR}
 ConfigureGPUErrExecutable(disable_log_test "${CMAKE_CURRENT_SOURCE_DIR}/src/disable_log_test.cu" "${GPU_ERR_TESTS_BINARY_DIR}")
 
 ConfigureGPUErrExecutable(logging_mode_test "${CMAKE_CURRENT_SOURCE_DIR}/src/logging_mode_test.cu" "${GPU_ERR_TESTS_BINARY_DIR}")
+
+ConfigureGPUErrExecutable(string_test "${CMAKE_CURRENT_SOURCE_DIR}/src/string_test.cu" "${GPU_ERR_TESTS_BINARY_DIR}")

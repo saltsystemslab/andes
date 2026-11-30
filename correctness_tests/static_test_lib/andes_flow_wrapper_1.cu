@@ -201,7 +201,7 @@ int test_fusion_no_fuse_isolates() {
     auto& marked = chain.template get<1>();
     using H0 = std::decay_t<decltype(chain.template get<0>())>;
     using H1 = std::decay_t<decltype(chain.template get<1>())>;
-    const bool same = marked.lambda(6) == 7 && H1::no_fuse && !H0::no_fuse && !H1::fusable;
+    const bool same = marked.lambda(6) == 7 && H1::no_fuse && !H0::no_fuse && H1::fusable;
     return (shape && same) ? 1 : 0;
 }
 

@@ -1031,6 +1031,21 @@ static TestExecutor* coords_executor() {
     return TestExecutor::generate_on_device(20, 10000, 100, 1024);
 }
 
+// Executor sized for flows that keep 100K+ tasks in flight across several stages
+// (queue rings of 2^20, 2^14 pool blocks): coords_executor's 10K-deep rings and
+// ~100K slots overflow silently there and corrupt the result.
+static TestExecutor* stage_executor() {
+    ensure_foreach_allocator();
+    TestExecutor* e = TestExecutor::builder()
+                          .max_threads_per_task(1u << 31)
+                          .tasks_per_queue(1u << 20)
+                          .pool_blocks(1u << 14)
+                          .slots_per_block(1024)
+                          .build();
+    cudaDeviceSynchronize();
+    return e;
+}
+
 int test_foreach_2d_coords_typed_reduce() {
     TestExecutor* executor = coords_executor();
     if (executor == nullptr) return TEST_FAILURE;
@@ -1131,7 +1146,7 @@ struct NfTriple {
 };
 
 int test_foreach_no_fuse_runtime() {
-    TestExecutor* executor = coords_executor();
+    TestExecutor* executor = stage_executor();
     if (executor == nullptr) return TEST_FAILURE;
     const uint64_t n = 100000;
     uint64_t want = 0;

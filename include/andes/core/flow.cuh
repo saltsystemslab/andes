@@ -1324,7 +1324,11 @@ struct partition_pick_fn {
 // Constexpr helpers for fusion checks
 template<typename H1, typename H2>
 constexpr bool can_fuse() {
+    // .no_fuse() is a fusion barrier on either side: the marked op stays fusable
+    // (so the scheduler treats its group like any transform/filter group, exactly
+    // as a block-size boundary does) but never joins its neighbours.
     return H1::fusable && H2::fusable &&
+           !detail::holder_no_fuse<H1>::value && !detail::holder_no_fuse<H2>::value &&
            H1::block_size == H2::block_size;
 }
 
@@ -1394,9 +1398,13 @@ struct sort_spec {};
 template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0, bool TiedToPrev = false, uint32_t Saturate = 0, uint32_t MinSaturate = 0, uint32_t MaxSaturate = 0>
 struct lambda_holder {
     static constexpr operator_type operation = op;
-    /// Marked .no_fuse(): runs as its own task (fuses neither forward nor as a terminator).
+    /// Marked .no_fuse(): runs as its own task. It stays `fusable` (a transform /
+    /// filter group like any other); can_fuse() refuses to join it with a neighbour
+    /// and SizesMatch refuses to take it as a group's terminator. (Making it
+    /// non-fusable sent a transform down paths meant for reduce / for_each-style
+    /// operators and gave intermittently wrong results.)
     static constexpr bool no_fuse = detail::is_no_fuse_fn<LambdaType>::value;
-    static constexpr bool fusable = can_fuse && !no_fuse && (ANDES_FUSION != 0);
+    static constexpr bool fusable = can_fuse && (ANDES_FUSION != 0);
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
     using context_tag = task_path_context_tag;

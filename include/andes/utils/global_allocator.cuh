@@ -34,6 +34,24 @@
 // so it's visible regardless of allocator backend.
 #include <andes/utils/flow_profile.cuh>
 #include <andes/utils/device_trap.cuh>
+#include <gpu_error/gpu_singleton.cuh>
+
+namespace andes {
+// Allocator generation: bumped by every init_global_allocator*(). Device-side
+// caches that keep allocator memory across flows (e.g. the frontier spill
+// reserve) record it and drop their pointers once the allocator has been torn
+// down and re-created (its old pool is gone). One program-wide copy
+// (gpu_singleton), read with allocator_generation::current().
+struct allocator_generation {
+    unsigned long long value;
+    __device__ static unsigned long long current() { return gpu_error::gpu_singleton<allocator_generation>::instance().value; }
+    __host__ static void bump() {
+        allocator_generation g = gpu_error::gpu_singleton<allocator_generation>::read_instance();
+        g.value += 1;
+        gpu_error::gpu_singleton<allocator_generation>::write_instance(g);
+    }
+};
+}  // namespace andes
 
 #ifdef ANDES_USE_BUDDY_ALLOCATOR
 
@@ -62,6 +80,7 @@ __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t /*seed*/
 printf("Init Buddy allocator\n");
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
+  allocator_generation::bump();
   init_framework_registry();
 #ifdef ANDES_TRACK_ALLOCS
   init_alloc_tracker(num_bytes);
@@ -151,6 +170,7 @@ __host__ inline void init_global_allocator_combined(uint64_t num_bytes, uint64_t
 #endif
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
+  allocator_generation::bump();
   global_allocator_type* local_copy_h = global_allocator_type::generate_on_device(host_bytes, print_info);
   global_host_gallatin_singleton::write_instance(local_copy_h);
 }
@@ -333,6 +353,7 @@ __host__ inline void init_global_allocator(uint64_t num_bytes, uint64_t seed, bo
   (void)seed;
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
+  allocator_generation::bump();
   init_framework_registry();
 #ifdef ANDES_TRACK_ALLOCS
   init_alloc_tracker(num_bytes);
@@ -702,6 +723,7 @@ __host__ inline void init_global_allocator_combined(uint64_t num_bytes, uint64_t
   (void)seed;
   global_allocator_type* local_copy = global_allocator_type::generate_on_device(num_bytes, print_info);
   global_gallatin_singleton::write_instance(local_copy);
+  allocator_generation::bump();
   global_allocator_type* local_copy_h = global_allocator_type::generate_on_device_host(host_bytes, print_info);
   global_host_gallatin_singleton::write_instance(local_copy_h);
   init_framework_registry();

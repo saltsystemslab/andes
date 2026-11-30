@@ -22,6 +22,7 @@
 #ifndef ANDES_FRONTIER_CUH
 #define ANDES_FRONTIER_CUH
 
+#include <gpu_error/gpu_singleton.cuh>
 #include <andes/utils/flow_profile.cuh>
 #include <cuda.h>
 #include <cuda_runtime_api.h>
@@ -70,15 +71,16 @@ struct ReducerMetadataBase;
 // unwritten or unbacked slot.
 static constexpr uint32_t FRONTIER_MAX_SEGS = 33;   // C * 2^32 > any u32 index
 static constexpr uint32_t FRONTIER_MAX_POOLS = 48;
-// Spill list (overflow path): chunk k holds FRONTIER_SPILL_BASE << k entries.
-static constexpr uint32_t FRONTIER_SPILL_BASE = 4096;
-static constexpr uint32_t FRONTIER_SPILL_CHUNKS = 20;
+// Spill list (overflow path): fixed-size chunks from Gallatin (no single huge
+// allocation), up to FRONTIER_SPILL_MAX_CHUNKS of them (1 GiB).
+static constexpr uint32_t FRONTIER_SPILL_CHUNK_BYTES = 1u << 20;
+static constexpr uint32_t FRONTIER_SPILL_MAX_CHUNKS = 1024;
 static constexpr unsigned long long FRONTIER_PAUSE_BIT = 1ull << 63;
 #ifndef ANDES_FRONTIER_PAUSE_MIN_BLOCKS
 #define ANDES_FRONTIER_PAUSE_MIN_BLOCKS 1024u   // rounds with more blocks claim entry ranges by ticket (pausable)
 #endif
-#ifndef ANDES_FRONTIER_SPILL_HEAP_BYTES
-#define ANDES_FRONTIER_SPILL_HEAP_BYTES (256ull << 20)   // device-heap floor the executor sets for spills
+#ifndef ANDES_FRONTIER_SPILL_RESERVE_BYTES
+#define ANDES_FRONTIER_SPILL_RESERVE_BYTES (64ull << 20)   // spill reserve (whole 1 MiB chunks), shared by the program's frontiers
 #endif
 #ifndef ANDES_FRONTIER_GROWTH_FACTOR
 #define ANDES_FRONTIER_GROWTH_FACTOR 4
@@ -177,6 +179,21 @@ template <typename F> __device__ __forceinline__ const F& inner_fn(const fold_fn
 #ifndef ANDES_FOLD_STACK_BYTES
 #define ANDES_FOLD_STACK_BYTES 1024
 #endif
+
+namespace frontier_detail {
+// Spill reserve cache: frontier launches reuse one reserve instead of allocating
+// and freeing it every launch (that cost fibonacci ~9%, sssp ~2%). One per
+// program (gpu_singleton). A frontier takes it with one CAS at launch and gives
+// it back, with any top-ups, at drain; a frontier that finds it in use gets a
+// private reserve. Chunks are raw 1 MiB blocks, so any entry type can use them.
+struct SpillCache {
+    void* chunk[FRONTIER_SPILL_MAX_CHUNKS];
+    unsigned int ready;              // chunks [0, ready) are allocated
+    unsigned int busy;               // a frontier holds the cache
+    unsigned long long generation;   // allocator generation the chunks came from
+};
+__device__ __forceinline__ SpillCache& spill_cache() { return gpu_error::gpu_singleton<SpillCache>::instance(); }
+}  // namespace frontier_detail
 
 template<typename ArgPackType>
 struct FrontierControlBlock {
@@ -311,10 +328,64 @@ struct FrontierControlBlock {
         pool = p; pool_cap = cap; pool_used = 0;
         return true;
     }
-    // Drain: free the spill chunks (out of line; only when there were any).
+    // Entries one spill chunk holds.
+    static constexpr uint32_t spill_per_chunk = FRONTIER_SPILL_CHUNK_BYTES / (uint32_t)sizeof(ArgPackType);
+    static_assert(spill_per_chunk >= 1, "frontier entry larger than a 1 MiB spill chunk");
+
+    // Controller / launch: make sure the spill reserve holds `entries` entries
+    // (whole chunks, from Gallatin). Runs only outside the frontier kernel, so
+    // the kernel never calls an allocator. False if a chunk could not be had
+    // (the reserve keeps what it has).
+    __device__ __noinline__ bool reserve_spill(unsigned long long entries) {
+        unsigned long long want = (entries + spill_per_chunk - 1) / spill_per_chunk;
+        if (want > FRONTIER_SPILL_MAX_CHUNKS) want = FRONTIER_SPILL_MAX_CHUNKS;
+        while (spill_ready < want) {
+            void* p = andes::global_malloc(FRONTIER_SPILL_CHUNK_BYTES);
+            if (p == nullptr) return false;
+            spill[spill_ready] = p;
+            __threadfence();
+            spill_ready = spill_ready + 1;
+        }
+        return true;
+    }
+    // Launch: take the program's cached reserve if it is free (else start a
+    // private one), then make sure it holds ANDES_FRONTIER_SPILL_RESERVE_BYTES.
+    __device__ __noinline__ void acquire_spill_reserve() {
+        auto& cache = frontier_detail::spill_cache();
+        spill_cached = 0;
+        spill_ready = 0;
+        spill = nullptr;
+        if (atomicCAS(&cache.busy, 0u, 1u) == 0u) {
+            __threadfence();
+            const unsigned long long gen = andes::allocator_generation::current();
+            if (cache.generation != gen) {          // allocator re-created: the old chunks are gone
+                cache.ready = 0;
+                cache.generation = gen;
+            }
+            spill = cache.chunk;
+            spill_ready = cache.ready;
+            spill_cached = 1;
+        } else {
+            spill = static_cast<void**>(andes::global_malloc(sizeof(void*) * FRONTIER_SPILL_MAX_CHUNKS));
+            if (spill == nullptr) return;           // no reserve: a spill traps with the usual message
+        }
+        reserve_spill((unsigned long long)ANDES_FRONTIER_SPILL_RESERVE_BYTES / sizeof(ArgPackType));
+    }
+    // Drain: give the reserve back to the cache (with any top-ups), or free a
+    // private one (out of line).
     __device__ __noinline__ void free_spill() {
-        for (uint32_t k = 0; k < FRONTIER_SPILL_CHUNKS; ++k)
-            if (frontier_detail::seg_valid(spill[k])) ::free(spill[k]);
+        if (spill_cached) {
+            auto& cache = frontier_detail::spill_cache();
+            cache.ready = spill_ready;
+            __threadfence();
+            atomicExch(&cache.busy, 0u);
+        } else if (spill != nullptr) {
+            for (uint32_t k = 0; k < spill_ready; ++k) andes::global_free(spill[k]);
+            andes::global_free(spill);
+        }
+        spill = nullptr;
+        spill_ready = 0;
+        spill_cached = 0;
     }
 
     // Continuation metadata
@@ -340,12 +411,17 @@ struct FrontierControlBlock {
     // Spill (the overflow path): an entry the next buffer cannot store (the
     // buffer could not grow in time) goes to a spill list instead of being
     // dropped; the controller appends the spilled entries to the next round.
-    // The list is chunked (chunk k holds FRONTIER_SPILL_BASE << k entries) and
-    // its chunks are allocated with the CUDA device heap (malloc), not
-    // Gallatin: the spill path lives in the frontier kernel, and Gallatin's
-    // allocation path would raise every frontier kernel's registers (measured
-    // 62 -> 166 on fibonacci, karatsuba +6% time) although it never runs.
-    ArgPackType* spill[FRONTIER_SPILL_CHUNKS];
+    // The list is a table of 1 MiB chunks (spill_per_chunk entries each). The
+    // chunks are a RESERVE allocated from Gallatin outside the frontier kernel:
+    // at launch (ANDES_FRONTIER_SPILL_RESERVE_BYTES; reused across launches
+    // through frontier_detail::spill_cache()) and by the controller, which tops
+    // it up to twice any round's spill. The kernel only uses chunks
+    // that are already there: any allocator call in the frontier kernel's call
+    // graph, even out of line, raises every frontier kernel's registers
+    // (Gallatin: 62 -> 166 on fibonacci, karatsuba +6% time).
+    void** spill;                     // chunk table (the cache's, or a private one)
+    uint32_t spill_ready;             // chunks [0, spill_ready) are allocated
+    uint32_t spill_cached;            // the reserve is the program's spill cache (given back at drain)
     uint32_t spill_n;                 // entries spilled this round
     // Pause / resume (see frontier_kernel): every block of a round claims its
     // range of entries with one atomic ticket; the first spill sets
@@ -367,42 +443,25 @@ struct FrontierControlBlock {
     // each late batch closed again.)
     uint32_t launch_round;
 
-    __device__ __noinline__ ArgPackType* spill_chunk(uint32_t k) {
-        using namespace frontier_detail;
-        ArgPackType** slot = &spill[k];
-        ArgPackType* p = seg_load(slot);
-        if (seg_valid(p)) return p;
-        if (p == nullptr &&
-            atomicCAS(reinterpret_cast<unsigned long long*>(slot), 0ull,
-                      reinterpret_cast<unsigned long long>(seg_busy<ArgPackType>())) == 0ull) {
-            p = static_cast<ArgPackType*>(::malloc(sizeof(ArgPackType) * ((size_t)FRONTIER_SPILL_BASE << k)));
-            if (p == nullptr) p = seg_failed<ArgPackType>();
-            __threadfence();
-            atomicExch(reinterpret_cast<unsigned long long*>(slot), reinterpret_cast<unsigned long long>(p));
-        } else {
-            while ((p = seg_load(slot)) == seg_busy<ArgPackType>()) __nanosleep(64);
-        }
-        return seg_valid(p) ? p : nullptr;
-    }
-    // Spill entry v. Never drops it: if the device heap cannot hold the spill
-    // the kernel reports and traps (raise cudaLimitMallocHeapSize).
+    // Spill entry v into the reserve. Never drops it: if this round's spill
+    // outgrows the reserve the kernel reports and traps.
     __device__ __noinline__ bool spill_store(const ArgPackType& v) {
         const uint32_t i = atomicAdd(&spill_n, 1u);
-        const uint32_t k = 31u - (uint32_t)__clz(i / FRONTIER_SPILL_BASE + 1u);
-        const uint32_t off = i - FRONTIER_SPILL_BASE * ((1u << k) - 1u);
+        const uint32_t k = i / spill_per_chunk;
         atomicOr(&ticket, FRONTIER_PAUSE_BIT);   // pause the round: no new blocks start
-        ArgPackType* c = (k < FRONTIER_SPILL_CHUNKS) ? spill_chunk(k) : nullptr;
-        if (c == nullptr) {
-            printf("andes frontier: cannot spill entry %u (device heap exhausted; raise cudaLimitMallocHeapSize)\n", i);
+        if (k >= *reinterpret_cast<volatile uint32_t*>(&spill_ready)) {
+            printf("andes frontier: spill reserve exhausted at entry %u (%llu entries, %u MiB reserved); "
+                   "raise ANDES_FRONTIER_SPILL_RESERVE_BYTES\n",
+                   i, (unsigned long long)spill_ready * spill_per_chunk, spill_ready);
             __trap();
         }
-        c[off] = v;
+        static_cast<ArgPackType*>(spill[k])[i - k * spill_per_chunk] = v;
         return true;
     }
     // Spilled entry i (controller / copy kernel).
     __device__ ArgPackType& spilled(uint32_t i) {
-        const uint32_t k = 31u - (uint32_t)__clz(i / FRONTIER_SPILL_BASE + 1u);
-        return spill[k][i - FRONTIER_SPILL_BASE * ((1u << k) - 1u)];
+        const uint32_t k = i / spill_per_chunk;
+        return static_cast<ArgPackType*>(spill[k])[i - k * spill_per_chunk];
     }
 };
 
@@ -430,6 +489,8 @@ __device__ __noinline__ uint32_t append_spill(FrontierControlBlock<ArgPackType>*
     if (stored > lim) stored = lim;
     const uint32_t n_spill = control->spill_n;
     control->spill_n = 0u;
+    // A round that spilled may spill as much again: keep twice that in reserve.
+    if (n_spill != 0u) control->reserve_spill(2ull * n_spill);
     // Retry growth from a clean state: failed segments / the lowered limit.
     control->limit[b] = 0xFFFFFFFFu;
     for (uint32_t k = 1; k < FRONTIER_MAX_SEGS && control->segs[b][k] != nullptr; ++k)
@@ -1042,7 +1103,7 @@ __device__ void frontier_control_step(
             atomicSub(&reinterpret_cast<ReducerMetadataBase*>(
                 control->parent_reducer_ptr)->pending_defers, 1);
         }
-        if (control->spill[0] != nullptr) control->free_spill();   // chunk 0 is the first one carved
+        if (control->spill != nullptr) control->free_spill();
 
         // Free buffers, growth pools (every grown segment lives in one) and the control block
         for (uint32_t b = 0; b < 2; ++b) andes::global_free(control->buffers[b]);
@@ -1368,8 +1429,11 @@ __device__ void launch_frontier(
     control->release_only = 0;
     control->grew = 0;
     control->blocks_done = 0;
-    for (uint32_t k = 0; k < FRONTIER_SPILL_CHUNKS; ++k) control->spill[k] = nullptr;
+    control->spill = nullptr;
+    control->spill_ready = 0;
+    control->spill_cached = 0;
     control->spill_n = 0;
+    control->acquire_spill_reserve();   // spill memory, outside the frontier kernel (cached across launches)
     control->ticket = 0ull;
     control->resume_ticket = 0xFFFFFFFFu;
     control->resume_base = 0u;

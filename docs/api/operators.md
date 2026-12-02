@@ -472,7 +472,7 @@ auto scan(Reducer reducer)
 
 The stage before `.scan()` produces one value per task. The stages after it receive `(exclusive_prefix, value)`, where the prefix combines the values of all tasks with a smaller logical index. An inclusive scan is `combine(exclusive_prefix, value)`. `scan` accepts the same reducers as `.reduce()` and uses only `identity` and `combine`. Filtered-out tasks contribute the identity and skip the downstream stages. The scan runs as one single-pass kernel (decoupled look-back).
 
-Current restrictions: block size 1, and the scan's group must end in `.close()`.
+Current restriction: block size 1. A `.close()` is optional: see [Chaining group primitives](#chaining-group-primitives).
 
 ```cpp
 uint32_t* in  = ...;   // device arrays of n elements
@@ -507,7 +507,7 @@ auto sort()
 
 The stage before `.sort()` returns a key or a `(key, value)` pair whose value is a 4-byte trivially copyable type. Keys are 32-bit (`unsigned int`, `int`, `float`) or 64-bit (`uint64_t`, `int64_t`, `double`); the key type is taken from that stage's return type. 64-bit keys take 8 radix passes instead of 4 (and skip the single-grid fused path), so they cost roughly twice as much. The stages after it run once per surviving task with `(sorted_position, key)` or `(sorted_position, key, value)`; `sorted_position` is a `uint64_t`, and `ctx.get_task_id()` there also returns the sorted position. Equal keys keep their logical-task order, and filtered-out tasks are dropped. The implementation is an LSD radix sort with 8-bit digits; inputs that fit one tile sort in a single kernel.
 
-Current restrictions: block size 1, and the sort's group must end in `.close()`.
+Current restriction: block size 1. A `.close()` after the stages that follow it is optional: see [Chaining group primitives](#chaining-group-primitives).
 
 ```cpp
 const float* in  = ...;
@@ -521,6 +521,94 @@ auto f = flow(rt)
     .close()
     .finalize();
 ```
+
+### sort(key_fn), andes::desc, andes::by
+
+`.sort(key_fn)` is `.transform(key_fn).sort()`: `key_fn(ctx, args...)` returns a key or `wrap(key, value)`, and runs fused into the sort's first pass, so it costs nothing over a plain `.sort()`. Two key wrappers express the usual orders as radix keys:
+
+- `andes::desc(k)` sorts descending (its radix bits are inverted). The stages after the sort receive a `desc_key<K>`, which converts to `K`.
+- `andes::by(a, b)` sorts by `a`, then `b`, for two 32-bit keys (either can be a `desc(...)`). It packs them into one 64-bit key, so it costs a 64-bit sort. The stages after receive a `by_key<A, B>` with `.first` and `.second`.
+
+```cpp
+// distinct ids by count, most common first, ties by id
+.sort([] __device__ (auto&, uint32_t id, uint32_t count) { return by(desc(count), id); })
+.transform([=] __device__ (auto&, uint64_t pos, by_key<desc_key<uint32_t>, uint32_t> k) { out[pos] = k.second; return wrap(); })
+```
+
+---
+
+## top_k()
+
+The first `k` items in an order you give; `k` is a run-time value.
+
+**Signature:**
+```cpp
+template<typename Cmp> auto top_k(uint64_t k, Cmp less)
+auto top_k(uint64_t k)
+```
+
+`less(a, b)` returns true when item `a` comes before item `b` (a strict weak order). The items reach the stages after `.top_k()` unchanged, for the first `min(k, n)` of them in that order, and `ctx.get_task_id()` there is the item's rank. A one-value item is passed to `less` as itself. An item of several values (`wrap(id, count)`) is passed as a `CudaTuple`, which unpacks with a structured binding (`auto [id, count] = a;`) or `a.template get<0>()`. Ties keep logical-task order.
+
+`.top_k(k)` without a comparator orders by a radix key instead, like `.sort()`: the item is a key or `(key, value)`, smallest key first (`andes::desc(key)` for largest), handed on unchanged in the same way. Use it when the order is a key: it is a radix sort, while the comparator form is a merge sort (see `sort_comparator()`). Both sort every item first in v1.
+
+```cpp
+// the 3 most common ids
+.reduce_by_key(sum_reducer<uint32_t>())                    // (id, count) per distinct id
+.top_k(3, [] __device__ (auto a, auto b) {
+    auto [ida, ca] = a; auto [idb, cb] = b;
+    return ca > cb;                                         // larger count first
+})
+.transform([=] __device__ (auto& ctx, uint32_t id, uint32_t count) { top[ctx.get_task_id()] = id; return wrap(); })
+.finalize();
+```
+
+---
+
+## sort_comparator()
+
+Stable sort with a comparator, for orders a radix key cannot express.
+
+**Signature:**
+```cpp
+template<typename Cmp> auto sort_comparator(Cmp less)
+```
+
+The stage before it produces the element: one value, or several with `wrap(...)`. `less(a, b)` must be a strict weak order. It receives the values themselves for a one-value element, or two `CudaTuple`s (`a.template get<0>()`, ...) otherwise. The stages after it run once per element with `(sorted_position, element values...)`. Equal elements keep logical-task order, and filtered-out tasks are dropped. Elements are trivially copyable, up to 56 bytes.
+
+It is a merge sort (a shared-memory block sort, then one merge pass per doubling of the run length), O(n log n) comparisons: several times slower than `.sort()`. Prefer `.sort(key_fn)` with `desc` / `by` when a key exists.
+
+```cpp
+struct ByLengthThenName {   // elements: (length, name hash, index)
+    template <class T> __device__ bool operator()(const T& a, const T& b) const {
+        if (a.template get<0>() != b.template get<0>()) return a.template get<0>() < b.template get<0>();
+        return a.template get<1>() < b.template get<1>();
+    }
+};
+.sort_comparator(ByLengthThenName{})
+.transform([=] __device__ (auto&, uint64_t pos, uint32_t len, uint32_t name, uint32_t i) { order[pos] = i; return wrap(); })
+```
+
+---
+
+## Chaining group primitives
+
+`.scan()`, `.sort()`, `.top_k()`, `.sort_comparator()` and `.reduce_by_key()` each run as one kernel family over the logical tasks of the enclosing `for_each`, and the transforms / filters after them run once per output element. What comes next is handled by the builder:
+
+- **`.finalize()` / `.finalize_with_result()`** with the group still open appends the `.close()` for you.
+- **Any other operator** (another primitive, `.reduce()`, `.for_each()`) splits the group: the elements reaching that point are written to a buffer in output order (sorted position, dense key index or logical index), the group closes, and a new fan-out over the buffer feeds the operator. It sees exactly the element stream it would have seen inline.
+
+```cpp
+// the 3 most common ids, in one flow: count, then rank by count
+auto f = flow(rt)
+    .for_each([] __device__ (auto&, int n) { return DIMS<1>(n); })
+    .transform([=] __device__ (auto& ctx, int) { return wrap(ids[ctx.get_task_id()], 1u); })
+    .reduce_by_key(sum_reducer<uint32_t>())
+    .top_k(3, [] __device__ (auto a, auto b) { return a.template get<1>() > b.template get<1>(); })   // by count
+    .transform([=] __device__ (auto& ctx, uint32_t id, uint32_t count) { top[ctx.get_task_id()] = id; return wrap(); })
+    .finalize();
+```
+
+The buffer holds one slot per logical task of the first group (element plus an 8-byte tag), is allocated before that group's kernel launches, and is freed at the start of the next `launch_tasks()`.
 
 ---
 
@@ -538,7 +626,7 @@ auto reduce_by_key(Reducer reducer)
 
 The stage before `.reduce_by_key()` returns a `(key, value)` pair per task, with a 32-bit key (`unsigned int`, `int` or `float`, compared by bit pattern). Values with the same key are folded with the reducer (any reducer accepted by `.reduce()`). The stages after it run once per distinct key with `(key, reduced_value)`; `ctx.get_task_id()` there is a dense index in `[0, number of distinct keys)`, in unspecified order. Filtered-out tasks contribute nothing. The implementation is a hash aggregation with per-block shared-memory pre-aggregation.
 
-Current restrictions: block size 1, and the group must end in `.close()`.
+Current restriction: block size 1. A `.close()` is optional: see [Chaining group primitives](#chaining-group-primitives).
 
 ```cpp
 const uint32_t* keys = ...;  const float* vals = ...;
@@ -1205,7 +1293,7 @@ Each operator's functor receives a `Context&` as its first parameter, but the *c
 | `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `stop_requested()`, `request_stop()` |
 | `for_each` | `TaskPathContext` | as above, plus the spawn dimensions are reflected in `get_coords()` for downstream stages |
 | `recurse` | `TaskPathContext` (with `in_recurse=true`) | as above, plus `ctx.subtask(Functor{}, args...)` to spawn children |
-| `scan`, `sort`, `reduce_by_key` downstream stages | `TaskPathContext` | `get_task_id()` is the logical index, the sorted position, or the dense key index respectively |
+| `scan`, `sort` / `top_k` / `sort_comparator`, `reduce_by_key` downstream stages | `TaskPathContext` | `get_task_id()` is the logical index, the sorted position (rank), or the dense key index respectively |
 | `wave` (all forms) | `WaveContext` | `get_task_id()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `allocate(...)`, `stop_requested()`, `request_stop()` |
 | `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `try_reserve(n, base)`, `reserve_team(team, n)`, `frontier_width()`, `round()`, `next_count()`, `next_capacity()`, `stop_requested()`, `request_stop()`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
 | `device_subflow` | the parent operator's context | call `flow(ctx.executor)` to build a flow on-device; `ctx.round` is the submission round |

@@ -17,7 +17,7 @@ struct Write { K* out; template <class C> __device__ CudaTuple<> operator()(C&, 
 
 int main() {
     andes::runtime rt;
-    for (uint64_t n : {1ull << 20, 1ull << 24}) {
+    for (uint64_t n : {1ull << 20, 1ull << 24, 1ull << 27}) {
         std::vector<K> h(n);
         uint64_t z = 88172645463325252ull;
         for (auto& v : h) { z ^= z << 13; z ^= z >> 7; z ^= z << 17; v = (K)z; }

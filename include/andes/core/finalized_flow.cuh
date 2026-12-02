@@ -715,6 +715,10 @@ struct ComputeIntermediateResultImpl<Context, operator_type::SORT, Holder, Args.
     using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
 };
 template<typename Context, typename Holder, typename... Args>
+struct ComputeIntermediateResultImpl<Context, operator_type::SORT_CMP, Holder, Args...> {
+    using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
+};
+template<typename Context, typename Holder, typename... Args>
 struct ComputeIntermediateResultImpl<Context, operator_type::REDUCE_BY_KEY, Holder, Args...> {
     using type = typename ComputeHolderOutput<Holder, Context, Args...>::type;
 };

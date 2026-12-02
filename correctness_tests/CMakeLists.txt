@@ -315,6 +315,23 @@ ConfigureTestExecutable(scan_sort_tests
     ${WRAPPER_DIR}/scan_sort_wrapper.cu
     ${GALLATIN_SRC})
 
+# .sort(key_fn) / andes::desc / andes::by, .top_k(k), .sort_comparator(less), and
+# chained whole-group primitives (a primitive after a primitive, auto-close).
+ConfigureTestExecutable(sort_ext_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/sort_ext_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/sort_ext_wrapper.cu
+    ${GALLATIN_SRC})
+
+# .sort() at scale (2^31 keys, plus the BIG 64-bit-count kernels forced at smaller n).
+# Needs ~45 GB of GPU memory at the default size; skips otherwise. Not in all_tests' default run.
+ConfigureTestExecutable(sort_scale_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/sort_scale_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/sort_scale_wrapper.cu
+    ${WRAPPER_DIR}/sort_scale_big_wrapper.cu
+    ${GALLATIN_SRC})
+
 # Native .load() operator + load_object / load_buffer helpers, plus the
 # block>1 inline first-group fast path the close fusion relies on.
 ConfigureTestExecutable(load_tests
@@ -563,6 +580,7 @@ gtest_discover_tests(lambda_diagnostics_tests)
 gtest_discover_tests(lambda_coverage_tests)
 gtest_discover_tests(typed_kernel_chain_tests)
 gtest_discover_tests(scan_sort_tests)
+gtest_discover_tests(sort_ext_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -595,6 +613,8 @@ add_dependencies(all_tests
     agg_tree_node_unit_tests
     typed_kernel_chain_tests
     scan_sort_tests
+    sort_ext_tests
+    sort_scale_tests
     close_tests
     runtime_tests
     load_tests

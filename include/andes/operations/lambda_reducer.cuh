@@ -328,6 +328,28 @@ struct AndCommit {
     __device__ void operator()(T* p, T v) const { atomicAnd(p, v); }
 };
 
+template<typename T>
+struct TimesCombine {
+    __host__ __device__ T operator()(T a, T b) const { return a * b; }
+};
+// No native atomic multiply: CAS loop on the value's bits (4- or 8-byte T).
+template<typename T>
+struct MulCommit {
+    __device__ void operator()(T* p, T v) const {
+        static_assert(sizeof(T) == 4 || sizeof(T) == 8, "product_reducer: 4- or 8-byte T");
+        using U = std::conditional_t<sizeof(T) == 4, unsigned int, unsigned long long>;
+        U* up = reinterpret_cast<U*>(p);
+        U old = *up, assumed;
+        do {
+            assumed = old;
+            T cur; memcpy(&cur, &assumed, sizeof(T));
+            const T next = cur * v;
+            U nb; memcpy(&nb, &next, sizeof(T));
+            old = atomicCAS(up, assumed, nb);
+        } while (assumed != old);
+    }
+};
+
 } // namespace lambda_reducer_detail
 
 /// Sum reduction over T. Identity = T{0}. Commit via atomicAdd.
@@ -359,6 +381,18 @@ LambdaReducer<T, lambda_reducer_detail::HighestIdentity<T>,
               lambda_reducer_detail::MinCombine<T>,
               lambda_reducer_detail::MinCommit<T>>
 min_reducer() {
+    return {};
+}
+
+/// Product reduction over T. Identity = T{1}. Commit via an atomicCAS loop (no
+/// native atomic multiply), so keep it to small reductions (e.g. after a top_k).
+/// Supported T: int32, uint32, int64, uint64, float, double.
+template<typename T>
+__host__ __device__
+LambdaReducer<T, lambda_reducer_detail::OneIdentity<T>,
+              lambda_reducer_detail::TimesCombine<T>,
+              lambda_reducer_detail::MulCommit<T>>
+product_reducer() {
     return {};
 }
 

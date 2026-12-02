@@ -15,6 +15,7 @@
 #include <cuda_runtime_api.h>
 
 #include <type_traits>
+#include <utility>
 
 namespace andes {
 
@@ -339,5 +340,13 @@ __host__ __device__ CudaTuple<Ts...> make_default_tuple() {
 }
 
 }  // namespace andes
+
+// Structured bindings: auto [id, count] = t;  (member get<I>() is found by the binding rules)
+namespace std {
+template<typename... Ts>
+struct tuple_size<::andes::CudaTuple<Ts...>> : std::integral_constant<size_t, sizeof...(Ts)> {};
+template<size_t I, typename... Ts>
+struct tuple_element<I, ::andes::CudaTuple<Ts...>> { using type = ::andes::pack_element_t<I, Ts...>; };
+}  // namespace std
 
 #endif  // andes_TUPLE_CUH

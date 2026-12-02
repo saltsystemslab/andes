@@ -322,6 +322,13 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::SORT, IsAsync, S
     using type = CudaTuple<uint64_t, std::decay_t<Args>...>;   // (sorted_position, key[, value])
 };
 
+// Specialization for SORT_CMP: downstream receives (sorted_position, element values...).
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::SORT_CMP, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    static_assert(sizeof...(Args) >= 1, ".sort_comparator() expects the preceding op to produce an element");
+    using type = CudaTuple<uint64_t, std::decay_t<Args>...>;
+};
+
 // Specialization for RECURSE.
 //
 // Two concerns merge here:

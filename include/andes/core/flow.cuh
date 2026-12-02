@@ -444,6 +444,7 @@
 #include <andes/operations/reduce.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 #include <andes/core/holder_chain.cuh>
+#include <andes/core/group_stash.cuh>
 
 // Ablation switch (see core/task_base.cuh): ANDES_FUSION=0 makes every operator
 // non-fusable, so each holder becomes its own single-holder group / task.
@@ -527,6 +528,7 @@ enum class operator_type {
   WRAP_IN,                       ///< Enter a monadic chain: wraps each value via M::pure()
   SCAN,                          ///< Prefix scan: downstream receives (exclusive_prefix, value)
   SORT,                          ///< Stable key sort: downstream receives (sorted_position, key)
+  SORT_CMP,                      ///< Stable comparison sort: downstream receives (sorted_position, element...)
   REDUCE_BY_KEY                  ///< Hash reduce by key: downstream receives (key, reduced_value) per distinct key
 };
 
@@ -599,6 +601,7 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::WRAP_IN: return "WRAP_IN";
         case operator_type::SCAN: return "SCAN";
         case operator_type::SORT: return "SORT";
+        case operator_type::SORT_CMP: return "SORT_CMP";
         case operator_type::REDUCE_BY_KEY: return "REDUCE_BY_KEY";
         default: return "UNKNOWN";
     }
@@ -1386,6 +1389,47 @@ __host__ __device__ auto op(F func) {
 
 /// Tag payload of a SORT holder (the operator has no user functor).
 struct sort_spec {};
+
+/// Payload of a SORT_CMP holder: the user's comparator.
+template<typename Cmp>
+struct sort_cmp_spec {
+    Cmp cmp;
+};
+
+namespace detail {
+/// .top_k(k): the filter after the sort that keeps sorted positions [0, k).
+struct top_k_keep {
+    uint64_t k;
+    template<typename Ctx, typename... Rest>
+    __device__ bool operator()(Ctx&, uint64_t pos, Rest...) const { return pos < k; }
+};
+/// .top_k(k): drops the sorted position; the stages after see the items as they were
+/// (ctx.get_task_id() there is still the rank).
+struct top_k_items {
+    template<typename Ctx, typename... Rest>
+    __device__ auto operator()(Ctx&, uint64_t, Rest... r) const -> CudaTuple<Rest...> { return CudaTuple<Rest...>(r...); }
+};
+
+__host__ __device__ constexpr bool is_group_primitive_op(operator_type op) {
+    return op == operator_type::SCAN || op == operator_type::SORT || op == operator_type::SORT_CMP ||
+           op == operator_type::REDUCE_BY_KEY;
+}
+/// A whole-group primitive whose group is still open: only transforms / filters after it.
+template<typename... Hs>
+__host__ __device__ constexpr bool has_open_group_primitive() {
+    if constexpr (sizeof...(Hs) == 0) {
+        return false;
+    } else {
+        constexpr operator_type ops[] = {Hs::operation...};
+        bool open = false;
+        for (operator_type op : ops) {
+            if (is_group_primitive_op(op)) open = true;
+            else if (op != operator_type::TRANSFORM && op != operator_type::FILTER) open = false;
+        }
+        return open;
+    }
+}
+}  // namespace detail
 
 // Lambda holder that defers function pointer creation until argument types are known
 // Lambda holder that stores lambda instance for device compatibility
@@ -2327,6 +2371,22 @@ public:
     
     // Accessor for executor
     __host__ __device__ ExecutorType* get_executor() const { return executor; }
+
+    /// True while a .scan() / .sort() / .top_k() / .sort_comparator() / .reduce_by_key()
+    /// group is open (only transforms / filters after it so far). Any other op then
+    /// first closes the group: finalize just appends .close(); every other op splits
+    /// the group with split_group() so it still runs once per output element.
+    static constexpr bool open_group = detail::has_open_group_primitive<Holders...>();
+
+    /// Close the open group and fan out again over its output elements: the stages
+    /// after it see the same (element...) stream, in output order (see group_stash.cuh).
+    __host__ __device__ auto split_group() {
+        return this->transform(detail::stash_put{})
+            .close()
+            .for_each(detail::stash_spawn{})
+            .filter(detail::stash_live{})
+            .transform(detail::stash_get{});
+    }
     
     // Executor is required
     __host__ __device__ explicit flow(ExecutorType* exec) : executor(exec) {}
@@ -2573,6 +2633,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto reduce(F func) {
+        if constexpr (open_group) { return split_group().reduce(func); } else {
         // Auto-wrap a bare reducer struct (one with static identity / combine /
         // commit methods) in ReducerWrapper<> so users don't need to type the
         // wrapper at the call site. LambdaReducer (returned by make_reducer /
@@ -2631,6 +2692,7 @@ public:
             }
         }
     }
+    }
 
     /**
      * @brief Exclusive prefix scan over the logical tasks of the enclosing for_each.
@@ -2652,6 +2714,11 @@ public:
      */
     template<typename F>
     __host__ __device__ auto scan(F func) {
+        if constexpr (open_group) return split_group().scan(func);
+        else return scan_impl_(func);
+    }
+    template<typename F>
+    __host__ __device__ auto scan_impl_(F func) {
         if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
             auto wrapped = ReducerWrapper<F>{};
             auto holder = lambda_holder<decltype(wrapped), operator_type::SCAN, true>(wrapped);
@@ -2697,6 +2764,11 @@ public:
      */
     template<typename F>
     __host__ __device__ auto reduce_by_key(F func) {
+        if constexpr (open_group) return split_group().reduce_by_key(func);
+        else return reduce_by_key_impl_(func);
+    }
+    template<typename F>
+    __host__ __device__ auto reduce_by_key_impl_(F func) {
         if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
             auto wrapped = ReducerWrapper<F>{};
             auto holder = lambda_holder<decltype(wrapped), operator_type::REDUCE_BY_KEY, true>(wrapped);
@@ -2741,6 +2813,82 @@ public:
      * ```
      */
     __host__ __device__ auto sort() {
+        if constexpr (open_group) return split_group().sort();
+        else return sort_impl_();
+    }
+
+    /**
+     * @brief Sort by a key function: `.sort(key_fn)` is `.transform(key_fn).sort()`.
+     *
+     * key_fn(ctx, args...) returns a key or `wrap(key, value)` exactly as the stage
+     * before a plain `.sort()` would, so it runs fused into the sort's produce pass
+     * at no extra cost. Use andes::desc(k) for descending order and andes::by(a, b)
+     * for a two-key (lexicographic) order:
+     *
+     * ```cpp
+     *   .sort([] __device__ (auto&, uint32_t id, uint32_t count) { return wrap(desc(count), id); })
+     *   .transform([=] __device__ (auto&, uint64_t pos, uint32_t count, uint32_t id) { ... })
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto sort(F key_fn) {
+        return this->transform(key_fn).sort();
+    }
+
+    /**
+     * @brief The k first items in an order given by a comparator (k chosen at run time).
+     *
+     * `.top_k(k, less)`: `less(a, b)` -> bool compares two items (a strict weak order;
+     * "a comes first"). The items reach the stages after it unchanged, for the k first
+     * in that order, and `ctx.get_task_id()` there is the rank in [0, min(k, n)).
+     * A one-value item is passed to `less` as itself; a several-value item as a
+     * CudaTuple (`auto [id, count] = a;`). Ties keep logical-task order.
+     *
+     * ```cpp
+     *   .reduce_by_key(sum_reducer<uint32_t>())                       // (id, count)
+     *   .top_k(3, [] __device__ (auto a, auto b) { return a.template get<1>() > b.template get<1>(); })
+     *   .transform([=] __device__ (auto& ctx, uint32_t id, uint32_t count) { top[ctx.get_task_id()] = id; return wrap(); })
+     * ```
+     *
+     * `.top_k(k)` (no comparator) orders by a radix key like `.sort()`: the item is
+     * `key` or `(key, value)`, smallest first (andes::desc(k) for largest), and is
+     * handed on unchanged in the same way. Faster than a comparator when a key exists.
+     */
+    template<typename Cmp>
+    __host__ __device__ auto top_k(uint64_t k, Cmp less) {
+        return this->sort_comparator(less).filter(detail::top_k_keep{k}).transform(detail::top_k_items{});
+    }
+    __host__ __device__ auto top_k(uint64_t k) {
+        return this->sort().filter(detail::top_k_keep{k}).transform(detail::top_k_items{});
+    }
+
+    /**
+     * @brief Stable sort with a comparator: `less(a, b)` -> bool.
+     *
+     * For orders a radix key cannot express. The stage before it produces the
+     * element (one value, or several via wrap(...)); `less` receives two elements
+     * (the value itself, or a CudaTuple of the values: a.template get<0>() ...),
+     * and must be a strict weak order. The stages after it run once per element
+     * with (sorted_position, element values...). Equal elements keep logical-task
+     * order. A merge sort (block sort + merge passes), several times slower than
+     * `.sort()` / `.sort(key_fn)`: prefer a key (andes::desc / andes::by) when one exists.
+     */
+    template<typename Cmp>
+    __host__ __device__ auto sort_comparator(Cmp less) {
+        if constexpr (open_group) {
+            return split_group().sort_comparator(less);
+        } else {
+            auto holder = lambda_holder<sort_cmp_spec<Cmp>, operator_type::SORT_CMP, true>(sort_cmp_spec<Cmp>{less});
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        }
+    }
+
+    __host__ __device__ auto sort_impl_() {
         auto holder = lambda_holder<sort_spec, operator_type::SORT, true>(sort_spec{});
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2847,6 +2995,11 @@ public:
      */
     template<typename F>
     __host__ __device__ auto for_each(F func) {
+        if constexpr (open_group) return split_group().for_each(func);
+        else return for_each_impl_(func);
+    }
+    template<typename F>
+    __host__ __device__ auto for_each_impl_(F func) {
         ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "for_each");
         auto holder = for_each_holder<F>(func);
         if constexpr (sizeof...(Holders) == 0) {
@@ -2860,6 +3013,11 @@ public:
     // for_each with for_each_builder (supports .may_be_empty(), .may_smem_alloc())
     template<typename F, bool MayBeEmpty, bool MaySmemAlloc>
     __host__ __device__ auto for_each(for_each_builder<F, MayBeEmpty, MaySmemAlloc> builder) {
+        if constexpr (open_group) return split_group().for_each(builder);
+        else return for_each_impl_(builder);
+    }
+    template<typename F, bool MayBeEmpty, bool MaySmemAlloc>
+    __host__ __device__ auto for_each_impl_(for_each_builder<F, MayBeEmpty, MaySmemAlloc> builder) {
         ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "for_each");
         auto holder = for_each_holder<F, (size_t)-1, 1, MayBeEmpty, MaySmemAlloc>(builder.func);
         if constexpr (sizeof...(Holders) == 0) {
@@ -3773,6 +3931,11 @@ public:
     // default flow_smem_unset preserves the executor's runtime smem_bytes.
     template<uint32_t Smem = flow_smem_unset>
     auto finalize() {
+        if constexpr (open_group) return this->close().template finalize<Smem>();   // auto-close the open group
+        else return finalize_impl_<Smem>();
+    }
+    template<uint32_t Smem = flow_smem_unset>
+    auto finalize_impl_() {
         static_assert(sizeof...(Holders) > 0,
             "\n\n"
             "================================================================================\n"
@@ -3787,6 +3950,11 @@ public:
     // Finalize flow with automatic future completion
     template<uint32_t Smem = flow_smem_unset>
     auto finalize_with_result() {
+        if constexpr (open_group) return this->close().template finalize_with_result<Smem>();
+        else return finalize_with_result_impl_<Smem>();
+    }
+    template<uint32_t Smem = flow_smem_unset>
+    auto finalize_with_result_impl_() {
         static_assert(sizeof...(Holders) > 0,
             "\n\n"
             "================================================================================\n"

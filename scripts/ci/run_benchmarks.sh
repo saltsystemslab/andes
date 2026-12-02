@@ -1,8 +1,9 @@
 #!/bin/bash
 # Nightly CI benchmark job (neu-ci `bench` mode). Runs from the repo root in the
-# neu-ci CI checkout. Builds the ci_bench driver, runs it to emit CSVs, and
-# renders the README result figures. neu-ci then pulls bench/* into the
-# ci-results branch and injects them into the README between markers.
+# neu-ci CI checkout. Builds the ci_bench driver (every operator vs a baseline),
+# and renders the README figures and tables. neu-ci then copies bench/* into results/ and
+# injects them into the README between markers; results/*_history.csv (written
+# here, committed with the README) carry the nightly trend.
 set -euo pipefail
 
 echo "== ci benchmarks: build ci_bench (Release) =="
@@ -19,7 +20,7 @@ BIN=$(find build_bench -name ci_bench -type f -perm -u+x | head -1)
 echo "== run ci_bench (writes bench/*.csv) =="
 mkdir -p bench
 "$BIN" bench
-echo "--- CSVs ---"; head -20 bench/*.csv
+echo "--- CSVs ---"; cat bench/ops.csv; head -20 bench/scaling.csv bench/spawn.csv
 
 echo "== render figures (bench/*.png) =="
 # The shared anaconda3 module ships a matplotlib built against NumPy 1.x on top
@@ -35,7 +36,7 @@ if [ ! -x "$PLOT_VENV/bin/python" ]; then
     || echo "WARN: could not provision plot venv at $PLOT_VENV"
 fi
 if [ -x "$PLOT_VENV/bin/python" ]; then
-  "$PLOT_VENV/bin/python" scripts/ci/plot_bench.py bench \
+  "$PLOT_VENV/bin/python" scripts/ci/plot_bench.py bench --history results --sha "$(git rev-parse HEAD 2>/dev/null || echo local)" \
     || echo "WARN: figure render failed (non-fatal); PNGs skipped this run"
 else
   echo "WARN: no plot venv available; PNGs skipped this run"

@@ -88,8 +88,12 @@ jobs:
           # BatchMode=yes + PreferredAuthentications=publickey refuse any
           # interactive prompt so the job fails fast instead of looping on
           # password retries that obscure the real cause.
+          # The cluster authenticates only its admin-issued user key (since
+          # 2026-11; ~/.ssh/authorized_keys and its forced command are no
+          # longer honored), so name the neu-ci delegator explicitly. It
+          # accepts only 'mode=<mode> ref=<sha40>' in SSH_ORIGINAL_COMMAND.
           ssh -o BatchMode=yes \
               -o PreferredAuthentications=publickey \
               -o ConnectTimeout=30 \
               "${{ secrets.CLUSTER_CI_USER }}@${{ secrets.CLUSTER_CI_HOST }}" \
-              "mode=all ref=${{ github.sha }}"
+              "SSH_ORIGINAL_COMMAND='mode=all ref=${{ github.sha }}' /projects/SaltSystemsLab/hunter/ci/run_andes_ci.sh"

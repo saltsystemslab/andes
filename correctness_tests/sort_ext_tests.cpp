@@ -23,6 +23,7 @@ TEST_P(SortExtTests, ChainRbkTopK)   { EXPECT_EQ(test_chain_rbk_top_k(GetParam()
 TEST_P(SortExtTests, ChainRbkSort)   { EXPECT_EQ(test_chain_rbk_sort(GetParam()), 0) << "n=" << GetParam(); }
 TEST_P(SortExtTests, ChainSortScan)  { EXPECT_EQ(test_chain_sort_scan(GetParam()), 0) << "n=" << GetParam(); }
 TEST_P(SortExtTests, ChainRbkReduce) { EXPECT_EQ(test_chain_rbk_reduce(GetParam()), 0) << "n=" << GetParam(); }
+TEST_P(SortExtTests, ChainLongLambda) { EXPECT_EQ(test_chain_long_lambda(GetParam()), 0) << "n=" << GetParam(); }
 TEST_P(SortExtTests, ChainTopKProduct) { EXPECT_EQ(test_chain_top_k_product(GetParam()), 0) << "n=" << GetParam(); }
 
 // 1024 / 1025: one comparator-sort tile and just past it; 5120 / 5121: the radix

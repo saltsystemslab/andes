@@ -19,6 +19,7 @@ int test_chain_rbk_sort(uint64_t n);
 int test_chain_sort_scan(uint64_t n);
 int test_chain_rbk_reduce(uint64_t n);
 int test_chain_top_k_product(uint64_t n);
+int test_chain_long_lambda(uint64_t n);
 
 #ifdef __cplusplus
 }

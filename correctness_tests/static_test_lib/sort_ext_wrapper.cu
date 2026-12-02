@@ -481,3 +481,37 @@ extern "C" int test_chain_top_k_product(uint64_t n) {
     if (got != want) { fprintf(stderr, "chain_top_k_product: m=%u got %lld want %lld\n", m, (long long)got, (long long)want); return 1; }
     return 0;
 }
+
+struct SxSortedCnt {   // after sort by id: (pos, id, count) -> count
+    template <class C> __device__ CudaTuple<uint32_t> operator()(C&, uint64_t, uint32_t, uint32_t cnt) const { return wrap(cnt); }
+};
+struct SxInclusive {   // after scan: (exclusive, value) -> inclusive prefix
+    template <class C> __device__ CudaTuple<uint64_t> operator()(C&, uint32_t excl, uint32_t v) const { return wrap((uint64_t)excl + v); }
+};
+
+/// A [] __device__ lambda in a flow long enough (> ANDES_FLOW_SEGMENT fused groups)
+/// to use the segment table: reduce_by_key -> sort -> scan -> reduce. The table used
+/// to be a __device__ variable template whose host registration could not name the
+/// lambda's closure type (nvcc's stub wrote `::`), so this failed to compile.
+/// The inclusive prefix of the counts in id order ends at n: max == n.
+extern "C" int test_chain_long_lambda(uint64_t n) {
+    TestExecutor* e = sx_executor();
+    if (!e) return -1;
+    auto h = sx_input(n, 43);
+    uint32_t* d_a = to_dev(h);
+    auto f = flow(e).for_each([n] __device__ (auto&) -> DIMS<1> { return DIMS<1>((uint32_t)n); })
+                 .transform(SxIdOne{d_a, 211u})
+                 .reduce_by_key(andes::sum_reducer<uint32_t>())
+                 .sort(SxKeyByKey{})
+                 .transform(SxSortedCnt{})
+                 .scan(andes::sum_reducer<uint32_t>())
+                 .transform(SxInclusive{})
+                 .reduce(andes::max_reducer<uint64_t>())
+                 .finalize_with_result();
+    auto r = f.submit(); e->launch_tasks();
+    SX_CK(cudaDeviceSynchronize());
+    const uint64_t got = r.was_skipped() ? 0 : (uint64_t)r.get();
+    cudaFree(d_a);
+    if (got != n) { fprintf(stderr, "chain_long_lambda: got %llu want %llu\n", (unsigned long long)got, (unsigned long long)n); return 1; }
+    return 0;
+}

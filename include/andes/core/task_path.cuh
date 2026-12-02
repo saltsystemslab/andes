@@ -106,11 +106,20 @@ struct ComputeTaskNDims {
 // limit; through the table the nesting is bounded by the segment length, and
 // ptxas only sees one indirect target per segment. The root task creation fills
 // the table (one pack expansion over the segment starts).
+//
+// The table is a function-local static, not a __device__ variable template: nvcc
+// registers every namespace-scope __device__ variable with the host runtime, and
+// its host stub cannot spell a template argument that contains an extended
+// __device__ lambda's closure type (it emits `::`), so any long flow with a
+// [] __device__ lambda failed to compile. A function-scope static is device-only.
 #ifndef ANDES_FLOW_SEGMENT
 #define ANDES_FLOW_SEGMENT 8
 #endif
 template<typename TP, typename IAT>
-__device__ void* andes_flow_segment_table[TP::segment_count > 0 ? TP::segment_count : 1];
+__device__ void** andes_flow_segment_table() {
+    static void* table[TP::segment_count > 0 ? TP::segment_count : 1];
+    return table;
+}
 
 // Anonymous namespace: gives each TU a unique kernel symbol so
 // compute-sanitizer doesn't flag "Duplicate entry kernels".
@@ -1556,7 +1565,7 @@ public:
     template<typename IAT, size_t S>
     __device__ static void fill_segment_entry() {
         if constexpr (S > 0)
-            andes_flow_segment_table<TaskPath, IAT>[S] =
+            andes_flow_segment_table<TaskPath, IAT>()[S] =
                 CreatorPtr<S * flow_segment, IAT, typename SegmentEntry<S * flow_segment, IAT>::args>::get();
     }
     template<typename IAT, size_t... S>
@@ -1572,7 +1581,7 @@ public:
             using E = SegmentEntry<Index, InitialArgsTuple>;
             if constexpr (std::is_same_v<typename E::args, CudaTuple<OutputArgs...>> && N_DIMS == E::ndims) {
                 using fn_t = typename CreatorPtr<Index, InitialArgsTuple, typename E::args>::fn_t;
-                auto fn = reinterpret_cast<fn_t>(andes_flow_segment_table<TaskPath, InitialArgsTuple>[Index / flow_segment]);
+                auto fn = reinterpret_cast<fn_t>(andes_flow_segment_table<TaskPath, InitialArgsTuple>()[Index / flow_segment]);
                 return fn(this, output_args, dims, reducer, future, carry, parent_reducer, is_first, args_out, mem);
             } else {
 #ifdef ANDES_SEGMENT_STRICT

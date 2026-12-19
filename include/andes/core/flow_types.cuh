@@ -309,7 +309,8 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::SCAN, IsAsync, S
 // Specialization for REDUCE_BY_KEY: downstream receives (key, reduced_value).
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::REDUCE_BY_KEY, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
-    static_assert(sizeof...(Args) == 2, ".reduce_by_key() expects the preceding op to produce a (key, value) pair");
+    static_assert(sizeof...(Args) == 2, ".reduce_by_key() expects the preceding op to produce a (key, value) pair."
+                  " If that op is a [] __device__ lambda, give it a trailing return type (nvcc hides a __device__ lambda's deduced return type from the host-side type trace): [] __device__ (auto&, uint32_t id) -> CudaTuple<uint32_t, uint32_t> { ... }, or use [] __host__ __device__ or a struct functor.");
     using key_type = std::decay_t<::andes::pack_element_t<0, Args...>>;
     using type = CudaTuple<key_type, typename Lambda::value_type>;
 };
@@ -318,8 +319,16 @@ struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::REDUCE_BY_KEY, I
 template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
 struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::SORT, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
     static_assert(sizeof...(Args) == 1 || sizeof...(Args) == 2,
-                  ".sort() expects the preceding op to produce a key or a (key, value) pair");
+                  ".sort() expects the preceding op to produce a key or a (key, value) pair."
+                  " If that op is a [] __device__ lambda, give it a trailing return type (nvcc hides a __device__ lambda's deduced return type from the host-side type trace): [] __device__ (auto&, uint32_t id) -> CudaTuple<uint32_t, uint32_t> { ... }, or use [] __host__ __device__ or a struct functor.");
     using type = CudaTuple<uint64_t, std::decay_t<Args>...>;   // (sorted_position, key[, value])
+};
+
+// Specialization for SORT_CMP: downstream receives (sorted_position, element values...).
+template<typename Lambda, bool IsAsync, size_t SourceIndex, uint32_t BlockSize, uint32_t MinBlock, uint32_t MaxBlock, typename Context, typename... Args>
+struct ComputeHolderOutput<lambda_holder<Lambda, operator_type::SORT_CMP, IsAsync, SourceIndex, BlockSize, MinBlock, MaxBlock>, Context, Args...> {
+    static_assert(sizeof...(Args) >= 1, ".sort_comparator() expects the preceding op to produce an element");
+    using type = CudaTuple<uint64_t, std::decay_t<Args>...>;
 };
 
 // Specialization for RECURSE.
@@ -450,7 +459,12 @@ struct ComputeHolderOutput<wave_holder<Lambda, Selector, BlockSize>, Context, Ar
     using type = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, CudaTuple<Args...>>;
 };
 
-// Specialization for FRONTIER: same monadic treatment as WAVE.
+// Specialization for FRONTIER: same monadic treatment of the INPUT as WAVE,
+// but the output is the functor's result: each surviving entry hands its
+// return value (make_arg_pack(result), frontier_kernel) to the next stage. (It
+// used to be declared as the frontier's input args: a close after a frontier
+// then sized its metadata for the args while storing the result -- a larger
+// result overran the close's winner flag and the close fired again.)
 template<typename Lambda, typename CapacityFunctor, uint32_t BlockSize, uint32_t Saturate, uint32_t Grain, typename Context, typename... Args>
 struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize, Saturate, Grain>, Context, Args...> {
     using OuterTuple = CudaTuple<Args...>;
@@ -467,7 +481,13 @@ struct ComputeHolderOutput<frontier_holder<Lambda, CapacityFunctor, BlockSize, S
         using ok = typename filter_signature_dispatch<monadic_ok, Lambda, Context, U...>::ok;
     };
     using _signature_check = typename dispatch<EffectiveTuple>::ok;
-    using type = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, CudaTuple<Args...>>;
+    using CallTuple = std::conditional_t<MaybeUnwrapped::unwrapped, EffectiveTuple, PreUnwrap>;
+    template<typename Tup> struct result_of;
+    template<typename... U>
+    struct result_of<CudaTuple<U...>> {
+        using type = typename EnsureCudaTuple<std::decay_t<std::invoke_result_t<Lambda&, Context&, U...>>>::type;
+    };
+    using type = typename result_of<CallTuple>::type;
 };
 
 // Specialization for AGGREGATE: returns ConcurrentVector*

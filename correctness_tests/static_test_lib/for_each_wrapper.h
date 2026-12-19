@@ -24,5 +24,13 @@ int test_foreach_dynamic_fanout();
 int test_foreach_small_fanout();
 int test_foreach_million_fanout();
 int test_foreach_zero_dims_no_close();
+int test_foreach_2d_coords_typed_reduce();
+int test_foreach_3d_coords_typed_reduce();
+int test_foreach_2d_coords_in_subflow();
+int test_foreach_no_fuse_runtime();
+int test_foreach_partition_by();
+int test_coords_2d_sort();
+int test_coords_3d_scan();
+int test_coords_2d_reduce_by_key();
 
 #endif

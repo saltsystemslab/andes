@@ -126,7 +126,7 @@ Commonly used context methods (`TaskPathContext`):
 
 ## Flow Operators
 
-The operator reference is [api/operators.md](api/operators.md). It covers `transform`, `filter`, `for_each`, `reduce`, `deterministic_reduce`, `aggregate`, `deterministic_aggregate`, `aggregate_by_key`, `scan`, `sort`, `reduce_by_key`, `close`, `carry` / `readd`, `subflow`, `while_loop`, `recurse`, `device_subflow`, `load`, `wave`, `frontier`, the monadic `wrap_in` / `unwrap_*` operators and the block-size and tuning modifiers. Iterative device-side patterns are described in [Wave & Frontier](concepts/wave-frontier.md).
+The operator reference is [api/operators.md](api/operators.md). It covers `transform`, `filter`, `for_each`, `reduce`, `deterministic_reduce`, `aggregate`, `deterministic_aggregate`, `aggregate_by_key`, `scan`, `sort` (and `sort(key_fn)` with `desc` / `by` keys), `top_k`, `sort_comparator`, `reduce_by_key`, `close`, `carry` / `readd`, `subflow`, `while_loop`, `recurse`, `device_subflow`, `load`, `wave`, `frontier`, the monadic `wrap_in` / `unwrap_*` operators and the block-size and tuning modifiers. Iterative device-side patterns are described in [Wave & Frontier](concepts/wave-frontier.md).
 
 ---
 
@@ -318,10 +318,12 @@ For most divide-and-conquer patterns, `.recurse(...)` is the better choice — i
 - **Device-copyable state only** — functor state (struct fields or by-value lambda captures) is copied into device tasks. Capture device pointers and values, never host pointers or references.
 - **No virtual calls in functors** — the flow system uses devirtualized function pointers for performance.
 - **Shared memory** — `ctx.smem_alloc_block()` is block-collective and fails to compile in a block-size-1 task; use `ctx.allocate()` there.
-- **`scan` / `sort` / `reduce_by_key`** — block size 1 only, and the group must end in `.close()`.
+- **`scan` / `sort` / `top_k` / `sort_comparator` / `reduce_by_key`** — block size 1 only. The trailing `.close()` is optional (finalize adds it), and any other operator after one of them, including another of them, splits the group through a buffer automatically (operators.md, Chaining group primitives).
 
 ### Fusion rules
 `transform`, `filter` (and the monadic `wrap_in` / `unwrap_*` steps, `scan`, `sort`, `reduce_by_key`) fuse with their neighbours. Any `for_each`, `reduce`, `aggregate`, `subflow`, `while_loop`, `recurse`, `wave` or `frontier` creates a task boundary.
+
+To force a boundary after one `transform` / `filter`, append `.no_fuse()`. The marked op then runs as its own task: `flow(rt).for_each(S{}).transform(A{}).no_fuse().transform(B{})` runs `[A] [B]`, not `[A B]`. This is per-task ordering, not a global barrier. If a stage must see every write of the previous one, split it into two flows with `launch_tasks()` between them.
 
 ### Block size modifier
 `.block<N>()` applies to the **preceding** operation. Operations with different block sizes do not fuse:

@@ -47,33 +47,37 @@ The `for_each` spawns 100M tasks dynamically. The `transform` and `reduce` are f
 
 ## Nightly benchmark results
 
-Regenerated every night on the SaltSystemsLab cluster (RTX 6000 Pro) and
-refreshed here automatically by the CI. See [`neu-ci.yml`](neu-ci.yml).
+Regenerated every night on the SaltSystemsLab cluster (RTX PRO 6000, d4067) and
+refreshed here automatically by the CI ([`neu-ci.yml`](neu-ci.yml),
+[`benchmarks/ci_bench.cu`](benchmarks/ci_bench.cu)). Each operator runs
+at several sizes next to the closest standard implementation of the same work
+(CUB, a hand-written kernel, a host launch loop, `cudaMemcpy`); "% of baseline"
+is baseline time / Andes time, so 100% is parity. Raw rows and the nightly
+history are in [`results/`](results/).
 
-### Per-operator throughput
-<!--neu-ci:per_op start-->
-| op | n | melems_per_s |
-| --- | --- | --- |
-| transform | 2000000 | 13530.70 |
-| filter | 2000000 | 16451.70 |
-| reduce | 2000000 | 16480.44 |
-| aggregate | 2000000 | 1515.38 |
+### Operators: where to look
+<!--neu-ci:op_summary start-->
+<!--neu-ci:op_summary end-->
 
-_updated 2026-12-18 15:35 UTC_
-<!--neu-ci:per_op end-->
+<!--neu-ci:ops_targets start-->
+<!--neu-ci:ops_targets end-->
+
+### Operators: throughput vs size
+<!--neu-ci:ops_scaling start-->
+<!--neu-ci:ops_scaling end-->
+
+### Operators: trend
+<!--neu-ci:ops_trend start-->
+<!--neu-ci:ops_trend end-->
 
 ### Throughput scaling — `for_each → transform → reduce`
 <!--neu-ci:throughput_scaling start-->
 ![throughput_scaling](results/throughput_scaling.png)
-
-_updated 2026-12-18 15:35 UTC_
 <!--neu-ci:throughput_scaling end-->
 
 ### Device-side task spawn throughput
 <!--neu-ci:spawn_throughput start-->
 ![spawn_throughput](results/spawn_throughput.png)
-
-_updated 2026-12-18 15:35 UTC_
 <!--neu-ci:spawn_throughput end-->
 
 ## Features

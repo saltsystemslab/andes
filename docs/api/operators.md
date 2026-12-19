@@ -472,7 +472,7 @@ auto scan(Reducer reducer)
 
 The stage before `.scan()` produces one value per task. The stages after it receive `(exclusive_prefix, value)`, where the prefix combines the values of all tasks with a smaller logical index. An inclusive scan is `combine(exclusive_prefix, value)`. `scan` accepts the same reducers as `.reduce()` and uses only `identity` and `combine`. Filtered-out tasks contribute the identity and skip the downstream stages. The scan runs as one single-pass kernel (decoupled look-back).
 
-Current restrictions: block size 1, and the scan's group must end in `.close()`.
+Current restriction: block size 1. A `.close()` is optional: see [Chaining group primitives](#chaining-group-primitives).
 
 ```cpp
 uint32_t* in  = ...;   // device arrays of n elements
@@ -496,7 +496,7 @@ rt.launch_tasks();
 
 ## sort()
 
-Stable ascending sort of the logical tasks of the enclosing `for_each` by a 32-bit key.
+Stable ascending sort of the logical tasks of the enclosing `for_each` by a 32- or 64-bit key.
 
 **Signature:**
 ```cpp
@@ -505,9 +505,9 @@ auto sort()
 
 **Fusable:** Yes (within its group)
 
-The stage before `.sort()` returns a key (`unsigned int`, `int` or `float`) or a `(key, value)` pair whose value is a 4-byte trivially copyable type. The stages after it run once per surviving task with `(sorted_position, key)` or `(sorted_position, key, value)`; `sorted_position` is a `uint64_t`, and `ctx.get_task_id()` there also returns the sorted position. Equal keys keep their logical-task order, and filtered-out tasks are dropped. The implementation is an LSD radix sort with 8-bit digits; inputs that fit one tile sort in a single kernel.
+The stage before `.sort()` returns a key or a `(key, value)` pair whose value is a 4-byte trivially copyable type. Keys are 32-bit (`unsigned int`, `int`, `float`) or 64-bit (`uint64_t`, `int64_t`, `double`); the key type is taken from that stage's return type. 64-bit keys take 8 radix passes instead of 4 (and skip the single-grid fused path), so they cost roughly twice as much. The stages after it run once per surviving task with `(sorted_position, key)` or `(sorted_position, key, value)`; `sorted_position` is a `uint64_t`, and `ctx.get_task_id()` there also returns the sorted position. Equal keys keep their logical-task order, and filtered-out tasks are dropped. The implementation is an LSD radix sort with 8-bit digits; inputs that fit one tile sort in a single kernel.
 
-Current restrictions: block size 1, and the sort's group must end in `.close()`.
+Current restriction: block size 1. A `.close()` after the stages that follow it is optional: see [Chaining group primitives](#chaining-group-primitives).
 
 ```cpp
 const float* in  = ...;
@@ -521,6 +521,94 @@ auto f = flow(rt)
     .close()
     .finalize();
 ```
+
+### sort(key_fn), andes::desc, andes::by
+
+`.sort(key_fn)` is `.transform(key_fn).sort()`: `key_fn(ctx, args...)` returns a key or `wrap(key, value)`, and runs fused into the sort's first pass, so it costs nothing over a plain `.sort()`. Two key wrappers express the usual orders as radix keys:
+
+- `andes::desc(k)` sorts descending (its radix bits are inverted). The stages after the sort receive a `desc_key<K>`, which converts to `K`.
+- `andes::by(a, b)` sorts by `a`, then `b`, for two 32-bit keys (either can be a `desc(...)`). It packs them into one 64-bit key, so it costs a 64-bit sort. The stages after receive a `by_key<A, B>` with `.first` and `.second`.
+
+```cpp
+// distinct ids by count, most common first, ties by id
+.sort([] __device__ (auto&, uint32_t id, uint32_t count) { return by(desc(count), id); })
+.transform([=] __device__ (auto&, uint64_t pos, by_key<desc_key<uint32_t>, uint32_t> k) { out[pos] = k.second; return wrap(); })
+```
+
+---
+
+## top_k()
+
+The first `k` items in an order you give; `k` is a run-time value.
+
+**Signature:**
+```cpp
+template<typename Cmp> auto top_k(uint64_t k, Cmp less)
+auto top_k(uint64_t k)
+```
+
+`less(a, b)` returns true when item `a` comes before item `b` (a strict weak order). The items reach the stages after `.top_k()` unchanged, for the first `min(k, n)` of them in that order, and `ctx.get_task_id()` there is the item's rank. A one-value item is passed to `less` as itself. An item of several values (`wrap(id, count)`) is passed as a `CudaTuple`, which unpacks with a structured binding (`auto [id, count] = a;`) or `a.template get<0>()`. Ties keep logical-task order.
+
+`.top_k(k)` without a comparator orders by a radix key instead, like `.sort()`: the item is a key or `(key, value)`, smallest key first (`andes::desc(key)` for largest), handed on unchanged in the same way. Use it when the order is a key: it is a radix sort, while the comparator form is a merge sort (see `sort_comparator()`). Both sort every item first in v1.
+
+```cpp
+// the 3 most common ids
+.reduce_by_key(sum_reducer<uint32_t>())                    // (id, count) per distinct id
+.top_k(3, [] __device__ (auto a, auto b) {
+    auto [ida, ca] = a; auto [idb, cb] = b;
+    return ca > cb;                                         // larger count first
+})
+.transform([=] __device__ (auto& ctx, uint32_t id, uint32_t count) { top[ctx.get_task_id()] = id; return wrap(); })
+.finalize();
+```
+
+---
+
+## sort_comparator()
+
+Stable sort with a comparator, for orders a radix key cannot express.
+
+**Signature:**
+```cpp
+template<typename Cmp> auto sort_comparator(Cmp less)
+```
+
+The stage before it produces the element: one value, or several with `wrap(...)`. `less(a, b)` must be a strict weak order. It receives the values themselves for a one-value element, or two `CudaTuple`s (`a.template get<0>()`, ...) otherwise. The stages after it run once per element with `(sorted_position, element values...)`. Equal elements keep logical-task order, and filtered-out tasks are dropped. Elements are trivially copyable, up to 56 bytes.
+
+It is a merge sort (a shared-memory block sort, then one merge pass per doubling of the run length), O(n log n) comparisons: several times slower than `.sort()`. Prefer `.sort(key_fn)` with `desc` / `by` when a key exists.
+
+```cpp
+struct ByLengthThenName {   // elements: (length, name hash, index)
+    template <class T> __device__ bool operator()(const T& a, const T& b) const {
+        if (a.template get<0>() != b.template get<0>()) return a.template get<0>() < b.template get<0>();
+        return a.template get<1>() < b.template get<1>();
+    }
+};
+.sort_comparator(ByLengthThenName{})
+.transform([=] __device__ (auto&, uint64_t pos, uint32_t len, uint32_t name, uint32_t i) { order[pos] = i; return wrap(); })
+```
+
+---
+
+## Chaining group primitives
+
+`.scan()`, `.sort()`, `.top_k()`, `.sort_comparator()` and `.reduce_by_key()` each run as one kernel family over the logical tasks of the enclosing `for_each`, and the transforms / filters after them run once per output element. What comes next is handled by the builder:
+
+- **`.finalize()` / `.finalize_with_result()`** with the group still open appends the `.close()` for you.
+- **Any other operator** (another primitive, `.reduce()`, `.for_each()`) splits the group: the elements reaching that point are written to a buffer in output order (sorted position, dense key index or logical index), the group closes, and a new fan-out over the buffer feeds the operator. It sees exactly the element stream it would have seen inline.
+
+```cpp
+// the 3 most common ids, in one flow: count, then rank by count
+auto f = flow(rt)
+    .for_each([] __device__ (auto&, int n) { return DIMS<1>(n); })
+    .transform([=] __device__ (auto& ctx, int) { return wrap(ids[ctx.get_task_id()], 1u); })
+    .reduce_by_key(sum_reducer<uint32_t>())
+    .top_k(3, [] __device__ (auto a, auto b) { return a.template get<1>() > b.template get<1>(); })   // by count
+    .transform([=] __device__ (auto& ctx, uint32_t id, uint32_t count) { top[ctx.get_task_id()] = id; return wrap(); })
+    .finalize();
+```
+
+The buffer holds one slot per logical task of the first group (element plus an 8-byte tag), is allocated before that group's kernel launches, and is freed at the start of the next `launch_tasks()`.
 
 ---
 
@@ -538,7 +626,7 @@ auto reduce_by_key(Reducer reducer)
 
 The stage before `.reduce_by_key()` returns a `(key, value)` pair per task, with a 32-bit key (`unsigned int`, `int` or `float`, compared by bit pattern). Values with the same key are folded with the reducer (any reducer accepted by `.reduce()`). The stages after it run once per distinct key with `(key, reduced_value)`; `ctx.get_task_id()` there is a dense index in `[0, number of distinct keys)`, in unspecified order. Filtered-out tasks contribute nothing. The implementation is a hash aggregation with per-block shared-memory pre-aggregation.
 
-Current restrictions: block size 1, and the group must end in `.close()`.
+Current restriction: block size 1. A `.close()` is optional: see [Chaining group primitives](#chaining-group-primitives).
 
 ```cpp
 const uint32_t* keys = ...;  const float* vals = ...;
@@ -721,6 +809,39 @@ auto flow1 = flow(rt)
 
 ---
 
+## no_fuse()
+
+Run the preceding `transform` or `filter` as its own task. It doesn't fuse with the op after it, and it doesn't join the group before it.
+
+**Signature:**
+```cpp
+auto no_fuse()
+```
+
+**Example:**
+```cpp
+// Without no_fuse: one fused task [A B C].
+// With it: [A] [B] [C]. Each is its own task, so a task's B runs in a
+// later kernel launch than its A (and C later than B).
+auto f = flow(rt)
+    .for_each(Spawn{})
+    .transform(A{})
+    .transform(B{}).no_fuse()
+    .transform(C{})
+    .reduce(andes::sum_reducer<int64_t>());
+```
+
+Use it to keep a heavy or divergent stage out of a fused kernel, or to separate a stage that writes shared memory from the stage that reads it.
+
+!!! warning "Not a global barrier"
+    `no_fuse()` orders each task's stages, but a fan-out large enough to span several rounds can have some A's still running while other tasks' B's start. If a stage must see **every** write of the previous stage (for example, neighbour cells in a grid), put the stages in two flows with a `launch_tasks()` between them.
+
+- Applies to `transform` and `filter` only. Any other op is already a task boundary, and using it there is a `static_assert`.
+- It composes with `.block<N>()` / `.block_range<>()` / `.saturate()` in either order. Calling it twice is the same as calling it once.
+- Each extra task costs one queue round trip, so use it only where the ordering matters.
+
+---
+
 ## wave()
 
 Iterate a kernel on the device without returning to the executor. `wave` has three forms; [Wave & Frontier](../concepts/wave-frontier.md) describes their semantics in full.
@@ -785,7 +906,7 @@ auto frontier(Func func, CapacityFunc capacity_func)
 
 **Fusable:** No
 
-The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and entries that cannot be stored when growth fails are dropped and counted (`andes::frontier_dropped()`), never read. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
+The capacity functor receives the same arguments as the main functor and returns a `uint32_t` initial buffer size. It is a hint: a round that spawns more entries grows its buffer, and when an entry still cannot be stored the round pauses, the buffer grows and the round resumes, so no entry is dropped or run twice. See [Wave & Frontier](../concepts/wave-frontier.md#capacity-functor).
 
 **Context methods:**
 
@@ -885,8 +1006,9 @@ These attach to the preceding operator.
 | Modifier | Applies to | Effect |
 |---|---|---|
 | `.tune_fusion()` | a fusable op after a `.block_range<>()` op | During `.submit_autotune()`, use the same block size as the preceding tunable op, so the two stay fused. No effect otherwise. |
-| `.saturate<W>()` | `recurse` | Once `W` recursive tasks are live in a round, `ctx.subtask` evaluates each child's subtree inline on one thread (folding it into the detected reducer) instead of spawning. The functor is unchanged. |
-| `.saturate()` | `recurse` | Same, with the width detected at run time. Only valid when the recurse body does not depend on per-task identity such as `ctx.get_task_id()`. |
+| `.saturate<W>()` | `recurse` | Once `W` recursive tasks are live in a round, `ctx.subtask` evaluates each child's subtree inline on one thread instead of spawning. The functor is unchanged. Folds when the recurse is followed by `.reduce(R)` with a static-combine reducer (the subtree's values are combined with `R::combine`) or directly by `.close()` (no reducer; see [Coarsening](#coarsening-saturate)). Other continuations take the ordinary spawn path. |
+| `.saturate()` | `recurse` | Same, with the width detected at run time. Only valid when the recurse body does not depend on per-task identity such as `ctx.get_task_id()` (folded nodes see `0`). |
+| `.saturate<W>()` / `.saturate()` | `frontier` (block size 1) | Once a round holds `W` entries (or about one GPU wave), `ctx.spawn` runs the child on the spawning thread right after the entry instead of writing it to the next buffer (see [Wave & Frontier](../concepts/wave-frontier.md#automatic-fold-saturate)). |
 | `.saturate_range<Min, Max>()` | `recurse` | Make the saturation width an autotuning axis. |
 | `.grain<G>()` | `frontier` (block size 1) | Each frontier thread processes `G` consecutive entries, so `G` times fewer blocks are launched. |
 
@@ -934,6 +1056,16 @@ rt.launch_tasks();
 - `ctx.subtask(Functor{}, args...)` — spawn a child task with the given functor and arguments.
 
 The functor passes itself (or any other compatible functor) to `subtask`; each child re-enters the recurse stage. See [`correctness_tests/static_test_lib/recurse_wrapper.cu`](https://github.com/SaltSystemsLab/andes/blob/main/correctness_tests/static_test_lib/recurse_wrapper.cu) for additional patterns (no-op, fixed-fanout, depth-bounded).
+
+### Coarsening (`.saturate`)
+
+With `.saturate<W>()` / `.saturate()` on the recurse, once the GPU is saturated `ctx.subtask` runs the child's subtree inline on the calling thread instead of spawning a task per node. Two continuations fold:
+
+- **`.reduce(R)`** where `R` has a static `combine` (the `sum_reducer` family): the subtree is evaluated by serial recursion and contributes `R::combine` of its node values once. The recursion uses the device stack (`cudaLimitStackSize`); for recursions of unbounded depth set `ANDES_FOLD_MAX_DEPTH` (default 0 = off): past that many inline levels a child is spawned as a task instead, so the fold stays within the stack.
+- **`.close()` directly after the recurse** (no reducer): node values are not consumed individually, so only side effects and the close's join matter. The subtree is walked iteratively with a small per-thread stack of pending children (no device-stack recursion, so arbitrarily deep searches fold). Every node body still runs exactly once; killed nodes arrive nowhere; the close fires if and only if some node arrives, forwarding the args of one arriving node (as it does unfolded: the close keeps one arrival). Stages after the close run once, as before.
+
+The close fold applies when the recurse body runs with block size 1 and the flow has no `deterministic_reduce` / `deterministic_aggregate`. A child is pushed onto the fold stack when it has the same functor and argument types as the folded subtree's root and the stack has room (`ANDES_FOLD_STACK_BYTES`, default 1024 bytes, at most 64 entries); otherwise (another functor type, a full stack, a `DIMS<M>` fan-out, a heartbeat split) it is spawned as a real task, which folds again on its own. Not folded: coroutine states (`andes::coro_state`), recursions returning a monadic value (`Maybe<T>`), and a recurse followed by `transform` / `filter` before the close (those would have to run per node). Under a fold, `ctx.get_task_id()` / `ctx.get_tid()` are `0`, `ctx.saturated()` is `true`, `ctx.yield(F{}, args...)` continues inline, and a stop requested on the flow's scope ends the folded subtree between nodes. `andes::is_fold_ctx_v<Ctx>` is true when a body runs inline under a fold. The body must compile against the fold context, which provides `subtask`, `kill_task`, `yield`, `saturated`, the stop-scope calls, `get_tid` / `get_task_id` and `get_block_rank`.
+
 
 ---
 
@@ -1161,7 +1293,7 @@ Each operator's functor receives a `Context&` as its first parameter, but the *c
 | `transform`, `filter`, `aggregate` | `TaskPathContext` | `get_task_id()`, `get_coords()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `stop_requested()`, `request_stop()` |
 | `for_each` | `TaskPathContext` | as above, plus the spawn dimensions are reflected in `get_coords()` for downstream stages |
 | `recurse` | `TaskPathContext` (with `in_recurse=true`) | as above, plus `ctx.subtask(Functor{}, args...)` to spawn children |
-| `scan`, `sort`, `reduce_by_key` downstream stages | `TaskPathContext` | `get_task_id()` is the logical index, the sorted position, or the dense key index respectively |
+| `scan`, `sort` / `top_k` / `sort_comparator`, `reduce_by_key` downstream stages | `TaskPathContext` | `get_task_id()` is the logical index, the sorted position (rank), or the dense key index respectively |
 | `wave` (all forms) | `WaveContext` | `get_task_id()`, `get_block_rank()`, `get_block_team()`, `template get_tile_team<N>()`, `allocate(...)`, `stop_requested()`, `request_stop()` |
 | `frontier` | `FrontierContext` | `spawn(args...)`, `reserve(n)`, `write(idx, args...)`, `try_reserve(n, base)`, `reserve_team(team, n)`, `frontier_width()`, `round()`, `next_count()`, `next_capacity()`, `stop_requested()`, `request_stop()`, `get_task_id()`, `get_block_rank()`, `kill_task()` |
 | `device_subflow` | the parent operator's context | call `flow(ctx.executor)` to build a flow on-device; `ctx.round` is the submission round |

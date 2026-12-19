@@ -39,7 +39,28 @@ public:
     // hasn't run yet". `ready` stays false — a skipped future has no real
     // result. No-op if the kernel already wrote (set or set_skipped).
     virtual void finalize_if_unready() = 0;
+
+    // Device addresses of the future's `ready` / `was_skipped` flags, so
+    // finalize_all() can resolve every handle in one kernel instead of two
+    // blocking copies per handle.
+    virtual void future_flags(bool*& ready, bool*& skipped) = 0;
 };
+
+namespace detail {
+// Flips was_skipped for every future the run left unset (neither ready nor
+// skipped). One launch per batch, stream-ordered after the executor's grid tree.
+struct FutureFlagBatch {
+    static constexpr int kMax = 64;
+    bool* ready[kMax];
+    bool* skipped[kMax];
+    int n;
+};
+template<int = 0>
+__global__ void finalize_futures_kernel(FutureFlagBatch b) {
+    const int i = threadIdx.x;
+    if (i < b.n && !*b.ready[i] && !*b.skipped[i]) *b.skipped[i] = true;
+}
+}  // namespace detail
 
 /**
  * @brief Singleton manager for active submission handles
@@ -82,9 +103,19 @@ public:
      * without requiring per-flow plumbing.
      */
     void finalize_all() {
+        // Asynchronous: queued on the default stream after the run's whole
+        // grid tree (see Executor::launch_tasks_async), so the caller's
+        // following cudaDeviceSynchronize() covers it.
+        detail::FutureFlagBatch b{};
         for (auto& h : handles) {
-            if (h) h->finalize_if_unready();
+            if (!h) continue;
+            h->future_flags(b.ready[b.n], b.skipped[b.n]);
+            if (++b.n == detail::FutureFlagBatch::kMax) {
+                detail::finalize_futures_kernel<<<1, detail::FutureFlagBatch::kMax>>>(b);
+                b.n = 0;
+            }
         }
+        if (b.n > 0) detail::finalize_futures_kernel<<<1, detail::FutureFlagBatch::kMax>>>(b);
     }
 
     /**
@@ -248,16 +279,25 @@ class SubmissionHandle : public SubmissionHandleBase {
     // True once the future has either a real result (ready) or has been
     // marked skipped — both are "resolved" states for try_get / get. Caches
     // device_future->result on first resolved read.
+    // One D2H copy of the whole (small, trivially copyable) future: result,
+    // ready and was_skipped are adjacent, so three copies are never needed.
+    struct FutureSnapshot {
+        alignas(DeviceFuture<ResultTypes...>) unsigned char bytes[sizeof(DeviceFuture<ResultTypes...>)];
+        const DeviceFuture<ResultTypes...>& f() const {
+            return *reinterpret_cast<const DeviceFuture<ResultTypes...>*>(bytes);
+        }
+    };
+    FutureSnapshot snapshot() const {
+        FutureSnapshot s;
+        cudaMemcpy(s.bytes, device_future.get(), sizeof(s.bytes), cudaMemcpyDeviceToHost);
+        return s;
+    }
+
     bool fetch_if_resolved() const {
         if (cached_result) return true;
-        bool ready = false;
-        bool skipped = false;
-        cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
-        cudaMemcpy(&skipped, &device_future->was_skipped, sizeof(bool), cudaMemcpyDeviceToHost);
-        if (!ready && !skipped) return false;
-        CudaTuple<ResultTypes...> result(ResultTypes{}...);
-        cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
-        cached_result = result;
+        const FutureSnapshot s = snapshot();
+        if (!s.f().ready && !s.f().was_skipped) return false;
+        cached_result = s.f().result;
         return true;
     }
 
@@ -324,11 +364,8 @@ public:
             return;
         } else {
             if (!cached_result) {
-                bool ready = false;
-                bool skipped = false;
-                cudaMemcpy(&ready, &device_future->ready, sizeof(bool), cudaMemcpyDeviceToHost);
-                cudaMemcpy(&skipped, &device_future->was_skipped, sizeof(bool), cudaMemcpyDeviceToHost);
-                if (!ready && !skipped) {
+                const FutureSnapshot s = snapshot();
+                if (!s.f().ready && !s.f().was_skipped) {
                     fprintf(stderr, "ERROR: Future %p not ready and not skipped — "
                             "did you forget to call launch_tasks() before get()?\n",
                             device_future.get());
@@ -338,9 +375,7 @@ public:
                 // (was_skipped=true). Both leave device_future->result in a
                 // well-defined state — set() wrote it, or it stayed at the
                 // zero-init from ctor.
-                CudaTuple<ResultTypes...> result(ResultTypes{}...);
-                cudaMemcpy(&result, &device_future->result, sizeof(CudaTuple<ResultTypes...>), cudaMemcpyDeviceToHost);
-                cached_result = result;
+                cached_result = s.f().result;
             }
             if constexpr (sizeof...(ResultTypes) == 1) {
                 return cached_result->template get<0>();
@@ -376,6 +411,11 @@ public:
     // run yet". `ready` stays false — a skipped future has no real result.
     // Idempotent: real set() already cleared was_skipped and set ready;
     // explicit set_skipped() already set was_skipped — both no-op here.
+    void future_flags(bool*& ready, bool*& skipped) override {
+        ready = &device_future->ready;
+        skipped = &device_future->was_skipped;
+    }
+
     void finalize_if_unready() override {
         bool ready = false;
         bool skipped = false;

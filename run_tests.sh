@@ -92,6 +92,8 @@ TEST_TARGETS=(
     "recurse_tests"
     "device_flow_tests"
     "frontier_tests"
+    "frontier_overflow_tests"
+    "frontier_warn_off_tests"
     "flow_control_tests"
     "dynamic_hash_table_tests"
     "singleton_multi_tu_tests"
@@ -112,6 +114,7 @@ TEST_TARGETS=(
     "deterministic_reduce_stability_tests"
     "typed_kernel_chain_tests"
     "scan_sort_tests"
+    "sort_ext_tests"
     "agg_phase3_unit_tests"
     "agg_tree_node_unit_tests"
     # New coverage added in this pass.

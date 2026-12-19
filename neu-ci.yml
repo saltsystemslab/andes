@@ -25,7 +25,7 @@ cluster:
     nodelist: d4067
     gres: gpu:1
     cpus_per_task: 32
-    time: "03:00:00"                # compile + full compute-sanitizer sweep
+    time: "04:00:00"                # compile + full compute-sanitizer sweep + bench
     modules: [cuda/12.8, cmake]
   # Runs after checkout, before jobs. anaconda3 supplies python3 + matplotlib
   # for the benchmark figure rendering (scripts/ci/plot_bench.py).
@@ -67,9 +67,18 @@ outputs:
   store: main
   branch: ci-results
   items:
-    - name: per_op
-      produces: bench/per_op.csv
+    - name: op_summary
+      produces: bench/op_summary.csv
       kind: csv-table
+    - name: ops_targets
+      produces: bench/ops_targets.png
+      kind: image
+    - name: ops_scaling
+      produces: bench/ops_scaling.png
+      kind: image
+    - name: ops_trend
+      produces: bench/ops_trend.png
+      kind: image
     - name: throughput_scaling
       produces: bench/throughput_scaling.png
       kind: image

@@ -179,12 +179,17 @@ The capacity is a sizing hint, not a hard limit. A round that spawns more entrie
 
 So a frontier can grow by up to that factor per round. A capacity that is a true upper bound (no round ever exceeds it) never allocates growth memory. Grown segments are kept for later rounds and freed with the frontier. Entries that fit the primary buffer take the same fast path as before.
 
-If a growth allocation fails (the Gallatin pool is exhausted), the entries that cannot be stored are **dropped and counted**, never read:
+A round can still outrun its room: the first round that outgrows a capacity hint of at least `ANDES_FRONTIER_INITIAL_POOL_ENTRIES` has no growth room yet, one round can fan out by more than the growth factor, or a growth allocation can fail. Entries are then **never dropped and never run twice**. The round **pauses, grows and resumes**:
 
-- `write()` / `spawn()` return `false` for an entry that was not stored;
-- the next round is clamped to the stored entries, so it never reads a missing slot;
-- `andes::frontier_dropped()` (host) returns the number of dropped entries since the last call;
-- under `ANDES_DEBUG` the controller asserts, and under `ANDES_DEBUG` or `ANDES_STATS` it prints a warning.
+1. **Pause.** In a round of more than `ANDES_FRONTIER_PAUSE_MIN_BLOCKS` (1024) blocks, every block claims its range of entries with one atomic ticket. The first store that does not fit sets a pause bit in that ticket, so every block that claims after it skips its range. The skipped ranges are exactly a suffix of the round. Smaller rounds start all their blocks at once, so they do not pause; their whole overflow goes to the spill.
+2. **Spill.** Entries already running finish normally. Children they spawn that do not fit go to a **spill list**: a reserve of 1 MiB chunks allocated from Gallatin outside the frontier kernel. It is `ANDES_FRONTIER_SPILL_RESERVE_BYTES` (64 MiB) at launch, kept and reused by later frontiers in the program, and the controller tops it up to twice any round's spill (up to 1 GiB). The frontier kernel itself never calls an allocator, so its registers are unchanged. The spill holds only what was in flight when the round paused.
+3. **Grow and resume.** The controller grows the next buffer, outside the frontier kernel, and appends the spill to it. It then relaunches the **same round** from the first skipped entry. `round()`, `frontier_width()` and `get_task_id()` are what they would have been without the pause.
+
+`spawn()` / `write()` return `true` for a spilled entry. `andes::frontier_dropped()` stays 0; it is kept for compatibility. `andes::frontier_resumes()` (host) counts paused-and-resumed rounds. If one paused round spills more than the reserve holds, or the controller cannot grow the buffer at all (device memory exhausted), the kernel prints a message and traps; it never loses work silently. The spill is bounded by the children of the entries in flight when the round paused: at most max(resident threads, 1024 blocks of entries) × children per entry.
+
+When a frontier outgrows its capacity hint, the host prints one warning after the run (`ANDES_FRONTIER_GROW_WARN`, on by default): a capacity that holds the widest round avoids growth and pauses.
+
+The pause and spill paths are out of line. On the normal path, only blocks of rounds larger than 1024 blocks pay one ticket atomic and a `__syncthreads()`.
 
 A round holds at most 2^32 - 1 entries.
 
@@ -249,16 +254,27 @@ struct ScanOccurrences {
 | `frontier_width()` | Entries in the current round |
 | `round()` | Rounds completed before this one (0 for the seed round) |
 | `next_count()` | Slots reserved so far in the next round (a snapshot) |
-| `next_capacity()` | Entries the next round can hold: `0xFFFFFFFF` (unlimited) unless a growth allocation failed |
+| `next_capacity()` | Entries the next round's buffer can hold: `0xFFFFFFFF` (unlimited) unless a growth allocation failed (past it the round pauses, grows and resumes) |
 | `initial_capacity()` | The capacity functor's value |
-| `spawn(args...)`, `spawn(DIMS<M>, args...)` | `bool`: stored |
+| `spawn(args...)`, `spawn(DIMS<M>, args...)` | `bool`: stored (in the buffer or spilled) |
 | `reserve(n)`, `write(idx, args...)` | Base index / `bool`: stored |
 | `try_reserve(n, base)`, `reserve_team(team, n)`, `try_reserve_team(team, n, base)` | See above |
 | `stop_requested()`, `request_stop()`, `get_stop_reason()`, `get_stop_token()` | Stop scope of the flow (see [Stop Scopes](stop-scopes.md)) |
 | `yield(args...)` | End this entry and continue it in the next round from `args` (nothing if a stop is pending) |
-| `undersaturated()`, `saturated()` | Round width vs `.saturate()` (coarsening) |
+| `undersaturated()`, `saturated()` | Round width vs `.saturate()` (coarsening; with `.saturate()`, `spawn()` also folds automatically, see below) |
 | `allocate(n)`, `allocate(n, team)` | Shared-memory scratch |
 | `kill_task()` | No continuation for this entry |
+
+### Automatic fold (`.saturate`)
+
+On a single-thread (`block` size 1), non-coroutine frontier, `.saturate<W>()` / `.saturate()` makes coarsening automatic. Once a round is saturated (`ctx.saturated()`: at least `W` entries, or about one GPU wave for `.saturate()`), `ctx.spawn(args...)` does not write the child to the next buffer. It pushes the child on a small per-thread stack (`ANDES_FOLD_STACK_BYTES`), and the thread runs the stacked children depth first right after the spawning entry returns, before its next round entry. When the stack is full, the child goes to the next buffer as usual.
+
+- A folded entry runs exactly as a spawned one would: its own `kill_task`, continuation and `owned_span` release. It sees the spawning entry's `round()`, `frontier_width()`, `saturated()` and `get_task_id()`.
+- `yield()`, `spawn(DIMS<M>, ...)` (whose children are told apart by their slot index) and `reserve()` / `write()` never fold.
+- A stop drops the pending folded entries (counted as skipped).
+- `.block<N>()` frontiers and coroutine entries do not fold; for them `.saturate` only sets the `saturated()` / `undersaturated()` signals.
+
+The same fold-safety rule as `recurse` applies. Folding turns breadth-first rounds into a local depth-first walk, so it is only valid for searches where the order does not matter: trees, DAG-free expansions, or idempotent re-visits.
 
 ### Variable-length entries: `owned_span`
 

@@ -22,6 +22,17 @@
 
 namespace andes {
 
+namespace multi_queue_detail {
+// Cold path, kept out of line so the hot enqueue carries no printf code.
+template<int = 0>
+__device__ __noinline__ void bucket_overflow_trap(uint32_t queue_id, uint32_t n_queues, uint64_t n_threads) {
+    printf("andes: a task needs %llu threads (queue bucket %u) but the executor has only %u buckets; "
+           "raise runtime_config/builder max_threads_per_task\n",
+           (unsigned long long)n_threads, queue_id, n_queues);
+    __trap();
+}
+}  // namespace multi_queue_detail
+
 
 
 /**
@@ -155,6 +166,10 @@ public:
         uint32_t queue_id = gpu_error::next_pow2_bit(n_threads_in_task);
 
         andes_assert(queue_id < n_queues, "Request for more threads than queues support, requesting queue_id ", queue_id, " but # of queues is ", n_queues, "\n");
+        // Release builds too: an out-of-range bucket would index past queues[]
+        // and corrupt the heap (silent illegal-address crashes later). Trap with
+        // a clear message instead; the check is one predictable branch.
+        if (queue_id >= n_queues) multi_queue_detail::bucket_overflow_trap(queue_id, n_queues, n_threads_in_task);
 
         queues[queue_id].add_task(my_task);
 

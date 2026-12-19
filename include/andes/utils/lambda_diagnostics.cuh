@@ -132,6 +132,37 @@ using safe_invoke_result_t = typename safe_invoke_result<F, Ctx, Args...>::type;
 // Use `assert_callable<F, Ctx, Args...>::ok` from inside a holder
 // computation to force instantiation and fire the static_assert.
 
+// ─── ctx.subtask(F{}, args...) check ─────────────────────────────────
+// One readable error when a recurse spawns a functor with the wrong arguments
+// (e.g. ctx.subtask(Other{}, a, b, c) where Other takes (ctx, a, b)). Keyed on
+// F and the argument types only, so the recurse path and the serial-fold path
+// report it once. subtask() compiles its body only when this is true, so no
+// cascade of template errors follows the message.
+template<typename F, bool Callable, typename... Args>
+struct subtask_signature_check {
+    static_assert(Callable,
+        "\n\n"
+        "================================================================================\n"
+        "ERROR: incorrect arguments for the functor in ctx.subtask(F{}, args...)\n"
+        "--------------------------------------------------------------------------------\n"
+        "The spawned functor is called as  F{}(ctx, args...)  but its operator() does not\n"
+        "accept these arguments.\n"
+        "\n"
+        "Check that:\n"
+        "  - you spawn the functor you meant (e.g. CountPathsFFT{}, not CountPaths{})\n"
+        "  - the number and types of args match its operator()(Ctx&, ...) parameters\n"
+        "  - each arg has the parameter's exact type (cast literals: (uint32_t)v)\n"
+        "\n"
+        "Your ctx.subtask call: the 'detected during ... at line N of <your file>' note\n"
+        "under this error (F and the argument types are listed there too).\n"
+        "================================================================================\n");
+    static constexpr bool ok = Callable;
+};
+
+template<typename F, typename Ctx, typename... Args>
+inline constexpr bool subtask_callable_v =
+    subtask_signature_check<F, is_invocable_with_ctx_v<F, Ctx, Args&...>, std::decay_t<Args>...>::ok;
+
 template<typename F, typename Ctx, typename... Args>
 struct assert_callable {
     static_assert(is_invocable_with_ctx_v<F, Ctx, Args...>,

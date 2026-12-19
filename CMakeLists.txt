@@ -94,6 +94,22 @@ CPMAddPackage (
   GIT_TAG d924b84eba1f0f0adf38b20b7b4829f6f65b6570  # argparse master (v3.2+2)
 )
 
+# gpustr (github.com/saltsystemslab/gpu_strings): GPU strings for gpu_error's
+# logging, andes_assert messages and andes/utils/device_string.cuh. Uses
+# GPUSTR_SOURCE_DIR, else a sibling ../gpu_strings checkout, else fetches it.
+set(GPUSTR_SOURCE_DIR "" CACHE PATH "Local gpu_strings checkout (empty: sibling ../gpu_strings, else fetch)")
+if(NOT TARGET gpustr)
+  if(NOT GPUSTR_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../gpu_strings/include/gpustr/gpustr.hpp")
+    set(GPUSTR_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../gpu_strings")
+  endif()
+  if(GPUSTR_SOURCE_DIR)
+    message(STATUS "gpustr: local checkout ${GPUSTR_SOURCE_DIR}")
+    add_subdirectory("${GPUSTR_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_deps/gpustr-build")
+  else()
+    CPMAddPackage(NAME gpustr GIT_REPOSITORY git@github.com:saltsystemslab/gpu_strings.git GIT_TAG main)
+  endif()
+endif()
+
 add_subdirectory(gpu_error)
 
 #macro for configuring executable
@@ -103,6 +119,7 @@ include(cmake/ConfigureExecutable.cmake)
 set(ANN_TESTS_BINARY_DIR "${CMAKE_BINARY_DIR}/tests")
 
 target_link_libraries(andes INTERFACE gpu_error)
+target_link_libraries(andes INTERFACE gpustr)
 target_link_libraries(andes INTERFACE gallatin)
 target_link_libraries(andes INTERFACE argparse)
 target_link_libraries(andes INTERFACE cudadevrt)
@@ -348,6 +365,14 @@ if(ANDES_INSTALL)
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/gpu_error/include/
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  # gpustr headers (local checkout, or CPM's gpustr_SOURCE_DIR when fetched)
+  set(_gpustr_dir "${GPUSTR_SOURCE_DIR}")
+  if(NOT _gpustr_dir)
+    set(_gpustr_dir "${gpustr_SOURCE_DIR}")
+  endif()
+  if(_gpustr_dir AND EXISTS "${_gpustr_dir}/include/gpustr")
+    install(DIRECTORY ${_gpustr_dir}/include/gpustr DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  endif()
   if(gallatin_SOURCE_DIR AND EXISTS "${gallatin_SOURCE_DIR}/include")
     install(DIRECTORY ${gallatin_SOURCE_DIR}/include/
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

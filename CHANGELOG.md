@@ -8,6 +8,9 @@ are not yet tagged in git, so the version headings below are not links.
 ## [Unreleased]
 
 ### Added
+- `reduce_by_key` correctness tests (`ReduceByKeyTests` in `scan_sort_tests`):
+  few / many keys, the 0xFFFFFFFF key, filter before the reduction; plus
+  `ScanTests.AfterGroupU32` / `SortTests.AfterGroupU32`.
 - Growable frontier buffers: the capacity functor's value is now a sizing hint;
   a round can grow its buffer by up to `ANDES_FRONTIER_GROWTH_FACTOR` (4) x the
   previous round, from a controller-stocked pool (no allocator calls in the
@@ -80,6 +83,12 @@ are not yet tagged in git, so the version headings below are not links.
 - Compile-contract tests (`ctest -L compile_fail`).
 
 ### Changed
+- `.scan()`, `.sort()` (produce kernels) and `.reduce_by_key()` run every
+  producer of a thread's items before staging them (shared tile, key/value
+  buffers, hash inserts). A store between producers pinned the next user load
+  behind it (a generic pointer may alias it), serializing the loads: radix tree
+  100M 12.6 -> 12.2 ms, reduce_by_key 64M/1K keys -23%, filtered sort -6%
+  (d4067).
 - **Breaking:** the public `FrontierContext` fields `frontier_width`,
   `next_buffer`, `next_count` and `next_capacity` are replaced by the accessor
   methods above (`next_count()` now returns the count, not a pointer).
@@ -107,6 +116,11 @@ are not yet tagged in git, so the version headings below are not links.
   published.
 
 ### Fixed
+- `.scan()` / `.sort()` / `.reduce_by_key()` after another group of the same
+  flow failed to compile (missing intermediate-result specializations).
+- `ConcurrentVector<void>` (named by the flow type tracer for a not-yet-deduced
+  aggregate element) no longer fails to instantiate: member signatures use a
+  placeholder element type for `void`.
 - `.recurse().saturate()` into a reduce with a legacy accumulator reducer
   (atomic `operator()(ctx, value)`, no static `combine`): the inline fold drove
   a local reducer instance, i.e. atomics on local memory, and returned wrong

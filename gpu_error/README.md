@@ -6,15 +6,26 @@ This is a little helper library to assist with building/debugging GPU applicatio
 
 ## String Implementation
 
-custring is a lightweight-ish implementation of a string using the Gallatin allocator to perform dynamic memory management.
+Log strings are built on [gpustr](https://github.com/saltsystemslab/gpu_strings), the
+generic GPU string library (header-only). A `custring` is a gpustr heap string on the
+log's Gallatin allocator. It's a trivially copyable handle: copies share the
+characters, and `release_string()` frees them once. The log does this for its own
+entries.
 
-custrings can be defined per-object, but the fastest way to instantiate a string is with the `make_string` variadic template. This accepts any number of arguments where each argument is of type `const char *`, `char *`, `custring`, `uint64_t`, `double`, `int64_t`, or any type that can be safely typecast to the above. Arguments are passed in order to construct a string. For example, to produce the string:
+The fastest way to build one is the `make_string` variadic template. It accepts any
+number of arguments of any type gpustr formats: `const char *`, string literals,
+`gpustr::str_view`, `custring` (or anything with a `.view()`), `char`, `bool`, every
+integer type, enums, `float`/`double`, and pointers (printed as hex). Arguments are
+written in order. For example, to produce the string:
 
 `"Thread 0 reads value 12.5322 from address 15\n"`
 
 you call:
 
 `custring str = make_string("Thread ", tid, " reads value ", arr[address], " from address ", address, "\n");`
+
+Each string is allocated once, at its exact formatted size. For text that never
+leaves a thread, use `gpustr::fixed_string` directly; it doesn't touch an allocator.
 
 This variadic functionality is extended to all logging functions! The size, # of arguments, and argument types are determined at compile time, allowing for fast string construction during runtime.
 

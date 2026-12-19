@@ -86,6 +86,18 @@ TEST_F(FlowChainTest, FusionStartsWithFalse) {
     EXPECT_EQ(test_fusion_starts_with_false(), 1);
 }
 
+TEST_F(FlowChainTest, FusionNoFuseIsolates) {
+    EXPECT_EQ(test_fusion_no_fuse_isolates(), 1);
+}
+
+TEST_F(FlowChainTest, FusionNoFuseNotTerminator) {
+    EXPECT_EQ(test_fusion_no_fuse_not_terminator(), 1);
+}
+
+TEST_F(FlowChainTest, FusionNoFuseIdempotent) {
+    EXPECT_EQ(test_fusion_no_fuse_idempotent(), 1);
+}
+
 TEST_F(FlowChainTest, FusionAlternating) {
     EXPECT_EQ(test_fusion_alternating(), 1);
 }

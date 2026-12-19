@@ -22,6 +22,7 @@
 #include <andes/utils/warp.cuh>
 #include <andes/utils/owned_span.cuh>
 #include <andes/utils/coro.cuh>
+#include <andes/utils/device_string.cuh>   // andes::string / fixed_string / str_view (gpustr)
 
 // Operations
 #include <andes/operations/reducer_wrapper.cuh>

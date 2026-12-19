@@ -444,6 +444,7 @@
 #include <andes/operations/reduce.cuh>
 #include <andes/operations/reducer_wrapper.cuh>
 #include <andes/core/holder_chain.cuh>
+#include <andes/core/group_stash.cuh>
 
 // Ablation switch (see core/task_base.cuh): ANDES_FUSION=0 makes every operator
 // non-fusable, so each holder becomes its own single-holder group / task.
@@ -527,6 +528,7 @@ enum class operator_type {
   WRAP_IN,                       ///< Enter a monadic chain: wraps each value via M::pure()
   SCAN,                          ///< Prefix scan: downstream receives (exclusive_prefix, value)
   SORT,                          ///< Stable key sort: downstream receives (sorted_position, key)
+  SORT_CMP,                      ///< Stable comparison sort: downstream receives (sorted_position, element...)
   REDUCE_BY_KEY                  ///< Hash reduce by key: downstream receives (key, reduced_value) per distinct key
 };
 
@@ -599,6 +601,7 @@ __host__ __device__ inline const char* operator_type_to_string(operator_type op)
         case operator_type::WRAP_IN: return "WRAP_IN";
         case operator_type::SCAN: return "SCAN";
         case operator_type::SORT: return "SORT";
+        case operator_type::SORT_CMP: return "SORT_CMP";
         case operator_type::REDUCE_BY_KEY: return "REDUCE_BY_KEY";
         default: return "UNKNOWN";
     }
@@ -1211,10 +1214,124 @@ struct FlowContext {
 };
 
 
+namespace detail {
+// .no_fuse() wraps the operation's functor in no_fuse_fn<F>: a transparent
+// forwarder (same callability, same results) whose *type* marks the operation
+// as isolated from fusion. Marking through the functor type rather than a new
+// lambda_holder parameter keeps every lambda_holder specialization matching and
+// survives the other modifiers (.block<N>() etc.), which carry the functor type.
+template <typename F>
+struct no_fuse_fn {
+    F f;
+    template <typename... A>
+    __host__ __device__ auto operator()(A&&... a) const -> decltype(f(static_cast<A&&>(a)...)) {
+        return f(static_cast<A&&>(a)...);
+    }
+};
+template <typename T> struct is_no_fuse_fn : std::false_type {};
+template <typename F> struct is_no_fuse_fn<no_fuse_fn<F>> : std::true_type {};
+
+// Holder trait: true for an operation marked .no_fuse(). Holders without the
+// member (function_holder, frontier/wave holders, ...) are never isolated.
+template <typename H, typename = void> struct holder_no_fuse : std::false_type {};
+template <typename H> struct holder_no_fuse<H, std::void_t<decltype(H::no_fuse)>> : std::bool_constant<H::no_fuse> {};
+} // namespace detail
+
+// ---- .partition_by<I>() / .partition_by<T>() --------------------------------
+// One task per element of a flow argument: for_each(size of that argument) then
+// a transform that replaces the argument with its element for this task. Every
+// other argument is carried through unchanged.
+namespace detail {
+// Pick the argument by position...
+template <size_t I>
+struct partition_by_index {
+    template <typename... A>
+    static constexpr size_t index() {
+        static_assert(I < sizeof...(A), "partition_by<I>(): I is past the last flow argument");
+        return I;
+    }
+};
+// ...or by type (exactly one argument may have that type, after decay).
+template <typename T>
+struct partition_by_type {
+    template <typename... A>
+    static constexpr size_t index() {
+        constexpr bool m[] = {std::is_same_v<std::decay_t<A>, std::decay_t<T>>..., false};
+        size_t n = 0, at = 0;
+        for (size_t k = 0; k < sizeof...(A); ++k) if (m[k]) { ++n; at = k; }
+        if (n != 1) return (size_t)-1;
+        return at;
+    }
+};
+template <size_t I, typename... A>
+using partition_arg_t = pack_element_t<I, std::decay_t<A>...>;
+template <typename C>
+using partition_elem_t = std::decay_t<decltype(std::declval<const C&>()[(uint64_t)0])>;
+
+template <size_t K, typename A0, typename... A>
+__host__ __device__ __forceinline__ const auto& partition_get(const A0& a0, const A&... a) {
+    if constexpr (K == 0) return a0;
+    else return partition_get<K - 1>(a...);
+}
+
+template <size_t I, typename Seq, typename... A> struct partition_out;
+template <size_t I, size_t... K, typename... A>
+struct partition_out<I, std::index_sequence<K...>, A...> {
+    using type = CudaTuple<std::conditional_t<K == I, partition_elem_t<partition_arg_t<I, A...>>,
+                                              partition_arg_t<K, A...>>...>;
+};
+
+template <typename Sel, typename... A>
+constexpr size_t partition_index() {
+    constexpr size_t I = Sel::template index<A...>();
+    static_assert(I != (size_t)-1,
+                  "partition_by<T>(): exactly one flow argument must have type T; "
+                  "none or several do (e.g. two List<int64_t, 1>). "
+                  "Use partition_by<I>() to pick by position");
+    return I == (size_t)-1 ? 0 : I;   // 0 after the assert: no follow-on errors
+}
+
+// for_each step: how many elements the chosen argument has.
+template <typename Sel>
+struct partition_size_fn {
+    template <typename Ctx, typename... A>
+    __device__ DIMS<1> operator()(Ctx&, const A&... a) const {
+        constexpr size_t I = partition_index<Sel, A...>();
+        return DIMS<1>((uint64_t)partition_get<I>(a...).size());
+    }
+};
+
+// transform step: swap the chosen argument for element ctx.get_task_id().
+template <typename Sel>
+struct partition_pick_fn {
+    template <typename Ctx, typename... A>
+    __device__ auto operator()(Ctx& ctx, const A&... a) const
+        -> typename partition_out<partition_index<Sel, A...>(), std::index_sequence_for<A...>, A...>::type {
+        return pick(ctx.get_task_id(), std::index_sequence_for<A...>{}, a...);
+    }
+    template <size_t... K, typename... A>
+    __device__ static auto pick(uint64_t tid, std::index_sequence<K...>, const A&... a)
+        -> typename partition_out<partition_index<Sel, A...>(), std::index_sequence<K...>, A...>::type {
+        constexpr size_t I = partition_index<Sel, A...>();
+        using Out = typename partition_out<I, std::index_sequence<K...>, A...>::type;
+        return Out(pick_one<K == I>(tid, partition_get<K>(a...))...);
+    }
+    template <bool Take, typename C>
+    __device__ static auto pick_one(uint64_t tid, const C& c) {
+        if constexpr (Take) return partition_elem_t<C>(c[tid]);
+        else return c;
+    }
+};
+}  // namespace detail
+
 // Constexpr helpers for fusion checks
 template<typename H1, typename H2>
 constexpr bool can_fuse() {
+    // .no_fuse() is a fusion barrier on either side: the marked op stays fusable
+    // (so the scheduler treats its group like any transform/filter group, exactly
+    // as a block-size boundary does) but never joins its neighbours.
     return H1::fusable && H2::fusable &&
+           !detail::holder_no_fuse<H1>::value && !detail::holder_no_fuse<H2>::value &&
            H1::block_size == H2::block_size;
 }
 
@@ -1229,9 +1346,12 @@ struct CanFuse {
     static constexpr bool value = can_fuse<H1, H2>();
 };
 
+// Used only by the fusion grouping, to decide whether a non-fusable H2 may be
+// absorbed into H1's group as its terminator: block sizes must match, and H2
+// must not be marked .no_fuse() (an isolated op always gets its own task).
 template<typename H1, typename H2>
 struct SizesMatch {
-    static constexpr bool value = sizes_match<H1, H2>();
+    static constexpr bool value = sizes_match<H1, H2>() && !detail::holder_no_fuse<H2>::value;
 };
 
 // Builder that holds the operation and allows setting block
@@ -1270,6 +1390,47 @@ __host__ __device__ auto op(F func) {
 /// Tag payload of a SORT holder (the operator has no user functor).
 struct sort_spec {};
 
+/// Payload of a SORT_CMP holder: the user's comparator.
+template<typename Cmp>
+struct sort_cmp_spec {
+    Cmp cmp;
+};
+
+namespace detail {
+/// .top_k(k): the filter after the sort that keeps sorted positions [0, k).
+struct top_k_keep {
+    uint64_t k;
+    template<typename Ctx, typename... Rest>
+    __device__ bool operator()(Ctx&, uint64_t pos, Rest...) const { return pos < k; }
+};
+/// .top_k(k): drops the sorted position; the stages after see the items as they were
+/// (ctx.get_task_id() there is still the rank).
+struct top_k_items {
+    template<typename Ctx, typename... Rest>
+    __device__ auto operator()(Ctx&, uint64_t, Rest... r) const -> CudaTuple<Rest...> { return CudaTuple<Rest...>(r...); }
+};
+
+__host__ __device__ constexpr bool is_group_primitive_op(operator_type op) {
+    return op == operator_type::SCAN || op == operator_type::SORT || op == operator_type::SORT_CMP ||
+           op == operator_type::REDUCE_BY_KEY;
+}
+/// A whole-group primitive whose group is still open: only transforms / filters after it.
+template<typename... Hs>
+__host__ __device__ constexpr bool has_open_group_primitive() {
+    if constexpr (sizeof...(Hs) == 0) {
+        return false;
+    } else {
+        constexpr operator_type ops[] = {Hs::operation...};
+        bool open = false;
+        for (operator_type op : ops) {
+            if (is_group_primitive_op(op)) open = true;
+            else if (op != operator_type::TRANSFORM && op != operator_type::FILTER) open = false;
+        }
+        return open;
+    }
+}
+}  // namespace detail
+
 // Lambda holder that defers function pointer creation until argument types are known
 // Lambda holder that stores lambda instance for device compatibility
 //
@@ -1277,9 +1438,16 @@ struct sort_spec {};
 // this holder's block_size to match the most recent preceding tunable holder
 // (its "lead"). Used via `.tune_fusion()` on the flow to keep adjacent fusable
 // ops sharing a block size — preserving fusion across the sweep.
+
 template<typename LambdaType, const operator_type op, const bool can_fuse, size_t MetadataSlot = (size_t)-1, uint32_t BlockSize = 1, uint32_t MinBlock = 0, uint32_t MaxBlock = 0, bool TiedToPrev = false, uint32_t Saturate = 0, uint32_t MinSaturate = 0, uint32_t MaxSaturate = 0>
 struct lambda_holder {
     static constexpr operator_type operation = op;
+    /// Marked .no_fuse(): runs as its own task. It stays `fusable` (a transform /
+    /// filter group like any other); can_fuse() refuses to join it with a neighbour
+    /// and SizesMatch refuses to take it as a group's terminator. (Making it
+    /// non-fusable sent a transform down paths meant for reduce / for_each-style
+    /// operators and gave intermittently wrong results.)
+    static constexpr bool no_fuse = detail::is_no_fuse_fn<LambdaType>::value;
     static constexpr bool fusable = can_fuse && (ANDES_FUSION != 0);
     static constexpr size_t metadata_slot = MetadataSlot;
     static constexpr uint32_t block_size = BlockSize;
@@ -2203,6 +2371,22 @@ public:
     
     // Accessor for executor
     __host__ __device__ ExecutorType* get_executor() const { return executor; }
+
+    /// True while a .scan() / .sort() / .top_k() / .sort_comparator() / .reduce_by_key()
+    /// group is open (only transforms / filters after it so far). Any other op then
+    /// first closes the group: finalize just appends .close(); every other op splits
+    /// the group with split_group() so it still runs once per output element.
+    static constexpr bool open_group = detail::has_open_group_primitive<Holders...>();
+
+    /// Close the open group and fan out again over its output elements: the stages
+    /// after it see the same (element...) stream, in output order (see group_stash.cuh).
+    __host__ __device__ auto split_group() {
+        return this->transform(detail::stash_put{})
+            .close()
+            .for_each(detail::stash_spawn{})
+            .filter(detail::stash_live{})
+            .transform(detail::stash_get{});
+    }
     
     // Executor is required
     __host__ __device__ explicit flow(ExecutorType* exec) : executor(exec) {}
@@ -2449,6 +2633,7 @@ public:
      */
     template<typename F>
     __host__ __device__ auto reduce(F func) {
+        if constexpr (open_group) { return split_group().reduce(func); } else {
         // Auto-wrap a bare reducer struct (one with static identity / combine /
         // commit methods) in ReducerWrapper<> so users don't need to type the
         // wrapper at the call site. LambdaReducer (returned by make_reducer /
@@ -2507,6 +2692,7 @@ public:
             }
         }
     }
+    }
 
     /**
      * @brief Exclusive prefix scan over the logical tasks of the enclosing for_each.
@@ -2528,6 +2714,11 @@ public:
      */
     template<typename F>
     __host__ __device__ auto scan(F func) {
+        if constexpr (open_group) return split_group().scan(func);
+        else return scan_impl_(func);
+    }
+    template<typename F>
+    __host__ __device__ auto scan_impl_(F func) {
         if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
             auto wrapped = ReducerWrapper<F>{};
             auto holder = lambda_holder<decltype(wrapped), operator_type::SCAN, true>(wrapped);
@@ -2573,6 +2764,11 @@ public:
      */
     template<typename F>
     __host__ __device__ auto reduce_by_key(F func) {
+        if constexpr (open_group) return split_group().reduce_by_key(func);
+        else return reduce_by_key_impl_(func);
+    }
+    template<typename F>
+    __host__ __device__ auto reduce_by_key_impl_(F func) {
         if constexpr (!is_reducer_wrapper_v<F> && reducer_has_fast_path_v<F>) {
             auto wrapped = ReducerWrapper<F>{};
             auto holder = lambda_holder<decltype(wrapped), operator_type::REDUCE_BY_KEY, true>(wrapped);
@@ -2599,8 +2795,9 @@ public:
     /**
      * @brief Stable ascending sort of the logical tasks of the enclosing for_each by key.
      *
-     * The ops before `.sort()` produce one 32-bit key per task (unsigned int, int or
-     * float), or a `(key, value)` pair with a 4-byte trivially copyable value; the ops
+     * The ops before `.sort()` produce one key per task -- 32-bit (unsigned int, int,
+     * float) or 64-bit (uint64_t, int64_t, double; 8 radix passes instead of 4) -- or a
+     * `(key, value)` pair with a 4-byte trivially copyable value; the ops
      * after it run once per surviving key with `(sorted_position, key)` or
      * `(sorted_position, key, value)`, and `ctx.get_task_id()` there is the sorted
      * position. Equal keys keep logical-task order; filtered-out tasks are dropped. LSD radix sort (8-bit digits,
@@ -2616,6 +2813,82 @@ public:
      * ```
      */
     __host__ __device__ auto sort() {
+        if constexpr (open_group) return split_group().sort();
+        else return sort_impl_();
+    }
+
+    /**
+     * @brief Sort by a key function: `.sort(key_fn)` is `.transform(key_fn).sort()`.
+     *
+     * key_fn(ctx, args...) returns a key or `wrap(key, value)` exactly as the stage
+     * before a plain `.sort()` would, so it runs fused into the sort's produce pass
+     * at no extra cost. Use andes::desc(k) for descending order and andes::by(a, b)
+     * for a two-key (lexicographic) order:
+     *
+     * ```cpp
+     *   .sort([] __device__ (auto&, uint32_t id, uint32_t count) { return wrap(desc(count), id); })
+     *   .transform([=] __device__ (auto&, uint64_t pos, uint32_t count, uint32_t id) { ... })
+     * ```
+     */
+    template<typename F>
+    __host__ __device__ auto sort(F key_fn) {
+        return this->transform(key_fn).sort();
+    }
+
+    /**
+     * @brief The k first items in an order given by a comparator (k chosen at run time).
+     *
+     * `.top_k(k, less)`: `less(a, b)` -> bool compares two items (a strict weak order;
+     * "a comes first"). The items reach the stages after it unchanged, for the k first
+     * in that order, and `ctx.get_task_id()` there is the rank in [0, min(k, n)).
+     * A one-value item is passed to `less` as itself; a several-value item as a
+     * CudaTuple (`auto [id, count] = a;`). Ties keep logical-task order.
+     *
+     * ```cpp
+     *   .reduce_by_key(sum_reducer<uint32_t>())                       // (id, count)
+     *   .top_k(3, [] __device__ (auto a, auto b) { return a.template get<1>() > b.template get<1>(); })
+     *   .transform([=] __device__ (auto& ctx, uint32_t id, uint32_t count) { top[ctx.get_task_id()] = id; return wrap(); })
+     * ```
+     *
+     * `.top_k(k)` (no comparator) orders by a radix key like `.sort()`: the item is
+     * `key` or `(key, value)`, smallest first (andes::desc(k) for largest), and is
+     * handed on unchanged in the same way. Faster than a comparator when a key exists.
+     */
+    template<typename Cmp>
+    __host__ __device__ auto top_k(uint64_t k, Cmp less) {
+        return this->sort_comparator(less).filter(detail::top_k_keep{k}).transform(detail::top_k_items{});
+    }
+    __host__ __device__ auto top_k(uint64_t k) {
+        return this->sort().filter(detail::top_k_keep{k}).transform(detail::top_k_items{});
+    }
+
+    /**
+     * @brief Stable sort with a comparator: `less(a, b)` -> bool.
+     *
+     * For orders a radix key cannot express. The stage before it produces the
+     * element (one value, or several via wrap(...)); `less` receives two elements
+     * (the value itself, or a CudaTuple of the values: a.template get<0>() ...),
+     * and must be a strict weak order. The stages after it run once per element
+     * with (sorted_position, element values...). Equal elements keep logical-task
+     * order. A merge sort (block sort + merge passes), several times slower than
+     * `.sort()` / `.sort(key_fn)`: prefer a key (andes::desc / andes::by) when one exists.
+     */
+    template<typename Cmp>
+    __host__ __device__ auto sort_comparator(Cmp less) {
+        if constexpr (open_group) {
+            return split_group().sort_comparator(less);
+        } else {
+            auto holder = lambda_holder<sort_cmp_spec<Cmp>, operator_type::SORT_CMP, true>(sort_cmp_spec<Cmp>{less});
+            if constexpr (sizeof...(Holders) == 0) {
+                return flow<ExecutorType, decltype(holder)>(executor, holder);
+            } else {
+                auto new_holders = tuple_cat(holders, ::andes::make_tuple(holder));
+                return flow<ExecutorType, Holders..., decltype(holder)>(executor, new_holders);
+            }
+        }
+    }
+
+    __host__ __device__ auto sort_impl_() {
         auto holder = lambda_holder<sort_spec, operator_type::SORT, true>(sort_spec{});
         if constexpr (sizeof...(Holders) == 0) {
             return flow<ExecutorType, decltype(holder)>(executor, holder);
@@ -2722,6 +2995,11 @@ public:
      */
     template<typename F>
     __host__ __device__ auto for_each(F func) {
+        if constexpr (open_group) return split_group().for_each(func);
+        else return for_each_impl_(func);
+    }
+    template<typename F>
+    __host__ __device__ auto for_each_impl_(F func) {
         ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "for_each");
         auto holder = for_each_holder<F>(func);
         if constexpr (sizeof...(Holders) == 0) {
@@ -2735,6 +3013,11 @@ public:
     // for_each with for_each_builder (supports .may_be_empty(), .may_smem_alloc())
     template<typename F, bool MayBeEmpty, bool MaySmemAlloc>
     __host__ __device__ auto for_each(for_each_builder<F, MayBeEmpty, MaySmemAlloc> builder) {
+        if constexpr (open_group) return split_group().for_each(builder);
+        else return for_each_impl_(builder);
+    }
+    template<typename F, bool MayBeEmpty, bool MaySmemAlloc>
+    __host__ __device__ auto for_each_impl_(for_each_builder<F, MayBeEmpty, MaySmemAlloc> builder) {
         ANDES_DIAGNOSE_FUNCTOR_AT_CALL_SITE(F, "for_each");
         auto holder = for_each_holder<F, (size_t)-1, 1, MayBeEmpty, MaySmemAlloc>(builder.func);
         if constexpr (sizeof...(Holders) == 0) {
@@ -3160,6 +3443,45 @@ public:
         return modify_last_holder_tied();
     }
 
+    /// Keep the preceding .transform() / .filter() out of fusion: it runs as its
+    /// own task instead of being merged into one kernel with its neighbours —
+    /// it fuses neither with the op after it nor into the group before it.
+    /// Nothing else changes (block size, autotune and tie settings are kept).
+    ///
+    ///   flow(rt).transform(A{}).transform(B{}).no_fuse().transform(C{})
+    ///   // tasks: [A] [B] [C]   (without .no_fuse(): one fused task [A B C])
+    __host__ __device__ auto no_fuse() {
+        static_assert(sizeof...(Holders) > 0, "Cannot no_fuse on empty flow");
+        return modify_last_holder_no_fuse();
+    }
+
+    /// One task per element of a flow argument; the argument becomes that
+    /// element, every other argument is carried along. The argument needs
+    /// `.size()` and `operator[]` (aoc/andes lists, device spans, fixed arrays...).
+    ///
+    ///   // submit(ranges, items): (List<Range>, List<Item>)
+    ///   flow(rt).partition_by<Ranges>()   // tasks: (Range, List<Item>)
+    ///           .partition_by<Items>()    // tasks: (Range, Item): every pair
+    ///           .filter(Contains{}).reduce(sum)
+    ///
+    /// partition_by<T>() picks the one argument of type T; partition_by<I>()
+    /// picks argument I. Same as .for_each(size).transform(element): one
+    /// fan-out, and the element pick fuses with the ops after it. An empty
+    /// argument spawns nothing (the for_each is .may_be_empty()).
+    template <size_t I>
+    __host__ __device__ auto partition_by() {
+        return partition_by_impl<detail::partition_by_index<I>>();
+    }
+    template <typename T>
+    __host__ __device__ auto partition_by() {
+        return partition_by_impl<detail::partition_by_type<T>>();
+    }
+    template <typename Sel>
+    __host__ __device__ auto partition_by_impl() {
+        return for_each(for_each_builder(detail::partition_size_fn<Sel>{}).may_be_empty())
+            .transform(detail::partition_pick_fn<Sel>{});
+    }
+
     /// Recurse coarsening SATURATION width for automatic coarsening (Lever B).
     /// Fully automatic: once the live recurse frontier (# concurrent recursive
     /// tasks this round) reaches `W`, ctx.subtask folds each child's subtree
@@ -3355,6 +3677,50 @@ private:
                 return lambda_holder<decltype(holder.lambda), H::operation, H::fusable, H::metadata_slot, resolved, Min, Max>(holder.lambda);
             } else {
                 return holder;
+            }
+        } else {
+            return holder;
+        }
+    }
+
+    // Helper to mark the last holder as .no_fuse() (wraps its functor).
+    __host__ __device__ auto modify_last_holder_no_fuse() {
+        return modify_last_impl_no_fuse(std::index_sequence_for<Holders...>{});
+    }
+
+    template<size_t... Is>
+    __host__ __device__ auto modify_last_impl_no_fuse(std::index_sequence<Is...>) {
+        constexpr size_t last_idx = sizeof...(Holders) - 1;
+        return flow<ExecutorType, decltype(modify_holder_no_fuse<Is, last_idx>(holders.template get<Is>()))...>(
+            executor, modify_holder_no_fuse<Is, last_idx>(holders.template get<Is>())...
+        );
+    }
+
+    template<size_t Idx, size_t LastIdx, typename H>
+    __host__ __device__ auto modify_holder_no_fuse(H holder) {
+        if constexpr (Idx == LastIdx) {
+            constexpr bool is_transform_or_filter =
+                H::operation == operator_type::TRANSFORM || H::operation == operator_type::FILTER;
+            static_assert(is_transform_or_filter,
+                "\n\n================================================================================\n"
+                "ERROR: .no_fuse() applies to the .transform() or .filter() right before it.\n"
+                "--------------------------------------------------------------------------------\n"
+                "Other operators either never fuse (for_each, reduce, close, subflow, ...) or are\n"
+                "whole-group primitives (scan, sort, reduce_by_key).\n"
+                "================================================================================\n");
+            if constexpr (!is_transform_or_filter) {
+                return holder;
+            } else if constexpr (!requires { holder.lambda; }) {
+                static_assert(requires { holder.lambda; },
+                    ".no_fuse() needs a functor or lambda .transform()/.filter(), not a function-pointer one");
+                return holder;
+            } else if constexpr (H::no_fuse) {
+                return holder;   // already marked
+            } else {
+                using F = std::decay_t<decltype(holder.lambda)>;
+                return lambda_holder<detail::no_fuse_fn<F>, H::operation, H::fusable,
+                    H::metadata_slot, H::block_size, H::min_block, H::max_block, H::is_tied,
+                    H::saturate, H::min_saturate, H::max_saturate>(detail::no_fuse_fn<F>{holder.lambda});
             }
         } else {
             return holder;
@@ -3565,6 +3931,11 @@ public:
     // default flow_smem_unset preserves the executor's runtime smem_bytes.
     template<uint32_t Smem = flow_smem_unset>
     auto finalize() {
+        if constexpr (open_group) return this->close().template finalize<Smem>();   // auto-close the open group
+        else return finalize_impl_<Smem>();
+    }
+    template<uint32_t Smem = flow_smem_unset>
+    auto finalize_impl_() {
         static_assert(sizeof...(Holders) > 0,
             "\n\n"
             "================================================================================\n"
@@ -3579,6 +3950,11 @@ public:
     // Finalize flow with automatic future completion
     template<uint32_t Smem = flow_smem_unset>
     auto finalize_with_result() {
+        if constexpr (open_group) return this->close().template finalize_with_result<Smem>();
+        else return finalize_with_result_impl_<Smem>();
+    }
+    template<uint32_t Smem = flow_smem_unset>
+    auto finalize_with_result_impl_() {
         static_assert(sizeof...(Holders) > 0,
             "\n\n"
             "================================================================================\n"

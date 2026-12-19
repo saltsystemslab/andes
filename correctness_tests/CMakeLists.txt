@@ -216,12 +216,13 @@ ConfigureTestExecutable(deterministic_reduce_tests
     ${WRAPPER_DIR}/deterministic_reduce_wrapper.cu
     ${GALLATIN_SRC})
 
-# Recurse->reduce coarsening lever (.saturate<W>(), "Lever B"): result must be
+# Recurse coarsening lever (.saturate<W>(), "Lever B", reduce and close folds): result must be
 # invariant to the coarsening width.
 ConfigureTestExecutable(saturate_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/saturate_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/saturate_wrapper.cu
+    ${WRAPPER_DIR}/saturate_deep_wrapper.cu
     ${GALLATIN_SRC})
 
 # Runtime equivalence of automatic fusion (long fused chain vs. a fusion-broken
@@ -290,6 +291,7 @@ ConfigureTestExecutable(close_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/close_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/close_wrapper.cu
+    ${WRAPPER_DIR}/close_join_wrapper.cu
     ${GALLATIN_SRC})
 
 # andes::runtime: executor + allocator from one memory budget, flow(rt).
@@ -311,6 +313,23 @@ ConfigureTestExecutable(scan_sort_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/scan_sort_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/scan_sort_wrapper.cu
+    ${GALLATIN_SRC})
+
+# .sort(key_fn) / andes::desc / andes::by, .top_k(k), .sort_comparator(less), and
+# chained whole-group primitives (a primitive after a primitive, auto-close).
+ConfigureTestExecutable(sort_ext_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/sort_ext_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/sort_ext_wrapper.cu
+    ${GALLATIN_SRC})
+
+# .sort() at scale (2^31 keys, plus the BIG 64-bit-count kernels forced at smaller n).
+# Needs ~45 GB of GPU memory at the default size; skips otherwise. Not in all_tests' default run.
+ConfigureTestExecutable(sort_scale_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/sort_scale_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/sort_scale_wrapper.cu
+    ${WRAPPER_DIR}/sort_scale_big_wrapper.cu
     ${GALLATIN_SRC})
 
 # Native .load() operator + load_object / load_buffer helpers, plus the
@@ -367,6 +386,21 @@ ConfigureTestExecutable(device_flow_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/device_flow_tests.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${WRAPPER_DIR}/device_flow_wrapper.cu
+    ${GALLATIN_SRC})
+
+# Frontier overflow (spill + append to the next round, no drops).
+# ANDES_FRONTIER_GROW_WARN=0 (compile-time, so its own binary).
+ConfigureTestExecutable(frontier_warn_off_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/frontier_warn_off_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/frontier_warn_off_wrapper.cu
+    ${GALLATIN_SRC})
+
+ConfigureTestExecutable(frontier_overflow_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/frontier_overflow_tests.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${WRAPPER_DIR}/frontier_overflow_wrapper.cu
+    ${WRAPPER_DIR}/frontier_tiny_wrapper.cu
     ${GALLATIN_SRC})
 
 ConfigureTestExecutable(frontier_tests
@@ -533,6 +567,8 @@ gtest_discover_tests(ctx_allocate_tests)
 gtest_discover_tests(with_timer_tests)
 gtest_discover_tests(device_flow_tests)
 gtest_discover_tests(frontier_tests)
+gtest_discover_tests(frontier_overflow_tests)
+gtest_discover_tests(frontier_warn_off_tests)
 gtest_discover_tests(flow_control_tests)
 gtest_discover_tests(dynamic_hash_table_tests)
 gtest_discover_tests(singleton_multi_tu_tests)
@@ -544,6 +580,7 @@ gtest_discover_tests(lambda_diagnostics_tests)
 gtest_discover_tests(lambda_coverage_tests)
 gtest_discover_tests(typed_kernel_chain_tests)
 gtest_discover_tests(scan_sort_tests)
+gtest_discover_tests(sort_ext_tests)
 
 add_dependencies(all_tests
     flow_chain_tests
@@ -576,6 +613,8 @@ add_dependencies(all_tests
     agg_tree_node_unit_tests
     typed_kernel_chain_tests
     scan_sort_tests
+    sort_ext_tests
+    sort_scale_tests
     close_tests
     runtime_tests
     load_tests
@@ -588,6 +627,8 @@ add_dependencies(all_tests
     with_timer_tests
     device_flow_tests
     frontier_tests
+    frontier_overflow_tests
+    frontier_warn_off_tests
     flow_control_tests
     dynamic_hash_table_tests
     singleton_multi_tu_tests

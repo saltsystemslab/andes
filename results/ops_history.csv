@@ -23,3 +23,27 @@ date,sha,op,n,ms,melems_per_s,baseline,pct_of_baseline,check
 2026-12-19,a205e202,frontier,4194303,0.5376,7802.29,,,ok
 2026-12-19,a205e202,wave,4194304,0.9298,288703.60,host launch loop,85.3,ok
 2026-12-19,a205e202,load,67108864,5.3273,12597.13,cudaMemcpy,89.6,ok
+2026-12-19,5d71b798,launch_overhead,1,0.0645,0.02,one kernel launch,19.9,ok
+2026-12-19,5d71b798,for_each,134217728,1.2485,107501.55,hand kernel,28.7,ok
+2026-12-19,5d71b798,transform,134217728,2.5631,52365.25,hand kernel,29.0,ok
+2026-12-19,5d71b798,filter,134217728,0.7887,170170.72,cub::DeviceReduce,90.9,ok
+2026-12-19,5d71b798,no_fuse,8388608,24.5022,342.36,fused flow,0.5,ok
+2026-12-19,5d71b798,reduce,134217728,0.7881,170301.13,cub::DeviceReduce,90.8,ok
+2026-12-19,5d71b798,deterministic_reduce,8388608,30.9751,270.82,cub::DeviceReduce,0.1,ok
+2026-12-19,5d71b798,aggregate,8388608,4.1565,2018.18,cub::DeviceSelect,1.0,ok
+2026-12-19,5d71b798,deterministic_aggregate,8388608,259.7853,32.29,cub::DeviceSelect,0.0,MISMATCH
+2026-12-19,5d71b798,aggregate_by_key,8388608,16.3615,512.70,,,ok
+2026-12-19,5d71b798,scan,134217728,0.8201,163652.81,cub::DeviceScan,90.9,ok
+2026-12-19,5d71b798,sort,134217728,7.3223,18329.90,cub::DeviceRadixSort,87.3,ok
+2026-12-19,5d71b798,sort_u64,134217728,13.7029,9794.82,cub::DeviceRadixSort,92.1,ok
+2026-12-19,5d71b798,sort_desc,134217728,7.3056,18372.02,cub::DeviceRadixSort,87.3,ok
+2026-12-19,5d71b798,sort_comparator,134217728,73.4613,1827.05,cub::DeviceMergeSort,33.6,ok
+2026-12-19,5d71b798,top_k_comparator,134217728,71.9858,1864.50,cub::DeviceRadixSort,8.9,ok
+2026-12-19,5d71b798,top_k,134217728,6.8159,19691.84,cub::DeviceRadixSort,93.6,ok
+2026-12-19,5d71b798,reduce_by_key,134217728,5.8465,22957.07,cub sort + ReduceByKey,121.8,ok
+2026-12-19,5d71b798,subflow,2048,0.3469,5.90,cub::DeviceReduce,3.7,ok
+2026-12-19,5d71b798,while_loop,2048,1.5423,1.33,hand kernel,1.1,MISMATCH
+2026-12-19,5d71b798,recurse,4194303,14.0211,299.14,,,ok
+2026-12-19,5d71b798,frontier,4194303,0.5396,7772.94,,,ok
+2026-12-19,5d71b798,wave,4194304,0.9285,289111.87,host launch loop,85.4,ok
+2026-12-19,5d71b798,load,67108864,5.3280,12595.42,cudaMemcpy,89.6,ok

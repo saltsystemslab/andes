@@ -1,0 +1,25 @@
+date,sha,op,n,ms,melems_per_s,baseline,pct_of_baseline,check
+2026-12-19,a205e202,launch_overhead,1,0.0627,0.02,one kernel launch,20.4,ok
+2026-12-19,a205e202,for_each,134217728,1.2500,107376.24,hand kernel,28.7,ok
+2026-12-19,a205e202,transform,134217728,2.5642,52343.54,hand kernel,29.0,ok
+2026-12-19,a205e202,filter,134217728,0.7880,170317.34,cub::DeviceReduce,91.0,ok
+2026-12-19,a205e202,no_fuse,8388608,24.5236,342.06,fused flow,0.5,ok
+2026-12-19,a205e202,reduce,134217728,0.7876,170419.85,cub::DeviceReduce,90.8,ok
+2026-12-19,a205e202,deterministic_reduce,8388608,30.9821,270.76,cub::DeviceReduce,0.1,ok
+2026-12-19,a205e202,aggregate,8388608,4.0735,2059.29,cub::DeviceSelect,1.1,ok
+2026-12-19,a205e202,deterministic_aggregate,8388608,259.8001,32.29,cub::DeviceSelect,0.0,MISMATCH
+2026-12-19,a205e202,aggregate_by_key,8388608,16.3441,513.25,,,ok
+2026-12-19,a205e202,scan,134217728,0.8254,162607.74,cub::DeviceScan,90.3,ok
+2026-12-19,a205e202,sort,134217728,7.3196,18336.81,cub::DeviceRadixSort,87.3,ok
+2026-12-19,a205e202,sort_u64,134217728,13.7020,9795.51,cub::DeviceRadixSort,92.1,ok
+2026-12-19,a205e202,sort_desc,134217728,7.3043,18375.27,cub::DeviceRadixSort,87.4,ok
+2026-12-19,a205e202,sort_comparator,134217728,73.4647,1826.97,cub::DeviceMergeSort,33.6,ok
+2026-12-19,a205e202,top_k_comparator,134217728,71.9878,1864.45,cub::DeviceRadixSort,8.9,ok
+2026-12-19,a205e202,top_k,134217728,6.8069,19718.01,cub::DeviceRadixSort,93.7,ok
+2026-12-19,a205e202,reduce_by_key,134217728,5.9016,22742.45,cub sort + ReduceByKey,120.7,ok
+2026-12-19,a205e202,subflow,2048,0.3310,6.19,cub::DeviceReduce,3.3,ok
+2026-12-19,a205e202,while_loop,2048,1.5343,1.33,hand kernel,1.0,MISMATCH
+2026-12-19,a205e202,recurse,4194303,13.9824,299.97,,,ok
+2026-12-19,a205e202,frontier,4194303,0.5376,7802.29,,,ok
+2026-12-19,a205e202,wave,4194304,0.9298,288703.60,host launch loop,85.3,ok
+2026-12-19,a205e202,load,67108864,5.3273,12597.13,cudaMemcpy,89.6,ok

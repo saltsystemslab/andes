@@ -59,66 +59,66 @@ history are in [`results/`](results/).
 <!--neu-ci:op_summary start-->
 | op | family | n | Melem/s | baseline | % of baseline | vs last run | check |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| deterministic_aggregate | reduction | 8M | 32 | cub::DeviceSelect | 0% | -0% | MISMATCH |
-| deterministic_reduce | reduction | 8M | 270 | cub::DeviceReduce | 0% | -0% | ok |
-| no_fuse | elementwise | 8M | 342 | fused flow | 0% | +0% | ok |
+| deterministic_aggregate | reduction | 8M | 32 | cub::DeviceSelect | 0% | +0% | MISMATCH |
+| deterministic_reduce | reduction | 8M | 271 | cub::DeviceReduce | 0% | +0% | ok |
+| no_fuse | elementwise | 8M | 342 | fused flow | 0% | -0% | ok |
+| aggregate | reduction | 8M | 1,963 | cub::DeviceSelect | 1% | -1% | ok |
 | while_loop | control | 2K | 1 | hand kernel | 1% | +0% | MISMATCH |
-| aggregate | reduction | 8M | 1,987 | cub::DeviceSelect | 1% | -3% | ok |
-| subflow | control | 2K | 6 | cub::DeviceReduce | 3% | +8% | ok |
-| top_k_comparator | group | 128M | 1,865 | cub::DeviceRadixSort | 9% | +0% | ok |
-| launch_overhead | overhead | 1 | 0 | one kernel launch | 18% | +0% | ok |
-| for_each | elementwise | 128M | 107,529 | hand kernel | 29% | +0% | ok |
-| transform | elementwise | 128M | 52,311 | hand kernel | 29% | -0% | ok |
-| sort_comparator | group | 128M | 1,828 | cub::DeviceMergeSort | 34% | +0% | ok |
-| wave | control | 4M | 289,381 | host launch loop | 85% | +0% | ok |
-| sort | group | 128M | 18,338 | cub::DeviceRadixSort | 87% | -0% | ok |
-| sort_desc | group | 128M | 18,376 | cub::DeviceRadixSort | 87% | -0% | ok |
-| load | data | 64M | 12,607 | cudaMemcpy | 90% | +0% | ok |
-| scan | group | 128M | 163,009 | cub::DeviceScan | 90% | -0% | ok |
-| reduce | reduction | 128M | 171,400 | cub::DeviceReduce | 91% | +1% | ok |
-| filter | elementwise | 128M | 171,373 | cub::DeviceReduce | 92% | +0% | ok |
-| sort_u64 | group | 128M | 9,791 | cub::DeviceRadixSort | 92% | -0% | ok |
-| top_k | group | 128M | 19,680 | cub::DeviceRadixSort | 94% | -0% | ok |
-| reduce_by_key | group | 128M | 23,041 | cub sort + ReduceByKey | 122% | +1% | ok |
-| aggregate_by_key | reduction | 8M | 513 | - | - | -0% | ok |
-| recurse | control | 4.2M | 299 | - | - | +0% | ok |
-| frontier | control | 4.2M | 7,917 | - | - | +3% | ok |
+| subflow | control | 2K | 6 | cub::DeviceReduce | 4% | +0% | ok |
+| top_k_comparator | group | 128M | 1,864 | cub::DeviceRadixSort | 9% | -0% | ok |
+| launch_overhead | overhead | 1 | 0 | one kernel launch | 19% | +0% | ok |
+| for_each | elementwise | 128M | 107,856 | hand kernel | 29% | +0% | ok |
+| transform | elementwise | 128M | 52,413 | hand kernel | 29% | +0% | ok |
+| sort_comparator | group | 128M | 1,827 | cub::DeviceMergeSort | 34% | -0% | ok |
+| wave | control | 4M | 288,971 | host launch loop | 86% | -0% | ok |
+| sort | group | 128M | 18,316 | cub::DeviceRadixSort | 87% | -0% | ok |
+| sort_desc | group | 128M | 18,374 | cub::DeviceRadixSort | 87% | -0% | ok |
+| load | data | 64M | 12,596 | cudaMemcpy | 90% | -0% | ok |
+| scan | group | 128M | 163,193 | cub::DeviceScan | 91% | +0% | ok |
+| reduce | reduction | 128M | 170,487 | cub::DeviceReduce | 91% | -1% | ok |
+| filter | elementwise | 128M | 170,337 | cub::DeviceReduce | 91% | -1% | ok |
+| sort_u64 | group | 128M | 9,795 | cub::DeviceRadixSort | 92% | +0% | ok |
+| top_k | group | 128M | 19,682 | cub::DeviceRadixSort | 94% | +0% | ok |
+| reduce_by_key | group | 128M | 23,022 | cub sort + ReduceByKey | 122% | -0% | ok |
+| aggregate_by_key | reduction | 8M | 513 | - | - | +0% | ok |
+| recurse | control | 4.2M | 300 | - | - | +0% | ok |
+| frontier | control | 4.2M | 7,821 | - | - | -1% | ok |
 
-_updated 2026-12-22 14:49 UTC_
+_updated 2026-12-22 16:28 UTC_
 <!--neu-ci:op_summary end-->
 
 <!--neu-ci:ops_targets start-->
 ![ops_targets](results/ops_targets.png)
 
-_updated 2026-12-22 14:49 UTC_
+_updated 2026-12-22 16:28 UTC_
 <!--neu-ci:ops_targets end-->
 
 ### Operators: throughput vs size
 <!--neu-ci:ops_scaling start-->
 ![ops_scaling](results/ops_scaling.png)
 
-_updated 2026-12-22 14:49 UTC_
+_updated 2026-12-22 16:28 UTC_
 <!--neu-ci:ops_scaling end-->
 
 ### Operators: trend
 <!--neu-ci:ops_trend start-->
 ![ops_trend](results/ops_trend.png)
 
-_updated 2026-12-22 14:49 UTC_
+_updated 2026-12-22 16:28 UTC_
 <!--neu-ci:ops_trend end-->
 
 ### Throughput scaling — `for_each → transform → reduce`
 <!--neu-ci:throughput_scaling start-->
 ![throughput_scaling](results/throughput_scaling.png)
 
-_updated 2026-12-22 14:49 UTC_
+_updated 2026-12-22 16:28 UTC_
 <!--neu-ci:throughput_scaling end-->
 
 ### Device-side task spawn throughput
 <!--neu-ci:spawn_throughput start-->
 ![spawn_throughput](results/spawn_throughput.png)
 
-_updated 2026-12-22 14:49 UTC_
+_updated 2026-12-22 16:28 UTC_
 <!--neu-ci:spawn_throughput end-->
 
 ## Features

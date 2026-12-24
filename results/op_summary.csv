@@ -1,25 +1,25 @@
 op,family,n,Melem/s,baseline,% of baseline,vs last run,check
-deterministic_aggregate,reduction,8M,32,cub::DeviceSelect,0%,-0%,MISMATCH
-deterministic_reduce,reduction,8M,271,cub::DeviceReduce,0%,-0%,ok
-no_fuse,elementwise,8M,342,fused flow,0%,-0%,ok
-aggregate,reduction,8M,"2,037",cub::DeviceSelect,1%,+5%,ok
-while_loop,control,2K,1,hand kernel,1%,-2%,MISMATCH
-subflow,control,2K,6,cub::DeviceReduce,4%,-0%,ok
-top_k_comparator,group,128M,"1,865",cub::DeviceRadixSort,9%,-0%,ok
+deterministic_aggregate,reduction,8M,32,cub::DeviceSelect,0%,+0%,MISMATCH
+deterministic_reduce,reduction,8M,271,cub::DeviceReduce,0%,+0%,ok
+no_fuse,elementwise,8M,342,fused flow,0%,+0%,ok
+aggregate,reduction,8M,"1,911",cub::DeviceSelect,1%,-6%,ok
+while_loop,control,2K,1,hand kernel,1%,+1%,MISMATCH
+subflow,control,2K,6,cub::DeviceReduce,4%,+9%,ok
+top_k_comparator,group,128M,"1,865",cub::DeviceRadixSort,9%,+0%,ok
 launch_overhead,overhead,1,0,one kernel launch,20%,+0%,ok
-for_each,elementwise,128M,"107,029",hand kernel,28%,-1%,ok
-transform,elementwise,128M,"52,402",hand kernel,29%,+0%,ok
-sort_comparator,group,128M,"1,827",cub::DeviceMergeSort,34%,-0%,ok
-wave,control,4M,"288,815",host launch loop,85%,-0%,ok
+for_each,elementwise,128M,"107,421",hand kernel,29%,+0%,ok
+transform,elementwise,128M,"52,378",hand kernel,29%,-0%,ok
+sort_comparator,group,128M,"1,827",cub::DeviceMergeSort,34%,+0%,ok
+wave,control,4M,"289,430",host launch loop,86%,+0%,ok
 sort,group,128M,"18,324",cub::DeviceRadixSort,87%,-0%,ok
-sort_desc,group,128M,"18,376",cub::DeviceRadixSort,87%,+0%,ok
-load,data,64M,"12,593",cudaMemcpy,90%,-0%,ok
-reduce,reduction,128M,"170,153",cub::DeviceReduce,91%,-0%,ok
-filter,elementwise,128M,"170,281",cub::DeviceReduce,91%,-0%,ok
-scan,group,128M,"164,003",cub::DeviceScan,91%,+1%,ok
-sort_u64,group,128M,"9,793",cub::DeviceRadixSort,92%,-0%,ok
-top_k,group,128M,"19,681",cub::DeviceRadixSort,94%,-0%,ok
-reduce_by_key,group,128M,"23,012",cub sort + ReduceByKey,122%,+0%,ok
-aggregate_by_key,reduction,8M,512,-,-,-0%,ok
-recurse,control,4.2M,302,-,-,+3%,ok
-frontier,control,4.2M,"7,731",-,-,-1%,ok
+sort_desc,group,128M,"18,364",cub::DeviceRadixSort,87%,-0%,ok
+load,data,64M,"12,599",cudaMemcpy,90%,+0%,ok
+reduce,reduction,128M,"170,161",cub::DeviceReduce,91%,+0%,ok
+filter,elementwise,128M,"170,570",cub::DeviceReduce,91%,+0%,ok
+scan,group,128M,"164,335",cub::DeviceScan,91%,+0%,ok
+sort_u64,group,128M,"9,797",cub::DeviceRadixSort,92%,+0%,ok
+top_k,group,128M,"19,689",cub::DeviceRadixSort,94%,+0%,ok
+reduce_by_key,group,128M,"22,981",cub sort + ReduceByKey,122%,-0%,ok
+aggregate_by_key,reduction,8M,513,-,-,+0%,ok
+recurse,control,4.2M,302,-,-,+0%,ok
+frontier,control,4.2M,"7,737",-,-,+0%,ok
